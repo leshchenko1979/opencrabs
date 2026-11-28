@@ -360,7 +360,7 @@ fn markdown_file_stamps_and_skips_on_unchanged_reindex() {
         "#1074 must bump the stamp, or existing markdown rows never re-extract"
     );
 
-    let (symbols, _) = store.symbol_graph_counts().unwrap();
+    let (symbols, _, _) = store.symbol_graph_counts().unwrap();
     assert!(
         symbols >= 1,
         "the heading must be stored: {symbols} symbols"
