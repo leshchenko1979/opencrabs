@@ -9,6 +9,7 @@ use crate::brain::agent::service::work_status::{AgentGrant, WorkState, WorkStatu
 use crate::brain::tools::error::{Result, ToolError};
 use crate::brain::tools::r#trait::{Tool, ToolCapability, ToolExecutionContext, ToolResult};
 use async_trait::async_trait;
+use futures::FutureExt;
 use serde_json::Value;
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -373,6 +374,146 @@ pub(crate) fn live_cap_refusal(cap: usize, live: usize) -> String {
          Completed, Failed or Cancelled holds no slot, only Running and AwaitingInput do. \
          Then spawn again, or do this piece of the work yourself."
     )
+}
+
+/// The failure text a PANICKED child records (#1090).
+///
+/// Pure, so the wording — which is the whole of what the parent reads about a
+/// panic — is testable without spawning anything. It names the transcript
+/// because that is what survives a panic: the child's session and its messages
+/// outlive the task, so the parent can read exactly how far the work got
+/// instead of only learning that something broke.
+pub(crate) fn panic_failure_message(detail: &str) -> String {
+    let detail = detail.trim();
+    if detail.is_empty() {
+        "the child panicked mid-run; its transcript is preserved in the session store — read \
+         it with agent_progress before deciding whether to resume it"
+            .to_string()
+    } else {
+        format!(
+            "the child panicked mid-run: {detail}; its transcript is preserved in the session \
+             store — read it with agent_progress before deciding whether to resume it"
+        )
+    }
+}
+
+/// The readable part of a panic payload (#1090).
+///
+/// A panic payload is `&'static str` for a literal `panic!("…")` and `String`
+/// for a formatted one — which covers every `expect`/`unwrap` message in this
+/// file, including the `.expect("status file")` inside the child body. Anything
+/// else yields the empty string so the caller falls back to the generic
+/// wording: a `{:?}` dump of an opaque payload would be noise in the parent's
+/// context, not information.
+pub(crate) fn panic_payload_detail(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&'static str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        String::new()
+    }
+}
+
+/// Settle a child whose task PANICKED, so it stops reading `Running` forever
+/// (#1090).
+///
+/// A panic unwinds past the exit block that writes the terminal record, so
+/// before this BOTH the in-memory roster entry and the durable `WorkStatus`
+/// file stayed `Running`: `wait_agent` polled to its deadline, `tasks_list`
+/// listed a child that could never move, and `resume_agent` refused it because
+/// its precondition is a terminal state. The child was unreachable by every
+/// verb its parent had, and the parent was never told.
+///
+/// The two surfaces are settled INDEPENDENTLY, because they can disagree: the
+/// exit block writes the status file and the roster as separate steps, so a
+/// panic between them leaves one terminal and the other `Running`. Each is
+/// therefore gated on its own "still unfinished" check — the same discipline
+/// the shutdown drain applies when it marks an in-flight child `Interrupted`
+/// (#1086), and the same one `mark_completed`/`mark_failed` apply to the
+/// roster. Overwriting a terminal record would replace a true outcome with a
+/// false one, and for an unwatched child would push a second, contradictory
+/// result to the parent.
+///
+/// Returns whether anything was settled — the seam the tests pin.
+pub(crate) fn settle_panicked_child(
+    manager: &SubAgentManager,
+    agent_id: &str,
+    label: &str,
+    parent_session_id: uuid::Uuid,
+    cancelled: bool,
+    payload: &(dyn std::any::Any + Send),
+) -> bool {
+    if cancelled {
+        // A stop is not a failure (#924), even when the child panics on its
+        // way out: record the outcome the parent asked for, not a fault it did
+        // not cause. Nothing is pushed — the exit block's own rule.
+        return settle_cancelled_panic(agent_id);
+    }
+    let message = panic_failure_message(&panic_payload_detail(payload));
+    tracing::error!(
+        target: "subagent",
+        "Sub-agent {agent_id} panicked mid-run; recording it so it stops reading as Running: \
+         {message}"
+    );
+
+    let mut settled = false;
+
+    // 1. The DURABLE record, only when it is not already terminal. This is
+    //    what every disk-based surface reads (`task_output`, `tasks_list`,
+    //    `agent_progress`).
+    match WorkStatus::read(agent_id) {
+        Some(mut status) if !status.state.is_terminal() => {
+            match status.mark_failed(message.clone()) {
+                Ok(()) => settled = true,
+                Err(e) => tracing::error!(
+                    target: "subagent",
+                    "Sub-agent {agent_id} panicked and its failure status could not be written, \
+                     so it will keep reading as running until the next boot reconcile: {e}"
+                ),
+            }
+        }
+        Some(_) => {}
+        None => tracing::warn!(
+            target: "subagent",
+            "Sub-agent {agent_id} panicked but has no status record to settle"
+        ),
+    }
+
+    // 2. The roster, then 3. the parent. `mark_failed_if_unfinished` does the
+    //    terminal check and the transition under ONE lock, so a completion
+    //    racing this cannot be clobbered in between.
+    if let Some(should_push) = manager.mark_failed_if_unfinished(agent_id, message.clone()) {
+        settled = true;
+        if should_push {
+            push_result(parent_session_id, label, agent_id, Err(&message));
+        }
+    }
+
+    settled
+}
+
+/// The `Cancelled` half of [`settle_panicked_child`]: a child the parent
+/// stopped, which then panicked on its way out. Settles the file only — the
+/// roster was already moved by `manager.cancel()`, and a stop pushes nothing.
+fn settle_cancelled_panic(agent_id: &str) -> bool {
+    let Some(mut status) = WorkStatus::read(agent_id) else {
+        return false;
+    };
+    if status.state.is_terminal() {
+        return false;
+    }
+    match status.mark_cancelled() {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::error!(
+                target: "subagent",
+                "Sub-agent {agent_id} was stopped and panicked; its cancelled status could not \
+                 be written, so it will keep reading as running: {e}"
+            );
+            false
+        }
+    }
 }
 
 /// Tool that spawns a child agent to handle a sub-task.
@@ -938,7 +1079,33 @@ impl Tool for SpawnAgentTool {
             )
         });
 
+        // Guard state for #1090, cloned BEFORE the body takes the originals.
+        // The body's exit block is the only place a child settles, and a panic
+        // anywhere inside unwinds straight past it, so something has to settle
+        // the child after the unwind. Cloning here is cheaper than threading
+        // the values back out of a body that may never return.
+        let guard_manager = manager.clone();
+        let guard_agent_id = agent_id_clone.clone();
+        let guard_label = label_clone.clone();
+        let guard_cancel = cancel_clone.clone();
+
         let handle = tokio::spawn(async move {
+            // Catch an unwind around the WHOLE body (#1090). `catch_unwind` on
+            // a future is the least machinery that fits: it needs no second
+            // task, no supervisor and no `take_join_handle` (whose only
+            // production caller is the shutdown drain), and it keeps the
+            // terminal write inside the same task that owns the child. The
+            // alternative — a supervisor awaiting the `JoinHandle` and
+            // inspecting `JoinError::is_panic()` — would mean a second owner
+            // for a handle the manager already stores, so the two would race
+            // for it.
+            //
+            // `AssertUnwindSafe` is sound here because the guard does not
+            // trust any captured state after a panic: it re-reads the status
+            // file and takes the manager lock afresh, and every value it uses
+            // (`manager`, `agent_id`, `label`, `parent_session_id`,
+            // `cancel_token`) is an independent clone made above.
+            let outcome = std::panic::AssertUnwindSafe(async move {
             tracing::info!("Sub-agent {} starting: {}", agent_id_clone, prompt_clone);
 
             // Transition to Running state.
@@ -1299,6 +1466,36 @@ impl Tool for SpawnAgentTool {
                         }
                     }
                 }
+            }
+            })
+            // The unwind guard (#1090). `catch_unwind` on the future is the
+            // least machinery that fits: no second task, no supervisor, and
+            // no second owner for the `JoinHandle` the manager already holds.
+            // `AssertUnwindSafe` is sound because nothing captured is trusted
+            // after a panic — the guard re-reads the status file and takes the
+            // manager lock afresh, and the only values it touches are clones
+            // made outside the body.
+            .catch_unwind()
+            .await;
+
+            if let Err(payload) = outcome {
+                // The body's exit block never ran, so the child is still
+                // `Running` everywhere and nothing will ever move it. Settle
+                // it, then tell the parent — a silent wedge is the defect.
+                let detail = panic_payload_detail(payload.as_ref());
+                tracing::error!(
+                    "Sub-agent {} panicked and its exit block was skipped; settling it: {}",
+                    guard_agent_id,
+                    detail
+                );
+                settle_panicked_child(
+                    &guard_manager,
+                    &guard_agent_id,
+                    &guard_label,
+                    parent_session_id,
+                    is_deliberate_stop(&guard_cancel),
+                    payload.as_ref(),
+                );
             }
         });
 
