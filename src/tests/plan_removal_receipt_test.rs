@@ -18,8 +18,8 @@
 //!   unlink still satisfies "a row exists", so the row's own presence cannot be
 //!   the whole test;
 //! - the SOURCE sentinel proves the write happens before the first `remove_file`
-//!   in `remove_plan_files`, and that no other arm in the module unlinks without
-//!   going through it. That is the half a future edit breaks silently.
+//!   in `remove_plan_files`, and that the plan's own content is never unlinked
+//!   outside that function. That is the half a future edit breaks silently.
 
 use crate::config::profile::{home_for_profile, with_profile_home_async};
 use crate::db::Database;
@@ -73,6 +73,33 @@ async fn removal_rows(repo: &FeedbackLedgerRepository) -> Vec<String> {
         .collect()
 }
 
+/// The body of `remove_plan_files`, delimited by brace matching from its
+/// signature so a nested `}` cannot truncate it early — a naive
+/// `find("\n}\n")` stops at the first inner block that closes on its own line.
+fn remove_plan_files_body() -> &'static str {
+    let start = PLAN_FILES_SRC
+        .find("async fn remove_plan_files(")
+        .expect("remove_plan_files must exist");
+    let open = start
+        + PLAN_FILES_SRC[start..]
+            .find('{')
+            .expect("function must open a body");
+    let mut depth = 0usize;
+    for (i, c) in PLAN_FILES_SRC[open..].char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &PLAN_FILES_SRC[start..open + i + 1];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("remove_plan_files body never closes");
+}
+
 #[tokio::test]
 async fn a_removal_names_the_session_the_plan_and_the_artifacts() {
     let (repo, db) = setup().await;
@@ -114,6 +141,10 @@ async fn a_removal_names_the_session_the_plan_and_the_artifacts() {
         "the receipt does not name the session it belongs to: {row}"
     );
     assert!(
+        row.contains("Receipt fixture plan"),
+        "the receipt does not name the plan it removed: {row}"
+    );
+    assert!(
         row.contains("discard"),
         "the receipt does not name its origin: {row}"
     );
@@ -129,11 +160,12 @@ async fn a_removal_of_a_plan_that_never_existed_writes_no_row() {
     let sid = Uuid::new_v4();
 
     // Nothing on disk: there is no removal, so there is nothing to receipt.
-    // A row here would be noise that makes the real ones unreadable.
+    // A row here would be noise that makes the real ones unreadable — and it
+    // is precisely the distinction the missing receipt destroyed.
     in_temp_home(async {
         let json_path = plan_files::plan_json_path(sid).await;
         assert!(!json_path.exists(), "fixture must leave nothing on disk");
-        plan_files::remove_plan_files(
+        let removed = plan_files::remove_plan_files(
             &json_path,
             Some(sid),
             plan_files::PlanRemovalOrigin::Discard,
@@ -141,6 +173,7 @@ async fn a_removal_of_a_plan_that_never_existed_writes_no_row() {
             Some(db.pool()),
         )
         .await;
+        assert!(removed, "an empty removal is not a refusal");
     })
     .await;
 
@@ -152,16 +185,8 @@ async fn a_removal_of_a_plan_that_never_existed_writes_no_row() {
 
 #[tokio::test]
 async fn the_receipt_is_written_before_the_first_unlink() {
-    // The data layer cannot see ordering, so read the source. Locate the
-    // `remove_plan_files` body and prove the receipt call precedes the first
-    // `std::fs::remove_file` inside it.
-    let start = PLAN_FILES_SRC
-        .find("async fn remove_plan_files(")
-        .expect("remove_plan_files must exist");
-    let body = &PLAN_FILES_SRC[start..];
-    let end = body.find("\n}\n").expect("function body must close");
-    let body = &body[..end];
-
+    // The data layer cannot see ordering, so read the source.
+    let body = remove_plan_files_body();
     let receipt_at = body
         .find("record_plan_removal(")
         .expect("remove_plan_files must write a receipt (#338)");
@@ -181,24 +206,31 @@ async fn the_receipt_is_written_before_the_first_unlink() {
 }
 
 #[tokio::test]
-async fn every_unlink_in_the_module_goes_through_the_receipting_path() {
-    // A future arm that deletes a plan artifact with a bare `remove_file`
-    // bypasses the receipt and reintroduces the defect one call site over.
-    // Every `remove_file` in this module must live inside `remove_plan_files`.
-    let start = PLAN_FILES_SRC
-        .find("async fn remove_plan_files(")
-        .expect("remove_plan_files must exist");
-    let body = &PLAN_FILES_SRC[start..];
-    let end = body.find("\n}\n").expect("function body must close");
-    let inside = &body[..end];
-
-    let total = PLAN_FILES_SRC.matches("std::fs::remove_file").count();
-    let receipted = inside.matches("std::fs::remove_file").count();
+async fn the_plan_json_is_never_unlinked_outside_the_receipting_path() {
+    // A future arm that deletes the plan's own content with a bare
+    // `remove_file` bypasses the receipt and reintroduces the defect one call
+    // site over. Scope to the plan JSON specifically: this module legitimately
+    // removes marker and flag files (the autonomy marker, the just-archived
+    // flag, a stale sidecar, a lingering pre-init marker) which are session
+    // policy rather than plan content, and carry no plan to name in a receipt.
+    let sites: Vec<usize> = PLAN_FILES_SRC
+        .match_indices("std::fs::remove_file(json_path)")
+        .map(|(i, _)| i)
+        .collect();
     assert_eq!(
-        total,
-        receipted,
-        "{} unlink(s) live outside the receipting path — every plan-artifact \
-         removal must write a receipt first (#338)",
-        total - receipted
+        sites.len(),
+        1,
+        "the plan JSON is unlinked at {} sites; every plan-content removal must \
+         go through remove_plan_files (#338)",
+        sites.len()
+    );
+    let body = remove_plan_files_body();
+    let body_start = PLAN_FILES_SRC
+        .find(body)
+        .expect("body must be a slice of the source");
+    assert!(
+        sites[0] >= body_start && sites[0] < body_start + body.len(),
+        "the plan JSON is unlinked outside remove_plan_files — that arm writes \
+         no receipt (#338)"
     );
 }
