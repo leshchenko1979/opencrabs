@@ -30,6 +30,7 @@
 
 use crate::memory::COLLECTION_BRAIN;
 use crate::memory::COLLECTION_EXTERNAL;
+use crate::memory::COLLECTION_MEMORY;
 use crate::memory::db::Store;
 use crate::memory::index::index_file_sync_keyed;
 use crate::memory::symbol_extractor::{
@@ -439,4 +440,57 @@ fn markdown_is_a_parseable_source() {
     assert_eq!(symbols[0].name, "Hi");
     assert_eq!(symbols[0].kind, SymbolKind::Module);
     assert!(edges.is_empty());
+}
+
+/// (15) A store with no graph tables must not be told a graph write happened.
+///
+/// `Store::open` creates the core schema only; the symbol tables are an
+/// explicit `ensure_symbol_tables` opt-in (`memory::store`'s module docs say
+/// so). A fixture that indexes a `.md` file on such a store therefore has no
+/// `symbols` table to write, `extract_and_store` fails, and nothing is stamped
+/// — which leaves the unchanged-content gate open on every pass. Answering
+/// `true` there claimed a re-extract that never happened, and because the
+/// absent stamp never settles the gate it claimed it again forever. That is
+/// exactly what `memory_archive_index_test` caught in CI (#1074): its second
+/// `index_file_sync_keyed` call on unchanged bytes reported a write.
+#[test]
+fn a_store_without_graph_tables_reports_no_write_it_could_not_do() {
+    let temp = TempDir::new().unwrap();
+    let store = Store::open(&temp.path().join("core-only.db")).unwrap();
+
+    // Asserted, not assumed: `Store::open` alone creates no graph table, so the
+    // graph write below genuinely cannot land.
+    let graph_tables: i64 = store
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' \
+             AND name IN ('symbols','call_edges','imports','graph_semantics')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        graph_tables, 0,
+        "premise: Store::open creates the core schema only, not the graph tables"
+    );
+
+    let key = "archive/2026-09.md";
+    const BODY: &str = "# Archived\n\nSee [TOOLS](TOOLS.md).\n";
+
+    assert!(
+        index_file_sync_keyed(&store, COLLECTION_MEMORY, key, BODY).unwrap(),
+        "the document itself is indexed even when its graph cannot be"
+    );
+    assert_eq!(
+        store.graph_semantics_version(key),
+        None,
+        "a graph write that could not land must leave no stamp"
+    );
+
+    // The regression: unchanged bytes plus an unwritable graph is a skip.
+    assert!(
+        !index_file_sync_keyed(&store, COLLECTION_MEMORY, key, BODY).unwrap(),
+        "nothing was written, so nothing may be reported — a `true` here repeats \
+         on every pass and hides the hash-skip the archive walk depends on"
+    );
 }

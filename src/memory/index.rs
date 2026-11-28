@@ -205,13 +205,19 @@ pub(crate) fn index_file_sync_keyed(
         // semantics means the rows on disk were written by an older extractor,
         // and nothing else ever revisits an unchanged file, so re-extract the
         // graph alone and report the write.
+        //
+        // The re-extract's own outcome IS the answer: reporting `true`
+        // unconditionally claimed a write that may not have happened, and on a
+        // store without the graph tables it claimed it on every pass forever —
+        // the missing stamp keeps this gate open, so nothing settles (#1074).
         #[cfg(feature = "code-graph")]
         if super::symbol_extractor::is_parseable_source(doc_key)
             && store.graph_semantics_version(doc_key)
                 != Some(super::symbol_extractor::GRAPH_SEMANTICS_VERSION)
         {
-            super::symbol_extractor::extract_and_store(store, doc_key, body);
-            return Ok(true);
+            return Ok(super::symbol_extractor::extract_and_store(
+                store, doc_key, body,
+            ));
         }
         return Ok(false);
     }

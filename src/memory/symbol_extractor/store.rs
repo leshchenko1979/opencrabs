@@ -13,12 +13,20 @@ use super::{GRAPH_SEMANTICS_VERSION, SymbolExtractor, SymbolKind};
 /// Creating a fresh [`SymbolExtractor`] per file is deliberate: the chokepoint
 /// is a free function with no state to carry a parser across calls, and parser
 /// construction is a cheap once-per-file allocation.
-pub(crate) fn extract_and_store(store: &Store, key: &str, body: &str) {
+///
+/// Returns `true` only when the file's graph rows were actually replaced.
+/// `false` means nothing was written — extractor init, extraction or the
+/// replace failed, or the extension has no grammar — and, critically, nothing
+/// was stamped. A caller may report this as its own "did I index?" answer: a
+/// silent `true` on a failed write claims work that did not happen, and on the
+/// unchanged-content path it claims it again on every pass, because no stamp
+/// means the retry gate stays open forever (#1074).
+pub(crate) fn extract_and_store(store: &Store, key: &str, body: &str) -> bool {
     let mut extractor = match SymbolExtractor::new() {
         Ok(e) => e,
         Err(e) => {
             tracing::debug!("code-graph: extractor init failed: {e}");
-            return;
+            return false;
         }
     };
     let path = std::path::Path::new(key);
@@ -29,9 +37,18 @@ pub(crate) fn extract_and_store(store: &Store, key: &str, body: &str) {
             // WITHOUT inserting: the transaction rolled back, so the file keeps
             // its previous graph (stale) rather than gaining a second copy
             // (doubled). For a row-doubling defect, stale is the safe direction.
+            //
+            // `false`, not a bare `return`: the caller uses this to decide
+            // whether it may report a write. A store that never had the graph
+            // tables created (a fixture that opened `Store::open` without
+            // `ensure_symbol_tables`, or a build whose symbol tables are
+            // absent) fails here on every pass, and claiming `true` made the
+            // unchanged-content path report a re-index it never performed —
+            // forever, because the missing stamp keeps the retry gate open
+            // (#1074).
             if let Err(e) = store.replace_file_graph(key) {
                 tracing::warn!("code-graph: replace_file_graph {key}: {e}");
-                return;
+                return false;
             }
             // Definitions (everything except imports)
             for sym in symbols.iter().filter(|s| s.kind != SymbolKind::Import) {
@@ -60,10 +77,19 @@ pub(crate) fn extract_and_store(store: &Store, key: &str, body: &str) {
             // Stamp only after the rows landed. A failed replace returns early
             // above, and a stamp on a graph that was not written would hide the
             // file from every later pass (#489).
+            //
+            // A stamp failure is reported as `false` for the same reason the
+            // replace failure is: without a stamp the file is still stale, so
+            // the caller must not claim the graph is current.
             if let Err(e) = store.stamp_graph_semantics(key, GRAPH_SEMANTICS_VERSION) {
                 tracing::debug!("code-graph: stamp_graph_semantics {key}: {e}");
+                return false;
             }
+            true
         }
-        Err(e) => tracing::debug!("code-graph: failed to extract symbols from {key}: {e}"),
+        Err(e) => {
+            tracing::debug!("code-graph: failed to extract symbols from {key}: {e}");
+            false
+        }
     }
 }
