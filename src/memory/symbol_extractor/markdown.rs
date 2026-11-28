@@ -288,8 +288,8 @@ impl<'a> Walker<'a> {
         // each inner reference: `[![alt](img.png)](page.md)` is two, and a
         // `code_span` inside a `link_text` is a mention *and* part of a link.
         // A `link_destination` reached this way matches no arm and contributes
-        // nothing, which is why the destination is read from its field above
-        // rather than by visiting it.
+        // nothing, which is why the destination is read from its own child
+        // above rather than by visiting it here.
         for child in node.children(&mut node.walk()) {
             self.inline_node(child, text, row_offset);
         }
