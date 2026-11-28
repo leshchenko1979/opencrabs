@@ -8,9 +8,12 @@
 //! existing shape, so no schema change).
 //!
 //! Every grammar shape asserted here was measured, not read off the docs: the
-//! grammars were compiled against the locked `tree-sitter` 0.24.7 runtime and
-//! real trees dumped. The traps that measurement found, and which the tests
-//! below pin:
+//! grammars were compiled against the `tree-sitter` 0.24.7 runtime and real
+//! trees dumped. Those shapes were re-checked against the locked
+//! `tree-sitter-md` 0.5.4 / `tree-sitter` 0.27.2 pair (#1096) — the grammar
+//! delta is two unrelated lines and no node kind this test touches changed, so
+//! the same traps, and the tests pinning them, still hold. The traps that
+//! measurement found:
 //!
 //! - `# Foo ##` leaves `Foo ##` in the inline node — the closing hashes are
 //!   unnamed leaf children, not part of the marker — so the text needs cleaning.
