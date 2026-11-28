@@ -355,10 +355,17 @@ fn markdown_file_stamps_and_skips_on_unchanged_reindex() {
         Some(GRAPH_SEMANTICS_VERSION),
         "a successful extract must stamp the semantics that wrote it"
     );
-    assert!(
-        GRAPH_SEMANTICS_VERSION >= 4,
-        "#1074 must bump the stamp, or existing markdown rows never re-extract"
-    );
+    // A const block, not a runtime `assert!`: both sides are compile-time
+    // constants, so the check belongs at compile time — lowering the version
+    // below 4 must fail the build of this test, not a run of it. The runtime
+    // half of the contract (the store actually stamps THIS value) is the
+    // `graph_semantics_version` assertion above.
+    const {
+        assert!(
+            GRAPH_SEMANTICS_VERSION >= 4,
+            "#1074 must bump the stamp, or existing markdown rows never re-extract"
+        )
+    };
 
     let (symbols, _, _) = store.symbol_graph_counts().unwrap();
     assert!(
