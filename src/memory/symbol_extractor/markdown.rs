@@ -148,7 +148,26 @@ impl<'a> Walker<'a> {
         // That descent is by KIND: a `paragraph` wraps its text in an `inline`
         // child that is a plain named child, not a field.
         let content = child_of_kind(content, "inline").unwrap_or(content);
-        let name = heading_text(node_text(content, self.source));
+        let text = node_text(content, self.source);
+
+        // The heading's inline text is parsed ONCE, and both things the heading
+        // owes come off that one tree: its display name (markup removed) and
+        // its references (`### See [BASH.md](BASH.md)`).
+        //
+        // The name is rendered rather than taken raw because the raw text is
+        // markdown source: `## See [BASH.md](BASH.md) for shell rules` would
+        // otherwise be stored as the literal string
+        // `See [BASH.md](BASH.md) for shell rules`, which is not the heading a
+        // reader sees and not something a lookup could match.
+        let parsed = self.parse_inline(text);
+        let rendered = match parsed.as_ref() {
+            Some(tree) => render_inline_text(tree.root_node(), text),
+            // No inline pass available: keep the raw text rather than lose the
+            // heading entirely. Only reachable if the inline grammar failed to
+            // load, which is already logged by `extract`.
+            None => text.to_string(),
+        };
+        let name = heading_text(&rendered);
         if !name.is_empty() {
             // One kind for every level, and **the level is not stored** — a
             // deviation from the issue's "carrying level and line range", and
@@ -181,9 +200,15 @@ impl<'a> Walker<'a> {
                         .count(),
             });
         }
-        // A heading's inline content can hold links and code spans too
-        // (`### See [BASH.md](BASH.md)`), so mine it like any other.
-        self.inline(content);
+        // Mine the same tree for references: a heading's content can hold
+        // links and code spans too.
+        match parsed {
+            Some(tree) => {
+                let row_offset = content.start_position().row;
+                self.inline_node(tree.root_node(), text, row_offset);
+            }
+            None => self.inline(content),
+        }
     }
 
     /// Re-parse one content node's text with the inline grammar and walk it.
@@ -199,7 +224,7 @@ impl<'a> Walker<'a> {
         if text.is_empty() {
             return;
         }
-        let Some(tree) = self.parser.parse(text, None) else {
+        let Some(tree) = self.parse_inline(text) else {
             tracing::debug!(
                 "code-graph: markdown inline parse failed in {}",
                 self.file_path
@@ -211,6 +236,11 @@ impl<'a> Walker<'a> {
         // relative to the text that was handed to the inline parser, so slicing
         // the document with them would read the wrong bytes entirely.
         self.inline_node(tree.root_node(), text, row_offset);
+    }
+
+    /// Parse one content node's text with the inline grammar.
+    fn parse_inline(&mut self, text: &str) -> Option<tree_sitter::Tree> {
+        self.parser.parse(text, None)
     }
 
     fn inline_node(&mut self, node: Node<'_>, text: &str, row_offset: usize) {
@@ -270,6 +300,86 @@ impl<'a> Walker<'a> {
             start_line: row,
             end_line: row,
         });
+    }
+}
+
+/// The text a reader sees for an inline tree: markup removed, words kept.
+///
+/// Built by SUBTRACTION rather than reconstruction, because the two are not
+/// symmetric here: the inline grammar's leaves mix syntax with text. `[`, `(`
+/// and `` ` `` are delimiters, but `.` inside `[BASH.md](BASH.md)` is a
+/// character of the name and `#` in a `# C#` heading is a character of the
+/// title — all four arrive as unnamed leaves with nothing in the node kind to
+/// tell them apart. Rebuilding the text from "the nodes that look like words"
+/// therefore drops real characters.
+///
+/// So this collects the spans that are *definitely* markup — a link's brackets
+/// and its destination, an emphasis run's delimiters — and cuts those out of
+/// the source, leaving every other byte alone. A construct this walk does not
+/// recognise contributes nothing to the cut list, which is the safe direction:
+/// the worst case is a heading name that keeps a stray `*`, never one that has
+/// lost a word.
+fn render_inline_text(root: Node<'_>, text: &str) -> String {
+    let mut drops: Vec<(usize, usize)> = Vec::new();
+    collect_markup_spans(root, &mut drops);
+    if drops.is_empty() {
+        return text.to_string();
+    }
+    drops.sort_unstable();
+    let mut out = String::new();
+    let mut cursor = 0usize;
+    for (start, end) in drops {
+        if start > cursor {
+            out.push_str(&text[cursor..start]);
+        }
+        cursor = cursor.max(end);
+    }
+    if cursor < text.len() {
+        out.push_str(&text[cursor..]);
+    }
+    out
+}
+
+/// Accumulate the byte spans of `node`'s subtree that are markdown syntax.
+fn collect_markup_spans(node: Node<'_>, drops: &mut Vec<(usize, usize)>) {
+    let mut walk = node.walk();
+    for child in node.children(&mut walk) {
+        match child.kind() {
+            // `[text](dest)` / `![alt](dest)`: the brackets and the
+            // `(dest)` are syntax, the text between them is not.
+            "inline_link" | "image" => {
+                let text_child = child_of_kind(child, "link_text")
+                    .or_else(|| child_of_kind(child, "image_description"));
+                match text_child {
+                    Some(text_child) => {
+                        drops.push((child.start_byte(), text_child.start_byte()));
+                        drops.push((text_child.end_byte(), child.end_byte()));
+                        collect_markup_spans(text_child, drops);
+                    }
+                    None => drops.push((child.start_byte(), child.end_byte())),
+                }
+            }
+            // The reference-style kinds keep their text and drop the brackets
+            // and the `[label]`. (`#1074` stores no reference edges for them,
+            // but a heading may still contain one and its name must read
+            // correctly.)
+            "full_reference_link" | "collapsed_reference_link" | "shortcut_link" => {
+                match child_of_kind(child, "link_text") {
+                    Some(text_child) => {
+                        drops.push((child.start_byte(), text_child.start_byte()));
+                        drops.push((text_child.end_byte(), child.end_byte()));
+                        collect_markup_spans(text_child, drops);
+                    }
+                    None => drops.push((child.start_byte(), child.end_byte())),
+                }
+            }
+            // The delimiter runs themselves; the words inside stay.
+            "emphasis_delimiter" | "code_span_delimiter" => {
+                drops.push((child.start_byte(), child.end_byte()));
+            }
+            // Everything else is a container: descend.
+            _ => collect_markup_spans(child, drops),
+        }
     }
 }
 
