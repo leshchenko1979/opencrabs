@@ -241,9 +241,11 @@ impl UsageLedgerRepository {
     /// which belongs to `feedback_ledger` and would compare a string against an
     /// integer column and match nothing.
     ///
-    /// The range walks `idx_usage_ledger_created` (supplied by
-    /// [`crate::db::migration_heal::heal_usage_ledger_indexes`]) rather than
-    /// scanning the table.
+    /// The predicate filters on `created_at`, which carries no index (#1076,
+    /// reverted): the table is the whole 41,174-row / 3.7 MB ledger, so the
+    /// scan is an in-memory walk inside the 64 MB page cache. Measured
+    /// three-run best-of on a scratch copy, the indexed range showed zero read
+    /// gain against a 1.97x write tax on inserts.
     ///
     /// Returns the number of rows deleted. Retention is opt-in: the caller
     /// guards `days == 0` and never calls this with a zero-day cutoff.
