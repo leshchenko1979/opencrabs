@@ -55,6 +55,13 @@
 //!   `inline` node, so snippets are naturally excluded — the #1074 requirement
 //!   that fenced code is not mined holds by construction, and the explicit skip
 //!   below keeps it true if the grammar ever changes.
+//! - **The inline grammar's leaves mix syntax with text.** `[`, `(`, `` ` ``,
+//!   `*` and `~` arrive as unnamed leaves, and so do the `.` inside
+//!   `[BASH.md](BASH.md)` and the `#` of a `# C#` heading. Nothing in the node
+//!   kind separates them, so a heading's display name is produced by cutting
+//!   the spans that are POSITIVELY markup out of the source, never by
+//!   reassembling "the word-like nodes" — that approach turns `BASH.md` into
+//!   `BASHmd` and `C#` into `C`.
 
 use std::collections::HashSet;
 
