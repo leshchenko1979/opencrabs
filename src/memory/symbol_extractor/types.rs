@@ -28,11 +28,12 @@ pub enum SymbolKind {
     Import,
     Class,
     Method,
-    /// A whole-file/module construct. No extractor constructs this yet: the
-    /// variant exists so the kind vocabulary is complete for the languages
-    /// that will claim it (a Python package's `__init__.py`, a markdown
-    /// document's headings in #1074) without a second schema change (#1073).
-    #[allow(dead_code)]
+    /// A whole-file/module construct. The markdown walk (#1074) claims it: a
+    /// heading is a named region of a document, which is the same shape as a
+    /// module without a second schema change. Every heading level maps here —
+    /// `SymbolKind` has no per-level variant and #1074 adds none — so the kind
+    /// says "section", not "h2"; a heading's line range is what tells a reader
+    /// where it sits.
     Module,
 }
 
@@ -75,13 +76,19 @@ pub struct CallEdge {
 ///     Python callee rule that keeps dotted module paths whole). Files that
 ///     were indexed as "not a source file" before carry no stamp at all, and
 ///     nothing but this bump revisits an unchanged file.
-pub(crate) const GRAPH_SEMANTICS_VERSION: u32 = 3;
+/// 4 — #1074: markdown files enter the graph. A `.md` file previously carried
+///     no stamp either, so this bump is what makes the ~450 already-indexed
+///     documents re-extract instead of staying structurally invisible forever.
+pub(crate) const GRAPH_SEMANTICS_VERSION: u32 = 4;
 
 /// The grammar a file is parsed with, chosen by extension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Language {
     Rust,
     Python,
+    /// Markdown: a reference graph, not a call graph (#1074). Parsed with the
+    /// block grammar; [`super::markdown`] re-parses inline content itself.
+    Markdown,
 }
 
 impl Language {
@@ -95,6 +102,7 @@ impl Language {
         match path.extension().and_then(|ext| ext.to_str()) {
             Some("rs") => Some(Self::Rust),
             Some("py") => Some(Self::Python),
+            Some("md") => Some(Self::Markdown),
             _ => None,
         }
     }
@@ -104,6 +112,7 @@ impl Language {
         match self {
             Self::Rust => tree_sitter_rust::LANGUAGE.into(),
             Self::Python => tree_sitter_python::LANGUAGE.into(),
+            Self::Markdown => tree_sitter_md::LANGUAGE.into(),
         }
     }
 }

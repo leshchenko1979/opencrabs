@@ -1478,13 +1478,32 @@ impl Store {
                 .unwrap_or(false);
 
             if has_symbols {
-                // Delete symbols, call_edges, imports for files that are not referenced in documents (collection='external')
+                // The population a graph row is orphaned against is EVERY
+                // active document, not just the external collection (#1074).
+                //
+                // Before markdown entered the graph the two were the same set:
+                // only external files were parseable, so every graph row's
+                // `file_path` was an external path. Markdown breaks that —
+                // brain files are indexed under COLLECTION_BRAIN with a
+                // basename key (`AGENTS.md`), and their heading/reference rows
+                // live in these same tables. Keyed on `collection = 'external'`
+                // the prune deleted them on every pass, while
+                // `graph_semantics` kept the stamp at the current version, so
+                // the unchanged-content re-extract in `index_file_sync_keyed`
+                // never revisited them: the brain's markdown graph would be
+                // wiped once and stay empty forever.
+                //
+                // The row's identity is the PATH, not the (collection, path)
+                // pair, so the predicate is the path set. That is also the safe
+                // direction: a path active in one collection keeps its rows
+                // even if another collection deactivated it, and under-pruning
+                // costs space while over-pruning costs correctness.
                 let pruned_sym = self
                     .conn
                     .execute(
                         r"
                     DELETE FROM symbols WHERE file_path NOT IN (
-                        SELECT path FROM documents WHERE collection = 'external' AND active = 1
+                        SELECT path FROM documents WHERE active = 1
                     )
                     ",
                         [],
@@ -1497,7 +1516,7 @@ impl Store {
                     .execute(
                         r"
                     DELETE FROM call_edges WHERE file_path NOT IN (
-                        SELECT path FROM documents WHERE collection = 'external' AND active = 1
+                        SELECT path FROM documents WHERE active = 1
                     )
                     ",
                         [],
@@ -1510,13 +1529,42 @@ impl Store {
                     .execute(
                         r"
                     DELETE FROM imports WHERE file_path NOT IN (
-                        SELECT path FROM documents WHERE collection = 'external' AND active = 1
+                        SELECT path FROM documents WHERE active = 1
                     )
                     ",
                         [],
                     )
                     .map_err(|e| format!("gc_orphans imports: {e}"))?;
                 report.orphaned_imports_pruned = pruned_imp;
+
+                // The stamp has to go with the rows it describes. A pruned
+                // file keeps its `graph_semantics` row otherwise, and that row
+                // is the ONLY thing that decides whether an unchanged file is
+                // re-extracted: deactivate a file, let a gc pass prune its
+                // rows, reactivate it with the same bytes, and the stamp says
+                // "already current" while the graph is empty. Absent stamp
+                // reads as stale, which is exactly the state this needs to
+                // leave behind.
+                let has_stamps: bool = self
+                    .conn
+                    .query_row(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='graph_semantics'",
+                        [],
+                        |_| Ok(true),
+                    )
+                    .unwrap_or(false);
+                if has_stamps {
+                    self.conn
+                        .execute(
+                            r"
+                        DELETE FROM graph_semantics WHERE file_path NOT IN (
+                            SELECT path FROM documents WHERE active = 1
+                        )
+                        ",
+                            [],
+                        )
+                        .map_err(|e| format!("gc_orphans graph_semantics: {e}"))?;
+                }
             }
         }
 

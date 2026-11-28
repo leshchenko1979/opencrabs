@@ -409,10 +409,14 @@ pub mod memory_embedding_key_test;
 pub mod memory_external_sweep_test;
 pub mod memory_external_test;
 #[cfg(feature = "code-graph")]
+pub mod memory_gc_graph_survival_test;
+#[cfg(feature = "code-graph")]
 pub mod memory_graph_semantics_stamp_test;
 pub mod memory_health_report_test;
 pub mod memory_local_engine_test;
 pub mod memory_maintenance_test;
+#[cfg(feature = "code-graph")]
+pub mod memory_markdown_graph_test;
 #[cfg(feature = "code-graph")]
 pub mod memory_python_graph_test;
 pub mod memory_recall_eval_test;
@@ -765,6 +769,7 @@ pub mod plan_mode_command_test;
 pub mod plan_mode_provider_test;
 pub mod plan_mutation_lock_test;
 pub mod plan_reminder_test;
+pub mod plan_removal_receipt_test;
 pub mod plan_stale_marker_test;
 pub mod plan_title_echo_test;
 pub mod plan_tool_contract_test;

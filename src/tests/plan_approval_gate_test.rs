@@ -230,7 +230,7 @@ async fn resume_demotes_auto_stamped_plan_while_gate_on() {
             ),
         );
 
-        let plan = load_plan_from_path(&path).expect("plan loads");
+        let plan = load_plan_from_path(&path, None).await.expect("plan loads");
         assert_eq!(
             plan.status,
             PlanStatus::Editing,
@@ -245,7 +245,9 @@ async fn resume_demotes_auto_stamped_plan_while_gate_on() {
 
         // The demotion is persisted: a second load sees Editing and does
         // not fire again (a restart cannot resurrect the Active state).
-        let again = load_plan_from_path(&path).expect("plan reloads");
+        let again = load_plan_from_path(&path, None)
+            .await
+            .expect("plan reloads");
         assert_eq!(again.status, PlanStatus::Editing);
         assert!(again.pending_approval);
     })
@@ -267,7 +269,7 @@ async fn resume_keeps_auto_stamped_plan_when_gate_off() {
             ),
         );
 
-        let plan = load_plan_from_path(&path).expect("plan loads");
+        let plan = load_plan_from_path(&path, None).await.expect("plan loads");
         assert_eq!(
             plan.status,
             PlanStatus::Active,
@@ -293,7 +295,7 @@ async fn resume_keeps_user_stamped_plan() {
             ),
         );
 
-        let plan = load_plan_from_path(&path).expect("plan loads");
+        let plan = load_plan_from_path(&path, None).await.expect("plan loads");
         assert_eq!(
             plan.status,
             PlanStatus::Active,
@@ -319,7 +321,7 @@ async fn resume_grandfathers_unmarked_pre_fix_plan() {
             ),
         );
 
-        let plan = load_plan_from_path(&path).expect("plan loads");
+        let plan = load_plan_from_path(&path, None).await.expect("plan loads");
         assert_eq!(
             plan.status,
             PlanStatus::Active,
@@ -336,7 +338,7 @@ async fn resume_keeps_active_plan_without_approved_at() {
         let dir = TempDir::new().unwrap();
         let path = write_plan_json(&dir, plan_doc("legacy checklist", json!({})));
 
-        let plan = load_plan_from_path(&path).expect("plan loads");
+        let plan = load_plan_from_path(&path, None).await.expect("plan loads");
         assert_eq!(
             plan.status,
             PlanStatus::Active,
