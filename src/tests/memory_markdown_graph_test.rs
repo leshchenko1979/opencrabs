@@ -146,6 +146,27 @@ fn a_link_inside_a_heading_is_a_reference() {
     assert_eq!(targets(&symbols), vec!["BASH.md"]);
 }
 
+/// (3b) A heading's name is what a reader sees, not its markdown source.
+///
+/// The inline grammar's leaves mix syntax with text — `[`, `(` and `` ` `` are
+/// delimiters, while the `.` in `BASH.md` and the `#` in `C#` are characters of
+/// the name — so the name is built by cutting OUT the markup spans, never by
+/// reassembling "the word-like nodes". Reassembling loses `BASHmd` and `C`.
+#[test]
+fn a_heading_name_is_rendered_not_its_markdown_source() {
+    const SOURCE: &str =
+        "# See [BASH.md](BASH.md) and `config.toml`\n\n## [**bold**](x.md) title\n\n### C#\n";
+
+    let (_, headings) = markdown(SOURCE);
+
+    assert_eq!(
+        headings,
+        vec!["See BASH.md and config.toml", "bold title", "C#"],
+        "link brackets and destinations, code-span delimiters and emphasis runs \
+         are markup; the words between them are the name"
+    );
+}
+
 /// (4) `[text](path)` and `[text](#anchor)` both become reference rows, on the
 /// line that holds them.
 #[test]
@@ -213,8 +234,9 @@ fn backtick_mentions_become_references_but_plan_vocabulary_does_not() {
         targets(&symbols),
         vec!["memory_search", "oc-fmt", "src/tui/app/state.rs"],
         "a bare lowercase word with no separator is prose, not an identifier \
-         mention — measured over this repo's 76 markdown files that class is \
-         2,671 of 8,185 spans, dominated by `init`/`start`/`tasks`/`plan`"
+         mention — measured through these same grammars over this repo's 76 \
+         markdown files that class is 2,381 of the 6,841 identifier-valid \
+         spans, dominated by `init`/`start`/`tasks`/`plan`"
     );
 }
 
