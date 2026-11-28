@@ -2720,6 +2720,11 @@ approval_policy = "auto-always"  # auto-always (default) | auto-session | ask
                                  # run with nothing to prompt on (cron, CI, `run`) refuses gated tools
                                  # rather than hanging — pass --auto-approve there, or keep an auto policy.
 max_concurrent = 4               # tools per turn that may run in parallel (auto-approved batches only; 1 = fully sequential)
+max_live_subagents = 8           # hard cap on how many sub-agents this session may have ALIVE at once. A spawn past it is
+                                 # refused before any session or worktree is created, naming the cap, the live count and the
+                                 # remedy (`wait_agent` to collect a finished child, `stop_agent` to free a slot). Only Running
+                                 # and AwaitingInput count — a Completed / Failed / Cancelled child frees its slot at once.
+                                 # NOT max_concurrent: that bounds parallel tool calls, this bounds living children.
 plan_require_approval = true     # true (default): a plan stays Editing until a human approves it (plan-card
                                  # button, /execute, reaction consent) or the agent approves under a
                                  # user-granted in-session autonomy. approval_policy = "auto-always" does NOT
@@ -2778,12 +2783,23 @@ thinking_loop_timeout_secs = 600 # how long a model may stream with zero tool ca
 # should use this section.
 [agent.retention]
 default_days      = 0   # fallback for the ROW prunes that name no key of their own. 0 = no fallback, so each
-                        # keeps its historical default (subagent 7, messages 0, ledger 0). A positive value
-                        # replaces those defaults. Never applied to tool_output_files.
+                        # keeps its historical default (subagent 7, messages 0, ledger 0, usage ledger 0). A
+                        # positive value replaces those defaults. Never applied to tool_output_files.
+                        # Never applied to feedback_ledger_success either: that key refines a window which
+                        # already has its own fallback, so cascading default_days into it would surprise an
+                        # operator who set only the generic key.
 subagent_sessions = 7   # days a spawned sub-agent's session is kept. Nothing revisits them, so they accumulate
                         # with their messages, tool rows and plan files. 0 keeps forever. (historical default: 7)
 # messages         = 0   # days of historical session messages retained. 0 = retain forever. (historical default: 0)
 # feedback_ledger  = 0   # days of feedback_ledger rows retained. 0 = retain forever. (historical default: 0)
+# feedback_ledger_success = 0  # days a feedback_ledger event_type='tool_success' row is retained (#1077),
+                        # INDEPENDENT of feedback_ledger above. tool_success is 87% of the ledger and nothing reads
+                        # a success row past the RSI's 7-day window, so a short window here is the only lever on the
+                        # table's size; every other event type stays on the uniform window. 0/unset = disabled, so an
+                        # upgrade changes no retention. Never inherits default_days.
+# usage_ledger     = 0   # days of usage_ledger rows retained (#1076). The ledger is the cost source of truth, so
+                        # retention is opt-in: 0 (the default) keeps every row forever. created_at is INTEGER unix
+                        # seconds, so this prune uses the epoch-second cutoff.
 # tool_output_files= 7   # days throwaway FILES survive the startup purge: the profile's tmp/ tree (channel image
                         # uploads, loose scratch files) and the tool-output spill dir where oversized tool results
                         # are written. 0 disables the purge. Different trigger (startup, not the sweep) and a
@@ -3765,7 +3781,7 @@ Sub-agents never have access to recursive tools (`spawn_agent`, `resume_agent`, 
 
 **Subagent Provider and Model** — two ways to control which provider and model a sub-agent uses, in order of precedence:
 
-1. **Per-call parameters on `spawn_agent`, `resume_agent`, and `team_create`** — pass `provider` and `model` to route a single sub-agent (or each team member individually) to a specific model. Highest precedence. Use this when a skill orchestrates multiple steps that each want a different model (for example: plan with one model, code with another, review with a third).
+1. **Per-call parameters on `spawn_agent` and `resume_agent`** — pass `provider` and `model` to route a single sub-agent to a specific model. Highest precedence. Use this when a skill orchestrates multiple steps that each want a different model (for example: plan with one model, code with another, review with a third).
 2. **Config defaults** — set `subagent_provider` and `subagent_model` under `[agent]` in `config.toml` to route every spawned sub-agent the same way when no per-call override is passed.
 3. **Parent inheritance** — when neither a per-call override nor a config default is set, the child inherits the parent session's provider and runs on that provider's default model.
 
@@ -3781,17 +3797,6 @@ spawn_agent({ prompt: "Plan the refactor",      provider: "zai",      model: "gl
 spawn_agent({ prompt: "Implement the plan",     provider: "deepseek", model: "deepseek-coder" })
 spawn_agent({ prompt: "Review the diff",        provider: "zai",      model: "glm-5" })
 spawn_agent({ prompt: "Fix the review issues",  provider: "minimax",  model: "MiniMax-M3" })
-
-// Or all four members spawned together as one team
-team_create({
-  team_name: "build-review-fix",
-  agents: [
-    { prompt: "Plan",   provider: "zai",      model: "glm-5" },
-    { prompt: "Code",   provider: "deepseek", model: "deepseek-coder" },
-    { prompt: "Review", provider: "zai",      model: "glm-5" },
-    { prompt: "Fix",    provider: "minimax",  model: "MiniMax-M3" },
-  ],
-})
 ```
 
 A typo in the `provider` field falls back to the parent's provider with a warning rather than failing the spawn, so a stale skill file can't break a session.
@@ -4679,7 +4684,7 @@ flowchart TD
     PHANTCHK --> |retried|DONE
 ```
 
-## 7. Sub Agents and Teams
+## 7. Sub Agents
 
 ```mermaid
 flowchart TD
@@ -4689,14 +4694,8 @@ flowchart TD
     FORK --> C3[Child 3]
     PARENT --> |send input|C1
     PARENT --> |wait|C2
-    PARENT --> |close|C3
+    PARENT --> |stop|C3
     PARENT --> |resume|C1
-    PARENT --> |team create|TEAM[Create Team]
-    TEAM --> SPAWNN[Spawn N Agents]
-    SPAWNN --> BCAST[Broadcast prompt to all]
-    BCAST --> COLLECT[Collect responses]
-    COLLECT --> AGG[Aggregate]
-    AGG --> DELETE[Delete team]
 ```
 
 ### Working-tree isolation

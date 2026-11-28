@@ -356,6 +356,28 @@ pub struct DaemonConfig {
     /// foreign profiles are not adopted.
     #[serde(default = "default_true")]
     pub adopt_profiles: bool,
+
+    /// How long a graceful shutdown may spend draining live sub-agents before
+    /// it records them interrupted and exits (#1086).
+    ///
+    /// A `systemctl --user restart` sends `SIGTERM`; the daemon answers it by
+    /// cancelling every live child, waiting for their tasks, and only then
+    /// releasing its profile locks. The wait is bounded because a child can be
+    /// wedged inside a tool call — a socket that never answers, a subprocess
+    /// that never exits — and a shutdown that waits for that is a shutdown that
+    /// never happens. Whatever has not settled by this deadline gets an
+    /// `Interrupted` status record written for it, which is what boot recovery
+    /// would otherwise have to guess.
+    ///
+    /// Eight seconds is comfortably inside systemd's default
+    /// `TimeoutStopSec=90`, so a restart still looks prompt to the operator.
+    #[serde(default = "default_shutdown_drain_secs")]
+    pub shutdown_drain_secs: u64,
+}
+
+/// Default for [`DaemonConfig::shutdown_drain_secs`] (#1086).
+fn default_shutdown_drain_secs() -> u64 {
+    8
 }
 
 impl Default for DaemonConfig {
@@ -363,6 +385,7 @@ impl Default for DaemonConfig {
         Self {
             health_port: None,
             adopt_profiles: true,
+            shutdown_drain_secs: default_shutdown_drain_secs(),
         }
     }
 }
@@ -1526,12 +1549,15 @@ pub struct RetentionConfig {
     /// Fallback applied to the ROW prunes that name no key of their own.
     ///
     /// `0` (the default) means "no fallback": every row prune keeps its own
-    /// historical default (subagent 7, messages 0, ledger 0), which is exactly
-    /// what an untouched config already did. A positive value replaces those
-    /// defaults for each row prune the operator did not name explicitly.
+    /// historical default (subagent 7, messages 0, ledger 0, usage ledger 0),
+    /// which is exactly what an untouched config already did. A positive value
+    /// replaces those defaults for each row prune the operator did not name
+    /// explicitly.
     ///
     /// Never applied to [`Self::tool_output_files`] — that purge runs at
-    /// startup and deletes files rather than rows.
+    /// startup and deletes files rather than rows — nor to
+    /// [`Self::feedback_ledger_success`], which refines a window that already
+    /// has its own fallback.
     #[serde(default)]
     pub default_days: u32,
 
@@ -1556,6 +1582,33 @@ pub struct RetentionConfig {
     /// Historical default: `0` — retain forever.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feedback_ledger: Option<u32>,
+
+    /// Days a `feedback_ledger` `event_type = 'tool_success'` row is retained
+    /// (#1077), INDEPENDENT of the uniform [`Self::feedback_ledger`] window.
+    ///
+    /// `tool_success` is 87 % of the ledger, and it is the row that says
+    /// "nothing happened": the RSI loop reads failures, corrections and provider
+    /// errors, and computes success RATES from those. So this key bounds only
+    /// the rows nothing reads past a short horizon, and leaves every other
+    /// event type on the uniform window.
+    ///
+    /// Unset or `0` means **disabled** — the uniform window still applies and
+    /// the prune leg does nothing, so an upgrade changes no retention at all.
+    /// Deliberately not cascaded from [`Self::default_days`]: this is a narrower
+    /// refinement of a window that already has its own fallback, and inheriting
+    /// `default_days` here would silently shorten success history for an
+    /// operator who only meant to set the generic fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feedback_ledger_success: Option<u32>,
+
+    /// Days of `usage_ledger` rows retained (#1076).
+    ///
+    /// The ledger is the cost source of truth, so this is opt-in and the
+    /// historical default is `0` — retain forever. Nothing pruned it before
+    /// this key existed, which is why a live profile carried 90-day-old rows
+    /// the other tables had already dropped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_ledger: Option<u32>,
 
     /// Days throwaway FILES survive the startup purge (#345): the profile's
     /// `tmp/` tree and the tool-output spill dir.
@@ -1814,6 +1867,13 @@ impl RetentionConfig {
     pub const DEFAULT_MESSAGES_DAYS: u32 = 0;
     /// Historical default for [`Self::feedback_ledger`].
     pub const DEFAULT_FEEDBACK_LEDGER_DAYS: u32 = 0;
+    /// Historical default for [`Self::feedback_ledger_success`] (#1077):
+    /// `0` = disabled, so the uniform window alone applies and an upgrade
+    /// changes nothing.
+    pub const DEFAULT_FEEDBACK_LEDGER_SUCCESS_DAYS: u32 = 0;
+    /// Historical default for [`Self::usage_ledger`] (#1076): `0` = retain
+    /// forever, so an upgrade never deletes cost history.
+    pub const DEFAULT_USAGE_LEDGER_DAYS: u32 = 0;
     /// Historical default for [`Self::tool_output_files`].
     pub const DEFAULT_TOOL_OUTPUT_FILES_DAYS: u32 = 7;
     /// Historical default for [`Self::command_runs`].
@@ -1862,6 +1922,22 @@ pub struct AgentConfig {
     /// Maximum concurrent tool calls
     #[serde(default = "default_max_concurrent")]
     pub max_concurrent: u32,
+
+    /// Maximum number of LIVE sub-agents one parent session may have at once
+    /// (#1084). A spawn beyond this is refused at admission with the count and
+    /// the remedy, before a session, worktree or task is created.
+    ///
+    /// This is NOT `max_concurrent`: that bounds parallel tool calls inside a
+    /// single assistant response, while this bounds how many child agents can
+    /// be alive at all. Only `Running | AwaitingInput` children count — a
+    /// `Completed`, `Failed` or `Cancelled` child frees its slot the moment it
+    /// lands in a terminal state, so a parent that collects its results is
+    /// never blocked by history.
+    ///
+    /// Default: 8. The incident this closes (#1084) was a lane that spawned 13
+    /// children for 7 jobs because nothing counted.
+    #[serde(default = "default_max_live_subagents")]
+    pub max_live_subagents: u32,
 
     /// Context window limit in tokens (default: 200000)
     #[serde(default = "default_context_limit")]
@@ -2367,6 +2443,38 @@ impl AgentConfig {
         )
     }
 
+    /// Days a `feedback_ledger` `tool_success` row is retained (#1077).
+    ///
+    /// Resolves `[agent.retention].feedback_ledger_success` alone, to `0` when
+    /// unset — `0` means DISABLED, and the uniform
+    /// [`Self::feedback_ledger_retention_days`] window still applies, so an
+    /// upgrade changes nothing.
+    ///
+    /// [`RetentionConfig::default_days`] is deliberately NOT consulted: this is
+    /// a narrower refinement of a window that already has its own fallback, and
+    /// cascading it would surprise an operator who set only the generic key.
+    /// There is no legacy flat key either — this surface is new, so any value
+    /// on disk came from this key.
+    pub fn feedback_ledger_success_retention_days(&self) -> u32 {
+        self.retention
+            .feedback_ledger_success
+            .unwrap_or(RetentionConfig::DEFAULT_FEEDBACK_LEDGER_SUCCESS_DAYS)
+    }
+
+    /// Days of `usage_ledger` rows to retain (#1076).
+    ///
+    /// Resolves `[agent.retention].usage_ledger` -> `[agent.retention].default_days`
+    /// -> 0. `0` disables the prune and keeps cost history forever, which is the
+    /// historical behaviour. There is no legacy flat key: this surface is new,
+    /// so nothing else can shadow the value.
+    pub fn usage_ledger_retention_days(&self) -> u32 {
+        self.retention.resolve_row(
+            self.retention.usage_ledger,
+            None,
+            RetentionConfig::DEFAULT_USAGE_LEDGER_DAYS,
+        )
+    }
+
     /// Days throwaway files survive the startup purge (#345).
     ///
     /// Resolves `[agent.retention].tool_output_files` -> the deprecated
@@ -2479,6 +2587,17 @@ fn default_max_concurrent() -> u32 {
     4
 }
 
+/// Default live-sub-agent cap (#1084).
+///
+/// 8, not the 4 that `max_concurrent` uses: those two numbers answer different
+/// questions. Four children alive at once is a legitimate fan-out shape for one
+/// lane, and a cap that low would refuse work that is healthy. Eight is above
+/// every honest fan-out seen on this box (the worst incident was 13 for 7 jobs,
+/// i.e. nearly double the work) while still bounding a runaway.
+fn default_max_live_subagents() -> u32 {
+    8
+}
+
 fn default_context_limit() -> u32 {
     200_000
 }
@@ -2519,6 +2638,7 @@ impl Default for AgentConfig {
         Self {
             approval_policy: default_approval_policy(),
             max_concurrent: default_max_concurrent(),
+            max_live_subagents: default_max_live_subagents(),
             context_limit: default_context_limit(),
             max_tokens: default_max_tokens(),
             subagent_provider: None,

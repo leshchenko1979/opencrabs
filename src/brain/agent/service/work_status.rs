@@ -8,7 +8,9 @@
 //! commands (#1160) and spawned sub-agents (#1038) — at
 //! `<opencrabs_home>/tmp/detached/<id>.json`. Before #26 this was two
 //! copy-pasted modules (`service/detached_status.rs` for commands,
-//! `tools/subagent/status.rs` for agents); the pattern is now shared: spawn
+//! `tools/subagent/status.rs` for agents — the latter deleted by #1083, having
+//! drifted into a second, unread copy of this layer with its own
+//! `list_all`/writer/state enum); the pattern is now shared: spawn
 //! writes the record, the worker updates state/progress, and the terminal
 //! transition stamps a `finish`. The main orchestrator can `read_file` these
 //! at any time for real-time visibility — no `session_search` needed.
@@ -129,6 +131,31 @@ pub fn status_path(id: &str) -> PathBuf {
 pub fn status_path_for(session_id: &str, id: &str) -> PathBuf {
     existing_status_path(id)
         .unwrap_or_else(|| status_dir().join(format!("{session_id}__{id}.json")))
+}
+
+/// Whether a status-file NAME can belong to a sub-agent (#1081).
+///
+/// The boot reconcile pass visits only these, and it can because the two naming
+/// schemes are disjoint by construction: an agent record is always `<id>.json`,
+/// written through [`status_path`], which never produces a `__` — while a
+/// session-qualified `<session>__<id>.json` exists only because a COMMAND
+/// record asked for it in [`status_path_for`] (#991). A session id is a
+/// hyphenated UUID, so it cannot contain the separator and the two cannot
+/// collide.
+///
+/// Deliberately permissive in one direction. A `<id>.json` written before #991
+/// may be a COMMAND, and is admitted here; that costs one parse and finds
+/// `kind == Command`, which the caller already knows to leave alone. The
+/// opposite mistake — skipping a name that might be an agent — would put the
+/// bug back: an orphan nobody visits is an orphan nobody reports.
+///
+/// Why it is load-bearing: on a long-lived host the directory reaches ~18k
+/// entries and ~99 % of them are session-qualified command records this pass can
+/// never act on. Reading and parsing all of them was the 294 s boot #1081
+/// measured; the pass now reads the few hundred that can answer its question.
+pub fn is_agent_status_file_name(name: &str) -> bool {
+    name.strip_suffix(".json")
+        .is_some_and(|stem| !stem.contains("__"))
 }
 
 /// The file already on disk for `id`, under either naming scheme.
@@ -276,10 +303,10 @@ pub fn progress_path(id: &str) -> PathBuf {
 /// forever — every sweep in this module selects on `extension() == "json"` and
 /// would never see a `.jsonl`.
 ///
-/// One home for that pairing, because there are two sweepers now: the standalone
-/// [`cleanup_stale`] and the merged boot pass in
-/// `brain::tools::subagent::reconcile` (#858). A second copy of this block is
-/// how one of them would quietly stop deleting ledgers.
+/// One home for that pairing. It had two callers when the boot pass still swept
+/// (#858); since #1081 moved retention off boot it has one, [`cleanup_stale`],
+/// and a second copy of this block is how that one would quietly stop deleting
+/// ledgers.
 pub fn sweep_status_file(path: &Path) -> std::io::Result<()> {
     fs::remove_file(path)?;
     if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
@@ -472,10 +499,10 @@ pub enum WorkState {
 impl WorkState {
     /// Whether this state means the work is no longer doing anything.
     ///
-    /// `Cancelled` MUST be here. `reconcile_with` marks every non-terminal
-    /// agent file `Interrupted` at boot, so a stop missing from this list is
-    /// re-reported to its session as "interrupted by a restart" on the next
-    /// start — a deliberate act rewritten as an accident.
+    /// `Cancelled` MUST be here. The boot pass (`reconcile`) marks every
+    /// non-terminal agent file `Interrupted` at startup, so a stop missing from
+    /// this list is re-reported to its session as "interrupted by a restart" on
+    /// the next start — a deliberate act rewritten as an accident.
     pub fn is_terminal(&self) -> bool {
         matches!(
             self,
@@ -872,31 +899,70 @@ fn finish_now() -> WorkFinish {
 /// rehydrated agent therefore came back with whatever the rebuilding path
 /// assumed. That is a privilege-widening bug in the making: a `read_only`
 /// child restored as writable looks exactly like a normal resume. Recording
-/// the three flags at spawn is what makes rehydration safe.
+/// the flags at spawn is what makes rehydration safe.
 ///
 /// Deliberately has NO `Default`: a zeroed value reads `allow_nested: false`,
 /// so any legacy record deserialised through a default would silently strip
 /// nesting from an agent that had it. Absence is expressed as
 /// `Option<AgentGrant>` — see [`WorkStatus::grant`].
+///
+/// Every field added after #852 MUST carry `#[serde(default)]`, and the
+/// default must be the NARROW reading, never the wide one: a record written
+/// before the field existed is deserialised field-by-field, so a bare `bool`
+/// would fail the whole file and a `true` default would hand an old child a
+/// permission nobody granted it. "Absence must not read as widest
+/// permissions" is the load-bearing rule here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentGrant {
     pub read_only: bool,
     pub include_brain: bool,
     pub allow_nested: bool,
+    /// This child is the plan-review worker (#155), the ONE child allowed to
+    /// write while its parent is in Plan-mode Editing: rewriting the plan
+    /// `.md` is its whole job.
+    ///
+    /// This used to be decided by comparing the spawn's `label` against
+    /// `PLAN_REVIEW_LABEL` (#1075). A privilege must never be decided by a
+    /// string the MODEL wrote — the label is free text the caller supplies and
+    /// defaults to `"sub-agent"` — so the plan path now sets this typed field
+    /// deliberately and every consumer reads the field, never the label.
+    ///
+    /// `#[serde(default)]` = `false`: a grant persisted before this field
+    /// existed belongs to an ordinary child, which is exactly the narrow
+    /// reading. Widening it would resurrect the very hole this closes.
+    #[serde(default)]
+    pub plan_review: bool,
 }
 
 impl AgentGrant {
+    /// Construct a grant. `plan_review` defaults to `false` — the narrow
+    /// reading — because every caller except the plan-review path wants an
+    /// ordinary child; that one path calls [`Self::plan_review_worker`].
     pub fn new(read_only: bool, include_brain: bool, allow_nested: bool) -> Self {
         Self {
             read_only,
             include_brain,
             allow_nested,
+            plan_review: false,
+        }
+    }
+
+    /// The grant for the plan-review worker (#155): the single child that may
+    /// write while its parent is Editing. Deliberately a NAMED constructor so
+    /// the exception is one deliberate call, not a label comparison that any
+    /// spawn could satisfy by guessing a string.
+    pub fn plan_review_worker(read_only: bool, include_brain: bool, allow_nested: bool) -> Self {
+        Self {
+            plan_review: true,
+            ..Self::new(read_only, include_brain, allow_nested)
         }
     }
 
     /// The pre-#852 grant, assumed for records written before the field
     /// existed. Widest of the three flags off, nesting on — i.e. exactly what
-    /// `SubAgent::new` used to fall back to.
+    /// `SubAgent::new` used to fall back to. `plan_review` stays `false`: a
+    /// legacy record is not the plan-review worker, and reading it as one
+    /// would grant write access during Editing to a child that never had it.
     pub fn legacy() -> Self {
         Self::new(false, false, true)
     }
@@ -1092,6 +1158,28 @@ impl WorkStatus {
     /// Transition to `Running`.
     pub fn mark_running(&mut self) -> std::io::Result<()> {
         self.state = WorkState::Running;
+        self.write()
+    }
+
+    /// Start a NEW round on this record (#1080).
+    ///
+    /// A resume continues the same agent in the same session, but the previous
+    /// round's terminal record is stale the moment the new round begins:
+    /// `state: Completed` plus the previous round's `output_full` reads to every
+    /// disk-based surface (`task_output`, `tasks_list`, `agent_progress`) as
+    /// "this round produced that output". Measured on this box 2026-11-28, that
+    /// is precisely what a parent was handed — the prior round's report
+    /// presented as the answer to the new question, a silent wrong answer
+    /// rather than a crash.
+    ///
+    /// So the state returns to `Running` and the `finish` stamp is CLEARED,
+    /// `output_full` with it. Clearing the stamp is also what puts the record
+    /// back on the unfinished retention schedule, so a resumed child killed by
+    /// a restart reads `Interrupted` — the truth — instead of a completed round
+    /// that ended before the resume ever happened.
+    pub fn begin_round(&mut self) -> std::io::Result<()> {
+        self.state = WorkState::Running;
+        self.finish = None;
         self.write()
     }
 
@@ -1630,6 +1718,38 @@ impl StaleWindows {
     }
 }
 
+/// The two staleness windows, resolved from the live config (#849, #1081).
+///
+/// `Config::current()` is an `Arc` clone of the in-memory mirror — zero disk IO
+/// — so this is safe on the blocking pool the sweep runs on, and it picks up a
+/// config the watcher refreshed since the process started.
+///
+/// A resolved `0` means "keep forever". [`StaleWindows::from_ages`] expresses
+/// that as a cutoff at `UNIX_EPOCH`, which nothing is older than, so a zero is
+/// an operator saying "do not delete" rather than "delete everything".
+///
+/// # Why it lives here and not at the call site (#1081)
+///
+/// Retention used to be resolved inside the boot reconcile pass, which was the
+/// only caller. Now that the periodic maintenance sweep owns the sweep, a second
+/// copy of this resolution would be a second place for the two windows to drift
+/// — and the pair is load-bearing: a command record read once and an agent
+/// record read on revival age out on deliberately different schedules.
+pub fn stale_windows_from_config() -> StaleWindows {
+    let config = crate::config::Config::current();
+    let command_age = retention_age(config.agent.command_run_retention_days());
+    let agent_age = retention_age(config.agent.tool_output_retention_days());
+    StaleWindows::from_ages(command_age, agent_age)
+}
+
+/// `days` as an age, or `None` for "keep forever" when it is zero.
+fn retention_age(days: u32) -> Option<Duration> {
+    match days {
+        0 => None,
+        days => Some(Duration::from_secs(u64::from(days) * 24 * 60 * 60)),
+    }
+}
+
 /// Remove status files that have aged out: a finished file on the window its
 /// KIND gets, and a file with no finish (or no parse) on its mtime.
 ///
@@ -1637,6 +1757,16 @@ impl StaleWindows {
 /// `tmp/runs` belong to [`sweep_stale_runs`], whose single owner is
 /// `logging::cleanup_old_temp_files` (#848) — see the note at the end of this
 /// function for why the duplicate came out.
+///
+/// # Who calls this (#1081)
+///
+/// The periodic maintenance sweep
+/// ([`crate::services::maintenance::MaintenanceService`]), not the boot
+/// reconcile pass. Retention does not depend on the process having just
+/// started, and boot used to be its only trigger — so a daemon that stayed up
+/// grew `tmp/detached` without bound and every restart paid the whole backlog
+/// (294 s over 16,913 files on the host that filed #1081) while competing with
+/// the boot recovery that had just revived children in the same directory.
 pub fn cleanup_stale(windows: StaleWindows) -> std::io::Result<(usize, usize)> {
     let dir = status_dir();
     if !dir.exists() {
@@ -1654,8 +1784,10 @@ pub fn cleanup_stale(windows: StaleWindows) -> std::io::Result<(usize, usize)> {
         }
         scanned += 1;
 
-        // One parse, one decision — `is_stale` is the same predicate the merged
-        // boot pass uses (#858), so the two callers cannot drift apart.
+        // One parse, one decision. This was the same predicate the boot pass
+        // applied while it still swept (#858); since #1081 the boot pass only
+        // reconciles, so this is now the sole caller — and still the only place
+        // the decision is made.
         let should_delete = match fs::read_to_string(&path) {
             Ok(data) => match serde_json::from_str::<WorkStatus>(&data) {
                 Ok(status) => is_stale(Some(&status), &path, windows),

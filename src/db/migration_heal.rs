@@ -21,7 +21,8 @@
 //! `heal_tool_executions_exit_code`, `heal_cron_deliver_mode`,
 //! `heal_notify_queue_history_text`, `heal_pending_tombstones_history_text`,
 //! `heal_sessions_parent_session_id`, `heal_messages_resolved_model`,
-//! `heal_usage_ledger_resolved_model`) still run AFTER it, from
+//! `heal_usage_ledger_resolved_model`,
+//! `heal_feedback_ledger_type_created_index`) still run AFTER it, from
 //! `Database::run_migrations`. They are kept because their
 //! migrations are NOT all declared above, and a reader who deletes one as
 //! "covered by the table" would remove the only cover its migration has:
@@ -96,6 +97,12 @@
 //!   trade again. The ledger's `model` column holds the normalised REQUESTED id
 //!   so `/usage` aggregates cleanly, which means a gateway combo route bills to
 //!   the route name; this column keeps the model that actually served the row.
+//! - `heal_feedback_ledger_type_created_index`
+//!   (`feedback_ledger(event_type, created_at)`, #1077) — **the index's ONLY
+//!   source, so there is no migration to overlap.** The per-type retention leg
+//!   added by #1077 deletes `event_type = 'tool_success'` rows on their own,
+//!   shorter window; without this index that `DELETE` scans the very table it
+//!   exists to shrink. Same trade as the heal above (#1034).
 
 /// The schema object a migration's effect creates.
 ///
@@ -476,7 +483,7 @@ fn migration_index_0based(marker: &str) -> usize {
 }
 
 /// Does an index with this name exist?
-fn has_index(conn: &rusqlite::Connection, index: &str) -> rusqlite::Result<bool> {
+pub(crate) fn has_index(conn: &rusqlite::Connection, index: &str) -> rusqlite::Result<bool> {
     conn.query_row(
         "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
         [index],
@@ -1053,6 +1060,41 @@ pub(crate) fn heal_sessions_parent_session_id(
         "Healed sessions: the parent_session_id column was missing although the schema was \
          stamped past it (#192). A child session would have been indistinguishable from a \
          lane that spawned nothing."
+    );
+    Ok(true)
+}
+
+/// Create `feedback_ledger(event_type, created_at)` when it is absent (#1077).
+///
+/// The per-type retention leg added by #1077 deletes `event_type =
+/// 'tool_success'` rows on a window of their own, separate from the uniform
+/// `feedback_ledger` window. `tool_success` is the overwhelming majority of the
+/// table, so without this index that `DELETE` scans the table it exists to
+/// shrink — and the table's whole problem is its size.
+///
+/// Supplied by a heal rather than a migration entry: a new `MIGRATION_SQL`
+/// index raises `MIGRATION_COUNT`, which re-arms the pre-migration `VACUUM INTO`
+/// on every profile stamped below the new count (#1034: ~331 s for the ops
+/// profile's 1.31 GB behind a 90 s CLI cap). An index is additive and preserves
+/// every row, so it buys nothing a snapshot would protect. Also deliberately not
+/// in [`heals_would_write`], for the same additive-index reason.
+///
+/// The table itself is older, so a missing `feedback_ledger` is not this
+/// function's job.
+pub(crate) fn heal_feedback_ledger_type_created_index(
+    conn: &rusqlite::Connection,
+) -> rusqlite::Result<bool> {
+    if !has_table(conn, "feedback_ledger")? || has_index(conn, "idx_feedback_ledger_type_created")?
+    {
+        return Ok(false);
+    }
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_feedback_ledger_type_created \
+         ON feedback_ledger(event_type, created_at);",
+    )?;
+    tracing::info!(
+        "Created feedback_ledger(event_type, created_at) (#1077): the per-type retention leg \
+         can now delete its own rows as a range walk instead of a table scan."
     );
     Ok(true)
 }

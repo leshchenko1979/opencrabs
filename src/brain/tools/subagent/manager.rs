@@ -6,7 +6,7 @@
 
 use crate::brain::agent::service::work_status::{WorkKind, WorkState, WorkStatus};
 use std::collections::HashMap;
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -34,6 +34,89 @@ pub enum SubAgentState {
     Completed,
     Failed(String),
     Cancelled,
+    /// The process that owned this child died before the child reached a
+    /// terminal state — the restart case (#1080).
+    ///
+    /// Deliberately NOT [`Self::Failed`]. `WorkState` has carried this
+    /// distinction since #26, and the projection into this enum used to
+    /// collapse it: the one state whose meaning is "I do not know how far it
+    /// got, and its transcript is probably intact" was handed to the parent as
+    /// the one that means "it broke". Measured on this box 2026-11-28: 7
+    /// children were reported `Failed("interrupted by restart")` with an empty
+    /// output while 4.3 MB across 35 messages sat in `opencrabs.db`, and 4 were
+    /// re-spawned for work that had already been done.
+    ///
+    /// Not terminal for resume purposes: the child's session, transcript and
+    /// grant all survive, so `resume_agent` continues it exactly as it
+    /// continues a `Completed` child.
+    Interrupted,
+}
+
+impl SubAgentState {
+    /// Whether this state means the child is no longer doing anything.
+    ///
+    /// Every terminal state is here, including `Interrupted`: nothing is
+    /// executing that child any more. It is NOT "failed" — see [`Self::label`]
+    /// — and it is still resumable; the two questions are different.
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            Self::Completed | Self::Failed(_) | Self::Cancelled | Self::Interrupted
+        )
+    }
+
+    /// Whether `resume_agent` accepts this state.
+    ///
+    /// One predicate instead of a match repeated at the gate and at
+    /// [`SubAgentManager::prepare_resume`] (#1080): two copies of this list is
+    /// how a state gets accepted by one and refused by the other, and the
+    /// refusal reads to the parent as "the child is gone".
+    pub fn is_resumable(&self) -> bool {
+        matches!(
+            self,
+            Self::Completed | Self::Failed(_) | Self::Cancelled | Self::Interrupted
+        )
+    }
+
+    /// The word a reader sees for this state (#1080).
+    ///
+    /// Lives on the enum for the same reason [`WorkState::label`] does: the
+    /// progress renderer, `tasks_list` and the child watchdog each used to
+    /// carry their own copy of this match, so a state added to one was silently
+    /// rendered as a lie by the others. `Interrupted` is where that mattered —
+    /// rendered as "failed" it tells a parent its work was destroyed when the
+    /// transcript is usually intact and one `resume_agent` away.
+    ///
+    /// For `Interrupted` the word is the whole sentence on purpose: unlike
+    /// every other state it is not a verdict but a gap in knowledge, and a
+    /// reader who sees only the word must not be able to read it as a fault.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::AwaitingInput => "awaiting input",
+            Self::Completed => "completed",
+            Self::Failed(_) => "failed",
+            Self::Cancelled => "cancelled",
+            Self::Interrupted => {
+                "interrupted by a restart; context preserved — resume_agent continues it"
+            }
+        }
+    }
+
+    /// The sentence a reader needs to act correctly on this state (#1080).
+    ///
+    /// `None` for every state whose label is already the whole truth. For
+    /// `Interrupted` the label carries it too, and this returns the same
+    /// sentence so the ROW-rendering callers can put it on its own line where
+    /// a table column has no room for it.
+    pub fn advice(&self) -> Option<&'static str> {
+        match self {
+            Self::Interrupted => {
+                Some("interrupted by a restart; context preserved — resume_agent continues it")
+            }
+            _ => None,
+        }
+    }
 }
 
 /// A spawned child agent.
@@ -96,6 +179,17 @@ pub struct SubAgent {
     /// are never registered here and are always unrestricted.
     pub allow_nested: bool,
 
+    /// Whether this child is the plan-review worker (#155), the single child
+    /// exempt from the #649 Editing-parent read-only strip because rewriting
+    /// the plan `.md` is its job.
+    ///
+    /// A TYPED fact, not a label comparison (#1075): the spawn's `label` is
+    /// free text the model writes, so deciding a write privilege from it let
+    /// any caller mint the exception by guessing a string. Set deliberately at
+    /// spawn, persisted on the grant (#1079), restored on rehydrate, and read
+    /// by every registry build.
+    pub plan_review: bool,
+
     /// Current state
     pub state: SubAgentState,
 
@@ -149,6 +243,10 @@ impl SubAgent {
             read_only: false,
             include_brain: false,
             allow_nested: true,
+            // The narrow default: an ordinary child, NOT the plan-review
+            // worker. Only `spawn_agent` with `plan_review: true` widens this,
+            // and the field rides the persisted grant (#1075, #1079).
+            plan_review: false,
             state: SubAgentState::Running,
             cancel_token: CancellationToken::new(),
             join_handle: None,
@@ -184,6 +282,10 @@ pub struct ResolvedAgent {
     pub read_only: bool,
     pub include_brain: bool,
     pub allow_nested: bool,
+    /// Whether this agent is the plan-review worker (#155, #1075). Read from
+    /// the persisted grant so a rehydrated worker keeps its one exception and
+    /// every other child keeps its strip.
+    pub plan_review: bool,
     pub state: SubAgentState,
     /// RFC3339, as recorded at spawn — a rehydrated agent keeps its original
     /// time rather than claiming to have just started.
@@ -203,6 +305,7 @@ impl ResolvedAgent {
             read_only: agent.read_only,
             include_brain: agent.include_brain,
             allow_nested: agent.allow_nested,
+            plan_review: agent.plan_review,
             state: agent.state.clone(),
             // Full precision, not `SecondsFormat::Secs`: this field is the
             // instant an agent started, and truncating it would hand every
@@ -210,6 +313,57 @@ impl ResolvedAgent {
             // formatting belongs to the renderer (`elapsed_label`), which
             // only needs the instant to be true.
             spawned_at: agent.spawned_at.to_rfc3339(),
+        }
+    }
+}
+
+/// What a shutdown drain found and did (#1086).
+///
+/// Every field is exact: `live` is the roster at the instant the tokens were
+/// cancelled, `settled` counts tasks whose `JoinHandle` completed inside the
+/// deadline, and `interrupted` counts records THIS drain had to write because
+/// the child had not written a terminal one itself.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DrainOutcome {
+    /// Live children found when the drain began.
+    pub live: usize,
+    /// Children whose task completed inside the deadline.
+    pub settled: usize,
+    /// Children that had no terminal record of their own, recorded as
+    /// `Interrupted` by the drain.
+    pub interrupted: usize,
+}
+
+/// Move a child's status record to `Interrupted`, unless it already reached a
+/// terminal state (#1086).
+///
+/// The terminal check is what keeps this honest in both directions. A child
+/// that finished its turn — or failed, or was stopped — during the drain wrote
+/// its own record, and overwriting that with "the process went down under it"
+/// would replace a true outcome with a false one. A child that is still
+/// `Pending`/`Running`/`AwaitingInput` has no outcome to preserve, and
+/// `Interrupted` is exactly what boot recovery would have written for it a few
+/// seconds later, from a process that could only guess.
+///
+/// Returns whether a record was written.
+fn record_interrupted_if_unfinished(id: &str) -> bool {
+    let Some(mut status) = WorkStatus::read(id) else {
+        // No record on disk: a child that never got as far as writing one, or
+        // a manager entry created outside a spawn. Nothing to correct.
+        return false;
+    };
+    if status.state.is_terminal() {
+        return false;
+    }
+    match status.mark_interrupted() {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::error!(
+                target: "subagent",
+                "Sub-agent {id} was cut off by shutdown but its interrupted status could not be \
+                 written, so it will keep reading as running until the next boot reconcile: {e}"
+            );
+            false
         }
     }
 }
@@ -222,6 +376,50 @@ pub struct SubAgentManager {
     /// starts with a clean slate instead of inheriting a throttle window from
     /// a process that no longer exists.
     attention: Mutex<HashMap<String, Instant>>,
+    /// Slots RESERVED by spawns that have passed admission but not yet
+    /// inserted their child, keyed by parent session (#1084).
+    ///
+    /// Without this, the live-child cap would leak. One assistant response can
+    /// carry a dozen `spawn_agent` calls and up to `[agent] max_concurrent` of
+    /// them run at once (parallel_tools.rs); each would read the same live
+    /// count, all see room, and all admit — so a cap of 8 would admit up to
+    /// `8 + max_concurrent - 1` children. The reservation is counted in the
+    /// same critical section that reads the live count, so concurrent spawns
+    /// see each other and the number the refusal prints is the number that
+    /// holds. Released when the child is inserted, or by the guard's `Drop` on
+    /// any earlier return.
+    pending_admissions: Arc<Mutex<HashMap<Uuid, usize>>>,
+}
+
+/// One reserved admission slot (#1084).
+///
+/// Returned by [`SubAgentManager::try_admit_child`] and held by the spawn path
+/// until its child is registered — or dropped by ANY early return, which is the
+/// point: there are several `?` exits between admission and insert (session
+/// creation, config load, provider build, status file), and a leaked
+/// reservation would ratchet the cap down for the rest of the process.
+///
+/// It owns an `Arc` to the reservation table rather than borrowing the manager,
+/// so it is `Send + 'static` and can be held across the `await` points the
+/// spawn path has between admission and registration.
+#[must_use = "dropping the guard immediately releases the slot it reserved"]
+pub struct AdmissionGuard {
+    pending: Arc<Mutex<HashMap<Uuid, usize>>>,
+    parent_session_id: Uuid,
+}
+
+impl Drop for AdmissionGuard {
+    fn drop(&mut self) {
+        let mut pending = self.pending.lock().expect("subagent manager lock poisoned");
+        let remaining = {
+            let n = pending.entry(self.parent_session_id).or_insert(0);
+            *n = n.saturating_sub(1);
+            *n
+        };
+        if remaining == 0 {
+            pending.remove(&self.parent_session_id);
+        }
+    }
 }
 
 impl SubAgentManager {
@@ -230,7 +428,45 @@ impl SubAgentManager {
         Self {
             agents: RwLock::new(HashMap::new()),
             attention: Mutex::new(HashMap::new()),
+            pending_admissions: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Atomically admit one spawn for `parent_session_id` under `cap` (#1084).
+    ///
+    /// `Ok(guard)` means a slot is reserved for this spawn; `Err(occupancy)`
+    /// means the parent is at its cap, and `occupancy` is the number to print
+    /// (live children plus spawns already admitted but not yet registered, so
+    /// the refusal never understates what is holding the slots). The live
+    /// count and the reservation count are read and updated under one lock, so
+    /// two spawns in the same parallel tool batch cannot both take the last
+    /// slot.
+    ///
+    /// Only [`SubAgentState::Running`] and [`SubAgentState::AwaitingInput`]
+    /// count as live ([`Self::live_count_for`]); a child in `Completed`,
+    /// `Failed` or `Cancelled` holds nothing, so its slot is free the instant
+    /// it lands there.
+    pub fn try_admit_child(
+        &self,
+        parent_session_id: Uuid,
+        cap: usize,
+    ) -> std::result::Result<AdmissionGuard, usize> {
+        // Lock order is pending -> agents, everywhere. Nothing takes the agents
+        // lock and then this one, so the pair cannot deadlock.
+        let mut pending = self
+            .pending_admissions
+            .lock()
+            .expect("subagent manager lock poisoned");
+        let reserved = pending.get(&parent_session_id).copied().unwrap_or(0);
+        let occupancy = self.live_count_for(parent_session_id) + reserved;
+        if occupancy >= cap {
+            return Err(occupancy);
+        }
+        *pending.entry(parent_session_id).or_insert(0) += 1;
+        Ok(AdmissionGuard {
+            pending: self.pending_admissions.clone(),
+            parent_session_id,
+        })
     }
 
     /// Whether an attention notify for `id` may be sent now, recording the
@@ -299,6 +535,30 @@ impl SubAgentManager {
             .expect("subagent manager lock poisoned")
             .get(id)
             .map(|a| a.include_brain)
+    }
+
+    /// Whether the agent may spawn further sub-agents or background tasks
+    /// (#1195). Same contract as [`Self::get_read_only`]: frozen for life, so a
+    /// resume rebuilds the same nesting grant instead of assuming the widest.
+    pub fn get_allow_nested(&self, id: &str) -> Option<bool> {
+        self.agents
+            .read()
+            .expect("subagent manager lock poisoned")
+            .get(id)
+            .map(|a| a.allow_nested)
+    }
+
+    /// Whether the agent is the plan-review worker (#155, #1075).
+    ///
+    /// The single typed read for the Editing-parent write exception. Callers
+    /// must use this rather than comparing the agent's label — the label is
+    /// model-authored text and a privilege must not hang on it.
+    pub fn get_plan_review(&self, id: &str) -> Option<bool> {
+        self.agents
+            .read()
+            .expect("subagent manager lock poisoned")
+            .get(id)
+            .map(|a| a.plan_review)
     }
 
     /// May the agent operating on `session_id` spawn further sub-agents or
@@ -383,7 +643,14 @@ impl SubAgentManager {
             // accepts both, but a caller reading the state would otherwise be
             // told its own deliberate stop was a crash.
             WorkState::Cancelled => SubAgentState::Cancelled,
-            WorkState::Interrupted => SubAgentState::Failed("interrupted by restart".into()),
+            // #1080: the seventh `WorkState` finally reaches this enum. This
+            // arm used to read `Interrupted => Failed("interrupted by
+            // restart")`, which is the projection that made parents duplicate
+            // work: `Interrupted` means "the process died, how far it got is
+            // unknown", and rendering it as `Failed` asserts the work broke.
+            // The transcript usually survived — 4.3 MB of it, on the box that
+            // filed the issue — and `resume_agent` continues it.
+            WorkState::Interrupted => SubAgentState::Interrupted,
             _ => SubAgentState::Failed("stale after restart".into()),
         };
 
@@ -405,6 +672,11 @@ impl SubAgentManager {
         agent.worktree_path = status.worktree_path.clone();
         agent.include_brain = grant.include_brain;
         agent.allow_nested = grant.allow_nested;
+        // #1075/#1079: the plan-review exception rides the persisted grant, so
+        // a worker rehydrated after a restart keeps the one write its job
+        // needs — and every other child stays stripped. Absent from an older
+        // record, `serde(default)` reads `false` (the narrow reading).
+        agent.plan_review = grant.plan_review;
         agent.state = state;
         agent.spawned_at = chrono::DateTime::parse_from_rfc3339(&status.spawned_at)
             .map(|dt| dt.with_timezone(&chrono::Utc))
@@ -458,6 +730,118 @@ impl SubAgentManager {
     pub fn take_join_handle(&self, id: &str) -> Option<JoinHandle<()>> {
         let mut agents = self.agents.write().expect("subagent manager lock poisoned");
         agents.get_mut(id).and_then(|a| a.join_handle.take())
+    }
+
+    /// Cancel every live child, wait a bounded time for their tasks, and leave
+    /// each one with a terminal status record (#1086).
+    ///
+    /// This is the shutdown path the daemon never had. Before it, `SIGTERM`
+    /// killed the process mid-tool: no child was cancelled, no `JoinHandle` was
+    /// collected (`take_join_handle` had no production caller at all), and the
+    /// status file of every live child stayed `Running`, so the next boot's
+    /// reconcile had to guess what happened to work that was in fact cut off
+    /// cleanly by an orderly stop.
+    ///
+    /// The sequence is fixed and each step depends on the one before:
+    ///
+    /// 1. **Cancel** every live child's token, under one write lock, and take
+    ///    its handle in the same pass. One lock is what makes this
+    ///    single-collector: a `wait_agent` cannot take the same handle, and a
+    ///    child that finishes concurrently cannot be counted twice.
+    /// 2. **Wait**, against an ABSOLUTE deadline. A tool call can be wedged on
+    ///    a socket, a subprocess or a lock, so shutdown must not hang; and the
+    ///    deadline is absolute rather than per-child so N children cannot
+    ///    multiply it.
+    /// 3. **Record**: every child the drain touched gets one status read, and
+    ///    any record still non-terminal is moved to `Interrupted` — the same
+    ///    terminal state boot recovery writes, through the same
+    ///    [`WorkStatus`] path the child's own exit block uses. A child that
+    ///    settled cleanly wrote its own terminal record already and is left
+    ///    alone, so a completion that raced the deadline is never overwritten
+    ///    with a kill.
+    ///
+    /// The caller must raise
+    /// [`shutdown::mark_shutting_down`](crate::brain::agent::service::shutdown::mark_shutting_down)
+    /// BEFORE calling this: the child's exit block reads that flag to tell a
+    /// shutdown kill from a deliberate stop, and the tool loop reads it to keep
+    /// recovery rows it would otherwise delete as abandoned (#481).
+    ///
+    /// Idempotent and free when nothing is live — the common case returns
+    /// without sleeping, logging, or touching the filesystem.
+    pub async fn drain_for_shutdown(&self, deadline: Duration) -> DrainOutcome {
+        // Step 1: cancel + collect, in one pass under one lock.
+        let mut drained: Vec<(String, Option<JoinHandle<()>>)> = {
+            let mut agents = self.agents.write().expect("subagent manager lock poisoned");
+            let mut out = Vec::new();
+            for agent in agents.values_mut() {
+                if !matches!(
+                    agent.state,
+                    SubAgentState::Running | SubAgentState::AwaitingInput
+                ) {
+                    continue;
+                }
+                agent.cancel_token.cancel();
+                agent.input_tx = None;
+                // Same transition `cancel()` makes, so anything reading the
+                // roster while the drain runs sees a cancelled child rather
+                // than a live one the process is about to abandon.
+                agent.state = SubAgentState::Cancelled;
+                out.push((agent.id.clone(), agent.join_handle.take()));
+            }
+            out
+        };
+
+        // The common case — a daemon with no live children — returns here,
+        // before the deadline is even computed. It must be SILENT as well as
+        // instant: one lock acquisition and one return, no timer, no log line,
+        // no disk. A shutdown that logs "0 live child(ren)" on every ordinary
+        // restart is noise the operator learns to ignore, and the log is worth
+        // reading precisely on the restarts where the count is not zero.
+        if drained.is_empty() {
+            return DrainOutcome::default();
+        }
+
+        let mut outcome = DrainOutcome {
+            live: drained.len(),
+            ..DrainOutcome::default()
+        };
+
+        // Step 2: bounded wait. Sequential against one absolute instant: a
+        // wedged child consumes whatever budget is left and the loop stops, so
+        // the total never exceeds `deadline` however many children there are.
+        let deadline_at = tokio::time::Instant::now() + deadline;
+        for (_, handle) in drained.iter_mut() {
+            let Some(handle) = handle.take() else {
+                // No handle to await: already collected by a `wait_agent`, or
+                // never installed. Nothing observable to wait on; the record
+                // pass below still settles it.
+                continue;
+            };
+            match tokio::time::timeout_at(deadline_at, handle).await {
+                Ok(_) => outcome.settled += 1,
+                // Out of budget: the rest stay unobserved and are recorded
+                // below. Dropping the remaining handles detaches those tasks,
+                // which is exactly what the process exit does to them anyway.
+                Err(_) => break,
+            }
+        }
+
+        // Step 3: one record per touched child, terminal states respected.
+        for (id, _) in &drained {
+            if record_interrupted_if_unfinished(id) {
+                outcome.interrupted += 1;
+            }
+        }
+
+        tracing::warn!(
+            target: "subagent",
+            "Shutdown drain: {} live child(ren), {} settled within {:?}, {} recorded interrupted",
+            outcome.live,
+            outcome.settled,
+            deadline,
+            outcome.interrupted
+        );
+        outcome
     }
 
     /// Update output for a running agent without changing state.
@@ -542,6 +926,17 @@ impl SubAgentManager {
     /// `wait_agent` ([`Self::mark_completed`]'s bool): a waiter reads the
     /// result inline, and pushing anyway would duplicate it in the parent
     /// chat. Returns whether the result was delivered.
+    ///
+    /// #1080: the terminal state reaches DISK here too. Before this the
+    /// transition existed only in the in-memory map, so a child that finished
+    /// after a resume read `Interrupted` to every disk-based surface
+    /// (`task_output`, `tasks_list`, `agent_progress`) while it had in fact
+    /// succeeded — the parent's transcript said one thing and the record it
+    /// could re-read said another. Callers that already wrote the terminal
+    /// record through their own handle (spawn.rs, resume.rs) are left alone:
+    /// the write is skipped when the record is already `Completed`, so this is
+    /// a no-op for them and the fix for a legacy record whose spawner owns no
+    /// handle.
     pub fn complete_and_deliver(
         &self,
         id: &str,
@@ -550,6 +945,18 @@ impl SubAgentManager {
         label: &str,
     ) -> bool {
         let should_push = self.mark_completed(id, output.clone());
+        // A record that does not exist is not created here: a legacy spawner may
+        // never have written one, and inventing a file would make it visible to
+        // every disk-based surface as an agent it never was.
+        if let Some(mut status) = WorkStatus::read(id)
+            && status.state != WorkState::Completed
+            && let Err(e) = status.mark_completed(output.clone())
+        {
+            tracing::error!(
+                "Sub-agent {id} completed but its status could not be written, so it will \
+                 keep reading as unfinished on disk: {e}"
+            );
+        }
         if should_push {
             crate::brain::tools::subagent::spawn::push_result(
                 parent_session_id,
@@ -584,6 +991,12 @@ impl SubAgentManager {
     /// one would strand exactly the context a parent is most likely to want
     /// back — it stopped the child because the direction was wrong, not
     /// because the child was worthless.
+    ///
+    /// `Interrupted` is resumable for the same reason and by the same evidence
+    /// (#1080): the restart ended the process, and the child's session and
+    /// transcript outlive it. This used to accept it only by accident, because
+    /// the projection from `WorkState::Interrupted` landed in `Failed(_)`.
+    /// Now that the state is its own variant, the acceptance has to be stated.
     pub fn prepare_resume(
         &self,
         id: &str,
@@ -592,10 +1005,7 @@ impl SubAgentManager {
     ) -> bool {
         let mut agents = self.agents.write().expect("subagent manager lock poisoned");
         if let Some(agent) = agents.get_mut(id)
-            && matches!(
-                agent.state,
-                SubAgentState::Completed | SubAgentState::Failed(_) | SubAgentState::Cancelled
-            )
+            && agent.state.is_resumable()
         {
             agent.state = SubAgentState::Running;
             agent.cancel_token = cancel_token;
@@ -697,6 +1107,25 @@ impl SubAgentManager {
             })
     }
 
+    /// How many children of one parent session are LIVE right now (#1084).
+    ///
+    /// The admission counter behind `[agent] max_live_subagents`. It is
+    /// [`Self::alive_counts_for`] summed, on purpose: that reader already
+    /// encodes the two facts a cap must not get wrong — only `Running` and
+    /// `AwaitingInput` are alive, so a `Completed` / `Failed` / `Cancelled`
+    /// child frees its slot the instant it lands there, and only THIS parent's
+    /// children are counted.
+    ///
+    /// Scoped per parent rather than process-wide for the same reason the
+    /// refusal can only be honest per parent: the two verbs that free a slot,
+    /// `wait_agent` and `stop_agent`, resolve ids through
+    /// [`Self::resolve`], which refuses an id whose parent differs. A
+    /// process-wide count would refuse a parent for slots it cannot free.
+    pub fn live_count_for(&self, parent_session_id: Uuid) -> usize {
+        let (working, awaiting) = self.alive_counts_for(parent_session_id);
+        working + awaiting
+    }
+
     /// Check if an agent exists.
     pub fn exists(&self, id: &str) -> bool {
         self.agents
@@ -725,7 +1154,7 @@ impl SubAgentManager {
     }
 
     /// Get the parent session for a sub-agent (needed for result delivery
-    /// on resume/team completion — #1197).
+    /// on resume completion — #1197).
     pub fn get_parent_session_id(&self, id: &str) -> Option<Uuid> {
         self.agents
             .read()
