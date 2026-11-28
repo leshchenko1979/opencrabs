@@ -893,8 +893,11 @@ impl MessageRepository {
     /// path uses, over an FTS5 `bm25`-ordered pool — so proximity still leads,
     /// and the pool is bounded by [`tokenized_fetch_cap`] like every other arm.
     ///
-    /// A query whose tokens are all punctuation has no `MATCH` expression and
-    /// returns nothing; that is honest, because FTS5 has no token to look for.
+    /// A query whose tokens are all punctuation returns nothing: its expression
+    /// is a quoted punctuation token, which FTS5 tokenizes to zero terms. That
+    /// is honest — there is no word to look for — and it is why the caller's
+    /// empty-result message explains the token semantics instead of implying
+    /// the text is absent.
     pub async fn search_all_sessions_fts(
         &self,
         query: &str,

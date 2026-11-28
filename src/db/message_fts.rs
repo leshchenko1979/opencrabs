@@ -289,8 +289,15 @@ pub(crate) fn ensure_and_verify_messages_fts(
     Ok(false)
 }
 
-/// The FTS5 `MATCH` expression for a user query, or `None` when the query has
-/// no usable token.
+/// The FTS5 `MATCH` expression for a user query, or `None` when the query is
+/// empty or whitespace-only.
+///
+/// `None` is ONLY the empty case. A query of pure punctuation (`"!!!"`) still
+/// yields an expression — `"!!!"` — because [`crate::relevance::episodic::query_tokens`]
+/// splits on whitespace, not on word characters. FTS5 accepts that expression
+/// and tokenizes it to nothing, so it matches no rows; measured on SQLite
+/// 3.45.1. Returning `None` there would be a lie about the mechanism and would
+/// hide the empty-result case behind a second code path.
 ///
 /// Every token is double-quoted, which is what keeps a user's punctuation from
 /// being read as FTS5 syntax: `foo-bar` becomes the phrase `"foo-bar"` (two

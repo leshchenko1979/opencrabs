@@ -243,7 +243,10 @@ async fn update_of_other_columns_does_not_touch_the_index() {
 
     let docsize_before: i64 = on_conn(&db, |c| {
         c.query_row(
-            &format!("SELECT COALESCE(SUM(sz), 0) FROM {FTS_TABLE}_docsize"),
+            // `SUM` returns REAL even over an INTEGER column, so the cast is
+            // load-bearing: reading it as `i64` panics with
+            // `InvalidColumnType(0, "COALESCE(SUM(sz), 0)", Real)` (#855 CI).
+            &format!("SELECT CAST(COALESCE(SUM(sz), 0) AS INTEGER) FROM {FTS_TABLE}_docsize"),
             [],
             |r| r.get(0),
         )
@@ -259,7 +262,10 @@ async fn update_of_other_columns_does_not_touch_the_index() {
 
     let docsize_after: i64 = on_conn(&db, |c| {
         c.query_row(
-            &format!("SELECT COALESCE(SUM(sz), 0) FROM {FTS_TABLE}_docsize"),
+            // `SUM` returns REAL even over an INTEGER column, so the cast is
+            // load-bearing: reading it as `i64` panics with
+            // `InvalidColumnType(0, "COALESCE(SUM(sz), 0)", Real)` (#855 CI).
+            &format!("SELECT CAST(COALESCE(SUM(sz), 0) AS INTEGER) FROM {FTS_TABLE}_docsize"),
             [],
             |r| r.get(0),
         )

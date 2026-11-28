@@ -329,9 +329,13 @@ async fn all_path_treats_operators_as_text() {
     let (db, tool) = setup().await;
     let mine = seed(&db, "mine", &["alpha beta gamma"]).await;
 
-    // Unquoted this would be `alpha NOT beta`, which is a different query and
-    // would return the alpha row; quoted it is the phrase "alpha-beta", which
-    // matches nothing here.
+    // The tokenizer splits on whitespace, so this is ONE token and the
+    // expression is the quoted phrase "alpha-beta" — FTS5 tokenizes a quoted
+    // string into `alpha` `beta` and requires them ADJACENT, which this row
+    // satisfies. Read as syntax instead it would be `alpha NOT beta`, which
+    // excludes the row (it contains `beta`), so finding the row is what
+    // discriminates the two readings — a bare `success` assert would pass
+    // either way.
     let result = tool
         .execute(
             json!({"operation": "search", "query": "alpha-beta", "session": "all"}),
@@ -344,6 +348,11 @@ async fn all_path_treats_operators_as_text() {
         "operators in a query must not be executed, got: {:?}",
         result.error
     );
+    assert!(
+        result.output.contains("alpha beta gamma"),
+        "the query must be read as a quoted phrase, not as the NOT operator, got: {}",
+        result.output
+    );
 }
 
 /// The `all` path labels rows that hold the query verbatim, because an indexed
@@ -351,14 +360,16 @@ async fn all_path_treats_operators_as_text() {
 #[tokio::test]
 async fn all_path_reports_how_many_rows_are_verbatim() {
     let (db, tool) = setup().await;
+    // Both rows must MATCH the index, which ANDs the query's tokens — so both
+    // carry "deploy" AND "failed" as whole words, and only the first carries
+    // them contiguously. A row that holds just one of the words (or "deployed",
+    // which is a different token) would not be a candidate at all, and the
+    // banner only appears when some candidate is NOT verbatim, so seeding one
+    // would assert the banner into existence.
     let mine = seed(
         &db,
         "mine",
-        &[
-            "the deploy failed",
-            "the deploy was fine",
-            "a rollout, deployed",
-        ],
+        &["the deploy failed", "deploy, then failed later"],
     )
     .await;
 
@@ -388,7 +399,22 @@ async fn tail_still_defaults_to_the_newest_session() {
     let (db, tool) = setup().await;
     let older = seed(&db, "older", &["older body"]).await;
     let newer = seed(&db, "newer", &["newer body"]).await;
-    let _ = (older, newer);
+
+    // Pin the ordering timestamps. `sessions.updated_at` is stored as WHOLE
+    // SECONDS (`updated_at.timestamp()`), and every message insert bumps its
+    // parent session to wall-clock now — so two sessions seeded in the same
+    // second TIE, and `ORDER BY updated_at DESC` is then free to return either
+    // one. Without this the test passes or fails on timing. `hours(2)` keeps
+    // the two values distinct at second resolution.
+    let srepo = SessionRepository::new(db.pool().clone());
+    for (id, at) in [
+        (older, chrono::Utc::now() - chrono::Duration::hours(2)),
+        (newer, chrono::Utc::now()),
+    ] {
+        let mut session = srepo.find_by_id(id).await.unwrap().expect("seeded session");
+        session.updated_at = at;
+        srepo.update(&session).await.unwrap();
+    }
 
     let result = tool
         .execute(json!({"operation": "tail", "n": 5}), &ctx(Uuid::new_v4()))
@@ -400,4 +426,25 @@ async fn tail_still_defaults_to_the_newest_session() {
         "tail must still read the newest session, got: {}",
         result.output
     );
+    assert!(
+        !result.output.contains("older body"),
+        "and must not read the older one, got: {}",
+        result.output
+    );
+}
+
+/// `tail` still rejects `all`: the scope change added a meaning to `all` for
+/// `search`, and it must not leak into an operation where it makes no sense.
+#[tokio::test]
+async fn tail_still_rejects_all() {
+    let (db, tool) = setup().await;
+    let mine = seed(&db, "mine", &["a body"]).await;
+
+    let result = tool
+        .execute(json!({"operation": "tail", "session": "all"}), &ctx(mine))
+        .await
+        .unwrap();
+    assert!(!result.success, "'all' makes no sense for tail");
+    let err = result.error.as_deref().unwrap_or(&result.output);
+    assert!(err.contains("single session"), "guidance expected: {err}");
 }
