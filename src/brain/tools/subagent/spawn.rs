@@ -330,9 +330,49 @@ pub(crate) fn push_attention(
 /// reporting a stop as a failure tells the parent its own decision crashed,
 /// while reporting a shutdown as a deliberate stop marks `Cancelled` a child
 /// that was really interrupted mid-work, which is precisely the state
-/// `reconcile_with` exists to record.
+/// `reconcile` exists to record.
 pub(crate) fn is_deliberate_stop(token: &CancellationToken) -> bool {
     token.is_cancelled() && !crate::brain::agent::service::shutdown::is_shutting_down()
+}
+
+/// The live-child cap for this spawn (#1084): `[agent] max_live_subagents`,
+/// clamped to at least 1 exactly as `[agent] max_concurrent` is at its own
+/// read site (`(config.agent.max_concurrent as usize).max(1)`).
+///
+/// Read through `Config::current()` — the process-wide mirror the config
+/// watcher refreshes, so a `max_live_subagents` edit applies without a restart
+/// and the check costs an `Arc` clone instead of a parse. `0` therefore means
+/// ONE, not "unlimited": a silent lockout of all spawning is a worse failure
+/// than a floor, and "unlimited" is the defect this key exists to close.
+pub(crate) fn live_cap() -> usize {
+    (crate::config::Config::current().agent.max_live_subagents as usize).max(1)
+}
+
+/// The refusal a parent gets when it is at its live-child cap (#1084).
+///
+/// `live` is the occupancy the admission check measured: children in a live
+/// state plus any spawn already admitted in the same parallel batch and not yet
+/// registered. That is what is holding the slots, so it is what the message
+/// reports — understating it would read as a cap that fires for no reason.
+///
+/// Pure, so the three things the message must carry — the cap, the CURRENT
+/// live count, and the verbs that free a slot — are testable without a
+/// manager, a session or a provider. It names the next verb the caller should
+/// use, matching the house style for a refusal that has an obvious remedy
+/// (`resume_agent`'s "Use wait_agent first or stop_agent to cancel", and this
+/// file's own "refused: … nesting permissions").
+///
+/// It says "No child was created" on purpose: a refusal must cost nothing, and
+/// the caller has to be able to trust that.
+pub(crate) fn live_cap_refusal(cap: usize, live: usize) -> String {
+    format!(
+        "refused: this session already has {live} live sub-agent(s), at the \
+         [agent] max_live_subagents cap of {cap}. No child was created, no session and no \
+         worktree. Free a slot first: `wait_agent <id>` collects a child that has finished \
+         its round, `stop_agent <id>` ends one you no longer need — a child that is \
+         Completed, Failed or Cancelled holds no slot, only Running and AwaitingInput do. \
+         Then spawn again, or do this piece of the work yourself."
+    )
 }
 
 /// Tool that spawns a child agent to handle a sub-task.
@@ -374,6 +414,10 @@ impl Tool for SpawnAgentTool {
          watched too: when it has produced no new output for ten minutes the daemon tells \
          you in your own context, unprompted — you will be told, so do not poll it and do \
          not spawn a replacement for work that is still running. \
+         There is also a hard cap on how many children this session may have ALIVE at once \
+         (`[agent] max_live_subagents`, default 8): a spawn past it is refused with the \
+         current count, so collect with wait_agent or free one with stop_agent before \
+         spawning more. Finished children (completed / failed / stopped) hold no slot. \
          \n\nProvider and model resolution (highest priority first): \
          (1) the optional `provider` / `model` parameters on THIS call, \
          (2) the user's config.toml `[agent]` keys `subagent_provider` / `subagent_model`, \
@@ -551,6 +595,40 @@ impl Tool for SpawnAgentTool {
                 ToolError::InvalidInput(format!("'plan_session' must be a valid UUID: {e}"))
             })?),
             None => None,
+        };
+
+        // Live-child admission cap (#1084). Placed here — after every input
+        // check above, and above session creation, the worktree cut and the
+        // spawn task: a refusal must cost nothing, and this is the last moment
+        // at which nothing has been created. Nothing below this line runs
+        // unless a slot was granted, so a malformed call still gets its own
+        // error rather than a cap refusal it cannot act on.
+        //
+        // Counted on `self.manager` — the SAME roster the child is inserted
+        // into at the bottom of this function — and scoped to this session's
+        // own children, because the remedies named in the refusal
+        // (`wait_agent`, `stop_agent`) resolve ids through `resolve`, which
+        // refuses a child whose parent is another session. A process-wide
+        // count would refuse a parent for slots it cannot free.
+        //
+        // `try_admit_child` also RESERVES the slot, because a parallel tool
+        // batch can run several spawns at once and each would otherwise read
+        // the same live count and all admit. The guard is held for the rest of
+        // this call and released by its `Drop` — on the success path AND on
+        // every `?` exit below — so a failed spawn never eats a slot.
+        //
+        // Held as `let _admission` (not a bare `_`), so the guard lives to the
+        // end of the function: the register-before-spawn change at the bottom
+        // of this function (#1082) then merges without touching this block.
+        // The reservation therefore outlives `insert` by the receipt-formatting
+        // tail, which over-counts by one for a few microseconds — the safe
+        // direction (a spurious refusal, never a spurious admission).
+        let cap = live_cap();
+        let _admission = match self.manager.try_admit_child(context.session_id, cap) {
+            Ok(guard) => guard,
+            Err(occupancy) => {
+                return Ok(ToolResult::error(live_cap_refusal(cap, occupancy)));
+            }
         };
 
         // We need a ServiceContext to create a session for the child
@@ -1040,7 +1118,23 @@ impl Tool for SpawnAgentTool {
                             // The select's cancel arm fires on a deliberate
                             // stop AND on daemon shutdown; `is_deliberate_stop`
                             // is what tells them apart at the exit block.
-                            None => break Ok(response.content),
+                            //
+                            // `None` is ALSO what a closed input channel gives,
+                            // and that case is a real "finish with what I have".
+                            // So the two are separated here rather than at the
+                            // exit block: a cancel becomes `Err(Cancelled)`,
+                            // which the exit block records as `Interrupted` when
+                            // the process is going down (#1086) and as a stop
+                            // when the parent asked for it. Breaking `Ok` for a
+                            // shutdown cancel — what this used to do — marked a
+                            // cut-off child `Completed` and pushed its
+                            // half-finished round to the parent as a result.
+                            None => {
+                                if cancel_clone.is_cancelled() {
+                                    break Err(AgentError::Cancelled);
+                                }
+                                break Ok(response.content);
+                            }
                         }
                     }
                     Err(e) => {
@@ -1061,6 +1155,25 @@ impl Tool for SpawnAgentTool {
             // failure path `return`ed early, skipping the worktree settle
             // entirely.
             let stopped = is_deliberate_stop(&cancel_clone);
+
+            // A cancel that is NOT a deliberate stop is the daemon going down
+            // (#1086). `is_deliberate_stop` has already claimed the
+            // parent-stop case, so anything cancelled while the shutdown flag
+            // is raised was cut off by the process exit.
+            //
+            // Both arms of `outcome` are covered, and they have to be: the
+            // parked branch breaks `Ok` (the round's content, so the parent can
+            // read it) and the tool-loop branch breaks `Err(Cancelled)`. Only
+            // the second looks like a cancellation, and recording the first as
+            // `Completed` marks a cut-off child finished AND pushes its
+            // half-finished round to a parent that is itself going down.
+            //
+            // The token check is what keeps a genuine completion safe: a child
+            // that finished its round naturally during a shutdown has an
+            // uncancelled token, so its `Completed` record and its result both
+            // stand.
+            let interrupted_by_shutdown = cancel_clone.is_cancelled()
+                && crate::brain::agent::service::shutdown::is_shutting_down();
 
             // Return the tree, unless the child left work in it. A tree with
             // a commit or an uncommitted edit survives: discarding a child's
@@ -1110,6 +1223,40 @@ impl Tool for SpawnAgentTool {
                         notice.trim()
                     );
                 }
+            } else if interrupted_by_shutdown {
+                // The process is going down under this child (#1086). Record
+                // the truth — `Interrupted`, the state boot recovery writes for
+                // exactly this situation — and deliver NOTHING: the parent is
+                // exiting with us, and a completion here would hand it a
+                // half-finished round as though the child had chosen to stop.
+                //
+                // This branch is checked before `outcome`, because the parked
+                // path breaks `Ok` on a cancel: matching on the outcome first
+                // would mark a cut-off child `Completed`.
+                tracing::info!(
+                    "Sub-agent {} was cut off by daemon shutdown; recorded interrupted",
+                    agent_id_clone
+                );
+                // The tree still settles, on the same terms as a stop: a
+                // shutdown is not a licence to throw away uncommitted work.
+                let notice = settle_worktree(String::new());
+                if !notice.is_empty() {
+                    tracing::info!(
+                        "Sub-agent {} interrupted by shutdown; worktree {}",
+                        agent_id_clone,
+                        notice.trim()
+                    );
+                }
+                if let Err(write_err) = status.mark_interrupted() {
+                    tracing::error!(
+                        "Sub-agent {} was cut off by shutdown but its interrupted status could \
+                         not be written, so it will keep reading as running: {write_err}",
+                        agent_id_clone
+                    );
+                }
+                // Roster transition without a push: `cancel` is idempotent, so
+                // a state the drain already set is left alone.
+                let _ = manager.cancel(&agent_id_clone);
             } else {
                 match outcome {
                     Ok(output) => {
