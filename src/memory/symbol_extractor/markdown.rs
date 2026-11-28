@@ -37,7 +37,11 @@
 //!   why `# C#` keeps its `#`.
 //! - `setext_heading` has `heading_content -> paragraph` and a
 //!   `setext_h1_underline` / `setext_h2_underline` child.
-//! - `inline_link` and `image` both carry `link_destination`.
+//! - `inline_link` and `image` both carry a `link_destination` child, but it is
+//!   a **bare child, not a field** — the grammar spells it `$.link_destination`
+//!   rather than `field('link_destination', …)`, so `child_by_field_name` finds
+//!   nothing and the destination has to be located by kind. `heading_content`
+//!   on the heading nodes, by contrast, really is a field.
 //! - `shortcut_link` (`[x]`) has **no** `link_destination` — it is an
 //!   unresolved reference, and `full_reference_link` / `collapsed_reference_link`
 //!   resolve through a `link_label` that this walk does not chase. Reference
@@ -140,7 +144,10 @@ impl<'a> Walker<'a> {
         // so both kinds mine their content through the same path, and so the
         // text handed to the name cleaner and the row counter has no trailing
         // newline to reason about.
-        let content = inline_child(content).unwrap_or(content);
+        //
+        // That descent is by KIND: a `paragraph` wraps its text in an `inline`
+        // child that is a plain named child, not a field.
+        let content = child_of_kind(content, "inline").unwrap_or(content);
         let name = heading_text(node_text(content, self.source));
         if !name.is_empty() {
             // One kind for every level, and **the level is not stored** — a
@@ -211,8 +218,16 @@ impl<'a> Walker<'a> {
             // `[text](target)` and `![alt](target)` — both carry a destination.
             // An image is a reference to a file like any other, so it is
             // recorded; excluding it would silently drop real edges.
+            //
+            // The destination is found by KIND, not by field name. Measured:
+            // `inline_link` and `image` declare **no fields at all** in
+            // `node-types.json` — the grammar spells the destination as a bare
+            // `$.link_destination` child, not `field('link_destination', …)` —
+            // so `child_by_field_name("link_destination")` returns `None` for
+            // every link in every document and this arm would silently record
+            // nothing. (By contrast `heading_content` above IS a real field.)
             "inline_link" | "image" => {
-                if let Some(dest) = node.child_by_field_name("link_destination") {
+                if let Some(dest) = child_of_kind(node, "link_destination") {
                     let target = normalize_destination(node_text(dest, text));
                     self.reference(&target, row_offset + node.start_position().row);
                 }
@@ -258,15 +273,14 @@ impl<'a> Walker<'a> {
     }
 }
 
-/// The `inline` child of a content node, if it has one.
+/// The first child of `node` with the given kind.
 ///
-/// A `paragraph` wraps its text in an `inline` child (unnamed field — it is a
-/// plain named child, which is why this walks instead of asking for a field).
-/// An `inline` node returns `None` and the caller keeps it as-is.
-fn inline_child(node: Node<'_>) -> Option<Node<'_>> {
+/// Used where the grammar exposes a node as a bare child rather than a field,
+/// which `child_by_field_name` cannot see.
+fn child_of_kind<'t>(node: Node<'t>, kind: &str) -> Option<Node<'t>> {
     let mut cursor = node.walk();
     node.children(&mut cursor)
-        .find(|child| child.kind() == "inline")
+        .find(|child| child.kind() == kind)
 }
 
 /// A heading's display name: whitespace collapsed, closing ATX hashes removed.
