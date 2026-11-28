@@ -386,7 +386,14 @@ pub async fn load_plan_from_path(path: &Path, session_id: Option<Uuid>) -> Optio
             // A legacy terminal status deletes at READ time. It is a removal
             // like any other and owes the same receipt (#338); the origin keeps
             // it distinguishable from a user discard in a later census.
-            remove_plan_files(path, session_id, PlanRemovalOrigin::LegacyCancelled, None).await;
+            remove_plan_files(
+                path,
+                session_id,
+                PlanRemovalOrigin::LegacyCancelled,
+                None,
+                None,
+            )
+            .await;
             return None;
         }
         _ => {}
@@ -973,6 +980,7 @@ pub async fn discard_plan(session_id: Uuid) {
         Some(session_id),
         PlanRemovalOrigin::Discard,
         plan.as_ref(),
+        None,
     )
     .await;
 }
@@ -1034,8 +1042,12 @@ async fn record_plan_removal(
     origin: PlanRemovalOrigin,
     plan: Option<&PlanDocument>,
     artifacts: &[String],
+    pool: Option<&crate::db::Pool>,
 ) -> Result<(), String> {
-    let Some(pool) = crate::db::global_pool() else {
+    // `pool` is an injection seam for tests; production passes `None` and the
+    // process-global handle is resolved here.
+    let resolved = pool.cloned();
+    let Some(pool) = resolved.as_ref().or_else(crate::db::global_pool) else {
         // No durable store (tests, early startup). The removal still proceeds:
         // refusing `/discard` would trap the user in a plan they cancelled, and
         // there is no surface to record on. Say so, loudly.
@@ -1078,11 +1090,12 @@ async fn record_plan_removal(
 ///
 /// Returns `true` when the removal ran (or there was nothing to remove) and
 /// `false` when it was refused because the receipt could not be written.
-async fn remove_plan_files(
+pub(crate) async fn remove_plan_files(
     json_path: &Path,
     session_id: Option<Uuid>,
     origin: PlanRemovalOrigin,
     plan: Option<&PlanDocument>,
+    pool: Option<&crate::db::Pool>,
 ) -> bool {
     let artifacts = removal_artifacts(json_path);
     if artifacts.is_empty() {
@@ -1090,7 +1103,8 @@ async fn remove_plan_files(
         // free of rows for discards of plans that never existed.
         return true;
     }
-    if let Err(e) = record_plan_removal(session_id, json_path, origin, plan, &artifacts).await {
+    if let Err(e) = record_plan_removal(session_id, json_path, origin, plan, &artifacts, pool).await
+    {
         tracing::error!(
             "Refusing to remove plan artifacts at {} — the receipt could not be \
              written ({e}). A removal with no record is indistinguishable from \

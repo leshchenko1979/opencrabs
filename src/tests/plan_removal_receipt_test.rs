@@ -74,22 +74,30 @@ async fn removal_rows(repo: &FeedbackLedgerRepository) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn a_discard_names_the_session_the_plan_and_the_artifacts() {
-    let (repo, _db) = setup().await;
+async fn a_removal_names_the_session_the_plan_and_the_artifacts() {
+    let (repo, db) = setup().await;
     let sid = Uuid::new_v4();
 
-    // Build a real plan on disk in a temp home so the discard has something to
-    // remove, then discard it through the public funnel.
+    // Drive the real removal path with an injected pool: `connect_in_memory`
+    // does not publish `GLOBAL_POOL`, so the seam is the only way a test can
+    // observe the receipt the production path writes.
     in_temp_home(async {
         seed_plan(sid, "Receipt fixture plan").await;
+        let json_path = plan_files::plan_json_path(sid).await;
+        assert!(json_path.exists(), "fixture must leave a plan on disk");
+        let plan = plan_files::load_plan(sid).await;
+        let removed = plan_files::remove_plan_files(
+            &json_path,
+            Some(sid),
+            plan_files::PlanRemovalOrigin::Discard,
+            plan.as_ref(),
+            Some(db.pool()),
+        )
+        .await;
+        assert!(removed, "the removal must run when the receipt succeeds");
         assert!(
-            plan_files::plan_json_path(sid).await.exists(),
-            "fixture must leave a plan on disk"
-        );
-        plan_files::discard_plan(sid).await;
-        assert!(
-            !plan_files::plan_json_path(sid).await.exists(),
-            "the discard must still remove the plan"
+            !json_path.exists(),
+            "the removal must still delete the plan artifacts"
         );
     })
     .await;
@@ -116,14 +124,23 @@ async fn a_discard_names_the_session_the_plan_and_the_artifacts() {
 }
 
 #[tokio::test]
-async fn a_discard_of_a_plan_that_never_existed_writes_no_row() {
-    let (repo, _db) = setup().await;
+async fn a_removal_of_a_plan_that_never_existed_writes_no_row() {
+    let (repo, db) = setup().await;
     let sid = Uuid::new_v4();
 
     // Nothing on disk: there is no removal, so there is nothing to receipt.
     // A row here would be noise that makes the real ones unreadable.
     in_temp_home(async {
-        plan_files::discard_plan(sid).await;
+        let json_path = plan_files::plan_json_path(sid).await;
+        assert!(!json_path.exists(), "fixture must leave nothing on disk");
+        plan_files::remove_plan_files(
+            &json_path,
+            Some(sid),
+            plan_files::PlanRemovalOrigin::Discard,
+            None,
+            Some(db.pool()),
+        )
+        .await;
     })
     .await;
 
