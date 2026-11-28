@@ -2,6 +2,7 @@ use super::builder::AgentService;
 use super::compaction::CompactionOutcome;
 use super::compaction_notice::CompactionNotifier;
 use super::compaction_prompts::CompactionKind;
+use super::context::ContextManifest;
 use super::failure_window;
 use super::types::*;
 use crate::brain::agent::context::AgentContext;
@@ -648,6 +649,69 @@ pub fn is_user_correction(msg: &str) -> bool {
     PATTERNS.iter().any(|p| lower.contains(p))
 }
 
+/// #1099: drop the self-contradictory discards from a manifest, and say so.
+///
+/// A summary may carry `active_skills: [opencrabs-dev]` beside
+/// `discard_skills: [opencrabs-dev/editor.md]`. Both used to be applied
+/// verbatim, and the auxiliary branch of
+/// [`AgentService::unregister_active_skill`] only removes the file from
+/// `seen_aux` — the parent slug stays ACTIVE. For a lane skill that split is
+/// backwards: `SKILL.md` is the ROUTER (which role file to load) and
+/// `editor.md` / `hq.md` / `triage.md` are the PROCEDURE, so the lane is left
+/// holding the map and not the route, while the surviving ACTIVE slug makes the
+/// loss invisible in the next inventory block. The document contradicts itself:
+/// it claims to retain the skill and throws away its procedure.
+///
+/// The refusal belongs HERE, where the whole discard set is in hand: the
+/// per-slug function cannot see that the parent is also listed as active, and
+/// teaching it to look would make it guess at a set it is never given.
+///
+/// What is deliberately NOT refused:
+/// - an aux discard whose parent is absent from `active_skills` — dropping a
+///   finished job's procedure while keeping the skill is legitimate;
+/// - a WHOLE-slug discard (`discard_skills: [grafana]`). That form is the
+///   product's only unload surface: `unregister_active_skill` has exactly two
+///   callers (this apply and the #438 budget shed) and there is no
+///   user-facing unload tool, so a session must still be able to drop a skill
+///   it loaded for a finished job. It removes the skill and its aux files
+///   together, which is the non-contradictory way to lose a procedure.
+///
+/// Matching is exact slug equality on NORMALISED slugs (`/x` == `x`), parsed at
+/// the `/` boundary, so `opencrabs-dev` collides with
+/// `opencrabs-dev/editor.md` while `dev` does not collide with `dev-tools`. Only
+/// a BARE `active_skills` entry keeps its parent: `active_skills: [x/y.md]`
+/// says "keep this document", and discarding a sibling document is then a
+/// deliberate narrowing — visible in the next inventory, not the invisible loss
+/// this refuses.
+pub(crate) fn refuse_aux_discards_of_active_skills(manifest: &ContextManifest) -> Vec<String> {
+    // Both sides normalise through the crate's single rule (#179): the manifest
+    // writes `/x` and `x` interchangeably, and `parse_skill_spec` splits the
+    // discard at the `/` boundary and normalises the slug it finds there.
+    let active: std::collections::HashSet<String> = manifest
+        .active_skills
+        .iter()
+        .map(|spec| crate::brain::skills::normalize_skill_slug(spec))
+        .collect();
+
+    let mut kept: Vec<String> = Vec::with_capacity(manifest.discard_skills.len());
+    for spec in &manifest.discard_skills {
+        let (slug, aux_file) = crate::brain::skills::parse_skill_spec(spec);
+        if aux_file.is_some() && active.contains(&slug) {
+            tracing::warn!(
+                dropped_spec = %spec,
+                kept_active_slug = %slug,
+                "#1099: refused an auxiliary-document discard whose parent skill stays \
+                 ACTIVE — applying it would strip the procedure (the role file) while the \
+                 router (SKILL.md) remains active, so the loss would be invisible afterwards; \
+                 discard the whole slug instead to unload it"
+            );
+            continue;
+        }
+        kept.push(spec.clone());
+    }
+    kept
+}
+
 impl AgentService {
     /// Build the post-compaction continuation prompt for `kind` — the single
     /// construction path shared by all five compaction sites (Regular,
@@ -787,7 +851,15 @@ impl AgentService {
             // the resolver's WARN names what was substituted.
             let manifest =
                 crate::brain::agent::service::context::resolve_context_manifest(marker_text);
-            for discard_slug in manifest.discard_skills {
+            // #1099: an aux-file discard whose parent stays in `active_skills`
+            // is self-contradictory — it strips the PROCEDURE (the role file)
+            // while the ROUTER (`SKILL.md`) stays ACTIVE, so the lane wakes
+            // holding the map and not the route and nothing looks wrong
+            // afterwards. Refuse that pair here, where the whole set is in
+            // hand, and iterate the filtered set. A whole-slug discard is
+            // untouched: it is the product's only unload surface.
+            let discards = refuse_aux_discards_of_active_skills(&manifest);
+            for discard_slug in discards {
                 self.unregister_active_skill(session_id, &discard_slug);
             }
             for active_slug in manifest.active_skills {
