@@ -738,6 +738,38 @@ impl SubAgentManager {
         }
     }
 
+    /// Mark a child failed ONLY if it has not already reached a terminal state
+    /// (#1090). Returns whether the failure should be pushed to the parent, or
+    /// `None` when nothing was changed (no such entry, or already terminal).
+    ///
+    /// This is the roster half of the panic guard: a child that unwound past
+    /// its own exit block must be settled, but a child that REACHED the exit
+    /// block and settled must not have a true outcome replaced by "it
+    /// panicked". The check and the transition happen under one write lock, so
+    /// a completion racing this cannot be clobbered in between.
+    ///
+    /// The lock is taken POISON-TOLERANT, deliberately unlike every other
+    /// accessor here. The only caller runs after a panic, and the most likely
+    /// place for that panic to have happened is inside a section holding this
+    /// very lock — where `.expect()` would poison-panic the guard too and leave
+    /// the child `Running` forever, which is the bug being fixed. The map's
+    /// contents are plain data, so a poisoned guard is still safe to read and
+    /// the entry being touched is the one this call is about to overwrite.
+    pub fn mark_failed_if_unfinished(&self, id: &str, error: String) -> Option<bool> {
+        let mut agents = match self.agents.write() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        match agents.get_mut(id) {
+            Some(agent) if !agent.state.is_terminal() => {
+                agent.state = SubAgentState::Failed(error);
+                agent.input_tx = None;
+                Some(agent.waiters == 0)
+            }
+            _ => None,
+        }
+    }
+
     /// Re-register a completed, failed or stopped agent for resumption (new
     /// handle/token/channels).
     ///
