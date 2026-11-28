@@ -316,15 +316,18 @@ fn strip_code_delimiters(raw: &str) -> String {
 /// (`[A-Za-z_][A-Za-z0-9_.\-/]*`, so `src/tui/app/state.rs` and
 /// `config.toml` qualify), and it must not be a bare lowercase word.
 ///
-/// The second is a **measured** stoplist, not a guess. Over this repo's 76
-/// markdown files there are 16,700 raw code spans; 8,185 of them are
-/// regex-valid, and the ones that are bare all-lowercase single words are
-/// 2,671 of those — dominated by `init` (112), `start` (102), `tasks` (68),
-/// `plan` (46), `create`, `complete`, `description`, `mode`, `finalize` — i.e.
-/// the plan tool's own vocabulary written in prose, which no code lookup can
-/// ever answer. Dropping that class leaves 5,514 mentions, whose top entries
-/// are `config.toml`, `keys.toml`, `AGENTS.md`, `memory_search`,
-/// `src/tui/app/state.rs`: the identifiers this leg exists to connect.
+/// The second is a **measured** stoplist, not a guess. Counted with the same
+/// block+inline grammars this walk uses (so fenced and indented code
+/// contribute nothing — they are not inline content), over this repo's 76
+/// markdown files the documents yield 12,974 `code_span` nodes. 6,841 of those
+/// bodies pass the identifier regex above, and 2,381 of those are bare
+/// all-lowercase single words — dominated by `init` (98), `start` (96),
+/// `tasks` (50), `plan` (38), `complete` (22), `create` (21), `description`
+/// (20), `finalize` (20) — i.e. the plan tool's own vocabulary written in
+/// prose, which no code lookup can ever answer. Dropping that class leaves
+/// 4,460 mentions, whose top entries are `config.toml` (66), `add_tasks` (56),
+/// `keys.toml` (41), `src/tui/app/state.rs` (36), `memory_search` (30): the
+/// identifiers this leg exists to connect.
 ///
 /// The cost, stated rather than hidden: a bare lowercase table name written as
 /// `` `symbols` `` is not recorded. Qualifying it (`` `symbols.kind` ``) records
