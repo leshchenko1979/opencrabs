@@ -20,7 +20,17 @@
 
 use crate::db::Database;
 use crate::db::database::MIGRATION_SQL;
-use crate::db::migration_heal::{has_index, heal_feedback_ledger_type_created_index};
+use crate::db::migration_heal::{
+    has_index, heal_drop_usage_ledger_indexes, heal_feedback_ledger_type_created_index,
+};
+
+/// The three indexes the intermediate build's create-index heal created,
+/// and that the #1076 revert never dropped (#1097).
+const USAGE_LEDGER_ORPHANS: [&str; 3] = [
+    "idx_usage_ledger_created",
+    "idx_usage_ledger_session",
+    "idx_usage_ledger_provider",
+];
 
 /// #1077: the index may not come from a migration.
 #[test]
@@ -106,5 +116,107 @@ async fn heals_are_no_ops_when_the_tables_are_absent() {
     assert!(
         !run_feedback_heal(&db).await,
         "no feedback_ledger table means nothing to index"
+    );
+    assert!(
+        !run_drop_usage_ledger_heal(&db).await,
+        "no usage_ledger table means nothing to drop"
+    );
+}
+
+async fn run_drop_usage_ledger_heal(db: &Database) -> bool {
+    db.pool()
+        .get()
+        .await
+        .unwrap()
+        .interact(|conn| heal_drop_usage_ledger_indexes(conn))
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+/// Re-create the three indexes the reverted heal left behind, exactly as the
+/// intermediate build defined them.
+async fn create_usage_ledger_orphans(db: &Database) {
+    db.pool()
+        .get()
+        .await
+        .unwrap()
+        .interact(|conn| {
+            conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_usage_ledger_created \
+                     ON usage_ledger(created_at); \
+                 CREATE INDEX IF NOT EXISTS idx_usage_ledger_session \
+                     ON usage_ledger(session_id); \
+                 CREATE INDEX IF NOT EXISTS idx_usage_ledger_provider \
+                     ON usage_ledger(provider, cost, token_count);",
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+/// #1097: the drop heal removes all three orphaned indexes and reports that it
+/// did, is a no-op on the second call, and leaves the #1077 feedback index —
+/// which is PROVEN used by the prune — untouched.
+#[tokio::test]
+async fn usage_ledger_orphan_indexes_are_dropped_and_the_feedback_index_survives() {
+    let db = Database::connect_in_memory().await.unwrap();
+    db.run_migrations().await.unwrap();
+
+    create_usage_ledger_orphans(&db).await;
+    for index in USAGE_LEDGER_ORPHANS {
+        assert!(
+            index_present(&db, index).await,
+            "{index} must be present before the heal runs"
+        );
+    }
+    assert!(
+        index_present(&db, "idx_feedback_ledger_type_created").await,
+        "the #1077 index must be present before the heal runs"
+    );
+
+    assert!(
+        run_drop_usage_ledger_heal(&db).await,
+        "the heal must report true when it dropped at least one index"
+    );
+    for index in USAGE_LEDGER_ORPHANS {
+        assert!(
+            !index_present(&db, index).await,
+            "{index} must be gone after the heal"
+        );
+    }
+    assert!(
+        index_present(&db, "idx_feedback_ledger_type_created").await,
+        "the #1077 feedback_ledger index must survive: the prune's range walk uses it"
+    );
+
+    assert!(
+        !run_drop_usage_ledger_heal(&db).await,
+        "second run over the same schema must be a no-op"
+    );
+    assert!(
+        index_present(&db, "idx_feedback_ledger_type_created").await,
+        "a no-op run must not disturb the #1077 index either"
+    );
+}
+
+/// A healthy schema without the orphans — every profile that never ran the
+/// intermediate build — reports `false` and is left untouched.
+#[tokio::test]
+async fn usage_ledger_drop_heal_is_a_no_op_without_the_indexes() {
+    let db = Database::connect_in_memory().await.unwrap();
+    db.run_migrations().await.unwrap();
+
+    for index in USAGE_LEDGER_ORPHANS {
+        assert!(!index_present(&db, index).await);
+    }
+    assert!(
+        !run_drop_usage_ledger_heal(&db).await,
+        "no orphaned index means nothing to report"
+    );
+    assert!(
+        index_present(&db, "idx_feedback_ledger_type_created").await,
+        "the #1077 index must be unaffected by a no-op drop heal"
     );
 }

@@ -22,6 +22,7 @@
 //! `heal_notify_queue_history_text`, `heal_pending_tombstones_history_text`,
 //! `heal_sessions_parent_session_id`, `heal_messages_resolved_model`,
 //! `heal_usage_ledger_resolved_model`,
+//! `heal_drop_usage_ledger_indexes`,
 //! `heal_feedback_ledger_type_created_index`) still run AFTER it, from
 //! `Database::run_migrations`. They are kept because their
 //! migrations are NOT all declared above, and a reader who deletes one as
@@ -103,6 +104,12 @@
 //!   added by #1077 deletes `event_type = 'tool_success'` rows on their own,
 //!   shorter window; without this index that `DELETE` scans the very table it
 //!   exists to shrink. Same trade as the heal above (#1034).
+//! - `heal_drop_usage_ledger_indexes` (#1097) — **the mirror image, and the
+//!   only heal here that DROPS.** The three `usage_ledger` indexes were created
+//!   by an intermediate build's now-removed create-index heal; the #1076 revert
+//!   removed the creation path and never the indexes, and a create-if-absent
+//!   heal cannot un-create anything, so they survive forever without this. Not
+//!   in [`heals_would_write`]: a `DROP INDEX` touches no rows (#1034).
 
 /// The schema object a migration's effect creates.
 ///
@@ -839,6 +846,10 @@ pub(crate) fn heals_would_write(
     // to avoid, on a heal that needs no protection: it creates an EMPTY virtual
     // table and three triggers and touches no data, so a crash mid-way loses
     // nothing (each object is probed separately and recreated idempotently).
+    //
+    // Nor `heal_drop_usage_ledger_indexes` (#1097), for the same reason in the
+    // other direction: a `DROP INDEX` rewrites no rows, so a snapshot would
+    // protect nothing a re-run of the heal cannot simply redo.
     Ok(false)
 }
 
@@ -1095,6 +1106,54 @@ pub(crate) fn heal_feedback_ledger_type_created_index(
     tracing::info!(
         "Created feedback_ledger(event_type, created_at) (#1077): the per-type retention leg \
          can now delete its own rows as a range walk instead of a table scan."
+    );
+    Ok(true)
+}
+
+/// Drop the three `usage_ledger` indexes a reverted heal left behind (#1097).
+///
+/// This is the mirror image of every heal above, and it exists because they are
+/// create-if-absent BY CONSTRUCTION: removing one is a no-op on any database
+/// where it already ran. The intermediate build between `2bd49a860` (which
+/// added a create-index heal for these three) and `53b1d9570` (the #1076
+/// revert) created `idx_usage_ledger_created`, `idx_usage_ledger_session` and
+/// the covering `idx_usage_ledger_provider`; the revert deleted only the
+/// creation path and never emitted a `DROP INDEX`, so the indexes survive in
+/// every live database that ran that window — measured on 2 of 9 profiles,
+/// absent on the other 7.
+///
+/// The owner's #1076 ruling: on 41,174 rows / 3.7 MB the table fits inside the
+/// 64 MB page cache, so these indexes bought zero warm read gain against a
+/// 1.97x insert cost. The `(provider, cost, token_count)` one is a COVERING
+/// index, the most expensive of the three to maintain.
+///
+/// Deliberately NOT in [`heals_would_write`]: a `DROP INDEX` touches no rows,
+/// so the pre-migration `VACUUM INTO` would protect nothing while costing 331 s
+/// / 1.31 GB on the ops profile behind a 90 s CLI cap (#1034) — the same
+/// reasoning as the #855 clause there. No `VACUUM` either: the freelist pages
+/// the drops leave behind are acceptable.
+///
+/// Returns `true` only when at least one of the three indexes was present.
+pub(crate) fn heal_drop_usage_ledger_indexes(
+    conn: &rusqlite::Connection,
+) -> rusqlite::Result<bool> {
+    if !has_table(conn, "usage_ledger")? {
+        return Ok(false);
+    }
+    let any_present = has_index(conn, "idx_usage_ledger_created")?
+        || has_index(conn, "idx_usage_ledger_session")?
+        || has_index(conn, "idx_usage_ledger_provider")?;
+    if !any_present {
+        return Ok(false);
+    }
+    conn.execute_batch(
+        "DROP INDEX IF EXISTS idx_usage_ledger_created; \
+         DROP INDEX IF EXISTS idx_usage_ledger_session; \
+         DROP INDEX IF EXISTS idx_usage_ledger_provider;",
+    )?;
+    tracing::info!(
+        "Dropped the orphaned usage_ledger indexes (#1097): an intermediate build's heal created \
+         them and the #1076 revert removed only the creation path, never the indexes themselves."
     );
     Ok(true)
 }
