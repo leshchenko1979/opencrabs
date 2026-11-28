@@ -1069,7 +1069,7 @@ impl App {
                         .map(|x| x.1.trim().to_string())
                         .unwrap_or_default();
                     let reply = crate::utils::plan_mode::enter_plan_mode(sid).await;
-                    self.reload_plan();
+                    self.reload_plan().await;
                     if query.is_empty() {
                         self.push_system_message(reply);
                     } else {
@@ -1086,7 +1086,7 @@ impl App {
             }
             "/show-plan" | "/showplan" | "/show_plan" => {
                 if let Some(sid) = self.current_session.as_ref().map(|s| s.id) {
-                    self.reload_plan();
+                    self.reload_plan().await;
                     use crate::utils::plan_files::{PlanModeState, plan_mode_state};
                     match plan_mode_state(sid).await {
                         // A live plan opens the overlay (scrollable design
@@ -1136,7 +1136,7 @@ impl App {
                     }
                     crate::utils::plan_mode::ApproveOutcome::SeedTurn { prompt } => {
                         self.push_system_message("✅ Plan approved — starting now…".to_string());
-                        self.reload_plan();
+                        self.reload_plan().await;
                         // Visible seed turn: dispatch the locked implement-turn
                         // prompt as a command-sourced message (analyzer skipped).
                         let sender = self.event_sender();
@@ -2765,7 +2765,7 @@ impl App {
         // discarding deletes — so a vanished file is the only "moved on"
         // signal, and the shared loader resolves legacy terminal statuses.
         if self.plan_document.is_some() {
-            self.reload_plan();
+            self.reload_plan().await;
         }
 
         // Deny stale pending approvals so they don't block streaming
@@ -3425,7 +3425,9 @@ impl App {
             // Editing survives across turns by design.
             if let Some(ref path) = plan_path
                 && path.exists()
-                && crate::utils::plan_files::load_plan_from_path(path).is_none()
+                && crate::utils::plan_files::load_plan_from_path(path, None)
+                    .await
+                    .is_none()
             {
                 tracing::debug!("Plan at {} resolved to NoPlan on reload", path.display());
             }
@@ -3436,7 +3438,7 @@ impl App {
         // the file no longer exists and reload_plan() clears plan_document,
         // making the widget vanish. Without this, the TUI kept rendering a
         // stale in-memory copy of the plan forever after completion.
-        self.reload_plan();
+        self.reload_plan().await;
 
         Ok(())
     }
