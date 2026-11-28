@@ -8,7 +8,7 @@
 use std::path::Path;
 use tree_sitter::Parser;
 
-use super::{CallEdge, Language, Symbol, python, rust};
+use super::{CallEdge, Language, Symbol, markdown, python, rust};
 
 /// Extracts symbols and call graphs from source files using tree-sitter.
 pub struct SymbolExtractor {
@@ -79,6 +79,13 @@ impl SymbolExtractor {
                 &mut call_edges,
             ),
             Language::Python => python::extract(
+                tree.root_node(),
+                source,
+                &file_path_str,
+                &mut symbols,
+                &mut call_edges,
+            ),
+            Language::Markdown => markdown::extract(
                 tree.root_node(),
                 source,
                 &file_path_str,

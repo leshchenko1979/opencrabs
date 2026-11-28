@@ -401,13 +401,17 @@ fn helper() -> Arc<u32> {
 /// The indexing gate never calls the extractor for such a file; this pins the
 /// extractor's own fallback too, so a future caller that bypasses the gate gets
 /// an explicit error rather than a silently empty graph.
+///
+/// The fixture was `.md` until #1074 taught the graph markdown; it is now a
+/// `.txt`, which no grammar claims. Markdown's own rows are pinned by
+/// `memory_markdown_graph_test`.
 #[test]
 fn non_source_extension_produces_no_graph_rows() {
     let temp = TempDir::new().unwrap();
     let store = Store::open(&temp.path().join("graph.db")).unwrap();
     store.ensure_symbol_tables().unwrap();
 
-    let key = "/fixture/notes.md";
+    let key = "/fixture/notes.txt";
     const BODY: &str = "# Notes\n\n```python\ndef not_python():\n    pass\n```\n";
 
     assert!(
@@ -415,9 +419,9 @@ fn non_source_extension_produces_no_graph_rows() {
         "the document itself must still be indexed (returns true = new content)"
     );
 
-    // No symbol, edge or import rows may exist for the markdown file. The
-    // schema is empty in a fresh store, so any row at all would have to have
-    // come from extraction.
+    // No symbol, edge or import rows may exist for the .txt file. The schema
+    // is empty in a fresh store, so any row at all would have to have come
+    // from extraction.
     let mut stmt = store
         .conn()
         .prepare("SELECT COUNT(*) FROM symbols UNION ALL SELECT COUNT(*) FROM call_edges UNION ALL SELECT COUNT(*) FROM imports")
@@ -430,7 +434,7 @@ fn non_source_extension_produces_no_graph_rows() {
     assert_eq!(
         counts,
         vec![0, 0, 0],
-        "a .md file must produce no graph rows, got {counts:?}"
+        "a .txt file must produce no graph rows, got {counts:?}"
     );
     assert_eq!(
         store.graph_semantics_version(key),
@@ -442,16 +446,18 @@ fn non_source_extension_produces_no_graph_rows() {
     // not an empty result: an empty Ok would be indistinguishable from "this
     // file defines nothing" for a caller that bypassed the gate.
     let mut extractor = SymbolExtractor::new().expect("extractor");
-    let result = extractor.extract(&PathBuf::from("notes.md"), BODY);
+    let result = extractor.extract(&PathBuf::from("notes.txt"), BODY);
     assert!(
         result.is_err(),
         "extract on an unregistered extension must be an explicit error, got {result:?}"
     );
 
     // And the shared predicate the indexing gates read agrees.
-    assert!(!is_parseable_source(key), ".md is not a parseable source");
+    assert!(!is_parseable_source(key), ".txt is not a parseable source");
     assert!(is_parseable_source("/fixture/mod.rs"));
     assert!(is_parseable_source("/fixture/mod.py"));
+    // #1074: markdown is a parseable source, through the same one predicate.
+    assert!(is_parseable_source("/fixture/notes.md"));
 }
 
 /// (9) The stamp contract, Python side: a `.py` file gets the current

@@ -269,7 +269,16 @@ pub(crate) fn index_file_sync_keyed(
     // Symbol-graph chokepoint: every indexing path funnels through here, so
     // extracting at this one spot covers the cold external walk, the periodic
     // sweep, and lazy refreshes alike (feature-gated; the gate is the shared
-    // `is_parseable_source` predicate, so `.rs` and `.py` can never drift apart).
+    // `is_parseable_source` predicate, so `.rs`, `.py` and `.md` can never
+    // drift apart).
+    //
+    // One gate, two kinds of graph. A source file is dispatched by
+    // `Language::for_path`: `.rs`/`.py` to a call-graph walk, `.md` to the
+    // reference walk (#1074), which emits heading symbols and `imports` rows
+    // and never a call edge — prose calls nothing. The split lives in the
+    // dispatch table rather than in a second predicate here, because a second
+    // predicate would have to be kept in step at both call sites, which is
+    // exactly the drift `is_parseable_source` exists to prevent.
     #[cfg(feature = "code-graph")]
     if super::symbol_extractor::is_parseable_source(doc_key) {
         super::symbol_extractor::extract_and_store(store, doc_key, body);

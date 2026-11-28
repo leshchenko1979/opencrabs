@@ -15,6 +15,9 @@
 //!   extension → grammar dispatch.
 //! - [`rust`] — the Rust node-kind walk (`.rs`).
 //! - [`python`] — the Python node-kind walk (`.py`, #1073).
+//! - [`markdown`] — the markdown reference walk (`.md`, #1074): heading
+//!   symbols plus link and backtick-mention edges. No call edges exist in
+//!   prose, so it writes none.
 //! - [`store`] — [`extract_and_store`], the chokepoint that writes one file's
 //!   graph rows.
 //!
@@ -22,6 +25,7 @@
 //! only — functions never live in `mod.rs` (CONTRIBUTING.md).
 
 pub(crate) mod extractor;
+pub(crate) mod markdown;
 pub(crate) mod python;
 pub(crate) mod rust;
 pub(crate) mod store;
