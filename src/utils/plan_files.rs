@@ -1045,9 +1045,14 @@ async fn record_plan_removal(
     pool: Option<&crate::db::Pool>,
 ) -> Result<(), String> {
     // `pool` is an injection seam for tests; production passes `None` and the
-    // process-global handle is resolved here.
-    let resolved = pool.cloned();
-    let Some(pool) = resolved.as_ref().or_else(crate::db::global_pool) else {
+    // process-global handle is resolved here. Resolve to an OWNED handle: the
+    // global accessor yields `&'static Pool`, so an `or_else` over the two
+    // would force the local borrow to `'static` too (E0597).
+    let resolved: Option<crate::db::Pool> = match pool {
+        Some(p) => Some(p.clone()),
+        None => crate::db::global_pool().cloned(),
+    };
+    let Some(pool) = resolved.as_ref() else {
         // No durable store (tests, early startup). The removal still proceeds:
         // refusing `/discard` would trap the user in a plan they cancelled, and
         // there is no surface to record on. Say so, loudly.
@@ -1073,7 +1078,9 @@ async fn record_plan_removal(
     let sid = session_id
         .map(|u| u.to_string())
         .unwrap_or_else(|| "unknown".to_string());
-    crate::db::repository::FeedbackLedgerRepository::new(pool.clone())
+    // `pool` is a `&Pool` here; a bare `pool.clone()` would clone the
+    // REFERENCE (`&Pool: Clone`), not the handle — `clone_double_ref`.
+    crate::db::repository::FeedbackLedgerRepository::new((*pool).clone())
         .record(
             &sid,
             "plan_artifacts_removed",
