@@ -25,8 +25,13 @@
 //! ## Grammar shapes verified, not assumed
 //!
 //! Every shape below was measured by compiling `tree-sitter-md` 0.3.2's C
-//! grammars against the locked `tree-sitter` 0.24.7 runtime and dumping real
-//! trees (ABI 14):
+//! grammars against the `tree-sitter` 0.24.7 runtime and dumping real trees
+//! (ABI 14). They were re-checked against the locked `tree-sitter-md` 0.5.4 /
+//! `tree-sitter` 0.27.2 pair (#1096) by diffing both grammars' `node-types.json`
+//! and `grammar.js`: every node kind this walk touches is unchanged, and the
+//! only grammar deltas are `info_string` becoming a field on
+//! `fenced_code_block` (which this walk never reads) and `latex_block` gaining
+//! `backslash_escape`. Hence the shapes below still hold under ABI 15:
 //!
 //! - `atx_heading` carries a `heading_content` field (the `inline` node) and an
 //!   `atx_h1_marker` … `atx_h6_marker` child naming the level.
