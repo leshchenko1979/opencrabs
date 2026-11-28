@@ -260,7 +260,7 @@ pub async fn plan_mode_state(session_id: Uuid) -> PlanModeState {
     let json = plan_json_read_path(session_id).await;
     // load_plan_from_path returns None for a missing/unreadable/terminal file
     // (Completed archives, Cancelled deletes), which maps to NoPlan below.
-    let plan = load_plan_from_path(&json);
+    let plan = load_plan_from_path(&json, Some(session_id)).await;
     // The `.md` sits next to whichever `.json` we actually found, so derive
     // it from that path rather than re-resolving (handles the legacy dir).
     let md_exists = md_path_for(&json).exists();
@@ -320,7 +320,7 @@ pub fn plan_mode_state_of(plan: Option<&PlanDocument>, md_exists: bool) -> PlanM
 ///   memory: they were executable in the old world and stay executable.
 /// - anything else parses through [`PlanStatus`]'s legacy string map.
 pub async fn load_plan(session_id: Uuid) -> Option<PlanDocument> {
-    load_plan_from_path(&plan_json_read_path(session_id).await)
+    load_plan_from_path(&plan_json_read_path(session_id).await, Some(session_id)).await
 }
 
 /// Check if a session has an active, incomplete plan on disk (#244).
@@ -347,7 +347,13 @@ pub(crate) fn plan_require_approval_enabled() -> bool {
         .unwrap_or(true)
 }
 
-pub fn load_plan_from_path(path: &Path) -> Option<PlanDocument> {
+/// Load a plan document from an explicit path.
+///
+/// `session_id` is carried ONLY so a legacy `Cancelled` status — which deletes
+/// the artifacts at read time — can name its session in the removal receipt
+/// (#338). A caller that holds no session may pass `None`; the receipt then
+/// records the path alone.
+pub async fn load_plan_from_path(path: &Path, session_id: Option<Uuid>) -> Option<PlanDocument> {
     if let Ok(meta) = std::fs::metadata(path)
         && meta.len() > MAX_PLAN_FILE_SIZE
     {
@@ -377,7 +383,10 @@ pub fn load_plan_from_path(path: &Path) -> Option<PlanDocument> {
             return None;
         }
         "Cancelled" => {
-            remove_plan_files(path);
+            // A legacy terminal status deletes at READ time. It is a removal
+            // like any other and owes the same receipt (#338); the origin keeps
+            // it distinguishable from a user discard in a later census.
+            remove_plan_files(path, session_id, PlanRemovalOrigin::LegacyCancelled, None).await;
             return None;
         }
         _ => {}
@@ -699,7 +708,8 @@ pub async fn is_pre_init_editing(session_id: Uuid) -> bool {
 /// must never overwrite a plan still on disk.
 pub(crate) async fn heal_completed_active_plan(session_id: Uuid) -> bool {
     let json = plan_json_read_path(session_id).await;
-    let completed = load_plan_from_path(&json)
+    let completed = load_plan_from_path(&json, Some(session_id))
+        .await
         .is_some_and(|p| p.status == PlanStatus::Active && p.is_complete());
     if !completed {
         return false;
@@ -954,10 +964,141 @@ pub async fn latest_archived_plan(session_id: Uuid) -> Option<PlanDocument> {
 /// returning the session to NoPlan. The engine half of Discard; command
 /// wiring is the UX layer's.
 pub async fn discard_plan(session_id: Uuid) {
-    remove_plan_files(&plan_json_read_path(session_id).await);
+    let json_path = plan_json_read_path(session_id).await;
+    // Read the plan BEFORE the receipt and the unlink: after them there is
+    // nothing left to name in the row (#338).
+    let plan = load_plan_from_path(&json_path, None).await;
+    remove_plan_files(
+        &json_path,
+        Some(session_id),
+        PlanRemovalOrigin::Discard,
+        plan.as_ref(),
+    )
+    .await;
 }
 
-fn remove_plan_files(json_path: &Path) {
+/// Why a plan's artifacts were removed. Carried into the receipt so a later
+/// census can tell an owner discard from a read-time legacy migration, which
+/// are otherwise the same three unlinks (#338).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanRemovalOrigin {
+    /// `/discard`, the plan card's Discard tap, or a tool-driven discard.
+    Discard,
+    /// A legacy `Cancelled` status met while reading the file.
+    LegacyCancelled,
+}
+
+impl PlanRemovalOrigin {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Discard => "discard",
+            Self::LegacyCancelled => "legacy-cancelled",
+        }
+    }
+}
+
+/// The artifacts a plan removal is about to unlink, by path, for the receipt.
+fn removal_artifacts(json_path: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    for p in [
+        json_path.to_path_buf(),
+        md_path_for(json_path),
+        pre_init_marker_for(json_path),
+    ] {
+        if p.exists() {
+            out.push(p.display().to_string());
+        }
+    }
+    out
+}
+
+/// Write the durable receipt for a plan-artifact removal, BEFORE anything is
+/// unlinked (#338).
+///
+/// A discard deletes the JSON, the `.md` and the pre-init marker — but the
+/// `.bak` siblings survive, so the discarded plan's full text stays in the
+/// store while every record that it WAS discarded is gone. `#889` writes a
+/// session-history `system` row, and that row is real, but it dies with the
+/// session and names no artifact set; nothing durable ever says "these files
+/// were removed, by this origin, at this instant".
+///
+/// The consequence is measurable: the 2026-11-20 plan-store movement had to
+/// be re-derived as a mystery across two cycles, because a discarded plan and
+/// a plan that never existed are indistinguishable afterwards.
+///
+/// Write-ahead, never after: if the receipt cannot be written, the caller must
+/// leave the files in place, because a removal with no record is the defect.
+async fn record_plan_removal(
+    session_id: Option<Uuid>,
+    json_path: &Path,
+    origin: PlanRemovalOrigin,
+    plan: Option<&PlanDocument>,
+    artifacts: &[String],
+) -> Result<(), String> {
+    let Some(pool) = crate::db::global_pool() else {
+        // No durable store (tests, early startup). The removal still proceeds:
+        // refusing `/discard` would trap the user in a plan they cancelled, and
+        // there is no surface to record on. Say so, loudly.
+        tracing::warn!(
+            "Plan artifacts removed with NO receipt (no database pool): {}",
+            json_path.display()
+        );
+        return Ok(());
+    };
+    let (title, status) = match plan {
+        Some(p) => (p.title.clone(), format!("{:?}", p.status)),
+        None => (String::new(), String::new()),
+    };
+    let metadata = serde_json::json!({
+        "origin": origin.as_str(),
+        "plan_title": title,
+        "plan_status": status,
+        "plan_path": json_path.display().to_string(),
+        "artifacts": artifacts,
+        "artifacts_removed": artifacts.len(),
+    })
+    .to_string();
+    let sid = session_id
+        .map(|u| u.to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+    crate::db::repository::FeedbackLedgerRepository::new(pool.clone())
+        .record(
+            &sid,
+            "plan_artifacts_removed",
+            origin.as_str(),
+            1.0,
+            Some(&metadata),
+        )
+        .await
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// Remove a plan's artifacts, writing the receipt first (#338).
+///
+/// Returns `true` when the removal ran (or there was nothing to remove) and
+/// `false` when it was refused because the receipt could not be written.
+async fn remove_plan_files(
+    json_path: &Path,
+    session_id: Option<Uuid>,
+    origin: PlanRemovalOrigin,
+    plan: Option<&PlanDocument>,
+) -> bool {
+    let artifacts = removal_artifacts(json_path);
+    if artifacts.is_empty() {
+        // Nothing on disk: no removal, so no receipt to write. Keeps the store
+        // free of rows for discards of plans that never existed.
+        return true;
+    }
+    if let Err(e) = record_plan_removal(session_id, json_path, origin, plan, &artifacts).await {
+        tracing::error!(
+            "Refusing to remove plan artifacts at {} — the receipt could not be \
+             written ({e}). A removal with no record is indistinguishable from \
+             data loss (#338).",
+            json_path.display()
+        );
+        return false;
+    }
     if json_path.exists()
         && let Err(e) = std::fs::remove_file(json_path)
     {
@@ -977,6 +1118,7 @@ fn remove_plan_files(json_path: &Path) {
     {
         tracing::warn!("Failed to remove pre-init marker {}: {e}", marker.display());
     }
+    true
 }
 
 fn md_path_for(json_path: &Path) -> PathBuf {

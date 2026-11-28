@@ -1379,7 +1379,7 @@ impl App {
         // (and falls back to the legacy flat dir) instead of hardcoding
         // `agents/session/` under a raw `$HOME` that ignores the active profile.
         self.plan_file_path = Some(crate::utils::plan_files::plan_json_read_path(session_id).await);
-        self.reload_plan();
+        self.reload_plan().await;
     }
 
     /// Reload the plan document from disk through the shared plan store.
@@ -1389,11 +1389,12 @@ impl App {
     /// Live plans are NEVER discarded here: an idle Active plan (including
     /// a seed-failed empty-task one awaiting retry) and an Editing design
     /// doc both survive reloads and restarts by design.
-    pub(crate) fn reload_plan(&mut self) {
-        self.plan_document = self
-            .plan_file_path
-            .as_ref()
-            .and_then(|path| crate::utils::plan_files::load_plan_from_path(path));
+    pub(crate) async fn reload_plan(&mut self) {
+        let path = self.plan_file_path.clone();
+        self.plan_document = match path {
+            Some(path) => crate::utils::plan_files::load_plan_from_path(&path, None).await,
+            None => None,
+        };
     }
 
     /// Get the shared session ID handle (for channels like Telegram/WhatsApp)
@@ -2749,7 +2750,7 @@ impl App {
                     // .md, which the registry mirrors into the JSON
                     // description while Editing. Reload on both.
                     if matches!(tool_name.as_str(), "plan" | "write_file" | "edit_file") {
-                        self.reload_plan();
+                        self.reload_plan().await;
                     }
                     if self.auto_scroll {
                         self.scroll_offset = 0;
