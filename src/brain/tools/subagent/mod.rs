@@ -33,6 +33,7 @@ pub use resume::ResumeAgentTool;
 // #1108: the resume directory choice is a pure function, re-exported so its
 // three cases are testable without a provider, a service context or a live
 // session. One function, not the module — `resume` stays private.
+#[cfg(test)]
 pub(crate) use resume::resolve_child_dir;
 pub use send_input::SendInputTool;
 pub use spawn::SpawnAgentTool;
