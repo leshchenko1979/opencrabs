@@ -80,7 +80,10 @@ impl Host for BinaryHost {
             RouteDelivery::Delivered => DeliveryOutcome::Delivered,
             RouteDelivery::Parked => DeliveryOutcome::Parked,
             RouteDelivery::NoRoute => DeliveryOutcome::NoRoute,
-            RouteDelivery::RefusedInFlight { .. } => DeliveryOutcome::RefusedInFlight,
+            RouteDelivery::RefusedInFlight { redirected_to } => DeliveryOutcome::RefusedInFlight {
+                redirected_to: redirected_to.map(|id| id.to_string()),
+            },
+            RouteDelivery::Redirected { to } => DeliveryOutcome::Redirected { to: to.to_string() },
         }
     }
 }

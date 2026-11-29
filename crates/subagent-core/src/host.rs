@@ -70,7 +70,7 @@ pub struct Delivery {
 /// go" are different outcomes with different log lines and different meanings
 /// to the parent waiting on the result. A bool would make them
 /// indistinguishable and silently drop the warning.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeliveryOutcome {
     /// Handed to the surface that owns the session, or to the local one.
     Delivered,
@@ -80,7 +80,17 @@ pub enum DeliveryOutcome {
     /// the immediate verdict is that it did not land.
     NoRoute,
     /// The target is mid-turn and the caller did not ask to interrupt.
-    RefusedInFlight,
+    ///
+    /// `redirected_to` names the occupant that is mid-turn when the refusal
+    /// followed a channel redirect — the message WOULD have gone there.
+    RefusedInFlight { redirected_to: Option<String> },
+    /// The target no longer owns its channel; a different session now occupies
+    /// it, so the message was REDIRECTED there and **was** delivered.
+    ///
+    /// Kept distinct from [`Self::Delivered`] because the intended recipient
+    /// never got it: a caller that logged this as a plain delivery would hide
+    /// the fact that the parent was replaced mid-run.
+    Redirected { to: String },
 }
 
 /// The capabilities the runtime needs from its host.
