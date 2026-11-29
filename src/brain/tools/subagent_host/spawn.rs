@@ -517,10 +517,28 @@ impl Tool for SpawnAgentTool {
         .map_err(ToolError::Execution)?;
 
         Ok(ToolResult::success(format!(
-            "Spawned sub-agent '{}' with id: {}\n\
-             Use wait_agent to get its result, send_input to steer it, \
-             or stop_agent to cancel it.",
-            label, agent_id
+            "Spawned sub-agent '{}' with id: {}\nSession: {}\nAccess: {}\nBrain: {}\n\
+             Talk to it: `send_input {}` steers a running child or answers one parked \
+             mid-round; `resume_agent {}` continues one that ended its turn to ask; \
+             `agent_progress {}` reads its progress without waiting; it wakes you with its \
+             result when it finishes, so do not `wait_agent` for it.\nPrompt: {}{}",
+            label,
+            agent_id,
+            child_session_id,
+            if effective_read_only {
+                "read-only (#1173): reads/search/research only"
+            } else {
+                "full (minus recursive/dangerous tools)"
+            },
+            brain::brain_status_label(include_brain),
+            agent_id,
+            agent_id,
+            agent_id,
+            prompt,
+            deprecation_note
+                .as_deref()
+                .map(|n| format!("\nNote: {n}"))
+                .unwrap_or_default()
         )))
     }
 }
