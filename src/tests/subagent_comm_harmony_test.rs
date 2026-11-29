@@ -32,7 +32,7 @@ fn source(rel: &str) -> String {
 /// first exists.
 #[test]
 fn the_spawn_receipt_names_the_verbs_beside_the_id() {
-    let src = source("src/brain/tools/subagent/spawn.rs");
+    let src = source("src/brain/tools/subagent_host/spawn.rs");
 
     for needed in [
         "Talk to it:",
@@ -52,7 +52,7 @@ fn the_spawn_receipt_names_the_verbs_beside_the_id() {
 /// taking the next token (#155), and that only works while the ack leads.
 #[test]
 fn the_spawn_receipt_still_opens_with_the_parseable_ack() {
-    let src = source("src/brain/tools/subagent/spawn.rs");
+    let src = source("src/brain/tools/subagent_host/spawn.rs");
     assert!(
         src.contains(r#""Spawned sub-agent '{}' with id: {}\nSession: {}"#),
         "the receipt must still open with the ack `plan_card` parses (#155, #921)"
@@ -120,7 +120,7 @@ fn the_child_is_told_which_verb_reaches_each_parked_state() {
 /// description.
 #[test]
 fn agent_progress_does_not_send_the_reader_to_wait_agent() {
-    let src = source("src/brain/tools/subagent/progress.rs");
+    let src = source("src/brain/tools/subagent_host/progress.rs");
 
     assert!(
         !src.contains("For the final result use wait_agent"),
@@ -137,7 +137,7 @@ fn agent_progress_does_not_send_the_reader_to_wait_agent() {
 /// tells the parent so.
 #[test]
 fn send_input_describes_the_parked_case() {
-    let src = source("src/brain/tools/subagent/send_input.rs");
+    let src = source("src/brain/tools/subagent_host/send_input.rs");
 
     assert!(
         src.contains("parked"),

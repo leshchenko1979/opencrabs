@@ -1746,7 +1746,7 @@ mod register_before_spawn {
     fn spawn_registers_the_child_before_spawning_it() {
         let src = include_str!("../brain/tools/subagent/spawn.rs");
         let insert_at = src
-            .find("self.manager.insert(SubAgent {")
+            .find("manager.insert(SubAgent {")
             .expect("spawn must register the child in the manager (#1082)");
         let spawn_at = src
             .find("let handle = tokio::spawn(async move {")
@@ -1757,11 +1757,11 @@ mod register_before_spawn {
              window between the two is otherwise unregistered, unreachable, and silent (#1082)"
         );
         assert!(
-            src.contains("self.manager.set_join_handle(&agent_id, handle)"),
+            src.contains("manager.set_join_handle(&agent_id, handle)"),
             "the handle must be installed on the early entry after the spawn (#1082)"
         );
         assert_eq!(
-            src.matches("self.manager.insert(SubAgent {").count(),
+            src.matches("manager.insert(SubAgent {").count(),
             1,
             "exactly one registration — a second insert after the spawn would overwrite the \
              terminal state a fast child had already reached (#1082)"
