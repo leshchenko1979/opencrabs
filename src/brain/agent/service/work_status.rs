@@ -1187,7 +1187,7 @@ impl WorkStatus {
     ///
     /// Written at spawn, because the tree exists from the child's first turn
     /// and a parent may want to read it while the child is still working. The
-    /// branch and path come from [`super::super::tools::subagent::worktree::paths`]
+    /// branch and path come from the spawn site's worktree cut
     /// at the spawn site, so this method stores them without re-deriving them.
     pub fn record_worktree(&mut self, branch: &str, path: &std::path::Path) -> std::io::Result<()> {
         self.worktree_branch = Some(branch.to_string());

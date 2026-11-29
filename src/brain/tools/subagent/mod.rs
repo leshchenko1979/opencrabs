@@ -11,12 +11,24 @@
 //!
 //! # Surface (#1109)
 //!
-//! The submodules are crate-private on purpose. The `pub use` list below IS
-//! this module's surface: it is what the rest of the crate — and a future
-//! extraction of this module into its own crate — is allowed to name. Reaching
-//! into `subagent::spawn::foo` or `subagent::manager::Bar` from outside this
-//! directory is a regression: add the item to the re-export list instead, so
-//! the boundary stays nameable in exactly one place.
+//! The `pub use` list below IS this module's surface: it is what the rest of
+//! the crate — and a future extraction of this module into its own crate — is
+//! allowed to name. Production code outside this directory reaches items ONLY
+//! through that list.
+//!
+//! The submodules are `pub(crate)`, not private. That is deliberate and is the
+//! weakest visibility the crate's own tests permit: the integration tests under
+//! `src/tests/` exercise internals directly (`spawn::push_result`,
+//! `ledger::append`, `progress::snapshot_line`), and demoting them to plain
+//! `mod` would force ~40 internals into the public re-export list instead —
+//! widening the surface to close it. So the compiler enforces "no module is
+//! `pub`", and the rule "production code names the surface, not the internals"
+//! is enforced by review and by the re-export list staying the only path
+//! production uses.
+//!
+//! When this module becomes its own crate, those `pub(crate)` reaches are
+//! exactly what the compiler will report — one pass, at the moment the boundary
+//! becomes real.
 
 pub(crate) mod agent_type;
 pub(crate) mod brain;
@@ -37,7 +49,7 @@ pub use agent_type::ALWAYS_EXCLUDED;
 pub use agent_type::{build_child_registry, build_child_registry_gated, map_deprecated_agent_type};
 pub use manager::{DrainOutcome, ResolvedAgent, SubAgent, SubAgentManager, SubAgentState};
 pub use notify::SessionNotifyTool;
-pub use progress::{AgentProgressTool, ReportProgressTool};
+pub use progress::{AgentProgressTool, ReportProgressTool, snapshot_line};
 pub use reconcile::reconcile_orphaned_agents;
 pub use resume::ResumeAgentTool;
 pub use send_input::SendInputTool;

@@ -300,7 +300,7 @@ fn silence_message(
     let verb = next_verb(&agent.state);
     let state = state_word(&agent.state);
     let alive = alive_for(&agent.spawned_at, now);
-    let doing = crate::brain::tools::subagent::progress::snapshot_line(&agent.id)
+    let doing = crate::brain::tools::subagent::snapshot_line(&agent.id)
         .unwrap_or_else(|| "no progress recorded yet".to_string());
 
     let mut body = format!(
