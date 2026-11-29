@@ -623,7 +623,7 @@ async fn resumed_child_whose_parent_left_editing_is_not_stripped() {
         assert_stripped(&during, "precondition: the parent is Editing");
 
         // The parent leaves Editing (discard drops the plan JSON).
-        crate::utils::plan_files::discard_plan(parent_sid).await;
+        let _ = crate::utils::plan_files::discard_plan(parent_sid).await;
         assert_eq!(
             plan_mode_state(parent_sid).await,
             PlanModeState::NoPlan,

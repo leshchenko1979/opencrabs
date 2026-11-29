@@ -476,11 +476,20 @@ pub(crate) async fn handle_channel_command(
             ChannelCommand::DiscardPlan => {
                 // /discard cancels an in-flight turn first, then cleans up.
                 let cancelled = telegram_state.cancel_session(session_id).await;
-                let mut reply = crate::utils::plan_mode::discard(session_id, agent.context()).await;
+                let outcome = crate::utils::plan_mode::discard(session_id, agent.context()).await;
+                let mut reply = outcome.message;
                 // Remove the persistent plan card — no turn runs to refresh it
-                // away (#580).
-                super::plan_card::remove_plan_card(bot, msg.chat.id, telegram_state, session_id)
+                // away (#580). Only when the plan actually went: a refused
+                // discard leaves it live and its buttons must stay (#1103).
+                if outcome.removed {
+                    super::plan_card::remove_plan_card(
+                        bot,
+                        msg.chat.id,
+                        telegram_state,
+                        session_id,
+                    )
                     .await;
+                }
                 if cancelled {
                     reply = format!("⏹️ Cancelled the running turn. {reply}");
                 }

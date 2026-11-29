@@ -970,7 +970,13 @@ pub async fn latest_archived_plan(session_id: Uuid) -> Option<PlanDocument> {
 /// Delete the session's plan artifacts (or clear the pre-init sidecar),
 /// returning the session to NoPlan. The engine half of Discard; command
 /// wiring is the UX layer's.
-pub async fn discard_plan(session_id: Uuid) {
+///
+/// Returns whether the removal actually ran. `false` is the receipt-write
+/// refusal from `remove_plan_files`: the plan is still on disk, so a caller
+/// that reports success would be claiming a removal that never happened
+/// (#1103).
+#[must_use = "a refused discard leaves the plan on disk — dropping this bool is the silent no-op (#1103)"]
+pub async fn discard_plan(session_id: Uuid) -> bool {
     let json_path = plan_json_read_path(session_id).await;
     // Read the plan BEFORE the receipt and the unlink: after them there is
     // nothing left to name in the row (#338).
@@ -982,7 +988,7 @@ pub async fn discard_plan(session_id: Uuid) {
         plan.as_ref(),
         None,
     )
-    .await;
+    .await
 }
 
 /// Why a plan's artifacts were removed. Carried into the receipt so a later

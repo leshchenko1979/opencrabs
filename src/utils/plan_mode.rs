@@ -228,27 +228,81 @@ pub async fn enter_plan_mode(session_id: Uuid) -> String {
 /// returning the session to NoPlan. The caller cancels an in-flight turn
 /// first when needed. Clears any goal a started task set, mirroring the
 /// complete/skip paths, so discarding never leaves stale goal chrome.
-pub async fn discard(session_id: Uuid, svc: &ServiceContext) -> String {
+pub async fn discard(session_id: Uuid, svc: &ServiceContext) -> DiscardOutcome {
     match plan_files::plan_mode_state(session_id).await {
-        PlanModeState::NoPlan => "No live plan to discard.".to_string(),
+        PlanModeState::NoPlan => DiscardOutcome::nothing("No live plan to discard."),
         PlanModeState::PreInitEditing => {
-            plan_files::discard_plan(session_id).await;
+            if !plan_files::discard_plan(session_id).await {
+                return DiscardOutcome::refused();
+            }
             record_discard_in_history(session_id, svc, None).await;
-            "Plan mode off (pre-init flag cleared).".to_string()
+            DiscardOutcome::success("Plan mode off (pre-init flag cleared).")
         }
         PlanModeState::PostInitEditing | PlanModeState::Active => {
             // Read the plan BEFORE deleting it: the history line below names
             // the title and how much of the checklist was done, and after
             // `discard_plan` there is nothing left to read (#889).
             let plan = plan_files::load_plan(session_id).await;
-            plan_files::discard_plan(session_id).await;
+            if !plan_files::discard_plan(session_id).await {
+                // The receipt write failed, so the files are STILL THERE.
+                // Clearing the goal or writing a history row that says
+                // "discarded" would describe a removal that never happened
+                // (#1103) — and the user would be left in a plan they believe
+                // they cancelled. Report it instead.
+                return DiscardOutcome::refused();
+            }
             if let Err(e) = GoalManager::new(svc.clone()).clear_goal(session_id).await {
                 tracing::warn!("Failed to clear plan goal on discard: {e}");
             }
             record_discard_in_history(session_id, svc, plan.as_ref()).await;
-            "🗑️ Plan discarded: design document and checklist removed. The session \
-             has no live plan."
-                .to_string()
+            DiscardOutcome::success(
+                "🗑️ Plan discarded: design document and checklist removed. The session \
+                 has no live plan.",
+            )
+        }
+    }
+}
+
+/// The result of a `/discard`, carrying BOTH what to tell the user and whether
+/// the artifacts actually went (#1103).
+///
+/// The message alone is not enough: a receipt-write failure leaves the plan on
+/// disk, and a renderer that assumes success would clear the plan card and the
+/// in-memory document, showing an empty plan while the files survive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscardOutcome {
+    /// User-facing text. On refusal this is the failure, not a success line.
+    pub message: String,
+    /// `true` only when the artifacts were removed (or there were none).
+    pub removed: bool,
+}
+
+impl DiscardOutcome {
+    /// Artifacts removed (or nothing to remove).
+    fn success(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            removed: true,
+        }
+    }
+
+    /// Nothing to discard — not a failure, but nothing was removed either.
+    fn nothing(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            removed: false,
+        }
+    }
+
+    /// The receipt could not be written, so the removal was refused and the
+    /// plan is untouched. Names the cause the user can act on.
+    fn refused() -> Self {
+        Self {
+            message: "⚠️ Could not discard the plan: the removal receipt could not be \
+                      written, so nothing was deleted. The plan is unchanged. Check the \
+                      database and try again."
+                .to_string(),
+            removed: false,
         }
     }
 }
