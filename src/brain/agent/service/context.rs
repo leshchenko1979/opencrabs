@@ -82,52 +82,61 @@ pub fn parse_manifest_text(text: &str) -> Option<ContextManifest> {
     let mut current_section: Option<&str> = None;
     let mut found_any_key = false;
 
+    // One table for the four keys. Each row is (key with colon, destination
+    // vector); the trailing colon is kept so the `- item` arms below can match
+    // the same spelling.
     for line in trimmed.lines() {
         let line_trimmed = line.trim();
         if line_trimmed.is_empty() || line_trimmed.starts_with('#') {
             continue;
         }
 
-        if let Some(rest) = line_trimmed.strip_prefix("active_skills:") {
-            current_section = Some("active_skills");
-            found_any_key = true;
-            let rest_trimmed = rest.trim();
-            if !rest_trimmed.is_empty() {
-                parse_inline_items(rest_trimmed, &mut manifest.active_skills);
+        let mut is_key_line = false;
+        for (key, target) in [
+            ("active_skills:", &mut manifest.active_skills),
+            ("discard_skills:", &mut manifest.discard_skills),
+            ("required_tools:", &mut manifest.required_tools),
+            ("retained_documents:", &mut manifest.retained_documents),
+        ] {
+            if let Some(rest) = line_trimmed.strip_prefix(key) {
+                current_section = Some(key);
+                found_any_key = true;
+                is_key_line = true;
+                let strict = key != "retained_documents:";
+                let rest_trimmed = strip_yaml_comment(rest.trim());
+                if !rest_trimmed.is_empty() {
+                    parse_inline_items(rest_trimmed, target, strict);
+                }
+                break;
             }
-        } else if let Some(rest) = line_trimmed.strip_prefix("discard_skills:") {
-            current_section = Some("discard_skills");
-            found_any_key = true;
-            let rest_trimmed = rest.trim();
-            if !rest_trimmed.is_empty() {
-                parse_inline_items(rest_trimmed, &mut manifest.discard_skills);
-            }
-        } else if let Some(rest) = line_trimmed.strip_prefix("required_tools:") {
-            current_section = Some("required_tools");
-            found_any_key = true;
-            let rest_trimmed = rest.trim();
-            if !rest_trimmed.is_empty() {
-                parse_inline_items(rest_trimmed, &mut manifest.required_tools);
-            }
-        } else if let Some(rest) = line_trimmed.strip_prefix("retained_documents:") {
-            current_section = Some("retained_documents");
-            found_any_key = true;
-            let rest_trimmed = rest.trim();
-            if !rest_trimmed.is_empty() {
-                parse_inline_items(rest_trimmed, &mut manifest.retained_documents);
-            }
-        } else if let Some(item) = line_trimmed.strip_prefix('-') {
-            let item_clean = item.trim().trim_matches('"').trim_matches('\'').trim();
-            if !item_clean.is_empty() {
+        }
+        if is_key_line {
+            continue;
+        }
+
+        if let Some(item) = line_trimmed.strip_prefix('-') {
+            let item_clean = strip_yaml_comment(item.trim())
+                .trim_matches('"')
+                .trim_matches('\'')
+                .trim();
+            let strict = current_section != Some("retained_documents:");
+            if is_manifest_item(item_clean, strict) {
                 match current_section {
-                    Some("active_skills") => manifest.active_skills.push(item_clean.to_string()),
-                    Some("discard_skills") => manifest.discard_skills.push(item_clean.to_string()),
-                    Some("required_tools") => manifest.required_tools.push(item_clean.to_string()),
-                    Some("retained_documents") => {
+                    Some("active_skills:") => manifest.active_skills.push(item_clean.to_string()),
+                    Some("discard_skills:") => {
+                        manifest.discard_skills.push(item_clean.to_string());
+                    }
+                    Some("required_tools:") => manifest.required_tools.push(item_clean.to_string()),
+                    Some("retained_documents:") => {
                         manifest.retained_documents.push(item_clean.to_string());
                     }
                     _ => {}
                 }
+            } else if !item_clean.is_empty() {
+                tracing::warn!(
+                    "compaction: ignoring manifest list item that is not an identifier: {:?}",
+                    item_clean
+                );
             }
         }
     }
@@ -135,20 +144,68 @@ pub fn parse_manifest_text(text: &str) -> Option<ContextManifest> {
     if found_any_key { Some(manifest) } else { None }
 }
 
-fn parse_inline_items(s: &str, target: &mut Vec<String>) {
+/// Strip a trailing YAML comment (`# …`) from a scalar.
+///
+/// A `#` opens a comment only at the start of the scalar or after whitespace —
+/// `a#b` is one scalar. Manifest values are slugs and paths, so this
+/// conservative rule is sufficient and needs no quoting model.
+fn strip_yaml_comment(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    for (i, b) in bytes.iter().enumerate() {
+        if *b == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
+            return s[..i].trim_end();
+        }
+    }
+    s.trim_end()
+}
+
+/// Whether `s` is a plausible manifest item rather than prose or a comment.
+///
+/// A skill slug, an aux path (`slug/file.md`, optionally `/`-prefixed) and a
+/// tool name contain no whitespace, brackets or `#`. Rejecting anything else
+/// stops a comment-only or prose value from being minted into a permanent
+/// ACTIVE registration: #903 recorded
+/// `active_skills: []   # no pending task identified…` as a literal slug, which
+/// matched no installed skill and so could never be shed.
+///
+/// `strict = false` is for `retained_documents`, whose values are filesystem
+/// paths and may legitimately contain spaces (`/root/My Docs/x.md`). Bracket
+/// and `#` rejection still applies there — those never appear in a path and are
+/// exactly what a leaked comment or prose looks like.
+fn is_manifest_item(s: &str, strict: bool) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    if s.chars().any(|c| c == '[' || c == ']' || c == '#') {
+        return false;
+    }
+    !strict || !s.chars().any(char::is_whitespace)
+}
+
+fn parse_inline_items(s: &str, target: &mut Vec<String>, strict: bool) {
     let s = s.trim();
     if s.starts_with('[') && s.ends_with(']') {
         let inner = &s[1..s.len() - 1];
         for part in inner.split(',') {
             let clean = part.trim().trim_matches('"').trim_matches('\'').trim();
-            if !clean.is_empty() {
+            if is_manifest_item(clean, strict) {
                 target.push(clean.to_string());
+            } else if !clean.is_empty() {
+                tracing::warn!(
+                    "compaction: ignoring manifest inline item that is not an identifier: {:?}",
+                    clean
+                );
             }
         }
     } else {
         let clean = s.trim_matches('"').trim_matches('\'').trim();
-        if !clean.is_empty() && clean != "[]" {
+        if is_manifest_item(clean, strict) {
             target.push(clean.to_string());
+        } else if !clean.is_empty() {
+            tracing::warn!(
+                "compaction: ignoring manifest value that is not an identifier: {:?}",
+                clean
+            );
         }
     }
 }

@@ -789,3 +789,101 @@ fn manifest_spec_documents_the_retained_documents_key() {
         "the manifest YAML example must show the retained_documents key"
     );
 }
+
+/// #903: the live defect. A summariser wrote a comment-only value
+/// (`active_skills: []   # no pending task identified…`) and the parser, which
+/// only tested for a trailing `]`, minted the WHOLE string — comment and prose
+/// included — as an active skill slug. It matched no installed skill, so it
+/// could never be shed, and it re-rendered as an unresolved row forever.
+///
+/// The fix strips the comment BEFORE the list test and rejects any value that
+/// is not an identifier.
+#[test]
+fn comment_only_inline_value_yields_no_items() {
+    let summary = r#"
+```context-manifest
+active_skills: []   # no pending task identified; reload opencrabs-dev only if recovery shows it is needed
+discard_skills: []
+required_tools: []
+```
+"#;
+
+    let manifest = parse_context_manifest(summary).expect("the fence must still parse");
+    assert!(
+        manifest.active_skills.is_empty(),
+        "a comment-only value must mint no active skill, got {:?}",
+        manifest.active_skills
+    );
+}
+
+#[test]
+fn inline_list_with_trailing_comment_keeps_the_item() {
+    let summary = r#"
+```context-manifest
+active_skills: [opencrabs-dev]   # the role router
+discard_skills: []
+```
+"#;
+
+    let manifest = parse_context_manifest(summary).expect("parses");
+    assert_eq!(manifest.active_skills, vec!["opencrabs-dev".to_string()]);
+}
+
+#[test]
+fn list_item_with_trailing_comment_keeps_the_item() {
+    let summary = r#"
+```context-manifest
+active_skills:
+  - opencrabs-dev   # the role router
+  - opencrabs-dev/editor.md  # role file
+discard_skills: []
+```
+"#;
+
+    let manifest = parse_context_manifest(summary).expect("parses");
+    assert_eq!(
+        manifest.active_skills,
+        vec![
+            "opencrabs-dev".to_string(),
+            "opencrabs-dev/editor.md".to_string(),
+        ]
+    );
+}
+
+/// A prose value that carries no comment marker at all — the other half of the
+/// #903 shape — is also rejected rather than minted.
+#[test]
+fn prose_value_is_rejected_not_minted() {
+    let summary = r#"
+```context-manifest
+active_skills: no pending task identified
+discard_skills: []
+```
+"#;
+
+    let manifest = parse_context_manifest(summary).expect("parses");
+    assert!(
+        manifest.active_skills.is_empty(),
+        "prose must not become a slug, got {:?}",
+        manifest.active_skills
+    );
+}
+
+/// `retained_documents` holds filesystem paths, which may contain spaces. The
+/// identifier predicate must not eat them — only skill/tool sections are strict.
+#[test]
+fn retained_document_path_with_spaces_survives() {
+    let summary = r#"
+```context-manifest
+active_skills: []
+retained_documents:
+  - /root/My Docs/CLAUDE.md
+```
+"#;
+
+    let manifest = parse_context_manifest(summary).expect("parses");
+    assert_eq!(
+        manifest.retained_documents,
+        vec!["/root/My Docs/CLAUDE.md".to_string()]
+    );
+}

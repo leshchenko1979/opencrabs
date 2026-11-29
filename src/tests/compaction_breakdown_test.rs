@@ -846,3 +846,47 @@ fn a_truncated_card_still_reports_the_window_it_paid_for() {
     assert!(out.lines().any(|l| l.starts_with("| scope |")), "{out}");
     assert!(out.lines().any(|l| l.starts_with("| tools |")), "{out}");
 }
+
+/// #903: a comment-only value must never reach the card as a `kept` entry.
+///
+/// Before the parser fix, `active_skills: []   # no pending task identified…`
+/// was minted into a literal slug, which then rendered as an unresolved `kept`
+/// row — a phantom the reader could neither act on nor dismiss. The parser now
+/// rejects it, so `kept` is empty and the row is absent entirely (an empty
+/// group emits nothing rather than a "0 entries" line).
+#[test]
+fn comment_only_active_skill_renders_no_kept_row() {
+    let sizes = tool_sizes();
+    let summary = "## Continuation\n\n\
+     ```context-manifest\n\
+     active_skills: []   # no pending task identified; reload opencrabs-dev only if recovery shows it is needed\n\
+     discard_skills: []\n\
+     required_tools: []\n\
+     ```\n";
+
+    let out = compaction_breakdown(&CompactionBreakdown {
+        before_tokens: 100_000,
+        after_tokens: 40_000,
+        before_pct: 50.0,
+        after_pct: 20.0,
+        ctx_max: 200_000,
+        elapsed: Duration::from_secs(9),
+        tool_sizes: &sizes,
+        summary,
+        truncated: false,
+        scope: "delta",
+        input_tokens: 41_300,
+        documents: &[],
+        document_refusals: &[],
+        cache_hint: None,
+    });
+
+    assert!(
+        !out.contains("| kept |"),
+        "a comment-only manifest must produce no kept row:\n{out}"
+    );
+    assert!(
+        !out.contains("no pending task"),
+        "the comment text must never reach the card:\n{out}"
+    );
+}
