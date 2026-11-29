@@ -38,6 +38,7 @@
 
 pub(crate) mod agent_type;
 pub(crate) mod brain;
+pub(crate) mod host_impl;
 pub(crate) mod notify;
 pub(crate) mod progress;
 pub(crate) mod resume;
@@ -48,6 +49,7 @@ pub(crate) mod stop;
 pub(crate) mod wait;
 
 pub use agent_type::{build_child_registry, build_child_registry_gated};
+pub use host_impl::install as install_host;
 pub use notify::SessionNotifyTool;
 pub use progress::{AgentProgressTool, ReportProgressTool};
 pub use resume::ResumeAgentTool;

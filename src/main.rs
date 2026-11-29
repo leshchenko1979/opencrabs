@@ -89,6 +89,12 @@ async fn main() -> Result<()> {
         tracing::info!("🧹 Cleaned up {} orphaned temp file(s)", removed);
     }
 
+    // Install the sub-agent runtime's host adapter before any sub-agent work
+    // can run (#1119). The runtime lives in its own crate and reaches the
+    // binary only through this one trait object; without it, runtime records
+    // would land in a temp dir instead of the profile home.
+    opencrabs::brain::tools::subagent_host::install_host();
+
     // Run CLI application
     let result = cli::run().await;
 

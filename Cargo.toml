@@ -1,3 +1,7 @@
+[workspace]
+members = ["crates/subagent-core"]
+resolver = "3"
+
 [package]
 name = "opencrabs"
 version = "0.5.4"
@@ -15,6 +19,7 @@ readme = "README.md"
 # exclude = ["src/assets/"]
 
 [dependencies]
+subagent-core = { path = "crates/subagent-core" }
 # Async Runtime
 tokio = { version = "1.43", features = ["full"] }
 tokio-util = { version = "0.7", features = ["codec"] }

@@ -5499,6 +5499,7 @@ dependencies = [
  "sha2 0.10.9",
  "slack-morphism",
  "strip-ansi",
+ "subagent-core",
  "symphonia",
  "symphonia-adapter-libopus",
  "syntect",
@@ -8105,6 +8106,16 @@ name = "symlink"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a7973cce6668464ea31f176d85b13c7ab3bba2cb3b77a2ed26abd7801688010a"
+
+[[package]]
+name = "subagent-core"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "tracing",
+]
 
 [[package]]
 name = "symphonia"
