@@ -40,11 +40,34 @@ fn every_agent_loop_guards_round_end_with_natural_completion() {
             "{name}: natural-completion guard comment missing - the \
              phantom-Running regression (#1184) may be back"
         );
+        // (#1118): the loops no longer name the provider's StopReason — the
+        // host impl of ChildRunner maps it to `stop_reason_is_tool_use`. The
+        // gate itself is the bool negation, asserted below in its if form;
+        // the mapping's fidelity is pinned separately (see
+        // the_child_runner_impl_maps_stop_reason_to_the_tool_use_flag).
         assert!(
-            src.contains("!= Some(crate::brain::provider::types::StopReason::ToolUse)"),
+            src.contains("!response.stop_reason_is_tool_use"),
             "{name}: ToolUse stop-reason gate missing"
         );
     }
+}
+
+/// (#1118) The `StopReason::ToolUse` comparison moved from the two loops into
+/// the host impl of `ChildRunner`. Pin it there, or the trait boundary could
+/// silently invert the flag and swap "completed" with "parked" in both loops.
+#[test]
+fn the_child_runner_impl_maps_stop_reason_to_the_tool_use_flag() {
+    let src = std::fs::read_to_string(repo_path("src/brain/tools/subagent_host/runner.rs"))
+        .unwrap_or_else(|e| panic!("cannot read runner.rs: {e}"));
+    let hits = src
+        .matches("response.stop_reason == Some(StopReason::ToolUse)")
+        .count();
+    assert_eq!(
+        hits, 2,
+        "both ChildRunner methods must map ToolUse identically, found {hits} \
+         comparisons — a divergent mapping would complete one loop and park \
+         the other on the same round outcome"
+    );
 }
 
 #[test]

@@ -6,25 +6,25 @@
 //! Spawning a child is two jobs with a hard line between them:
 //!
 //! * **Host** — parse the model's tool input, decide the grant, apply the
-//!   plan-gate strip, build the child's tool registry and its `AgentService`.
+//!   plan-gate strip, build the child's tool registry and its engine.
 //!   All of that needs the tool framework, so it lives one level up, in
 //!   `subagent_host::spawn`.
 //! * **Runtime (here)** — cut the durable status record, register the child in
 //!   the roster BEFORE the task starts (#1082), run the prompt → wait → prompt
 //!   loop, and settle every exit exactly once (#924, #1086, #1090).
 //!
-//! [`launch_child`] is the handoff. It takes a plain [`ChildLaunch`] — an
-//! `Arc<AgentService>` and values, no tool types — so this module never names
-//! the tool framework, which is what lets it become its own crate. The
-//! `AgentService` is the one upward arrow the extraction keeps, and it is a
-//! runtime type, not a tool one.
+//! [`launch_child`] is the handoff. It takes a plain [`ChildLaunch`] — the
+//! child's engine behind the [`runner::ChildRunner`] seam and values, no tool
+//! types — so this module never names the tool framework. The engine type is
+//! the one upward arrow the extraction keeps, and it crosses the seam through
+//! the trait (#1118), never as a concrete name.
 //!
 //! Sub-agent progress is streamed to `~/.opencrabs/tmp/detached/<agent_id>.json`
 //! so the main orchestrator can track status without session_search.
 
 use super::manager::{SubAgent, SubAgentManager};
+use super::runner::{ChildRunner, ChildTurn};
 use super::worktree::SubagentWorktree;
-use crate::brain::agent::AgentService;
 use crate::brain::agent::error::AgentError;
 use crate::brain::agent::service::work_status::{AgentGrant, WorkState, WorkStatus};
 use futures::FutureExt;
@@ -539,12 +539,13 @@ fn settle_cancelled_panic(agent_id: &str) -> bool {
 
 /// Everything the child's run loop needs that the HOST half resolved.
 ///
-/// Deliberately plain: an already-built `AgentService`, the identities, the
-/// resolved grant, and the pieces the exit block settles with. No tool type
-/// appears here — that is the whole point of the seam (#1111).
+/// Deliberately plain: the child's engine behind the [`ChildRunner`] seam, the
+/// identities, the resolved grant, and the pieces the exit block settles with.
+/// No tool type appears here — that is the whole point of the seam (#1111).
 pub struct ChildLaunch {
-    /// The child's service, built by the host half with its own tool registry.
-    pub child_service: Arc<AgentService>,
+    /// The child's engine, built by the host half with its own tool registry
+    /// and handed over behind the runner seam (#1118).
+    pub child_service: Arc<dyn ChildRunner>,
     /// The child's own session id.
     pub child_session_id: uuid::Uuid,
     /// The spawning session — the delivery target for results and attention.
@@ -767,25 +768,21 @@ pub fn launch_child(manager: Arc<SubAgentManager>, launch: ChildLaunch) -> Resul
             );
 
             let result = child_service
-                .send_message_with_tools_and_callback(
-                    child_session_id,
-                    current_prompt,
-                    model_override.clone(),
-                    Some(cancel_clone.clone()),
-                    None,
+                .run_turn_with_progress(
+                    ChildTurn {
+                        session_id: child_session_id,
+                        prompt: current_prompt,
+                        model_override: model_override.clone(),
+                        cancel: cancel_clone.clone(),
+                    },
                     Some(progress_cb),
-                    "subagent",
-                    None,
-                    None,
                 )
                 .await;
 
             match result {
                 Ok(response) => {
                     // Extract a short summary of what the agent did this turn.
-                    let summary = if response.stop_reason
-                        == Some(crate::brain::provider::types::StopReason::ToolUse)
-                    {
+                    let summary = if response.stop_reason_is_tool_use {
                         "tool call(s) completed".to_string()
                     } else {
                         response.content.chars().take(120).collect::<String>()
@@ -813,9 +810,7 @@ pub fn launch_child(manager: Arc<SubAgentManager>, launch: ChildLaunch) -> Resul
                     // phantom-"Running" forever. Interactive follow-ups
                     // remain available via `resume_agent`, which accepts
                     // Completed agents.
-                    if response.stop_reason
-                        != Some(crate::brain::provider::types::StopReason::ToolUse)
-                    {
+                    if !response.stop_reason_is_tool_use {
                         tracing::info!(
                             "Sub-agent {} round {} complete naturally, delivering result",
                             agent_id_clone,

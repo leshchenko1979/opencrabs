@@ -1,13 +1,15 @@
 //! spawn_agent tool — creates a child agent with forked context.
 //!
 //! The host half of the spawn seam (#1111): input parsing, grant resolution,
-//! the plan-gate strip, the child registry build and the `AgentService`
-//! construction. The child's run loop lives in
+//! the plan-gate strip, the child registry build and the engine construction.
+//! The child's run loop lives in
 //! [`subagent::spawn`](crate::brain::tools::subagent::spawn), which this module
 //! hands a plain `ChildLaunch`.
 //!
-//! The `AgentService` is the one upward arrow the extraction keeps: it is a
-//! runtime type the child loop drives, not a tool-framework type.
+//! The engine is the one upward arrow the extraction keeps: it is a runtime
+//! type the child loop drives, not a tool-framework type. It crosses the seam
+//! behind the `ChildRunner` trait (#1118) — the runtime sees
+//! `Arc<dyn ChildRunner>`, never the concrete engine name.
 
 use super::{brain, build_child_registry_gated};
 use crate::brain::agent::service::work_status::AgentGrant;
@@ -16,6 +18,7 @@ use crate::brain::tools::subagent::live_cap_refusal;
 use crate::brain::tools::subagent::manager::SubAgentManager;
 use crate::brain::tools::subagent::map_deprecated_agent_type;
 use crate::brain::tools::subagent::provider_pair::{self, ProviderSource};
+use crate::brain::tools::subagent::runner::ChildRunner;
 use crate::brain::tools::subagent::spawn::{ChildLaunch, launch_child, live_cap};
 use crate::brain::tools::subagent::worktree;
 use crate::brain::tools::r#trait::{Tool, ToolCapability, ToolExecutionContext, ToolResult};
@@ -494,12 +497,15 @@ impl Tool for SpawnAgentTool {
         // status record, roster registration before the task starts, the
         // prompt → wait → prompt loop, and the single settle on every exit.
         // The host half's part ends here, with the child built and its prompt
-        // stacked; it hands the runtime an `Arc<AgentService>` and values, so
-        // no tool type crosses the line.
+        // stacked; it hands the runtime the engine behind the `ChildRunner`
+        // seam (#1118) plus plain values, so no tool type crosses the line.
         launch_child(
             self.manager.clone(),
             ChildLaunch {
-                child_service,
+                // Coercion at the literal: `Arc<AgentService>` →
+                // `Arc<dyn ChildRunner>` (#1118). Unsized-coercion sites
+                // need the target type visible, hence the annotation.
+                child_service: child_service as Arc<dyn ChildRunner>,
                 child_session_id,
                 parent_session_id: context.session_id,
                 label: label.clone(),

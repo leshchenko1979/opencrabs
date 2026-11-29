@@ -8,18 +8,19 @@
 //!
 //! * **Host** — parse the model's tool input, re-resolve the provider pair,
 //!   rebuild the child's registry from its FROZEN grant, and construct the
-//!   `AgentService`. All of that needs the tool framework, so it lives in
+//!   engine. All of that needs the tool framework, so it lives in
 //!   `subagent_host::resume`.
 //! * **Runtime (here)** — own the round's durable record, run the
 //!   prompt → wait → prompt loop, and settle every exit exactly once.
 //!
-//! [`start_resume`] is the handoff: it takes a plain [`ResumeRun`] — an
-//! `Arc<AgentService>` and values, no tool types — so this module never names
-//! the tool framework. The `AgentService` is the one upward arrow the
-//! extraction keeps, and it is a runtime type, not a tool one.
+//! [`start_resume`] is the handoff: it takes a plain [`ResumeRun`] — the
+//! child's engine behind the [`runner::ChildRunner`] seam and values, no tool
+//! types — so this module never names the tool framework. The engine type is
+//! the one upward arrow the extraction keeps, and it crosses the seam through
+//! the trait (#1118), never as a concrete name.
 
 use super::manager::SubAgentManager;
-use crate::brain::agent::AgentService;
+use super::runner::{ChildRunner, ChildTurn};
 use crate::brain::agent::service::work_status::WorkStatus;
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -65,12 +66,13 @@ pub(crate) fn resolve_child_dir(
 
 /// Everything the resumed round needs that the HOST half resolved.
 ///
-/// Deliberately plain: an already-built `AgentService`, the identities, and the
-/// pieces the exit block settles with. No tool type appears here — that is the
-/// whole point of the seam (#1111).
+/// Deliberately plain: the child's engine behind the [`ChildRunner`] seam, the
+/// identities, and the pieces the exit block settles with. No tool type
+/// appears here — that is the whole point of the seam (#1111).
 pub struct ResumeRun {
-    /// The rebuilt child service, holding the grant-restricted registry.
-    pub child_service: Arc<AgentService>,
+    /// The rebuilt child engine, holding the grant-restricted registry and
+    /// handed over behind the runner seam (#1118).
+    pub child_service: Arc<dyn ChildRunner>,
     /// The child's existing session — a resume continues it, never forks it.
     pub session_id: Uuid,
     /// The agent id, used for every roster and status call.
@@ -162,12 +164,12 @@ pub fn start_resume(manager: Arc<SubAgentManager>, run: ResumeRun) {
         let final_output = loop {
             iteration += 1;
             let result = child_service
-                .send_message_with_tools_and_mode(
+                .run_turn(ChildTurn {
                     session_id,
-                    current_prompt,
-                    model_override.clone(),
-                    Some(cancel_clone.clone()),
-                )
+                    prompt: current_prompt,
+                    model_override: model_override.clone(),
+                    cancel: cancel_clone.clone(),
+                })
                 .await;
 
             match result {
@@ -179,9 +181,7 @@ pub fn start_resume(manager: Arc<SubAgentManager>, run: ResumeRun) {
                     // handle's copy.
                     if let Some(status) = resume_status.as_mut() {
                         status.reload();
-                        let summary = if response.stop_reason
-                            == Some(crate::brain::provider::types::StopReason::ToolUse)
-                        {
+                        let summary = if response.stop_reason_is_tool_use {
                             "tool call(s) completed".to_string()
                         } else {
                             response.content.chars().take(120).collect::<String>()
@@ -194,9 +194,7 @@ pub fn start_resume(manager: Arc<SubAgentManager>, run: ResumeRun) {
                     // genuinely gated round keeps waiting; a finished answer
                     // completes the resumed run instead of re-parking it
                     // forever.
-                    if response.stop_reason
-                        != Some(crate::brain::provider::types::StopReason::ToolUse)
-                    {
+                    if !response.stop_reason_is_tool_use {
                         tracing::info!(
                             "Sub-agent {} resumed round complete naturally, delivering result",
                             agent_id_clone
