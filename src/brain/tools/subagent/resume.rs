@@ -10,6 +10,43 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+/// Where a resumed child should run (#1108).
+///
+/// Extracted from `execute` so the three cases are directly testable — driving
+/// the whole tool needs a provider, a service context and a live session, none
+/// of which a unit test can supply, and the directory choice would then be the
+/// one line in the resume path nothing covered.
+///
+/// A recorded tree wins when it still exists. Otherwise the caller's directory
+/// is used, and a recorded-but-missing tree is logged, because that case means
+/// the child's workspace was deleted while it was stopped — the resumed child
+/// will write into the parent's tree and the parent should be told.
+///
+/// Deliberately does NOT cut a new tree: `worktree::create` would abandon the
+/// work the resume exists to continue.
+pub(crate) fn resolve_child_dir(
+    agent_id: &str,
+    recorded: Option<&str>,
+    fallback: std::path::PathBuf,
+) -> std::path::PathBuf {
+    match recorded {
+        Some(path) if std::path::Path::new(path).is_dir() => {
+            tracing::info!("Resumed sub-agent {agent_id} in its recorded worktree: {path}");
+            std::path::PathBuf::from(path)
+        }
+        Some(path) => {
+            tracing::warn!(
+                "Resumed sub-agent {agent_id} recorded worktree '{path}' is missing or not a \
+                 directory; falling back to the caller's directory '{}' — the child will write \
+                 into the parent's tree",
+                fallback.display()
+            );
+            fallback
+        }
+        None => fallback,
+    }
+}
+
 /// Tool that resumes a previously completed or failed sub-agent.
 pub struct ResumeAgentTool {
     manager: Arc<SubAgentManager>,
@@ -111,12 +148,15 @@ impl Tool for ResumeAgentTool {
         // what keeps this from widening a read-only child on resume (#1173);
         // the state it lands in is `Interrupted`, resumable by the gate below.
         // Scoped to the caller's own children — a stranger's id still misses.
-        if self.manager.resolve(agent_id, context.session_id).is_none() {
+        // #1108: the resolved view is kept, not discarded. It carries the
+        // child's recorded `worktree_path`, which is where the resumed child
+        // must run — see `child_dir` below.
+        let Some(resolved) = self.manager.resolve(agent_id, context.session_id) else {
             return Ok(ToolResult::error(format!(
                 "no agent {agent_id} belongs to this session (after a restart an \
                  agent is reachable only by its full id)"
             )));
-        }
+        };
 
         // Check agent exists and is in a resumable state
         match self.manager.get_state(agent_id) {
@@ -203,6 +243,27 @@ impl Tool for ResumeAgentTool {
         );
         let subagent_model = child.model.clone();
         let effective_provider_name = child.provider.clone();
+
+        // #1108: resume used to run the child in the CALLER's directory,
+        // discarding the private worktree it was spawned into — so a resumed
+        // child wrote into the parent's tree, and the work it was resumed to
+        // continue was no longer where it left it.
+        //
+        // Three cases, and the third is the one that matters:
+        //   * a recorded path that is still a directory -> use it;
+        //   * a recorded path that is gone          -> fall back, but LOUDLY;
+        //   * no path recorded                      -> fall back silently.
+        //
+        // Never `worktree::create` here. That cuts a FRESH tree, which would
+        // abandon exactly the work the resume exists to continue. The module's
+        // stated invariant is that worktree failure degrades to the parent's
+        // directory (`worktree.rs:14-16`), so the fallback is correct — but a
+        // silent fallback would hide a deleted tree, hence the `warn`.
+        let child_dir = resolve_child_dir(
+            agent_id,
+            resolved.worktree_path.as_deref(),
+            context.working_dir(),
+        );
 
         let child_service = {
             let provider = if let Some(ref provider_name) = effective_provider_name {
@@ -293,7 +354,6 @@ impl Tool for ResumeAgentTool {
                 );
             }
 
-            let child_dir = context.working_dir();
             let include_brain = self.manager.get_include_brain(agent_id).unwrap_or(false);
             let system_brain = super::brain::child_system_brain(
                 include_brain,
@@ -307,7 +367,8 @@ impl Tool for ResumeAgentTool {
                     .await
                     .with_tool_registry(child_registry)
                     .with_auto_approve_tools(true)
-                    .with_working_directory(context.working_dir())
+                    // #1108: the child's own tree, not the caller's.
+                    .with_working_directory(child_dir.clone())
                     // #129: a resumed child is still headless (owner ruling C).
                     .with_headless(true);
 
