@@ -383,7 +383,7 @@ pub(crate) fn plan_classic_prose(
     let protected: Vec<usize> = eligible
         .iter()
         .enumerate()
-        .filter(|(_, &i)| classes[i] == SectionClass::Required)
+        .filter(|&(_, i)| classes[i] == SectionClass::Required)
         .map(|(pos, _)| pos)
         .collect();
     let protected_total: usize = protected.iter().map(|&p| lens[p]).sum();
@@ -2543,9 +2543,10 @@ mod prose_budget_tests {
             3171 + 11369 - 2400,
             "the overrun past the budget is reported, not hidden"
         );
-        assert!(
-            alloc[1] + alloc[2] + alloc[4] <= 0,
-            "with the required sections alone over budget there is nothing left              to share, got {alloc:?}"
+        assert_eq!(
+            alloc[1] + alloc[2] + alloc[4],
+            0,
+            "with the required sections alone over budget there is nothing left to share"
         );
     }
 
