@@ -59,7 +59,7 @@ impl Tool for SendInputTool {
         false
     }
 
-    async fn execute(&self, input: Value, _context: &ToolExecutionContext) -> Result<ToolResult> {
+    async fn execute(&self, input: Value, context: &ToolExecutionContext) -> Result<ToolResult> {
         let agent_id = input
             .get("agent_id")
             .and_then(|v| v.as_str())
@@ -69,6 +69,30 @@ impl Tool for SendInputTool {
             .get("text")
             .and_then(|v| v.as_str())
             .ok_or_else(|| ToolError::InvalidInput("'text' is required".into()))?;
+
+        // #1107: ownership gate, BEFORE the state match — the same one
+        // `resume_agent` applies (`resume.rs:112`) and the one every other
+        // per-session verb already applies through `resolve` (`wait_agent`,
+        // `stop_agent`, `agent_progress`). Without it any session holding a
+        // child's id could inject text into it: the id is the only capability
+        // `send_input` ever checked, and ids travel — they are echoed into
+        // parent receipts, plan cards and transcripts.
+        //
+        // Deliberately ahead of the state match, for the reason resume puts it
+        // there: a stranger's id must miss *whatever* the child's state is, or
+        // the refusal leaks that the id exists and what it is doing. The
+        // caller's own `Interrupted` child stays reachable, because `resolve`
+        // rehydrates it from its status file.
+        //
+        // One message for both "no such id" and "not yours", matching
+        // `resume.rs`: distinguishing them would answer the question the gate
+        // exists to refuse.
+        if self.manager.resolve(agent_id, context.session_id).is_none() {
+            return Ok(ToolResult::error(format!(
+                "no agent {agent_id} belongs to this session (after a restart an \
+                 agent is reachable only by its full id)"
+            )));
+        }
 
         // Check agent exists and is running
         match self.manager.get_state(agent_id) {

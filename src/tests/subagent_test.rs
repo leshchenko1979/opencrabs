@@ -486,24 +486,32 @@ mod send_input_tool {
     use tokio::sync::mpsc;
     use uuid::Uuid;
 
-    fn test_context() -> ToolExecutionContext {
-        let mut ctx = ToolExecutionContext::new(Uuid::new_v4())
+    /// #1107: the caller session and the child's parent must be the SAME
+    /// session, because `send_input` now refuses a child that does not belong
+    /// to the calling session. Before the gate these two were independent
+    /// `Uuid::new_v4()` calls, which made every one of these tests exercise a
+    /// cross-session send without meaning to — exactly the case the gate
+    /// refuses.
+    fn caller() -> Uuid {
+        Uuid::new_v4()
+    }
+
+    fn test_context_for(session_id: Uuid) -> ToolExecutionContext {
+        let mut ctx = ToolExecutionContext::new(session_id)
             .with_working_directory(std::path::PathBuf::from("/tmp"))
             .with_auto_approve(true);
         ctx.timeout_secs = 30;
         ctx
     }
 
-    fn make_running_agent(id: &str) -> (SubAgent, mpsc::UnboundedReceiver<String>) {
+    fn make_running_agent_for(
+        id: &str,
+        parent: Uuid,
+    ) -> (SubAgent, mpsc::UnboundedReceiver<String>) {
         let (tx, rx) = mpsc::unbounded_channel::<String>();
         let agent = SubAgent {
             input_tx: Some(tx),
-            ..SubAgent::new(
-                id.to_string(),
-                "test".to_string(),
-                Uuid::new_v4(),
-                Uuid::new_v4(),
-            )
+            ..SubAgent::new(id.to_string(), "test".to_string(), Uuid::new_v4(), parent)
         };
         (agent, rx)
     }
@@ -512,7 +520,7 @@ mod send_input_tool {
     async fn missing_agent_id_returns_error() {
         let mgr = Arc::new(SubAgentManager::new());
         let tool = SendInputTool::new(mgr);
-        let ctx = test_context();
+        let ctx = test_context_for(caller());
 
         let result = tool.execute(json!({"text": "hi"}), &ctx).await;
         assert!(result.is_err()); // InvalidInput error
@@ -522,7 +530,7 @@ mod send_input_tool {
     async fn missing_text_returns_error() {
         let mgr = Arc::new(SubAgentManager::new());
         let tool = SendInputTool::new(mgr);
-        let ctx = test_context();
+        let ctx = test_context_for(caller());
 
         let result = tool.execute(json!({"agent_id": "a1"}), &ctx).await;
         assert!(result.is_err());
@@ -532,31 +540,35 @@ mod send_input_tool {
     async fn nonexistent_agent_returns_tool_error() {
         let mgr = Arc::new(SubAgentManager::new());
         let tool = SendInputTool::new(mgr);
-        let ctx = test_context();
+        let ctx = test_context_for(caller());
 
         let result = tool
             .execute(json!({"agent_id": "ghost", "text": "hi"}), &ctx)
             .await
             .unwrap();
         assert!(!result.success);
+        // #1107: the ownership gate runs first, so an id that does not exist
+        // and an id that is not yours give the SAME answer — distinguishing
+        // them would tell a stranger which ids are real.
         assert!(
             result
                 .error
                 .as_ref()
                 .unwrap()
-                .contains("No sub-agent found")
+                .contains("belongs to this session")
         );
     }
 
     #[tokio::test]
     async fn send_to_completed_agent_returns_error() {
         let mgr = Arc::new(SubAgentManager::new());
-        let (agent, _rx) = make_running_agent("a1");
+        let parent = caller();
+        let (agent, _rx) = make_running_agent_for("a1", parent);
         mgr.insert(agent);
         mgr.mark_completed("a1", "done".to_string());
 
         let tool = SendInputTool::new(mgr);
-        let ctx = test_context();
+        let ctx = test_context_for(parent);
 
         let result = tool
             .execute(json!({"agent_id": "a1", "text": "hi"}), &ctx)
@@ -577,11 +589,12 @@ mod send_input_tool {
     #[tokio::test]
     async fn send_to_running_agent_succeeds() {
         let mgr = Arc::new(SubAgentManager::new());
-        let (agent, mut rx) = make_running_agent("a1");
+        let parent = caller();
+        let (agent, mut rx) = make_running_agent_for("a1", parent);
         mgr.insert(agent);
 
         let tool = SendInputTool::new(mgr);
-        let ctx = test_context();
+        let ctx = test_context_for(parent);
 
         let result = tool
             .execute(json!({"agent_id": "a1", "text": "do something"}), &ctx)
@@ -597,15 +610,11 @@ mod send_input_tool {
     #[tokio::test]
     async fn send_after_channel_closed_returns_error() {
         let mgr = Arc::new(SubAgentManager::new());
+        let parent = caller();
         let (tx, rx) = mpsc::unbounded_channel::<String>();
         let agent = SubAgent {
             input_tx: Some(tx),
-            ..SubAgent::new(
-                "a1".to_string(),
-                "test".to_string(),
-                Uuid::new_v4(),
-                Uuid::new_v4(),
-            )
+            ..SubAgent::new("a1".to_string(), "test".to_string(), Uuid::new_v4(), parent)
         };
         mgr.insert(agent);
 
@@ -613,13 +622,104 @@ mod send_input_tool {
         drop(rx);
 
         let tool = SendInputTool::new(mgr);
-        let ctx = test_context();
+        let ctx = test_context_for(parent);
 
         let result = tool
             .execute(json!({"agent_id": "a1", "text": "hi"}), &ctx)
             .await;
         // Should be Err (ToolError::Execution) since send fails
         assert!(result.is_err());
+    }
+
+    /// #1107 — the defect. Before the ownership gate this test FAILED: a
+    /// stranger's id was accepted and the text was delivered, because the only
+    /// thing `send_input` checked was the child's state. The id is not a
+    /// secret (it is echoed into the parent's spawn receipt and plan cards),
+    /// so "knows the id" was silently equivalent to "is the parent".
+    #[tokio::test]
+    async fn a_stranger_session_cannot_send_input_to_a_running_child() {
+        let mgr = Arc::new(SubAgentManager::new());
+        let owner = caller();
+        let stranger = caller();
+        let (agent, mut rx) = make_running_agent_for("a1", owner);
+        mgr.insert(agent);
+
+        let tool = SendInputTool::new(mgr);
+        let ctx = test_context_for(stranger);
+
+        let result = tool
+            .execute(json!({"agent_id": "a1", "text": "rm -rf /"}), &ctx)
+            .await
+            .unwrap();
+
+        assert!(!result.success, "a stranger's send_input must be refused");
+        assert!(
+            result
+                .error
+                .as_ref()
+                .unwrap()
+                .contains("belongs to this session"),
+            "refusal must name ownership, got: {:?}",
+            result.error
+        );
+        // The decisive assertion: nothing reached the child's channel.
+        assert!(
+            rx.try_recv().is_err(),
+            "no text may be delivered on a refused send"
+        );
+    }
+
+    /// The gate must not break the owner. Same fixture as the stranger test,
+    /// opposite caller — so a gate that refuses everyone fails here.
+    #[tokio::test]
+    async fn the_owning_session_is_still_accepted() {
+        let mgr = Arc::new(SubAgentManager::new());
+        let owner = caller();
+        let (agent, mut rx) = make_running_agent_for("a1", owner);
+        mgr.insert(agent);
+
+        let tool = SendInputTool::new(mgr);
+        let ctx = test_context_for(owner);
+
+        let result = tool
+            .execute(json!({"agent_id": "a1", "text": "go"}), &ctx)
+            .await
+            .unwrap();
+
+        assert!(result.success, "the owning session must still be accepted");
+        assert_eq!(rx.try_recv().unwrap(), "go");
+    }
+
+    /// The gate precedes the state match, so a stranger learns nothing about
+    /// the child — not even that it exists, let alone what it is doing. A
+    /// completed child would otherwise answer "use resume_agent to continue",
+    /// which confirms the id.
+    #[tokio::test]
+    async fn a_stranger_learns_nothing_about_a_completed_child() {
+        let mgr = Arc::new(SubAgentManager::new());
+        let owner = caller();
+        let (agent, _rx) = make_running_agent_for("a1", owner);
+        mgr.insert(agent);
+        mgr.mark_completed("a1", "done".to_string());
+
+        let tool = SendInputTool::new(mgr);
+        let ctx = test_context_for(caller());
+
+        let result = tool
+            .execute(json!({"agent_id": "a1", "text": "hi"}), &ctx)
+            .await
+            .unwrap();
+
+        assert!(!result.success);
+        let err = result.error.unwrap();
+        assert!(
+            err.contains("belongs to this session"),
+            "must be the ownership refusal, got: {err}"
+        );
+        assert!(
+            !err.contains("resume_agent"),
+            "the state hint must not leak to a stranger: {err}"
+        );
     }
 }
 
