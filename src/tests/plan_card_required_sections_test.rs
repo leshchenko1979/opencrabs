@@ -493,6 +493,10 @@ async fn wire_card_stays_inside_the_telegram_message_cap() {
 /// `CardOptions::WIRE` is `FIDELITY` plus a ceiling: the two arms differ in
 /// exactly one field, so a change to the policy cannot silently miss the wire.
 #[test]
+// The assertions deliberately pin the const presets' shapes — clippy's
+// tautology complaint is the test doing its job: a drifted field must fail
+// HERE, before the renderer does.
+#[allow(clippy::assertions_on_constants)]
 fn wire_options_are_fidelity_plus_a_ceiling() {
     assert!(CardOptions::FIDELITY.protect_required);
     assert_eq!(CardOptions::FIDELITY.required_ceiling, None);
