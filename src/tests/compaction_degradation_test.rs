@@ -119,7 +119,11 @@ fn the_budget_never_invents_tokens_a_small_window_cannot_pay() {
         0,
         "15 % of one token rounds to nothing"
     );
-    assert_eq!(retained_set_budget_tokens(20), 1);
+    assert_eq!(
+        retained_set_budget_tokens(20),
+        3,
+        "15 % of twenty tokens is three"
+    );
 
     let mut previous = 0usize;
     for window in (0..=200_000).step_by(9_973) {
