@@ -699,10 +699,13 @@ async fn the_callers_read_only_grant_still_strips_outside_plan_mode() {
 #[test]
 fn every_production_child_registry_site_uses_the_gated_constructor() {
     for (file, src) in [
-        ("spawn.rs", include_str!("../brain/tools/subagent/spawn.rs")),
         (
-            "resume.rs",
-            include_str!("../brain/tools/subagent/resume.rs"),
+            "subagent_host/spawn.rs",
+            include_str!("../brain/tools/subagent_host/spawn.rs"),
+        ),
+        (
+            "subagent_host/resume.rs",
+            include_str!("../brain/tools/subagent_host/resume.rs"),
         ),
     ] {
         assert!(
@@ -721,14 +724,14 @@ fn every_production_child_registry_site_uses_the_gated_constructor() {
 
 #[test]
 fn the_plan_review_exception_is_not_a_label_comparison() {
-    let spawn_src = include_str!("../brain/tools/subagent/spawn.rs");
+    let spawn_src = include_str!("../brain/tools/subagent_host/spawn.rs");
     assert!(
         !spawn_src.contains("label == super::PLAN_REVIEW_LABEL"),
         "a write privilege must never be decided by comparing model-authored \
          text (#1075); the typed `plan_review` grant field carries it instead"
     );
 
-    let resume_src = include_str!("../brain/tools/subagent/resume.rs");
+    let resume_src = include_str!("../brain/tools/subagent_host/resume.rs");
     assert!(
         !resume_src.contains("PLAN_REVIEW_LABEL"),
         "resume must take the exception from the persisted grant, never the \
@@ -749,7 +752,7 @@ fn the_plan_review_privilege_is_not_read_from_model_input() {
     // by emitting it in the tool call. That is the same hole with the string
     // swapped for a boolean. The privilege must be stamped on the TRUSTED
     // execution context by the one caller that mints the worker.
-    let spawn_src = include_str!("../brain/tools/subagent/spawn.rs");
+    let spawn_src = include_str!("../brain/tools/subagent_host/spawn.rs");
     assert!(
         !spawn_src.contains(r#"input.get("plan_review")"#),
         "spawn must never read the privilege out of the model's tool input (#1075)"
