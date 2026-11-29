@@ -234,3 +234,151 @@ async fn the_plan_json_is_never_unlinked_outside_the_receipting_path() {
          no receipt (#338)"
     );
 }
+
+// ---------------------------------------------------------------------------
+// #1103 — a REFUSED discard must be VISIBLE, never a silent no-op.
+//
+// #338 made `remove_plan_files` refuse the removal when the receipt cannot be
+// written, and return `false` to say so. Four production callers dropped that
+// verdict on the floor, so `/discard` over a broken store did nothing and said
+// "discarded". These sentinels pin the propagation, because the failure is
+// invisible at the call site that loses it.
+// ---------------------------------------------------------------------------
+
+const PLAN_MODE_SRC: &str = include_str!("../utils/plan_mode.rs");
+
+/// The body of a free function, brace-matched from its signature — same reason
+/// as `remove_plan_files_body`: a nested block that closes on its own line
+/// truncates a naive slice.
+fn fn_body<'a>(src: &'a str, needle: &str) -> &'a str {
+    let start = src
+        .find(needle)
+        .unwrap_or_else(|| panic!("{needle} must exist"));
+    let open = start + src[start..].find('{').expect("function must open a body");
+    let mut depth = 0usize;
+    for (i, c) in src[open..].char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &src[start..open + i + 1];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("{needle} body never closes");
+}
+
+fn walk_rs(dir: &std::path::Path, f: &mut impl FnMut(&std::path::Path, &str)) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            walk_rs(&path, f);
+        } else if path.to_string_lossy().ends_with(".rs")
+            && let Ok(text) = std::fs::read_to_string(&path)
+        {
+            f(&path, &text);
+        }
+    }
+}
+
+#[test]
+fn discard_plan_returns_the_removal_verdict() {
+    let body = fn_body(PLAN_FILES_SRC, "pub async fn discard_plan(");
+    assert!(
+        body.contains("-> bool"),
+        "discard_plan must return the removal verdict (#1103)"
+    );
+    // The tail must BE the `remove_plan_files` result. A trailing `;` drops it
+    // to `()`, which is precisely the silent no-op this issue is about.
+    let tail = body.trim_end().trim_end_matches('}').trim_end();
+    assert!(
+        tail.ends_with(".await"),
+        "discard_plan must RETURN remove_plan_files' verdict, not swallow it: {tail}"
+    );
+    assert!(
+        PLAN_FILES_SRC.contains("#[must_use"),
+        "discard_plan must be #[must_use]: dropping the verdict is the defect, and \
+         the attribute is what makes the compiler name the next caller that tries"
+    );
+}
+
+#[test]
+fn discard_consults_the_verdict_before_reporting_success() {
+    let body = fn_body(PLAN_MODE_SRC, "pub async fn discard(");
+    assert!(
+        body.contains("-> DiscardOutcome"),
+        "discard must hand the renderer both the message and whether the files went"
+    );
+    assert_eq!(
+        body.matches("discard_plan(session_id).await").count(),
+        2,
+        "both the pre-init and the live-plan branch must discard"
+    );
+    assert_eq!(
+        body.matches("DiscardOutcome::refused()").count(),
+        2,
+        "each branch must report the refusal rather than fall through to the \
+         success line over a plan that still exists"
+    );
+}
+
+#[test]
+fn no_production_caller_drops_the_removal_verdict() {
+    // `#[must_use]` catches this at compile time, but only for callers that
+    // exist today. This walk also fails on a caller added after the attribute
+    // is ever dropped, and it names the FILE rather than a bare line.
+    let mut offenders = Vec::new();
+    walk_rs(std::path::Path::new("src"), &mut |path, text| {
+        if path.starts_with("src/tests") {
+            return;
+        }
+        for (i, line) in text.lines().enumerate() {
+            let t = line.trim();
+            if t.starts_with("//") {
+                continue;
+            }
+            if t.contains("discard_plan(") && t.ends_with(".await;") {
+                offenders.push(format!("{}:{}: {t}", path.display(), i + 1));
+            }
+        }
+    });
+    assert!(
+        offenders.is_empty(),
+        "these callers discard the removal verdict and would report success over a \
+         plan that still exists (#1103):\n{}",
+        offenders.join("\n")
+    );
+}
+
+#[test]
+fn a_refused_discard_does_not_tear_down_the_ui() {
+    // Each renderer clears its own view on success — the Telegram plan card,
+    // the TUI's in-memory document. On a refusal the plan is still on disk, so
+    // every teardown must be gated on `outcome.removed`, or the user sees an
+    // empty plan over surviving artifacts.
+    for (name, src) in [
+        (
+            "channels/telegram/agent.rs",
+            include_str!("../channels/telegram/agent.rs"),
+        ),
+        (
+            "channels/telegram/commands_tg.rs",
+            include_str!("../channels/telegram/commands_tg.rs"),
+        ),
+        (
+            "tui/app/messaging.rs",
+            include_str!("../tui/app/messaging.rs"),
+        ),
+    ] {
+        assert!(
+            src.contains("outcome.removed"),
+            "{name} must gate its teardown on outcome.removed (#1103)"
+        );
+    }
+}

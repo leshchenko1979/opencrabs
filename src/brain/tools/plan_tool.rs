@@ -2984,15 +2984,32 @@ impl Tool for PlanTool {
                             .to_string(),
                     ));
                 }
-                let reply = if let Some(ref svc) = context.service_context {
+                let outcome = if let Some(ref svc) = context.service_context {
                     // Full discard (also clears the plan's goal).
                     crate::utils::plan_mode::discard(plan_sid, svc).await
                 } else {
-                    // No service context: just remove the plan files.
-                    crate::utils::plan_files::discard_plan(plan_sid).await;
-                    "🗑️ Plan discarded — back to no plan.".to_string()
+                    // No service context: just remove the plan files. A refused
+                    // removal leaves them in place, so it is an ERROR, never a
+                    // success line (#1103).
+                    if !crate::utils::plan_files::discard_plan(plan_sid).await {
+                        return Ok(ToolResult::error(
+                            "⚠️ Could not discard the plan: the removal receipt could not be \
+                             written, so nothing was deleted and the plan is unchanged."
+                                .to_string(),
+                        ));
+                    }
+                    return Ok(ToolResult::success(
+                        "🗑️ Plan discarded — back to no plan.".to_string(),
+                    ));
                 };
-                return Ok(ToolResult::success(reply));
+                // The tool result type carries the verdict, so a refused discard
+                // reaches the model as an error it can relay, not a cheerful
+                // success line over a plan that still exists (#1103).
+                return Ok(if outcome.removed {
+                    ToolResult::success(outcome.message)
+                } else {
+                    ToolResult::error(outcome.message)
+                });
             }
             PlanOperation::ShowPlan { full } => {
                 let show_full = full.unwrap_or(false);

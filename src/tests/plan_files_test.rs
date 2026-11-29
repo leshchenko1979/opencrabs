@@ -78,7 +78,7 @@ async fn pre_init_flag_is_durable_and_gates_state() {
         assert!(is_pre_init_editing(sid).await);
 
         // Discard clears the marker and returns to NoPlan.
-        discard_plan(sid).await;
+        let _ = discard_plan(sid).await;
         assert_eq!(plan_mode_state(sid).await, PlanModeState::NoPlan);
         assert!(!pre_init_marker_path(sid).await.exists());
     })
@@ -493,7 +493,7 @@ async fn plan_autonomy_is_a_durable_session_policy() {
 
         // A plan lifecycle does not touch the session policy.
         set_pre_init_editing(sid).await.unwrap();
-        discard_plan(sid).await;
+        let _ = discard_plan(sid).await;
         assert!(
             is_plan_autonomy(sid).await,
             "autonomy is a session policy, not cleared by plan discard"

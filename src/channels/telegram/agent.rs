@@ -1889,9 +1889,10 @@ impl TelegramAgent {
                                         state.clear_plan_review_child(session_id).await;
                                     }
                                     let cancelled = state.cancel_session(session_id).await;
-                                    let mut reply =
+                                    let outcome =
                                         crate::utils::plan_mode::discard(session_id, agent.context())
                                             .await;
+                                    let mut reply = outcome.message;
                                     if cancelled {
                                         reply =
                                             format!("⏹️ Cancelled the running turn. {reply}");
@@ -1908,13 +1909,18 @@ impl TelegramAgent {
                                     }
                                     // The Approve/Discard keyboard rides the plan
                                     // card (#580); discard removes the whole card.
-                                    crate::channels::telegram::plan_card::remove_plan_card(
-                                        &bot,
-                                        chat_id,
-                                        &state,
-                                        session_id,
-                                    )
-                                    .await;
+                                    // A REFUSED discard leaves the plan live, so the
+                                    // card must stay: removing it would hide the
+                                    // buttons for a plan that still exists (#1103).
+                                    if outcome.removed {
+                                        crate::channels::telegram::plan_card::remove_plan_card(
+                                            &bot,
+                                            chat_id,
+                                            &state,
+                                            session_id,
+                                        )
+                                        .await;
+                                    }
                                     crate::channels::telegram::send::best_effort_note(
                                         &bot, chat_id, thread_id, &reply,
                                         None,

@@ -1160,13 +1160,20 @@ impl App {
                     self.push_system_message("No active session.".to_string());
                     return true;
                 };
-                let mut reply =
+                let outcome =
                     crate::utils::plan_mode::discard(sid, self.agent_service.context()).await;
+                let mut reply = outcome.message;
                 if cancelled {
                     reply = format!("⏹️ Cancelled the running turn. {reply}");
                 }
                 self.push_system_message(reply);
-                self.plan_document = None;
+                // Drop the in-memory document only when the files are gone.
+                // On a refused discard the plan is still on disk, so clearing
+                // this would show an empty plan over surviving artifacts
+                // (#1103).
+                if outcome.removed {
+                    self.plan_document = None;
+                }
                 true
             }
             s if s == "/architecture" || s.starts_with("/architecture ") => {

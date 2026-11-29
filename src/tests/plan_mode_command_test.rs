@@ -197,7 +197,7 @@ async fn approve_refuses_no_plan_pre_init_and_running_checklist() {
             try_approve(sid, ApprovalSource::User).await,
             ApproveOutcome::Refused(_)
         ));
-        plan_files::discard_plan(sid).await;
+        let _ = plan_files::discard_plan(sid).await;
 
         // Active with a running checklist: /execute is not applicable.
         let mut plan = PlanDocument::new(sid, "Run".to_string());
@@ -255,20 +255,20 @@ async fn plan_command_sets_durable_pre_init_and_discard_clears() {
         assert_eq!(plan_mode_state(sid).await, PlanModeState::PreInitEditing);
 
         // /plan over a live design plan refuses.
-        plan_files::discard_plan(sid).await;
+        let _ = plan_files::discard_plan(sid).await;
         make_post_init(sid, GOLDEN_MD).await;
         let reply = enter_plan_mode(sid).await;
         assert!(reply.contains("already"), "got: {reply}");
 
         // /discard deletes both artifacts.
-        let reply = discard(sid, &ctx).await;
+        let reply = discard(sid, &ctx).await.message;
         assert!(reply.contains("discarded"), "got: {reply}");
         assert_eq!(plan_mode_state(sid).await, PlanModeState::NoPlan);
         assert!(!plan_md_path(sid).await.exists(), ".md must be deleted");
 
         // Pre-init discard clears the flag.
         set_pre_init_editing(sid).await.unwrap();
-        let reply = discard(sid, &ctx).await;
+        let reply = discard(sid, &ctx).await.message;
         assert!(reply.contains("pre-init"), "got: {reply}");
         assert_eq!(plan_mode_state(sid).await, PlanModeState::NoPlan);
     })
@@ -305,7 +305,7 @@ async fn discard_clears_the_plan_goal() {
             "goal must be set before discard"
         );
 
-        let reply = discard(sid, &ctx).await;
+        let reply = discard(sid, &ctx).await.message;
         assert!(reply.contains("discarded"), "got: {reply}");
         assert_eq!(plan_mode_state(sid).await, PlanModeState::NoPlan);
         assert!(
@@ -340,8 +340,15 @@ async fn discard_records_itself_in_history() {
             .id;
         let msgs = crate::services::MessageService::new(ctx.clone());
 
-        // NoPlan: nothing changed, so nothing may be written.
-        let _ = discard(sid, &ctx).await;
+        // NoPlan: nothing changed, so nothing may be written. `removed` is
+        // false here and that is correct — there was nothing to remove, which
+        // is a different outcome from a refused removal (#1103).
+        let outcome = discard(sid, &ctx).await;
+        assert!(
+            !outcome.removed,
+            "a NoPlan discard removes nothing: {}",
+            outcome.message
+        );
         assert!(
             msgs.list_messages_for_session(sid)
                 .await
@@ -352,7 +359,12 @@ async fn discard_records_itself_in_history() {
 
         // Post-init: one row naming the plan and forbidding a resume.
         make_post_init(sid, GOLDEN_MD).await;
-        let _ = discard(sid, &ctx).await;
+        let outcome = discard(sid, &ctx).await;
+        assert!(
+            outcome.removed,
+            "a discard over a healthy store must remove: {}",
+            outcome.message
+        );
         let rows = msgs.list_messages_for_session(sid).await.unwrap();
         assert_eq!(rows.len(), 1, "exactly one history line per discard");
         let row = &rows[0];
@@ -379,7 +391,12 @@ async fn discard_records_itself_in_history() {
 
         // Pre-init: plan mode turned off with no plan behind it.
         set_pre_init_editing(sid).await.unwrap();
-        let _ = discard(sid, &ctx).await;
+        let outcome = discard(sid, &ctx).await;
+        assert!(
+            outcome.removed,
+            "a discard over a healthy store must remove: {}",
+            outcome.message
+        );
         let rows = msgs.list_messages_for_session(sid).await.unwrap();
         assert_eq!(rows.len(), 2);
         assert!(
@@ -399,7 +416,7 @@ async fn show_plan_reports_each_state() {
 
         set_pre_init_editing(sid).await.unwrap();
         assert!(show_plan(sid).await.contains("pre-init"));
-        plan_files::discard_plan(sid).await;
+        let _ = plan_files::discard_plan(sid).await;
 
         make_post_init(sid, GOLDEN_MD).await;
         let s = show_plan(sid).await;
@@ -499,7 +516,7 @@ async fn editing_reminder_and_plan_state_block_follow_state() {
         assert!(block.contains("Pre-init") && block.contains("mode='design'"));
         let reminder = format_editing_reminder(None);
         assert!(reminder.contains("plan init") && !reminder.contains("operation=\"start\""));
-        plan_files::discard_plan(sid).await;
+        let _ = plan_files::discard_plan(sid).await;
 
         // Post-init: both carry the absolute .md path and forbid start.
         make_post_init(sid, GOLDEN_MD).await;
@@ -529,7 +546,7 @@ async fn plan_recovery_derives_from_state() {
         assert_eq!(PlanRecovery::for_session(sid).await, PlanRecovery::NoPlan);
         set_pre_init_editing(sid).await.unwrap();
         assert_eq!(PlanRecovery::for_session(sid).await, PlanRecovery::Editing);
-        plan_files::discard_plan(sid).await;
+        let _ = plan_files::discard_plan(sid).await;
         make_post_init(sid, GOLDEN_MD).await;
         assert_eq!(PlanRecovery::for_session(sid).await, PlanRecovery::Editing);
         assert!(matches!(

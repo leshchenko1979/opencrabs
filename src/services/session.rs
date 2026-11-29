@@ -438,7 +438,16 @@ impl SessionService {
         for id in expired {
             // Resolve first, delete second — see the note above.
             let archive = crate::utils::plan_files::archive_dir(id).await;
-            crate::utils::plan_files::discard_plan(id).await;
+            // A refused removal leaves the plan files behind, so purging the
+            // session row would strand them with nothing pointing at them. Skip
+            // this id and let the next sweep retry (#1103).
+            if !crate::utils::plan_files::discard_plan(id).await {
+                tracing::warn!(
+                    "Skipping prune of sub-agent session {id}: its plan artifacts \
+                     could not be removed (receipt write failed)"
+                );
+                continue;
+            }
             if archive.exists()
                 && let Err(e) = std::fs::remove_dir_all(&archive)
             {
