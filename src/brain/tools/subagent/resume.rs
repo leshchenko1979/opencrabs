@@ -24,7 +24,7 @@ use tokio_util::sync::CancellationToken;
 ///
 /// Deliberately does NOT cut a new tree: `worktree::create` would abandon the
 /// work the resume exists to continue.
-pub(super) fn resolve_child_dir(
+pub(crate) fn resolve_child_dir(
     agent_id: &str,
     recorded: Option<&str>,
     fallback: std::path::PathBuf,

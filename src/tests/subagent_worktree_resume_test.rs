@@ -60,7 +60,7 @@ fn a_recorded_worktree_that_is_gone_falls_back_and_warns() {
     )
     .expect("read resume.rs");
     let body_start = src
-        .find("pub(super) fn resolve_child_dir")
+        .find("fn resolve_child_dir")
         .expect("resolve_child_dir must exist");
     let body = &src[body_start..];
     let body = &body[..body.find("\n}\n").unwrap_or(body.len())];
