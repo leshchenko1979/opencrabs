@@ -380,11 +380,8 @@ pub(crate) fn plan_classic_prose(
         .iter()
         .map(|&i| sections[i].body.chars().count())
         .collect();
-    let protected: Vec<usize> = eligible
-        .iter()
-        .enumerate()
-        .filter(|&(_, i)| classes[i] == SectionClass::Required)
-        .map(|(pos, _)| pos)
+    let protected: Vec<usize> = (0..eligible.len())
+        .filter(|&pos| classes[eligible[pos]] == SectionClass::Required)
         .collect();
     let protected_total: usize = protected.iter().map(|&p| lens[p]).sum();
 
