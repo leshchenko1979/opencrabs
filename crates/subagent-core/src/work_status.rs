@@ -90,7 +90,12 @@ pub fn ensure_dir() -> std::io::Result<()> {
 /// Still the name of every record written before #991 — and of every SUB-AGENT
 /// record, which #991 deliberately left alone.
 fn legacy_status_path(id: &str) -> PathBuf {
-    status_dir().join(format!("{}.json", id))
+    legacy_status_path_in(&status_dir(), id)
+}
+
+/// [`legacy_status_path`] against a caller-resolved directory.
+fn legacy_status_path_in(dir: &Path, id: &str) -> PathBuf {
+    dir.join(format!("{}.json", id))
 }
 
 /// Path to a specific work item's status file — the single resolver every
@@ -109,7 +114,17 @@ fn legacy_status_path(id: &str) -> PathBuf {
 /// With neither on disk the legacy name is returned: it is the not-found
 /// answer, and the name a first write would use if it were not told otherwise.
 pub fn status_path(id: &str) -> PathBuf {
-    existing_status_path(id).unwrap_or_else(|| legacy_status_path(id))
+    status_path_in(&status_dir(), id)
+}
+
+/// [`status_path`] against a directory the caller resolved.
+///
+/// The sweep already holds the base it was handed; making it re-enter
+/// [`status_dir`] (and through it the host) would let one leg read its status
+/// records out of a different home than the captures it is sweeping — the same
+/// double resolution [`sweep_stale_runs_in`] exists to remove.
+fn status_path_in(dir: &Path, id: &str) -> PathBuf {
+    existing_status_path_in(dir, id).unwrap_or_else(|| legacy_status_path_in(dir, id))
 }
 
 /// Path for a NEW command run's status file (#991): `<session_id>__<id>.json`.
@@ -156,11 +171,16 @@ pub fn is_agent_status_file_name(name: &str) -> bool {
 
 /// The file already on disk for `id`, under either naming scheme.
 fn existing_status_path(id: &str) -> Option<PathBuf> {
-    let legacy = legacy_status_path(id);
+    existing_status_path_in(&status_dir(), id)
+}
+
+/// [`existing_status_path`] against a caller-resolved directory.
+fn existing_status_path_in(dir: &Path, id: &str) -> Option<PathBuf> {
+    let legacy = dir.join(format!("{}.json", id));
     if legacy.exists() {
         return Some(legacy);
     }
-    session_named_path(id)
+    session_named_path_in(dir, id)
 }
 
 /// Resolved session-qualified names for the CURRENT status dir (#991).
@@ -178,19 +198,22 @@ fn existing_status_path(id: &str) -> Option<PathBuf> {
 /// second — the cost the sweeps in this module go to some length to avoid.
 static SESSION_NAMES: RwLock<Option<(PathBuf, HashMap<String, PathBuf>)>> = RwLock::new(None);
 
-/// The `<session>__<id>.json` file for `id`, if one exists.
+/// The `<session>__<id>.json` file for `id`, if one exists, in `dir`.
 ///
 /// The separator is `__` because a session id is a hyphenated UUID: `_` would
 /// be legal inside neither half but `__` also cannot be produced by joining two
 /// UUIDs accidentally, and — the part that matters to readers — it leaves the
 /// stem's FIRST `.` as the extension boundary that `sweep_stale_runs` splits
 /// captures on.
-fn session_named_path(id: &str) -> Option<PathBuf> {
-    let dir = status_dir();
+///
+/// The cache is keyed on the directory, so a sweep pointed at its own base
+/// cannot be answered out of another directory's snapshot — the same
+/// isolation `status_dir`-keyed entries already relied on.
+fn session_named_path_in(dir: &Path, id: &str) -> Option<PathBuf> {
     {
         let cache = SESSION_NAMES.read().unwrap_or_else(|e| e.into_inner());
         if let Some((cached_dir, names)) = cache.as_ref()
-            && *cached_dir == dir
+            && cached_dir == dir
             && let Some(path) = names.get(id)
             && path.exists()
         {
@@ -203,7 +226,7 @@ fn session_named_path(id: &str) -> Option<PathBuf> {
     // the lexicographically smaller path wins — so two hosts with the same
     // bytes answer the same way.
     let mut names: HashMap<String, PathBuf> = HashMap::new();
-    if let Ok(entries) = fs::read_dir(&dir) {
+    if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
             let path = entry.path();
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -227,7 +250,7 @@ fn session_named_path(id: &str) -> Option<PathBuf> {
     }
     let found = names.get(id).cloned();
     let mut cache = SESSION_NAMES.write().unwrap_or_else(|e| e.into_inner());
-    *cache = Some((dir, names));
+    *cache = Some((dir.to_path_buf(), names));
     found
 }
 
@@ -1851,7 +1874,32 @@ pub fn cleanup_stale(windows: StaleWindows) -> std::io::Result<(usize, usize)> {
 /// collapses a run's reads into one — up to four files per run (two streams plus
 /// two truncation markers), two on the measured tree.
 pub fn sweep_stale_runs(windows: StaleWindows) -> std::io::Result<(usize, usize)> {
-    let runs = runs_dir();
+    sweep_stale_runs_in(runs_dir(), status_dir(), windows)
+}
+
+/// The same sweep against directories the CALLER resolved.
+///
+/// A caller that already resolved the profile home for its other legs must not
+/// make this one resolve it a second time. Two resolutions are two chances to
+/// disagree: `logging::cleanup_old_temp_files` reads the home through
+/// `opencrabs_home()` (override-aware), while [`runs_dir`] reads it through
+/// [`crate::host::host`] — and in a unit-test binary nothing installed a host,
+/// so the purge swept `<home>/tmp/runs` while the capture under test was
+/// written to `/tmp/opencrabs-no-host-installed/tmp/runs`. The test was right
+/// and the seam was wrong: the leg that owns the directory passes it.
+///
+/// Both directories are passed, not derived from one another. A test override
+/// points `runs_dir()` and `status_dir()` at the SAME bare path (both read the
+/// one override slot), so deriving the status sibling from the runs parent
+/// would send the liveness lookup somewhere the records are not.
+///
+/// Production is unaffected — both resolutions return the same paths there —
+/// but the crate stops needing a global it was handed values for.
+pub fn sweep_stale_runs_in(
+    runs: PathBuf,
+    detached: PathBuf,
+    windows: StaleWindows,
+) -> std::io::Result<(usize, usize)> {
     if !runs.exists() {
         return Ok((0, 0));
     }
@@ -1901,7 +1949,7 @@ pub fn sweep_stale_runs(windows: StaleWindows) -> std::io::Result<(usize, usize)
             .to_string();
 
         let status = status_by_run.entry(run_id.clone()).or_insert_with(|| {
-            fs::read_to_string(status_path(&run_id))
+            fs::read_to_string(status_path_in(&detached, &run_id))
                 .ok()
                 .and_then(|data| serde_json::from_str::<WorkStatus>(&data).ok())
         });

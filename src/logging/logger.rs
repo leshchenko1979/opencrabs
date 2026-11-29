@@ -676,7 +676,11 @@ pub fn cleanup_old_temp_files(max_age_days: u64, command_run_days: u64) -> usize
         retention_age(command_run_days),
         Some(max_age),
     );
-    match crate::brain::agent::service::work_status::sweep_stale_runs(windows) {
+    match crate::brain::agent::service::work_status::sweep_stale_runs_in(
+        home_tmp.join("runs"),
+        home_tmp.join("detached"),
+        windows,
+    ) {
         Ok((_scanned, runs_removed)) => removed += runs_removed,
         Err(e) => tracing::warn!("Failed to sweep run captures for aged temp files: {e}"),
     }

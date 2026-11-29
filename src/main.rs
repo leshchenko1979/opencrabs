@@ -62,6 +62,20 @@ async fn main() -> Result<()> {
         tracing::info!("🧹 Cleaned up {} old log file(s)", removed);
     }
 
+    // Install the sub-agent runtime's host adapter BEFORE anything reaches the
+    // runtime (#1119). The runtime lives in its own crate and answers every
+    // host question — profile home, retention windows, delivery route — through
+    // this one trait object. It must be installed before the FIRST such call,
+    // and the temp-file purge below is one: `work_status::sweep_stale_runs`
+    // resolves `runs_dir()` through the host, so installing this afterwards
+    // left the runs leg sweeping `/tmp/opencrabs-no-host-installed/tmp/runs`
+    // on every boot while the real `tmp/runs` (52k files on `ops`) grew
+    // unswept. The purge now passes its directories down instead, so the leg
+    // no longer depends on this ordering — but the invariant "installed before
+    // any runtime call" is the one the trait documents, and boot is where it
+    // holds.
+    opencrabs::brain::tools::subagent_host::install_host();
+
     // Clean up orphaned temp files — channel uploads (tg_photo_*, wa_img_*) and
     // the tool-output spill dir — older than `[agent.retention].tool_output_files`
     // (or the deprecated flat key it replaced, #844), and finished detached
@@ -88,12 +102,6 @@ async fn main() -> Result<()> {
     if removed > 0 {
         tracing::info!("🧹 Cleaned up {} orphaned temp file(s)", removed);
     }
-
-    // Install the sub-agent runtime's host adapter before any sub-agent work
-    // can run (#1119). The runtime lives in its own crate and reaches the
-    // binary only through this one trait object; without it, runtime records
-    // would land in a temp dir instead of the profile home.
-    opencrabs::brain::tools::subagent_host::install_host();
 
     // Run CLI application
     let result = cli::run().await;
