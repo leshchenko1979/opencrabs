@@ -3447,7 +3447,7 @@ async fn spawn_plan_worker(
         .parent_tool_registry
         .clone()
         .ok_or_else(|| ToolError::Execution("no parent tool registry wired".to_string()))?;
-    let spawn_tool = crate::brain::tools::subagent::SpawnAgentTool::new(manager, registry);
+    let spawn_tool = crate::brain::tools::subagent_host::SpawnAgentTool::new(manager, registry);
     // Worker purity (#1195): plan workers cannot nest further sub-agents or
     // background tasks, and run READ-ONLY by default (drift guard: workers
     // must not re-execute changes their siblings may have made). They verify

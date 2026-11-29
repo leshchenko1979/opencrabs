@@ -1,20 +1,33 @@
-//! Sub-Agent Spawning Tools
+//! Sub-Agent RUNTIME
 //!
-//! Provides 7 tools for multi-agent orchestration inspired by codex-rs:
-//! spawn_agent, wait_agent, send_input, stop_agent, resume_agent, and the
-//! #852 progress pair (report_progress for the child, agent_progress for the
-//! parent).
+//! The roster ([`SubAgentManager`]), the durable work-status records, the
+//! progress ledger, boot reconciliation, the worktree isolation and the
+//! spawn/resume run loops. Each child gets a forked context, its own
+//! CancellationToken, and runs in a background tokio task that the parent can
+//! wait on, steer, stop or resume by agent_id.
 //!
-//! Each child agent gets a forked context, its own CancellationToken,
-//! and runs in a background tokio task. The parent can wait, send input,
-//! stop, or resume any child by agent_id.
+//! # This module does not know what a tool is (#1111)
+//!
+//! The eight `Tool` impls that expose this runtime to a model — `spawn_agent`,
+//! `wait_agent`, `send_input`, `stop_agent`, `resume_agent`, `session_notify`
+//! and the #852 progress pair — live in
+//! [`subagent_host`](super::subagent_host), one level up. They are the
+//! adapters; this is the machinery. Nothing in this directory names the tool
+//! framework, which is what makes it extractable into its own crate: the only
+//! remaining upward arrow is `AgentService::new`, the one concrete runtime type
+//! the child loop drives.
+//!
+//! The split is enforced by a grep: no path under this directory may name the
+//! tool framework outside `#[cfg(test)]`. That grep is the acceptance criterion
+//! for #1111, and it is why the host adapters — not the runtime — carry every
+//! `Tool`, `ToolResult`, `ToolRegistry` and `plan_gate` reference.
 //!
 //! # Surface (#1109)
 //!
 //! The `pub use` list below IS this module's surface: it is what the rest of
-//! the crate — and a future extraction of this module into its own crate — is
-//! allowed to name. Production code outside this directory reaches items ONLY
-//! through that list.
+//! the crate — the host adapters above it, and a future extraction of this
+//! module into its own crate — is allowed to name. Production code outside this
+//! directory reaches items ONLY through that list.
 //!
 //! The submodules are `pub(crate)`, not private. That is deliberate and is the
 //! weakest visibility the crate's own tests permit: the integration tests under
@@ -31,40 +44,30 @@
 //! becomes real.
 
 pub(crate) mod agent_type;
-pub(crate) mod brain;
 pub(crate) mod ledger;
 pub(crate) mod manager;
-pub(crate) mod notify;
 pub(crate) mod progress;
 pub(crate) mod provider_pair;
 pub(crate) mod reconcile;
-mod resume;
-mod send_input;
+pub(crate) mod resume;
 pub(crate) mod spawn;
-mod stop;
-mod wait;
 pub(crate) mod worktree;
 
-pub use agent_type::ALWAYS_EXCLUDED;
-pub use agent_type::{build_child_registry, build_child_registry_gated, map_deprecated_agent_type};
+pub use agent_type::{ALWAYS_EXCLUDED, map_deprecated_agent_type};
 pub use manager::{DrainOutcome, ResolvedAgent, SubAgent, SubAgentManager, SubAgentState};
-pub use notify::SessionNotifyTool;
-pub use progress::{AgentProgressTool, ReportProgressTool};
+pub use provider_pair::{ChildPair, ProviderSource, child_pair};
+pub use reconcile::reconcile_orphaned_agents;
+pub use resume::{ResumeRun, start_resume};
+pub use spawn::{completion_message, live_cap_refusal};
 // Internal helper: `pub(crate)` visibility means it cannot ride the `pub use`
 // surface (E0364). It is re-exported at crate scope only, which is what
 // `child_watchdog` needs to render a progress line.
 pub(crate) use progress::snapshot_line;
-pub use reconcile::reconcile_orphaned_agents;
-pub use resume::ResumeAgentTool;
-// #1108: the resume directory choice is a pure function, re-exported so its
-// three cases are testable without a provider, a service context or a live
-// session. One function, not the module — `resume` stays private.
+// Same reason, and the same E0364 rule: `pub(crate)` cannot ride `pub use`.
+// The host half reaches `resolve_child_dir` through its own module path, so
+// this alias exists for the integration tests that drive it directly.
 #[cfg(test)]
 pub(crate) use resume::resolve_child_dir;
-pub use send_input::SendInputTool;
-pub use spawn::{SpawnAgentTool, completion_message, live_cap_refusal};
-pub use stop::StopAgentTool;
-pub use wait::WaitAgentTool;
 
 /// Spawn label for the plan-review worker (#155). Shared by the Telegram plan
 /// card (which sends it) and by anything that needs to NAME the worker in a
@@ -79,3 +82,19 @@ pub(crate) const PLAN_REVIEW_LABEL: &str = "plan-review";
 
 /// Spawn label for the implementation review worker (#234).
 pub(crate) const REVIEW_IMPL_LABEL: &str = "review-implementation";
+
+// ── Test-only re-exports of the host adapters ───────────────────────────────
+//
+// The integration tests under `src/tests/` were written against this module's
+// pre-split surface, and the split must not churn seventeen test files for a
+// rename. These aliases keep the paths they already use (`subagent::SpawnAgentTool`,
+// `subagent::build_child_registry`, `subagent::notify::*`, …) resolving without
+// putting a `#[cfg(test)]`-invisible production arrow from the runtime up to
+// the adapters. Compiling without `cfg(test)` — the crate that ships, and the
+// future runtime crate — never sees them.
+#[cfg(test)]
+pub(crate) use super::subagent_host::{
+    AgentProgressTool, ReportProgressTool, ResumeAgentTool, SendInputTool, SessionNotifyTool,
+    SpawnAgentTool, StopAgentTool, WaitAgentTool, brain, build_child_registry,
+    build_child_registry_gated, notify,
+};

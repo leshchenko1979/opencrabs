@@ -165,7 +165,7 @@ fn the_attention_wake_is_throttled_per_agent() {
 
 #[test]
 fn report_progress_notifies_only_for_the_two_stuck_kinds() {
-    let src = std::fs::read_to_string(repo_path("src/brain/tools/subagent/progress.rs"))
+    let src = std::fs::read_to_string(repo_path("src/brain/tools/subagent_host/progress.rs"))
         .expect("cannot read progress.rs");
 
     assert!(
@@ -215,8 +215,8 @@ fn every_child_prompt_carries_the_answer_channel() {
     // resumed child is just as able to park as a fresh one, and a child that
     // has been told it has no answer channel guesses instead of asking.
     for rel in [
-        "src/brain/tools/subagent/spawn.rs",
-        "src/brain/tools/subagent/resume.rs",
+        "src/brain/tools/subagent_host/spawn.rs",
+        "src/brain/tools/subagent_host/resume.rs",
     ] {
         let src = std::fs::read_to_string(repo_path(rel))
             .unwrap_or_else(|e| panic!("cannot read {rel}: {e}"));

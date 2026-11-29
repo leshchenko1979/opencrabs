@@ -1,0 +1,544 @@
+//! spawn_agent tool — creates a child agent with forked context.
+//!
+//! The host half of the spawn seam (#1111): input parsing, grant resolution,
+//! the plan-gate strip, the child registry build and the `AgentService`
+//! construction. The child's run loop lives in
+//! [`subagent::spawn`](crate::brain::tools::subagent::spawn), which this module
+//! hands a plain `ChildLaunch`.
+//!
+//! The `AgentService` is the one upward arrow the extraction keeps: it is a
+//! runtime type the child loop drives, not a tool-framework type.
+
+use super::{brain, build_child_registry_gated};
+use crate::brain::agent::service::work_status::AgentGrant;
+use crate::brain::tools::error::{Result, ToolError};
+use crate::brain::tools::subagent::live_cap_refusal;
+use crate::brain::tools::subagent::manager::SubAgentManager;
+use crate::brain::tools::subagent::map_deprecated_agent_type;
+use crate::brain::tools::subagent::provider_pair::{self, ProviderSource};
+use crate::brain::tools::subagent::spawn::{ChildLaunch, launch_child, live_cap};
+use crate::brain::tools::subagent::worktree;
+use crate::brain::tools::r#trait::{Tool, ToolCapability, ToolExecutionContext, ToolResult};
+use async_trait::async_trait;
+use serde_json::Value;
+use std::sync::Arc;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+pub struct SpawnAgentTool {
+    manager: Arc<SubAgentManager>,
+    parent_registry: Arc<crate::brain::tools::ToolRegistry>,
+}
+
+impl SpawnAgentTool {
+    pub fn new(
+        manager: Arc<SubAgentManager>,
+        parent_registry: Arc<crate::brain::tools::ToolRegistry>,
+    ) -> Self {
+        Self {
+            manager,
+            parent_registry,
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for SpawnAgentTool {
+    fn name(&self) -> &str {
+        "spawn_agent"
+    }
+
+    fn description(&self) -> &str {
+        "Spawn a subagent (sub-agent / child agent) for work that would otherwise burn this \
+         session's context: long-running or multi-source research, bulk file processing, or \
+         code development across several files. It gets its own session, runs in the \
+         background, and is resumable by id. Do NOT spawn for a single command, one file \
+         read, or a one-line edit — delegating costs more than doing. Independent items can \
+         run in parallel. Returns an agent_id. Reading it back: the completion \
+         wake is the normal path — you are woken with its result. Mid-run, the child reports \
+         via report_progress and you read agent_progress <id>; steer a running child \
+         with send_input <id>, and continue one that ended its turn with resume_agent <id>. \
+         wait_agent is the EXCEPTION, for a genuine precondition such as before resume_agent \
+         — never to wait for work you will be woken for. A child that goes QUIET is \
+         watched too: when it has produced no new output for ten minutes the daemon tells \
+         you in your own context, unprompted — you will be told, so do not poll it and do \
+         not spawn a replacement for work that is still running. \
+         There is also a hard cap on how many children this session may have ALIVE at once \
+         (`[agent] max_live_subagents`, default 8): a spawn past it is refused with the \
+         current count, so collect with wait_agent or free one with stop_agent before \
+         spawning more. Finished children (completed / failed / stopped) hold no slot. \
+         \n\nProvider and model resolution (highest priority first): \
+         (1) the optional `provider` / `model` parameters on THIS call, \
+         (2) the user's config.toml `[agent]` keys `subagent_provider` / `subagent_model`, \
+         (3) the parent session's provider with that provider's default model. \
+         Use the per-call params when a single skill orchestrates multiple steps that each \
+         want a different model (for example: plan with one model, code with another, review \
+         with a third). Use the config keys when every sub-agent in the session should share \
+         the same routing. Use no override to let the child inherit the parent."
+    }
+
+    fn input_schema(&self) -> Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "prompt": {
+                    "type": "string",
+                    "description": "The task/instruction for the child agent to execute"
+                },
+                "label": {
+                    "type": "string",
+                    "description": "Short human-readable label for this sub-agent (e.g., 'refactor-auth', 'test-runner')"
+                },
+                "allow_nested": {
+                    "type": "boolean",
+                    "description": "Whether THIS CHILD may spawn further sub-agents or background tasks (#1195). Default true. Set false for pure workers: any spawn_agent call it makes is refused, and its long bash commands run attached instead of detached. Plan workers are always spawned with false."
+                },
+                "read_only": {
+                    "type": "boolean",
+                    "description": "Spawn this child with a read-restricted tool registry (#1173): file reads, glob/grep/ls and web research only — no writes, no bash, no spawning. Use for exploration, code review, and research children. Omit or false for a full-capability worker (still minus recursive/dangerous tools)."
+                },
+                "include_brain": {
+                    "type": "boolean",
+                    "description": "Whether to pre-inject workspace brain files (SOUL.md, USER.md, AGENTS.md) into the child agent (#145). Default false (lean execution — sub-agents query workspace files on demand via load_brain_file). Set true when delegating full co-worker tasks that need immediate ambient access to all workspace rules and personality."
+                },
+                "provider": {
+                    "type": "string",
+                    "description": "Optional provider override for THIS spawn (e.g., 'zhipu', 'openrouter', 'custom:my-provider'). Highest precedence — overrides config.agent.subagent_provider and parent inheritance. Use to route this single sub-agent differently from the global subagent config."
+                },
+                "model": {
+                    "type": "string",
+                    "description": "Optional model override for THIS spawn (model id as the chosen provider accepts it, e.g., 'glm-5', 'deepseek-coder'). Highest precedence — overrides config.agent.subagent_model. Pair with `provider` when the model lives on a provider other than the parent session's."
+                },
+                "plan_session": {
+                    "type": "string",
+                    "description": "Optional session UUID whose plan state this child operates on (#908). When set, the child's plan tool resolves that session's plan (JSON, design .md, markers, task goal) instead of its own. Plan-driven execution passes the parent session id here so a task worker sees the parent's checklist; the child's own session stays fresh. Omit for normal sub-agents."
+                }
+            },
+            "required": ["prompt"]
+        })
+    }
+
+    fn capabilities(&self) -> Vec<ToolCapability> {
+        vec![ToolCapability::SystemModification]
+    }
+
+    fn requires_approval(&self) -> bool {
+        true
+    }
+
+    async fn execute(&self, input: Value, context: &ToolExecutionContext) -> Result<ToolResult> {
+        // Nesting enforcement (#1195): children spawned with allow_nested=false
+        // are pure workers. Root / unmanaged sessions pass freely.
+        if let Some(ref mgr) = context.subagent_manager
+            && !mgr.nesting_allowed_for_session(context.session_id)
+        {
+            return Ok(ToolResult::error(
+                "refused: this agent was spawned without nesting permissions \
+                 (allow_nested=false) and may not spawn further sub-agents"
+                    .to_string(),
+            ));
+        }
+        let prompt = input
+            .get("prompt")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| ToolError::InvalidInput("'prompt' is required".into()))?
+            .to_string();
+
+        let label = input
+            .get("label")
+            .and_then(|v| v.as_str())
+            .unwrap_or("sub-agent")
+            .to_string();
+
+        // Resolve the child's capability grant (#1173). Explicit `read_only`
+        // wins; a deprecated typed `agent_type` maps to its historical
+        // effective grant (loudly); anything else defaults to full access.
+        // Nesting grant (#1195): absent = true (backward compatible). A
+        // non-boolean is a hard error, mirroring read_only above.
+        let allow_nested = match input.get("allow_nested") {
+            None | Some(serde_json::Value::Bool(_)) => input
+                .get("allow_nested")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true),
+            Some(_) => {
+                return Ok(ToolResult::error(
+                    "'allow_nested' must be a boolean (true = child may nest spawns/detach, false = pure worker)"
+                        .to_string(),
+                ));
+            }
+        };
+
+        // A non-boolean `read_only` is a hard error, not a silent default —
+        // the caller asked for a specific capability and must not get a
+        // different one because of a type mistake.
+        let explicit_read_only = match input.get("read_only") {
+            Some(v) => Some(v.as_bool().ok_or_else(|| {
+                ToolError::InvalidInput(
+                    "'read_only' must be a boolean (true = restricted registry, false = full)"
+                        .into(),
+                )
+            })?),
+            None => None,
+        };
+
+        // Brain pre-injection flag (#145): absent = false (lean default).
+        // Non-boolean is a hard error.
+        let include_brain = match input.get("include_brain") {
+            None | Some(serde_json::Value::Bool(_)) => input
+                .get("include_brain")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            Some(_) => {
+                return Ok(ToolResult::error(
+                    "'include_brain' must be a boolean (true = pre-inject workspace brain, false = lean)"
+                        .to_string(),
+                ));
+            }
+        };
+        // The plan-review exception (#1075): a WRITE PRIVILEGE, read from the
+        // TRUSTED execution context — never from `input`. The tool schema is
+        // model-authored, so a privilege a model could request by emitting
+        // `{"plan_review": true}` would be the very defect #1075 closed, with
+        // the string swapped for a boolean. `context.plan_review_worker` is set
+        // by code, in the one caller that legitimately mints this worker (the
+        // plan card's Review button). A `plan_review` key in the model's tool
+        // input is ignored by construction: nothing reads it.
+        let plan_review = context.plan_review_worker;
+
+        let deprecated_raw = input
+            .get("agent_type")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let (read_only, deprecation_note) = match (explicit_read_only, deprecated_raw) {
+            (Some(ro), _) => (ro, None),
+            (None, Some(raw)) => {
+                let grant = map_deprecated_agent_type(&raw).map_err(ToolError::InvalidInput)?;
+                tracing::warn!(
+                    "spawn_agent called with deprecated agent_type='{raw}'; \
+                     mapped to read_only={grant}. Pass read_only explicitly (#1173)."
+                );
+                (
+                    grant,
+                    Some(format!(
+                        "Deprecated agent_type '{raw}' resolved to read_only={grant}; pass read_only explicitly."
+                    )),
+                )
+            }
+            (None, None) => (false, None),
+        };
+
+        // Optional plan-state override (#908 option A): plan-driven
+        // execution hands the child the PARENT's session id so the worker's
+        // plan tool resolves the parent's checklist while the worker session
+        // itself stays fresh. A malformed UUID is a hard error — silently
+        // falling back to the child's own session would let the worker run
+        // against an empty plan and report success on nothing.
+        let plan_session_override = match input
+            .get("plan_session")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => Some(uuid::Uuid::parse_str(raw).map_err(|e| {
+                ToolError::InvalidInput(format!("'plan_session' must be a valid UUID: {e}"))
+            })?),
+            None => None,
+        };
+
+        // Live-child admission cap (#1084). Placed here — after every input
+        // check above, and above session creation, the worktree cut and the
+        // spawn task: a refusal must cost nothing, and this is the last moment
+        // at which nothing has been created. Nothing below this line runs
+        // unless a slot was granted, so a malformed call still gets its own
+        // error rather than a cap refusal it cannot act on.
+        //
+        // Counted on `self.manager` — the SAME roster the child is inserted
+        // into at the bottom of this function — and scoped to this session's
+        // own children, because the remedies named in the refusal
+        // (`wait_agent`, `stop_agent`) resolve ids through `resolve`, which
+        // refuses a child whose parent is another session. A process-wide
+        // count would refuse a parent for slots it cannot free.
+        //
+        // `try_admit_child` also RESERVES the slot, because a parallel tool
+        // batch can run several spawns at once and each would otherwise read
+        // the same live count and all admit. The guard is held for the rest of
+        // this call and released by its `Drop` — on the success path AND on
+        // every `?` exit below — so a failed spawn never eats a slot.
+        //
+        // Held as `let _admission` (not a bare `_`), so the guard lives to the
+        // end of the function: the register-before-spawn change at the bottom
+        // of this function (#1082) then merges without touching this block.
+        // The reservation therefore outlives `insert` by the receipt-formatting
+        // tail, which over-counts by one for a few microseconds — the safe
+        // direction (a spurious refusal, never a spurious admission).
+        let cap = live_cap();
+        let _admission = match self.manager.try_admit_child(context.session_id, cap) {
+            Ok(guard) => guard,
+            Err(occupancy) => {
+                return Ok(ToolResult::error(live_cap_refusal(cap, occupancy)));
+            }
+        };
+
+        // We need a ServiceContext to create a session for the child
+        let service_context = context
+            .service_context
+            .as_ref()
+            .ok_or_else(|| ToolError::Execution("No service context available".into()))?
+            .clone();
+
+        // Create a new session for the child agent. It records the spawning
+        // lane's own session id as its parent (#192), so a child uuid resolves
+        // back to the lane that owns it in one query — instead of notifying a
+        // black hole or being reconstructed from a status file a restart may
+        // have replaced.
+        let session_service = crate::services::SessionService::new(service_context.clone());
+        let child_session = session_service
+            .create_session_with_provider(
+                Some(format!("subagent: {}", label)),
+                None,
+                None,
+                None,
+                Some(context.session_id),
+            )
+            .await
+            .map_err(|e| ToolError::Execution(format!("Failed to create child session: {}", e)))?;
+
+        let child_session_id = child_session.id;
+        let agent_id = SubAgentManager::generate_id();
+        // Cut before the child is built so its working directory can point at
+        // the new tree from the first turn.
+        let worktree = worktree::create(&context.working_dir(), &agent_id);
+
+        // Create cancel token and input channel for the child
+        let cancel_token = CancellationToken::new();
+        let (input_tx, input_rx) = mpsc::unbounded_channel::<String>();
+
+        // Per-call provider / model overrides, read from the tool
+        // call's input. Precedence (issue #152): per-call > config >
+        // parent inheritance. Empty strings are treated as unset so an
+        // optional schema field passed as "" doesn't accidentally
+        // resolve to an invalid provider name.
+        let call_provider = input
+            .get("provider")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let call_model = input
+            .get("model")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        // Load config and extract model override before entering block scope
+        let config = crate::config::Config::load()
+            .map_err(|e| ToolError::Execution(format!("Config load failed: {}", e)))?;
+        // Precedence: per-call > config > parent default, for provider and
+        // model alike; the winning value is normalised so "custom:<name>"
+        // or "<provider>/<model>" resolves to the provider it names (#1316).
+        // When the model is None the child uses its provider's default.
+        let child =
+            provider_pair::child_pair(&config, call_provider.as_deref(), call_model.as_deref());
+        let model_override = child.model.clone();
+        let effective_provider_name = child.provider.clone();
+
+        // Resolve the child's capability grant ONCE, before anything is built
+        // (#1075, #1079). The registry and the persisted status file must
+        // describe the SAME child: recording a grant derived from the caller's
+        // `read_only` alone, while the registry had additionally been stripped
+        // for an Editing parent, is precisely the drift that let `resume_agent`
+        // hand a stripped child its write tools back.
+        let grant = if plan_review {
+            AgentGrant::plan_review_worker(read_only, include_brain, allow_nested)
+        } else {
+            AgentGrant::new(read_only, include_brain, allow_nested)
+        };
+
+        // What the child will ACTUALLY be able to do: the caller's grant OR the
+        // #649 Editing-parent strip. Needed out here for the two pieces of PROSE
+        // that describe the child — the capability note it reads and the
+        // `Access:` line its parent reads — because both must describe the
+        // registry it really holds, not the grant it asked for (#1075).
+        //
+        // Deliberately NOT folded into `grant`: the strip is re-derived on
+        // every registry build, so a child whose parent leaves Editing later
+        // regains write access (#1079), and freezing it into the persisted
+        // grant would lock it out for life. `build_child_registry_gated` makes
+        // the same decision again for the registry itself — it stays the single
+        // authority for what the child can DO; this value only decides what we
+        // SAY about it.
+        let effective_read_only = read_only
+            || crate::brain::tools::plan_gate::editing_parent_strips(
+                context.session_id,
+                plan_review,
+            )
+            .await;
+
+        // Build a minimal AgentService for the child
+        let child_service = {
+            // Use the resolved per-call/config provider if any,
+            // otherwise inherit parent's. The fallback-on-failure
+            // path keeps a typo in the override from breaking the
+            // spawn entirely — same shape as the prior config-only
+            // resolution.
+            let provider = if let Some(ref provider_name) = effective_provider_name {
+                match crate::brain::provider::create_provider_by_name(&config, provider_name).await
+                {
+                    Ok(p) => {
+                        let source = match child.source {
+                            ProviderSource::PerCall => "per-call",
+                            ProviderSource::Config => "config",
+                        };
+                        tracing::info!("Sub-agent using {source} provider '{provider_name}'");
+                        p
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            "Sub-agent provider '{}' failed: {e}, falling back to parent",
+                            provider_name
+                        );
+                        crate::brain::provider::create_provider(&config)
+                            .await
+                            .map_err(|e| {
+                                ToolError::Execution(format!("Failed to create provider: {}", e))
+                            })?
+                    }
+                }
+            } else {
+                crate::brain::provider::create_provider(&config)
+                    .await
+                    .map_err(|e| {
+                        ToolError::Execution(format!("Failed to create provider: {}", e))
+                    })?
+            };
+
+            // Build the child's tool registry through the ONE gated
+            // constructor (#1075, #1079). It applies, in order: the base child
+            // registry, the caller's `read_only` grant, and the #649
+            // Editing-parent strip unless this child is the typed plan-review
+            // worker. The grant passed here is the SAME value persisted below,
+            // so a resume rebuilds what the child actually ran with.
+            let child_registry = build_child_registry_gated(
+                &self.parent_registry,
+                &self.manager,
+                // The child's own session is fresh and resolves to NoPlan, so
+                // the PARENT's plan state is the one that governs it (#649).
+                context.session_id,
+                &grant,
+                // Typed, from the grant — never `label == PLAN_REVIEW_LABEL`.
+                grant.plan_review,
+            )
+            .await;
+
+            // A private checkout for this child (#1151). A fan-out spawns
+            // several at once against one tree, so they collide by
+            // construction rather than by coincidence. `None` is a normal
+            // outcome — outside a repository, or if git refuses — and means
+            // the child works where it always did.
+            let child_dir = worktree
+                .as_ref()
+                .map(|w| w.path.clone())
+                .unwrap_or_else(|| context.working_dir());
+
+            let system_brain = brain::child_system_brain(
+                include_brain,
+                &child_dir,
+                model_override.as_deref(),
+                effective_provider_name.as_deref(),
+            );
+
+            let mut agent =
+                crate::brain::agent::AgentService::new(provider, service_context.clone(), &config)
+                    .await
+                    .with_tool_registry(child_registry)
+                    .with_auto_approve_tools(true) // children auto-approve (parent already approved spawn)
+                    .with_working_directory(child_dir)
+                    // #129: a sub-agent is a headless session (owner ruling C)
+                    // — backstop flag so interactive-only tools hard-error.
+                    .with_headless(true)
+                    .with_plan_session_override(plan_session_override);
+
+            if let Some(brain) = system_brain {
+                agent = agent.with_system_brain(brain);
+            }
+
+            Arc::new(agent)
+        };
+
+        // Typed preambles are gone (#1173, Proposal B): a restricted child
+        // gets one factual capability line derived from its actual grant —
+        // no role-play text that could drift from what the registry truly
+        // allows. Full-access children receive just the task.
+        // #145: stacked capability + lean context note via child_prompt.
+        // #129 (owner ruling A): a sub-agent is a headless session — the
+        // self-containedness preamble rides on EVERY spawned child prompt,
+        // below the capability note and the context note, above the task
+        // (child_prompt emits notes-then-task, so the preamble slots
+        // between them; byte-exact task preserved).
+        let stacked = brain::child_prompt(effective_read_only, include_brain, &prompt);
+        let notes_len = stacked.len() - prompt.len();
+        let full_prompt = format!(
+            "{}{}{}{}",
+            &stacked[..notes_len],
+            crate::cli::tool_setup::HEADLESS_PREAMBLE.trim_start_matches('\n'),
+            // #859: the preamble just told this child it cannot ask anyone
+            // anything. It can — its parent is one `report_progress` away —
+            // and without this line a blocked child guesses instead of
+            // parking. Slotted beside the preamble, above the task.
+            crate::cli::tool_setup::SUBAGENT_ANSWER_CHANNEL.trim_start_matches('\n'),
+            &stacked[notes_len..]
+        );
+
+        // Everything below this line is the RUNTIME's job (#1111): the durable
+        // status record, roster registration before the task starts, the
+        // prompt → wait → prompt loop, and the single settle on every exit.
+        // The host half's part ends here, with the child built and its prompt
+        // stacked; it hands the runtime an `Arc<AgentService>` and values, so
+        // no tool type crosses the line.
+        launch_child(
+            self.manager.clone(),
+            ChildLaunch {
+                child_service,
+                child_session_id,
+                parent_session_id: context.session_id,
+                label: label.clone(),
+                task: prompt.clone(),
+                full_prompt,
+                grant,
+                worktree,
+                model_override,
+                agent_id: agent_id.clone(),
+                cancel_token,
+                input_tx,
+                input_rx,
+            },
+        )
+        .map_err(ToolError::Execution)?;
+
+        Ok(ToolResult::success(format!(
+            "Spawned sub-agent '{}' with id: {}\nSession: {}\nAccess: {}\nBrain: {}\n\
+             Talk to it: `send_input {}` steers a running child or answers one parked \
+             mid-round; `resume_agent {}` continues one that ended its turn to ask; \
+             `agent_progress {}` reads its progress without waiting; it wakes you with its \
+             result when it finishes, so do not `wait_agent` for it.\nPrompt: {}{}",
+            label,
+            agent_id,
+            child_session_id,
+            if effective_read_only {
+                "read-only (#1173): reads/search/research only"
+            } else {
+                "full (minus recursive/dangerous tools)"
+            },
+            brain::brain_status_label(include_brain),
+            agent_id,
+            agent_id,
+            agent_id,
+            prompt,
+            deprecation_note
+                .as_deref()
+                .map(|n| format!("\nNote: {n}"))
+                .unwrap_or_default()
+        )))
+    }
+}

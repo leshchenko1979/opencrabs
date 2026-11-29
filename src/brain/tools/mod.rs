@@ -89,7 +89,13 @@ pub mod tool_search;
 pub mod write_opencrabs_file;
 
 // Tool implementations - Phase 5: Multi-Agent Orchestration
+//
+// `subagent` is the RUNTIME (roster, durable records, run loops); it names no
+// tool-framework type. `subagent_host` holds the `Tool` adapters that expose
+// it to a model, and is the only one of the two that names this directory
+// (#1111). The arrow is one-way: host -> runtime.
 pub mod subagent;
+pub mod subagent_host;
 
 // Dynamic tools — runtime-defined via tools.toml
 pub mod dynamic;
