@@ -443,6 +443,16 @@ fn render_emits_one_not_retained_header_when_both_causes_fire() {
 
 // ─── #951 · the document budget floor ───────────────────────────────────────
 
+/// A skill-body load that provably EXHAUSTS the retained-set envelope at any
+/// realistic ratio. It is a `usize::MAX`-ish figure on purpose: the pre-#1106
+/// tests pinned 19_779 because that was the measured `opencrabs-dev` load and
+/// it exceeded the then-5 % (10 000-token) envelope. When the ratio moved to
+/// 15 % (30 000 tokens) that same number left 10 221 unspent, so three tests
+/// silently stopped testing what their names claim. `100_000` exhausts the
+/// envelope at every ratio the config admits, so a future ratio change cannot
+/// quietly neuter them again.
+const SKILLS_EXHAUST_THE_ENVELOPE: usize = 100_000;
+
 /// The effective document budget the turn-start assembly hands to `render`:
 /// the retained set's leftover, floored at 10 % of the window (#951).
 ///
@@ -460,17 +470,21 @@ fn effective_doc_budget(max_tokens: usize, used: usize) -> (usize, usize) {
 }
 
 /// The measured failure: in a session carrying `opencrabs-dev` the skill bodies
-/// alone are ~19 779 tokens against a 10 000-token envelope, so the leftover is
-/// zero and every document body is refused on its first chunk.
+/// alone can exceed the whole retained-set envelope, so the leftover is zero and
+/// every document body is refused on its first chunk.
 #[test]
 fn the_document_budget_floor_applies_when_the_leftover_is_zero() {
-    let (leftover, budget) = effective_doc_budget(200_000, 19_779);
-    assert_eq!(leftover, 0, "skills alone exhaust the 5 % envelope");
+    let (leftover, budget) = effective_doc_budget(200_000, SKILLS_EXHAUST_THE_ENVELOPE);
+    assert_eq!(
+        leftover, 0,
+        "skills alone must exhaust the retained-set envelope at every ratio"
+    );
     assert_eq!(budget, 20_000, "documents get the 10 % floor, not nothing");
 }
 
 /// …and the floored budget is what `render` actually receives: the same body
-/// refused at the zero leftover is injected at the floor.
+/// refused at the zero leftover is injected at the floor. The zero is produced
+/// by an envelope-exhausting load, so it holds at any ratio.
 #[test]
 fn the_floor_is_what_turns_a_refused_body_into_a_retained_one() {
     let sid = Uuid::new_v4();
@@ -481,7 +495,7 @@ fn the_floor_is_what_turns_a_refused_body_into_a_retained_one() {
     let path = write_document(sid, &dir, "law.md", &body);
     register(sid, std::slice::from_ref(&path));
 
-    let (leftover, budget) = effective_doc_budget(200_000, 19_779);
+    let (leftover, budget) = effective_doc_budget(200_000, SKILLS_EXHAUST_THE_ENVELOPE);
     let starved = render(sid, leftover).expect("a registered document always produces a block");
     assert!(
         !starved.contains("## Retained documents"),
@@ -502,9 +516,10 @@ fn the_floor_is_what_turns_a_refused_body_into_a_retained_one() {
 }
 
 /// A leftover larger than the floor must survive untouched: the floor is a
-/// `max`, never an assignment. At today's ratios the 5 % envelope cannot leave
-/// more than the 10 % floor, so the property is exercised on the arithmetic
-/// itself — it is the guard a future ratio change must not break.
+/// `max`, never an assignment. Whether a real session CAN leave more than the
+/// floor depends on the configured ratio (at 15 % vs a 10 % floor it can), so
+/// the property is exercised on the arithmetic itself — it is the guard a
+/// future ratio change must not break.
 #[test]
 fn the_document_budget_floor_never_lowers_a_larger_leftover() {
     for window in [200_000usize, 400_000, 1_000_000] {
@@ -562,7 +577,7 @@ fn the_document_budget_floor_is_a_ratio_of_the_window() {
 fn a_session_with_no_registered_documents_is_unchanged_by_the_floor() {
     let sid = Uuid::new_v4();
     assert!(!has_retained_set(sid));
-    let (leftover, budget) = effective_doc_budget(200_000, 19_779);
+    let (leftover, budget) = effective_doc_budget(200_000, SKILLS_EXHAUST_THE_ENVELOPE);
     assert_eq!(leftover, 0);
     assert_eq!(budget, 20_000);
     assert!(
