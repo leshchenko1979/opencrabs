@@ -23,7 +23,7 @@ use uuid::Uuid;
 /// carries the title, checklist rows, and keyboard inside Telegram's 4096-char
 /// message cap; sections past the budget are dropped (full prose via
 /// /show-plan). The rich path (`sendRichMessage`, 32K chars) needs no budget.
-const CARD_PROSE_BUDGET: usize = 2400;
+pub(crate) const CARD_PROSE_BUDGET: usize = 2400;
 
 /// Maximum prose sections rendered on the classic card (#983).
 ///
@@ -35,7 +35,68 @@ const CARD_PROSE_BUDGET: usize = 2400;
 /// 29 sections. Without a bound at all, a 40-section document yields 40
 /// sixty-char stubs — the silent cut this fix removes, returning by another
 /// door. The rich path renders everything (32K cap) and is not bounded.
-const MAX_CARD_SECTIONS: usize = 12;
+pub(crate) const MAX_CARD_SECTIONS: usize = 12;
+
+/// The design document's two decision-carrying sections, lower-cased, matched
+/// against the already-`##`-stripped heading from `split_plan_prose` (#1110).
+///
+/// One list, deliberately: the authoring validator
+/// (`plan_files::template_section_warnings`) requires these same two headings
+/// and refuses a plan without them, so the renderer's "never trim" set and the
+/// writer's "must supply" set are the same set by construction. A test pins the
+/// pair against `design_scaffold`, so a template rename cannot leave the
+/// renderer protecting a heading nobody writes.
+pub(crate) const REQUIRED_SECTION_HEADINGS: [&str; 2] = ["context", "implementation steps"];
+
+/// What the card owes a section (#1110).
+///
+/// `Required` sections carry the approval decision: they render in full on
+/// every arm, are exempt from `CARD_PROSE_BUDGET` and from
+/// `MAX_CARD_SECTIONS`, and are never dropped or cut by allocation. `Optional`
+/// sections are supporting detail — they may be trimmed, with the omission
+/// announced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SectionClass {
+    Required,
+    Optional,
+}
+
+/// Classify a section by its heading. Case-insensitive, because the scaffold
+/// writes `## Implementation steps` while a hand-authored plan may write
+/// `## Implementation Steps`. A heading-less section is the document preamble:
+/// real prose, but not the `## Context` the validator requires, so it stays
+/// `Optional` — the guarantee is about the NAMED sections.
+pub(crate) fn section_class(heading: Option<&str>) -> SectionClass {
+    let Some(heading) = heading else {
+        return SectionClass::Optional;
+    };
+    let normalized = heading.trim().to_lowercase();
+    if REQUIRED_SECTION_HEADINGS
+        .iter()
+        .any(|required| *required == normalized)
+    {
+        SectionClass::Required
+    } else {
+        SectionClass::Optional
+    }
+}
+
+/// Documented `sendRichMessage` ceiling, in characters (was a comment-only
+/// number before #1110). A card that outgrows it used to be discovered as an
+/// API rejection, which fell through to the 4,096-char classic arm and lost
+/// prose silently; measuring against it first makes the degradation a decision.
+pub(crate) const RICH_CARD_CEILING: usize = 32_768;
+
+/// Telegram's `sendMessage` cap, measured in-tree (`picker_limits.rs` records
+/// `editMessageText` answering `MESSAGE_TOO_LONG` at 4,096). The classic card's
+/// last-resort ceiling: when the required sections alone cannot fit it, they
+/// are cut with `truncate_chars_tail_preserving` and the cut is WARNED (#1110).
+pub(crate) const CLASSIC_CARD_CEILING: usize = 4_096;
+
+/// The line a degraded card carries, so the reader knows the card is not the
+/// whole design (#1110). Appended last, on whichever arm actually ships.
+pub(crate) const CARD_TRIM_NOTICE: &str =
+    "⚠️ card trimmed to fit Telegram — full design in the plan document";
 
 /// Split `budget` across sections by fair share, so no single section can
 /// starve the rest (#983).
@@ -46,12 +107,50 @@ const MAX_CARD_SECTIONS: usize = 12;
 /// round can offer the rest more. When nothing fits under the fair share, the
 /// remainder splits evenly and the odd chars go to the earliest sections.
 ///
+/// `protected` indices (the required sections, #1110) are served FIRST and at
+/// their full length; the remainder is water-filled across the rest exactly as
+/// before. Returns `(alloc, shortfall)`, where `shortfall` is the number of
+/// characters the protected sections could not be given — non-zero only when
+/// they alone exceed `budget`, in which case they are still returned at full
+/// length (never cut here) and the caller decides how to degrade.
+///
+/// With `protected = &[]` the result is byte-identical to the pre-#1110
+/// allocator: the protected pass consumes nothing and the loop sees the same
+/// pool it always did.
+///
 /// Pure arithmetic — no IO, no async — so the allocation is unit-testable on
 /// its own, independent of rendering.
-fn allocate_prose_budget(lens: &[usize], budget: usize) -> Vec<usize> {
+fn allocate_prose_budget(
+    lens: &[usize],
+    budget: usize,
+    protected: &[usize],
+) -> (Vec<usize>, usize) {
     let mut alloc = vec![0usize; lens.len()];
-    let mut remaining = budget;
-    let mut open: Vec<usize> = (0..lens.len()).collect();
+
+    // Protected sections first, at FULL length, and outside the water-fill:
+    // the whole point is that no fair share can starve them (#1110).
+    let mut is_protected = vec![false; lens.len()];
+    let mut protected_total = 0usize;
+    for &i in protected {
+        // A repeated index must not be counted twice, and an out-of-range one
+        // is caller error rather than a panic: ignore it.
+        if is_protected.get(i).copied().unwrap_or(true) {
+            continue;
+        }
+        is_protected[i] = true;
+        alloc[i] = lens[i];
+        protected_total += lens[i];
+    }
+
+    // Protected alone overran the pool. Report the overage and hand their full
+    // lengths back: the caller escalates (announces the trim) rather than
+    // cutting here, because a required section is never cut by arithmetic.
+    if protected_total > budget {
+        return (alloc, protected_total - budget);
+    }
+
+    let mut remaining = budget - protected_total;
+    let mut open: Vec<usize> = (0..lens.len()).filter(|&i| !is_protected[i]).collect();
 
     while !open.is_empty() && remaining > 0 {
         let share = remaining / open.len();
@@ -71,7 +170,7 @@ fn allocate_prose_budget(lens: &[usize], budget: usize) -> Vec<usize> {
             for (k, &i) in open.iter().enumerate() {
                 alloc[i] = share + usize::from(k < odd);
             }
-            return alloc;
+            return (alloc, 0);
         }
         for &i in &fits {
             alloc[i] = lens[i];
@@ -79,7 +178,7 @@ fn allocate_prose_budget(lens: &[usize], budget: usize) -> Vec<usize> {
         }
         open = still_open;
     }
-    alloc
+    (alloc, 0)
 }
 
 /// Goal text budget (chars) on the classic card. The goal renders as a
@@ -176,6 +275,267 @@ fn serialize_card(style: CollapsibleStyle, blocks: &[CardBlock]) -> String {
     out
 }
 
+/// Chrome reserve inside `CLASSIC_CARD_CEILING`: the title line, the keyboard,
+/// the omission announcement and the trim notice all ride the same 4,096-char
+/// message as the prose. Reserving for them keeps the last-resort cut from
+/// producing a card that is still too long for the wire (#1110 step 6).
+pub(crate) const CARD_CHROME_RESERVE: usize = 512;
+
+/// A required section the last-resort classic ceiling forced us to cut.
+///
+/// Carried out of [`plan_classic_prose`] so the renderer can WARN naming the
+/// section and the exact character count lost (#1110 step 6). A cut required
+/// section with a loud warning beats a silent one, and the warning is the only
+/// way this case becomes measurable rather than folklore.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RequiredCut {
+    pub(crate) heading: String,
+    pub(crate) dropped: usize,
+}
+
+/// What the classic arm will actually render, decided once, before any HTML is
+/// produced (#983 + #1110).
+///
+/// Pure arithmetic and string slicing — no IO, no async — so the truncation
+/// policy is unit-testable on its own, independent of the wire.
+#[derive(Debug, Default)]
+pub(crate) struct ClassicProsePlan {
+    /// Indices into the caller's `sections`, in document order.
+    pub(crate) render: Vec<usize>,
+    /// Per-rendered-entry body override; `None` means "render the body verbatim".
+    pub(crate) bodies: Vec<Option<String>>,
+    /// Sections deliberately not rendered, announced on the card (#983).
+    pub(crate) withheld: usize,
+    /// Required sections the classic ceiling forced us to cut (step 6).
+    pub(crate) required_cuts: Vec<RequiredCut>,
+}
+
+/// Decide the classic card's prose: which sections, and how much of each.
+///
+/// Two axes, deliberately separate:
+///
+/// * `protect_required` — the fix (#1110). When set, `## Context` and
+///   `## Implementation steps` are exempt from `MAX_CARD_SECTIONS` and are
+///   never cut by the prose budget; they render in full. `false` reproduces the
+///   pre-#1110 first-come behaviour and exists ONLY so the negative-control
+///   test can prove the positive one is not vacuous.
+/// * `required_ceiling` — the last resort (step 6). `None` means "the card may
+///   be as long as the document needs", which is what the renderer's callers
+///   that are not the 4,096-char wire want. `Some(c)` means the required
+///   sections must share `c` characters; whatever does not fit is cut
+///   tail-preserving and reported in `required_cuts` so the caller warns.
+///
+/// Order of decisions:
+///
+/// 1. Required sections are always eligible and never consume the
+///    `MAX_CARD_SECTIONS` allowance, which bounds optional detail only.
+/// 2. If every eligible body fits `CARD_PROSE_BUDGET` and the required ones fit
+///    the ceiling, nothing is touched: `bodies` is all `None` and the card is
+///    byte-identical to the pre-#1110 renderer (the regression floor).
+/// 3. Otherwise the required sections take their FULL length first — the
+///    budget is a readability target for supporting detail, never a licence to
+///    cut the sections the approval decision rests on. This is the fix: before
+///    #1110 the budget was spent first-come in document order, so an 11,369-char
+///    `## Implementation steps` body simply never reached the reader.
+/// 4. The optional sections then share what is left: `CARD_PROSE_BUDGET`, or
+///    less when a ceiling is in force and the required sections already spent
+///    part of it. Water-filled exactly as #983 built it, so a section that fits
+///    its share renders whole and a section that does not carries its marker.
+/// 5. Only when a ceiling is in force and the required sections alone exceed it
+///    is a required body cut — with the omission marker
+///    `truncate_chars_tail_preserving` inserts — and the cut is RECORDED so the
+///    caller can warn naming the section and the loss (step 6).
+pub(crate) fn plan_classic_prose(
+    sections: &[ProseSection],
+    protect_required: bool,
+    required_ceiling: Option<usize>,
+) -> ClassicProsePlan {
+    let classes: Vec<SectionClass> = sections
+        .iter()
+        .map(|s| {
+            if protect_required {
+                section_class(s.heading.as_deref())
+            } else {
+                SectionClass::Optional
+            }
+        })
+        .collect();
+
+    // Step 1: required always in; optional only while the allowance lasts.
+    let mut eligible: Vec<usize> = Vec::with_capacity(sections.len());
+    let mut withheld = 0usize;
+    let mut allowance = MAX_CARD_SECTIONS;
+    for (i, class) in classes.iter().enumerate() {
+        match class {
+            SectionClass::Required => eligible.push(i),
+            SectionClass::Optional if allowance > 0 => {
+                allowance -= 1;
+                eligible.push(i);
+            }
+            SectionClass::Optional => withheld += 1,
+        }
+    }
+
+    let lens: Vec<usize> = eligible
+        .iter()
+        .map(|&i| sections[i].body.chars().count())
+        .collect();
+    let protected: Vec<usize> = (0..eligible.len())
+        .filter(|&pos| classes[eligible[pos]] == SectionClass::Required)
+        .collect();
+    let protected_total: usize = protected.iter().map(|&p| lens[p]).sum();
+
+    // Step 2: nothing to decide. This is the path every short plan takes, and
+    // it must stay byte-identical to the pre-#1110 renderer.
+    let ceiling_bites = required_ceiling.is_some_and(|c| protected_total > c);
+    if !ceiling_bites && lens.iter().sum::<usize>() <= CARD_PROSE_BUDGET {
+        return ClassicProsePlan {
+            render: eligible,
+            bodies: vec![None; lens.len()],
+            withheld,
+            required_cuts: Vec::new(),
+        };
+    }
+
+    // Step 3: the required sections take their FULL length, always. The prose
+    // budget is a readability target for supporting detail; it is never a
+    // licence to cut the two sections the approval decision rests on. This is
+    // the whole fix (#1110): before it, document order spent the budget on
+    // whatever came first, and an 11,369-char `## Implementation steps` body
+    // simply never reached the reader.
+    let mut alloc = vec![0usize; lens.len()];
+    for &p in &protected {
+        alloc[p] = lens[p];
+    }
+
+    // Step 4: last resort. Only a CEILING can cut a required section, and only
+    // when the required sections alone exceed it. They then share it, the
+    // losers are cut tail-preserving (marker + count), and each cut is
+    // RECORDED so the caller warns naming the section and the loss (#1110
+    // step 6). Without a ceiling — every non-wire caller — this never fires.
+    let mut required_cuts: Vec<RequiredCut> = Vec::new();
+    if let Some(ceiling) = required_ceiling
+        && protected_total > ceiling
+    {
+        tracing::warn!(
+            "Telegram plan card: required sections total {protected_total} chars, over the \
+             {ceiling}-char classic card ceiling — cutting them tail-preserving (#1110)"
+        );
+        let required_lens: Vec<usize> = protected.iter().map(|&p| lens[p]).collect();
+        let (required_alloc, _) = allocate_prose_budget(&required_lens, ceiling, &[]);
+        for (k, &pos) in protected.iter().enumerate() {
+            alloc[pos] = required_alloc[k];
+            if required_alloc[k] < lens[pos] {
+                required_cuts.push(RequiredCut {
+                    heading: sections[eligible[pos]].heading.clone().unwrap_or_default(),
+                    dropped: lens[pos] - required_alloc[k],
+                });
+            }
+        }
+    }
+
+    // Step 4b: optional detail shares what the ceiling leaves after the
+    // required sections, capped at the readability budget. With no ceiling in
+    // force the budget is the whole pool.
+    let optional_pool = match required_ceiling {
+        Some(ceiling) => ceiling
+            .saturating_sub(protected_total)
+            .min(CARD_PROSE_BUDGET),
+        None => CARD_PROSE_BUDGET,
+    };
+    let optional: Vec<usize> = (0..lens.len()).filter(|i| !protected.contains(i)).collect();
+    if !optional.is_empty() && optional_pool > 0 {
+        let optional_lens: Vec<usize> = optional.iter().map(|&i| lens[i]).collect();
+        let (optional_alloc, _) = allocate_prose_budget(&optional_lens, optional_pool, &[]);
+        for (k, &i) in optional.iter().enumerate() {
+            alloc[i] = optional_alloc[k];
+        }
+    }
+
+    // Commit. An optional section with no allocation is withheld and COUNTED
+    // rather than rendered as an empty shell; a required one is cut only by the
+    // ceiling above, and always carries its omission marker.
+    let mut plan = ClassicProsePlan {
+        render: Vec::with_capacity(eligible.len()),
+        bodies: Vec::with_capacity(eligible.len()),
+        withheld,
+        required_cuts,
+    };
+    for (pos, &i) in eligible.iter().enumerate() {
+        let len = lens[pos];
+        let share = alloc[pos];
+        if share == 0 && classes[i] == SectionClass::Optional {
+            plan.withheld += 1;
+            continue;
+        }
+        let cut = (share < len).then(|| truncate_chars_tail_preserving(&sections[i].body, share).0);
+        plan.render.push(i);
+        plan.bodies.push(cut);
+    }
+    plan
+}
+
+/// How one card arm is configured (#1110). Grouped rather than passed as three
+/// loose booleans, so a call site has to say WHICH arm it wants.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CardOptions {
+    /// Render `## Context` / `## Implementation steps` in full, exempt from the
+    /// prose budget and from `MAX_CARD_SECTIONS`.
+    pub(crate) protect_required: bool,
+    /// Character ceiling the required sections alone must share. `None` means
+    /// the card is not bounded by the 4,096-char wire.
+    pub(crate) required_ceiling: Option<usize>,
+    /// Append [`CARD_TRIM_NOTICE`] as the card's last line.
+    pub(crate) trim_notice: bool,
+}
+
+impl CardOptions {
+    /// The renderer's fidelity default: required sections protected, no wire
+    /// ceiling. Every non-wire caller and the #983 suite use this shape.
+    pub(crate) const FIDELITY: Self = Self {
+        protect_required: true,
+        required_ceiling: None,
+        trim_notice: false,
+    };
+
+    /// The classic WIRE shape: fidelity plus the 4,096-char last resort.
+    pub(crate) const WIRE: Self = Self {
+        protect_required: true,
+        required_ceiling: Some(CLASSIC_CARD_CEILING - CARD_CHROME_RESERVE),
+        trim_notice: false,
+    };
+}
+
+/// What to do with a rendered rich card, decided before any API call (#1110).
+///
+/// Split out as a pure function so the ceiling branch is testable without a
+/// network mock or a live bot: the decision is arithmetic, and a test can hold
+/// it to its contract directly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RichCardVerdict {
+    /// The card fits the documented ceiling: send it as rendered.
+    Fits,
+    /// The card exceeds `RICH_CARD_CEILING` by this many characters. The rich
+    /// send is skipped entirely and the classic arm ships instead, carrying
+    /// [`CARD_TRIM_NOTICE`] so the reader knows the design continues elsewhere.
+    TooLong { overage: usize },
+}
+
+/// Measure an assembled rich card against `RICH_CARD_CEILING`.
+///
+/// The delta is returned rather than only logged so the caller can name it in
+/// its own WARN, and so a test asserts the number instead of grepping a log.
+pub(crate) fn rich_card_verdict(rich_md: &str) -> RichCardVerdict {
+    let len = rich_md.chars().count();
+    if len > RICH_CARD_CEILING {
+        RichCardVerdict::TooLong {
+            overage: len - RICH_CARD_CEILING,
+        }
+    } else {
+        RichCardVerdict::Fits
+    }
+}
+
 /// Unified plan card renderer. The two surfaces (classic sendMessage and rich
 /// sendRichMessage) share title, checklist, and goal logic; only the
 /// collapsible tag pair, the truncation budget, and the HTML dialect differ.
@@ -195,8 +555,12 @@ async fn render_plan_card(
     checklist: Option<&[String]>,
     prose: Option<&[ProseSection]>,
     goal: Option<&GoalSection>,
+    opts: CardOptions,
 ) -> Option<String> {
     let mut blocks: Vec<CardBlock> = Vec::new();
+    // Set when the card cannot carry the whole design, so the trim notice is
+    // appended exactly once, on whichever arm renders (#1110 step 4/6).
+    let mut degraded = opts.trim_notice;
 
     // Title: identical for both styles.
     if let Some(t) = title.map(str::trim).filter(|t| !t.is_empty()) {
@@ -206,78 +570,65 @@ async fn render_plan_card(
     // Prose: style-dependent collapsible tags + truncation budget.
     // Locked order: title, prose expandables, checklist rows, goal.
     if let Some(sections) = prose.filter(|s| !s.is_empty()) {
-        let budget: Option<usize> = match style {
-            CollapsibleStyle::BlockquoteExpandable => Some(CARD_PROSE_BUDGET),
-            CollapsibleStyle::DetailsSummary => None,
-        };
-        // Bound the section count on the budgeted arm only: past this many,
-        // every section's fair share falls under the minimum readable body
-        // (#983). The overflow is announced rather than silently dropped.
-        let shown = match budget {
-            Some(_) => sections.len().min(MAX_CARD_SECTIONS),
-            None => sections.len(),
-        };
-        // Allocate BEFORE rendering, so the budget is split across every
-        // section instead of spent first-come in document order (#983). A
-        // plan whose prose already fits allocates nothing and renders every
-        // body verbatim, so short plans stay byte-identical to before.
-        let bodies: Vec<Option<String>> = match budget {
-            None => vec![None; shown],
-            Some(total) => {
-                let lens: Vec<usize> = sections[..shown]
-                    .iter()
-                    .map(|s| s.body.chars().count())
-                    .collect();
-                if lens.iter().sum::<usize>() <= total {
-                    vec![None; shown]
-                } else {
-                    sections[..shown]
-                        .iter()
-                        .zip(allocate_prose_budget(&lens, total))
-                        .zip(&lens)
-                        .map(|((sec, alloc), &len)| {
-                            (alloc < len)
-                                .then(|| truncate_chars_tail_preserving(&sec.body, alloc).0)
-                        })
-                        .collect()
+        match style {
+            // Classic arm (#983 + #1110): every OPTIONAL section gets a fair
+            // share, and the required two are never cut by allocation at all.
+            CollapsibleStyle::BlockquoteExpandable => {
+                let plan =
+                    plan_classic_prose(sections, opts.protect_required, opts.required_ceiling);
+                // Step 6: the last-resort cut is measured, not silent. Naming
+                // the section and the count is what makes this case auditable.
+                for cut in &plan.required_cuts {
+                    tracing::warn!(
+                        "Telegram plan card: required section '{}' cut by {} chars — the \
+                         required sections alone exceed the {CLASSIC_CARD_CEILING}-char \
+                         classic ceiling (#1110)",
+                        cut.heading,
+                        cut.dropped
+                    );
+                }
+                degraded |= !plan.required_cuts.is_empty();
+                for (k, &idx) in plan.render.iter().enumerate() {
+                    let sec = &sections[idx];
+                    // Truncate raw text BEFORE HTML conversion so the
+                    // collapsible tags are always well-formed (truncating
+                    // rendered HTML can cut mid-tag, causing Telegram to strip
+                    // rich formatting).
+                    let body: &str = plan.bodies[k].as_deref().unwrap_or(&sec.body);
+                    blocks.push(CardBlock::Block(match &sec.heading {
+                        Some(h) => format!(
+                            "<blockquote expandable><b>{}</b>\n{}</blockquote>",
+                            escape_html(h),
+                            super::rich::markdown_to_html(body),
+                        ),
+                        // A heading-less section is the preamble: it ships as
+                        // prose with no collapsible of its own.
+                        None => super::rich::markdown_to_html(body),
+                    }));
+                }
+                // Announce the overflow instead of ending the card as though
+                // the plan had this many sections (#983).
+                if plan.withheld > 0 {
+                    blocks.push(CardBlock::Line(format!(
+                        "… {} more sections — open the plan",
+                        plan.withheld
+                    )));
                 }
             }
-        };
-        for (sec, cut) in sections[..shown].iter().zip(&bodies) {
-            // Truncate raw text BEFORE HTML conversion so the collapsible
-            // tags are always well-formed (truncating rendered HTML can
-            // cut mid-tag, causing Telegram to strip rich formatting).
-            let body: &str = cut.as_deref().unwrap_or(&sec.body);
-            // Every arm yields block-level markup: a collapsible element, or
-            // prose the renderer has already wrapped for its target. The rich
-            // arms go through the mermaid-aware converter (#1142); the classic
-            // arms stay sync (classic HTML cannot embed <img>).
-            blocks.push(CardBlock::Block(match (&sec.heading, style) {
-                (Some(h), CollapsibleStyle::BlockquoteExpandable) => format!(
-                    "<blockquote expandable><b>{}</b>\n{}</blockquote>",
-                    escape_html(h),
-                    super::rich::markdown_to_html(body),
-                ),
-                (Some(h), CollapsibleStyle::DetailsSummary) => format!(
-                    "<details><summary><b>{}</b></summary>{}</details>",
-                    escape_html(h),
-                    super::rich::markdown_to_html_mermaid_p(body).await,
-                ),
-                (None, CollapsibleStyle::DetailsSummary) => {
-                    super::rich::markdown_to_html_mermaid_p(body).await
+            // Rich HTML arm: unbounded (32K cap), so every section renders in
+            // full — the budget machinery belongs to the classic wire alone.
+            CollapsibleStyle::DetailsSummary => {
+                for sec in sections {
+                    blocks.push(CardBlock::Block(match &sec.heading {
+                        Some(h) => format!(
+                            "<details><summary><b>{}</b></summary>{}</details>",
+                            escape_html(h),
+                            super::rich::markdown_to_html_mermaid_p(&sec.body).await,
+                        ),
+                        None => super::rich::markdown_to_html_mermaid_p(&sec.body).await,
+                    }));
                 }
-                (None, CollapsibleStyle::BlockquoteExpandable) => {
-                    super::rich::markdown_to_html(body)
-                }
-            }));
-        }
-        // Announce the overflow instead of ending the card as though the plan
-        // had this many sections (#983).
-        if shown < sections.len() {
-            blocks.push(CardBlock::Line(format!(
-                "… {} more sections — open the plan",
-                sections.len() - shown
-            )));
+            }
         }
     }
 
@@ -317,12 +668,24 @@ async fn render_plan_card(
         }
     }
 
+    // The degradation notice is the card's LAST line, so a reader who scrolled
+    // to the bottom learns the design continues in the document (#1110).
+    if degraded {
+        blocks.push(CardBlock::Line(CARD_TRIM_NOTICE.to_string()));
+    }
+
     let out = serialize_card(style, &blocks);
     (!out.is_empty()).then_some(out)
 }
 
-/// Classic sendMessage card: `<blockquote expandable>` collapsibles, 4096-char
-/// budget with per-section prose truncation.
+/// Classic card, FIDELITY policy: `<blockquote expandable>` collapsibles, the
+/// required sections whole, optional detail water-filled inside
+/// `CARD_PROSE_BUDGET` (#983 + #1110).
+///
+/// NOT bounded by Telegram's 4,096-char `sendMessage` cap — that is
+/// [`render_plan_card_html_wire`], which the send path uses. Keeping the two
+/// apart is deliberate: the policy ("what may be cut") and the wire limit
+/// ("what fits") are separate decisions, and only the latter needs a ceiling.
 pub(crate) async fn render_plan_card_html(
     title: Option<&str>,
     checklist: Option<&[String]>,
@@ -335,6 +698,58 @@ pub(crate) async fn render_plan_card_html(
         checklist,
         prose,
         goal,
+        CardOptions::FIDELITY,
+    )
+    .await
+}
+
+/// Classic card, WIRE policy: the fidelity card plus the 4,096-char last
+/// resort (#1110 step 6).
+///
+/// The classic message is capped at 4,096 characters, so a design whose
+/// required sections alone exceed it cannot be rendered whole however much the
+/// policy would like to. Rather than let Telegram reject the card outright
+/// (which leaves the previous card in place and the reader with nothing), the
+/// required sections share the ceiling, what does not fit is cut with its
+/// omission marker, and the renderer WARNS naming the section and the loss.
+pub(crate) async fn render_plan_card_html_wire(
+    title: Option<&str>,
+    checklist: Option<&[String]>,
+    prose: Option<&[ProseSection]>,
+    goal: Option<&GoalSection>,
+) -> Option<String> {
+    render_plan_card(
+        CollapsibleStyle::BlockquoteExpandable,
+        title,
+        checklist,
+        prose,
+        goal,
+        CardOptions::WIRE,
+    )
+    .await
+}
+
+/// Classic card that ADMITS it is not the whole design (#1110 step 4).
+///
+/// Used when the rich card exceeded `RICH_CARD_CEILING` and was skipped: the
+/// reader is getting the fallback arm, so the card must say the design lives
+/// elsewhere rather than passing a trimmed card off as the document.
+pub(crate) async fn render_plan_card_html_trim_notice(
+    title: Option<&str>,
+    checklist: Option<&[String]>,
+    prose: Option<&[ProseSection]>,
+    goal: Option<&GoalSection>,
+) -> Option<String> {
+    render_plan_card(
+        CollapsibleStyle::BlockquoteExpandable,
+        title,
+        checklist,
+        prose,
+        goal,
+        CardOptions {
+            trim_notice: true,
+            ..CardOptions::WIRE
+        },
     )
     .await
 }
@@ -356,6 +771,7 @@ pub(crate) async fn render_plan_card_rich_html(
         checklist,
         prose,
         goal,
+        CardOptions::FIDELITY,
     )
     .await
 }
@@ -603,7 +1019,7 @@ async fn edit_plan_card_html_in_place(
     plan_kb: PlanKb,
     mid: MessageId,
 ) -> bool {
-    let Some(html) = render_plan_card_html(title, checklist, prose, goal).await else {
+    let Some(html) = render_plan_card_html_wire(title, checklist, prose, goal).await else {
         tracing::warn!(
             "Telegram plan card fallback HTML unavailable for mid={mid:?} — preserving tracked card"
         );
@@ -1285,6 +1701,10 @@ pub(crate) async fn refresh_plan_card(
     let plan_kb = plan_review_effective_kb(plan_kb, reviewing);
     let footer_note = plan_review_footer_note(plan_kb, reviewing, running_note, delta);
 
+    // Set when the rich card was measured over `RICH_CARD_CEILING` and the
+    // send was skipped: the classic arm must then ADMIT the trim (#1110).
+    let mut rich_card_skipped = false;
+
     // Try rich path first when enabled: sendRichMessage (32K) as the
     // markdown+media dialect (#134 family) — raw markdown prose with inline
     // details/summary collapsibles (probe-proven, 2026-09-10) and rendered
@@ -1292,15 +1712,23 @@ pub(crate) async fn refresh_plan_card(
     // that drops every diagram (the defect HQ's card exposed). The assembled
     // body resolves through `resolve_markdown_media` exactly ONCE, so diagN
     // numbering is stable per body.
-    if use_rich
-        && let Some(md) = render_plan_card_markdown(
+    //
+    // The body is assembled FIRST and measured against `RICH_CARD_CEILING`
+    // before a single API call: an oversized card is then a decision taken
+    // here (skip the rich send, ship a card that says so) instead of a
+    // rejection discovered afterwards (#1110 step 4).
+    let rich_card = if use_rich {
+        render_plan_card_markdown(
             title.as_deref(),
             checklist.as_deref(),
             prose.as_deref(),
             goal.as_ref(),
         )
         .await
-    {
+    } else {
+        None
+    };
+    if let Some(md) = rich_card {
         let (rich_md, media) = super::rich::mermaid::resolve_markdown_media(&md).await;
         // Route through the SHARED media-aware entry (#334): it runs the image
         // shield against THIS card's resolved media, so the `tg://photo?id=diagN`
@@ -1311,57 +1739,147 @@ pub(crate) async fn refresh_plan_card(
         // #155 footer rides the body, so it lands inside the signature below —
         // a footer-only change (review started, or a new delta) must re-render.
         let rich_md = plan_card_with_footer(rich_md, footer_note.as_deref(), true);
-        let kb_val = plan_kb
-            .keyboard()
-            .and_then(|m| serde_json::to_value(m).ok());
-        // Sig covers the media array too: identical prose with a changed
-        // diagram (re-render bytes/url) must not sig-skip.
-        let rich_sig = format!(
-            "richmd:{rich_md}\u{1}{:?}\u{1}{plan_kb:?}",
-            media
-                .iter()
-                .map(|m| (
-                    m.id.clone(),
-                    m.url.clone(),
-                    m.bytes.as_ref().map(|b| b.len())
-                ))
-                .collect::<Vec<_>>()
+        // #1110 step 4: measure the ASSEMBLED card — footer included — against
+        // the documented ceiling. This used to be a comment-only number, so an
+        // oversized card was discovered as an API rejection that fell through
+        // to the 4,096-char classic arm and lost prose with no explanation.
+        let rich_len = rich_md.chars().count();
+        tracing::debug!(
+            "Telegram plan card: rich body {rich_len} chars vs {RICH_CARD_CEILING} ceiling \
+             (delta {} chars, session {session_id})",
+            RICH_CARD_CEILING as isize - rich_len as isize
         );
-        if let Some((mid, last_sig)) = state.plan_card(session_id).await {
-            if last_sig == rich_sig {
-                return true;
+        let verdict = rich_card_verdict(&rich_md);
+        if let RichCardVerdict::TooLong { overage } = verdict {
+            // Skip the rich send entirely rather than let Telegram refuse it:
+            // the classic arm below ships a card that SAYS it was trimmed.
+            tracing::warn!(
+                "Telegram plan card: rich body {rich_len} chars exceeds the \
+                 {RICH_CARD_CEILING}-char ceiling by {overage} chars (session {session_id}) — \
+                 skipping the rich send and rendering the trimmed classic card"
+            );
+            rich_card_skipped = true;
+        }
+        // Only a card inside the documented ceiling is sent. When it is
+        // not, the classic arm below ships the degraded card (#1110).
+        if verdict == RichCardVerdict::Fits {
+            let kb_val = plan_kb
+                .keyboard()
+                .and_then(|m| serde_json::to_value(m).ok());
+            // Sig covers the media array too: identical prose with a changed
+            // diagram (re-render bytes/url) must not sig-skip.
+            let rich_sig = format!(
+                "richmd:{rich_md}\u{1}{:?}\u{1}{plan_kb:?}",
+                media
+                    .iter()
+                    .map(|m| (
+                        m.id.clone(),
+                        m.url.clone(),
+                        m.bytes.as_ref().map(|b| b.len())
+                    ))
+                    .collect::<Vec<_>>()
+            );
+            if let Some((mid, last_sig)) = state.plan_card(session_id).await {
+                if last_sig == rich_sig {
+                    return true;
+                }
+                // G2 flood governor (#1211): plan-card refreshes are FINAL class —
+                // never dropped. When the edit bucket is empty the payload queues
+                // latest-wins and the governor's drainer lands it on refill; the
+                // tracked signature is saved now so identical later refreshes skip
+                // (a permanently failed queue drain self-heals on the next
+                // differing-content plan change). Media and keyboard ride the
+                // queued final via EditPayload::rich_markdown_media (owner law: extend,
+                // never bypass the governor, #155, #254).
+                let admitted = super::governor::edit_admission(
+                    bot,
+                    chat,
+                    mid,
+                    super::governor::EditClass::Final,
+                    super::governor::EditPayload::rich_markdown_media(
+                        rich_md.clone(),
+                        media.clone(),
+                        kb_val.clone(),
+                    ),
+                )
+                .await;
+                if !admitted {
+                    state
+                        .set_plan_card(session_id, chat, thread_id, mid, rich_sig)
+                        .await;
+                    return true;
+                }
+                match super::rich::api::edit_rich_markdown_media(
+                    bot.api_url().as_str(),
+                    bot.token(),
+                    chat.0,
+                    mid.0,
+                    &rich_md,
+                    &media,
+                    kb_val.as_ref(),
+                    "turn",
+                    "-",
+                )
+                .await
+                {
+                    Ok(()) => {
+                        state
+                            .set_plan_card(session_id, chat, thread_id, mid, rich_sig)
+                            .await;
+                        return true;
+                    }
+                    Err(e) => {
+                        let outcome = handle_edit_failure(
+                            &e.to_string(),
+                            state,
+                            session_id,
+                            chat,
+                            thread_id,
+                            &rich_sig,
+                            mid,
+                        )
+                        .await;
+                        match outcome {
+                            EditOutcome::Saved | EditOutcome::Suppressed => return true,
+                            EditOutcome::Gone => { /* fall through to create */ }
+                            EditOutcome::Preserved => {
+                                // The message still exists — retry it in place with
+                                // the classic HTML dialect instead of dropping the
+                                // tracked id and posting a duplicate card (#290).
+                                if edit_plan_card_html_in_place(
+                                    bot,
+                                    chat,
+                                    thread_id,
+                                    state,
+                                    session_id,
+                                    title.as_deref(),
+                                    checklist.as_deref(),
+                                    prose.as_deref(),
+                                    goal.as_ref(),
+                                    footer_note.as_deref(),
+                                    plan_kb,
+                                    mid,
+                                )
+                                .await
+                                {
+                                    return true;
+                                }
+                                // In-place edit reported the message genuinely gone:
+                                // recreate via the rich API below.
+                            }
+                        }
+                    }
+                }
             }
-            // G2 flood governor (#1211): plan-card refreshes are FINAL class —
-            // never dropped. When the edit bucket is empty the payload queues
-            // latest-wins and the governor's drainer lands it on refill; the
-            // tracked signature is saved now so identical later refreshes skip
-            // (a permanently failed queue drain self-heals on the next
-            // differing-content plan change). Media and keyboard ride the
-            // queued final via EditPayload::rich_markdown_media (owner law: extend,
-            // never bypass the governor, #155, #254).
-            let admitted = super::governor::edit_admission(
-                bot,
-                chat,
-                mid,
-                super::governor::EditClass::Final,
-                super::governor::EditPayload::rich_markdown_media(
-                    rich_md.clone(),
-                    media.clone(),
-                    kb_val.clone(),
-                ),
-            )
-            .await;
-            if !admitted {
-                state
-                    .set_plan_card(session_id, chat, thread_id, mid, rich_sig)
-                    .await;
-                return true;
-            }
-            match super::rich::api::edit_rich_markdown_media(
+            // No live card or edit failed: create fresh via rich API.
+            // G3 send pacing (#1211): a fresh card is a full message post.
+            super::governor::pace_send(chat).await;
+            match super::rich::api::send_rich_markdown_media_target_id(
                 bot.api_url().as_str(),
                 bot.token(),
                 chat.0,
-                mid.0,
+                thread_id,
+                None,
                 &rich_md,
                 &media,
                 kb_val.as_ref(),
@@ -1370,93 +1888,42 @@ pub(crate) async fn refresh_plan_card(
             )
             .await
             {
-                Ok(()) => {
+                Ok(mid) => {
                     state
-                        .set_plan_card(session_id, chat, thread_id, mid, rich_sig)
+                        .set_plan_card(session_id, chat, thread_id, MessageId(mid), rich_sig)
                         .await;
                     return true;
                 }
                 Err(e) => {
-                    let outcome = handle_edit_failure(
-                        &e.to_string(),
-                        state,
-                        session_id,
-                        chat,
-                        thread_id,
-                        &rich_sig,
-                        mid,
-                    )
-                    .await;
-                    match outcome {
-                        EditOutcome::Saved | EditOutcome::Suppressed => return true,
-                        EditOutcome::Gone => { /* fall through to create */ }
-                        EditOutcome::Preserved => {
-                            // The message still exists — retry it in place with
-                            // the classic HTML dialect instead of dropping the
-                            // tracked id and posting a duplicate card (#290).
-                            if edit_plan_card_html_in_place(
-                                bot,
-                                chat,
-                                thread_id,
-                                state,
-                                session_id,
-                                title.as_deref(),
-                                checklist.as_deref(),
-                                prose.as_deref(),
-                                goal.as_ref(),
-                                footer_note.as_deref(),
-                                plan_kb,
-                                mid,
-                            )
-                            .await
-                            {
-                                return true;
-                            }
-                            // In-place edit reported the message genuinely gone:
-                            // recreate via the rich API below.
-                        }
-                    }
+                    tracing::warn!("Rich plan card create failed: {e} — falling back to HTML");
                 }
-            }
-        }
-        // No live card or edit failed: create fresh via rich API.
-        // G3 send pacing (#1211): a fresh card is a full message post.
-        super::governor::pace_send(chat).await;
-        match super::rich::api::send_rich_markdown_media_target_id(
-            bot.api_url().as_str(),
-            bot.token(),
-            chat.0,
-            thread_id,
-            None,
-            &rich_md,
-            &media,
-            kb_val.as_ref(),
-            "turn",
-            "-",
-        )
-        .await
-        {
-            Ok(mid) => {
-                state
-                    .set_plan_card(session_id, chat, thread_id, MessageId(mid), rich_sig)
-                    .await;
-                return true;
-            }
-            Err(e) => {
-                tracing::warn!("Rich plan card create failed: {e} — falling back to HTML");
             }
         }
     }
 
     // Classic HTML path (sendMessage, 4096 chars, <blockquote expandable>).
-    let Some(html) = render_plan_card_html(
-        title.as_deref(),
-        checklist.as_deref(),
-        prose.as_deref(),
-        goal.as_ref(),
-    )
-    .await
-    else {
+    //
+    // When the rich card was skipped for size (#1110), the fallback is the
+    // DEGRADED card: same prose policy, plus a final line telling the reader the
+    // design continues in the plan document. A silent fallback was the defect.
+    let classic = if rich_card_skipped {
+        render_plan_card_html_trim_notice(
+            title.as_deref(),
+            checklist.as_deref(),
+            prose.as_deref(),
+            goal.as_ref(),
+        )
+        .await
+    } else {
+        render_plan_card_html_wire(
+            title.as_deref(),
+            checklist.as_deref(),
+            prose.as_deref(),
+            goal.as_ref(),
+        )
+        .await
+    };
+    let Some(html) = classic else {
         // No live plan. If THIS settle just archived the plan, the completion
         // arrived on a path that didn't run the handler settle gate (a
         // flood-delayed settle via resume.rs/stream_loop drives refresh_plan_card
@@ -2004,7 +2471,11 @@ mod prose_budget_tests {
     /// and the two long ones each get a real share.
     #[test]
     fn water_filling_keeps_short_sections_whole() {
-        let alloc = allocate_prose_budget(&[3171, 100, 705, 100, 100], 2400);
+        let (alloc, shortfall) = allocate_prose_budget(&[3171, 100, 705, 100, 100], 2400, &[]);
+        assert_eq!(
+            shortfall, 0,
+            "nothing is protected here, so nothing can overrun"
+        );
         assert!(
             alloc.iter().sum::<usize>() <= 2400,
             "allocation must fit the budget, got {}",
@@ -2031,7 +2502,7 @@ mod prose_budget_tests {
     #[test]
     fn sections_that_fit_are_allocated_whole() {
         assert_eq!(
-            allocate_prose_budget(&[300, 400, 500], 2400),
+            allocate_prose_budget(&[300, 400, 500], 2400, &[]).0,
             vec![300, 400, 500]
         );
     }
@@ -2040,7 +2511,7 @@ mod prose_budget_tests {
     /// `share == 0` round hands out one char each to the earliest sections.
     #[test]
     fn tiny_budget_never_exceeds_the_pool() {
-        let alloc = allocate_prose_budget(&[10, 10, 10], 2);
+        let (alloc, _) = allocate_prose_budget(&[10, 10, 10], 2, &[]);
         assert_eq!(alloc, vec![1, 1, 0]);
         assert_eq!(alloc.iter().sum::<usize>(), 2);
     }
@@ -2049,6 +2520,57 @@ mod prose_budget_tests {
     /// no-op rather than a panic on an empty vector.
     #[test]
     fn empty_input_allocates_nothing() {
-        assert!(allocate_prose_budget(&[], 2400).is_empty());
+        assert!(allocate_prose_budget(&[], 2400, &[]).0.is_empty());
+    }
+
+    /// #1110, the whole point. The live fixture that exposed the defect:
+    /// Context 3,171 and Implementation steps 11,369 against a 2,400 budget.
+    /// Before the fix Implementation steps received 0 and never reached the
+    /// reader. Protected, it takes its FULL 11,369 while the optional sections
+    /// share what the budget has left — and the shortfall is reported so the
+    /// caller knows the budget was blown rather than silently overshooting.
+    #[test]
+    fn protected_sections_take_full_length_outside_the_water_fill() {
+        let lens = [3171, 1224, 705, 11369, 841];
+        let (alloc, shortfall) = allocate_prose_budget(&lens, 2400, &[0, 3]);
+        assert_eq!(alloc[0], 3171, "Context must render whole");
+        assert_eq!(alloc[3], 11369, "Implementation steps must render whole");
+        assert_eq!(
+            shortfall,
+            3171 + 11369 - 2400,
+            "the overrun past the budget is reported, not hidden"
+        );
+        assert_eq!(
+            alloc[1] + alloc[2] + alloc[4],
+            0,
+            "with the required sections alone over budget there is nothing left to share"
+        );
+    }
+
+    /// The protected pass is exempt from the water-fill but not from the
+    /// arithmetic: with room left over, the optional sections still get theirs.
+    #[test]
+    fn optional_sections_share_what_the_required_ones_leave() {
+        let lens = [1000, 500, 500];
+        let (alloc, shortfall) = allocate_prose_budget(&lens, 1600, &[0]);
+        assert_eq!(shortfall, 0);
+        assert_eq!(alloc[0], 1000, "protected section renders whole");
+        assert_eq!(
+            alloc[1] + alloc[2],
+            600,
+            "the optional sections split exactly the remainder, got {alloc:?}"
+        );
+        assert_eq!(alloc.iter().sum::<usize>(), 1600, "no budget left unspent");
+    }
+
+    /// A repeated protected index must not be counted twice, and an
+    /// out-of-range one is ignored rather than panicking: the caller passes
+    /// indices derived from headings, and a panic here would take down a card
+    /// refresh.
+    #[test]
+    fn duplicate_and_out_of_range_protected_indices_are_tolerated() {
+        let (alloc, shortfall) = allocate_prose_budget(&[100, 200], 1000, &[0, 0, 99]);
+        assert_eq!(alloc, vec![100, 200]);
+        assert_eq!(shortfall, 0, "index 0 counted once, index 99 ignored");
     }
 }
