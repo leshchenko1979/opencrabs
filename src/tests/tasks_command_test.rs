@@ -29,6 +29,7 @@ impl Scratch {
         ));
         std::fs::create_dir_all(&dir).expect("scratch dir");
         work_status::test_override::set(dir.clone());
+        super::install_test_host();
         Self(dir)
     }
 }

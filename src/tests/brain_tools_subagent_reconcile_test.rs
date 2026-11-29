@@ -12,6 +12,7 @@ use std::fs;
 use uuid::Uuid;
 
 fn isolate(tag: &str) {
+    super::install_test_host();
     let base = std::env::temp_dir().join(format!(
         "opencrabs-subagent-reconcile-{}-{}",
         tag,

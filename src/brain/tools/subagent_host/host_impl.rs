@@ -16,7 +16,6 @@
 //! Keeping them together is the point: the boundary is now one file that can be
 //! read in a minute, instead of six reaches scattered across 4,000 lines.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use subagent_core::{Delivery, DeliveryOutcome, HomeDir, Host};
@@ -35,7 +34,7 @@ impl Host for BinaryHost {
         // own `ensure_dir` / `ensure_runs_dir` do, and they must, because a
         // read path should never have a side effect. So this stays the plain
         // resolution.
-        PathBuf::from(resolve_profile_home())
+        resolve_profile_home()
     }
 
     fn command_retention_days(&self) -> u32 {

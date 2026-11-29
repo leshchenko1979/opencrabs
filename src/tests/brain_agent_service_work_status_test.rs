@@ -8,6 +8,7 @@ use std::time::Duration;
 /// `subagents` sibling) resolves inside the per-test sandbox instead of the
 /// real /tmp.
 fn isolate(tag: &str) {
+    super::install_test_host();
     let dir = std::env::temp_dir().join(format!(
         "opencrabs-work-status-test-{}-{}",
         tag,
@@ -19,6 +20,7 @@ fn isolate(tag: &str) {
 
 #[test]
 fn status_dir_returns_correct_path() {
+    super::install_test_host();
     test_override::clear();
     let home = crate::config::opencrabs_home();
     let expected = home.join("tmp").join("detached");

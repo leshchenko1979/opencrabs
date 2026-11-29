@@ -15,6 +15,26 @@ pub static HOME_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// returning the same answer twice, must take THIS lock.
 pub static MODEL_CACHE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Install the binary's `Host` for the extracted sub-agent crate (#1119).
+///
+/// `subagent_core` resolves its profile home, retention windows, live-child cap
+/// and delivery route through one `Host` trait object. `main()` installs it at
+/// boot, but a unit test never runs `main()`, so without this the crate falls
+/// back to a temp-dir host and every path assertion compares against
+/// `/tmp/opencrabs-no-host-installed` instead of the profile home.
+///
+/// `Once` so the 19 test files that already swap `test_override` are unaffected:
+/// the host is the *base* resolution, and a per-test override still wins because
+/// it is consulted first inside `status_dir()`.
+static HOST_INSTALL: std::sync::Once = std::sync::Once::new();
+
+/// Called by every test module that resolves a runtime path. Idempotent.
+pub fn install_test_host() {
+    HOST_INSTALL.call_once(|| {
+        crate::brain::tools::subagent_host::install_host();
+    });
+}
+
 pub mod a2a_agent_card_test;
 pub mod a2a_context_continuity_test;
 pub mod a2a_debate_test;
