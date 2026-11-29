@@ -457,17 +457,56 @@ fn test_format_context_inventory_without_documents_is_unchanged() {
     assert!(!table.contains("Documents re-injected on wake"));
     assert!(table.contains("| `cost-estimate` | Skill |"));
     assert!(table.contains("| `telegram_send` | Lazy Tool |"));
-    // The guidance line must still close the card, and must state the token
-    // budget it derives from the window (#1106 renders the percentage from the
-    // configured ratio; the SHAPE is what this test pins, so moving the ratio
-    // never leaves an assertion behind asserting a stale number).
+    // The guidance line must still close the card, and must state a token
+    // budget DERIVED from the window (#1106 renders the percentage from the
+    // configured ratio). Neither figure is pinned as a literal: a hardcoded
+    // "~10000 tokens" is what 5% of 200_000 produced, and it read as a stale
+    // failure the moment the ratio moved to 15%. The two properties that
+    // actually matter are asserted instead — the shape, and that the figure
+    // scales with the window rather than being a typed constant.
     let guidance = table
         .lines()
         .find(|l| l.starts_with("Guidance: aim to keep active skills and lazy tools <= "))
         .unwrap_or_else(|| panic!("guidance line missing from:\n{table}"));
     assert!(
-        guidance.ends_with("% target (~10000 tokens)."),
-        "guidance must close on the budget for a 200_000-token window, got: {guidance}"
+        guidance.ends_with(" tokens)."),
+        "guidance must close on a token budget, got: {guidance}"
+    );
+    let budget_of = |card: &str| -> usize {
+        let line = card
+            .lines()
+            .find(|l| l.starts_with("Guidance: aim to keep active skills and lazy tools <= "))
+            .unwrap_or_else(|| panic!("guidance line missing from:\n{card}"));
+        let tail = line
+            .rsplit_once("(~")
+            .unwrap_or_else(|| panic!("no token figure in: {line}"))
+            .1;
+        tail.split_once(" tokens)")
+            .expect("token figure shape")
+            .0
+            .parse()
+            .expect("token figure is a number")
+    };
+    let narrow = budget_of(&table);
+    assert!(
+        narrow > 0,
+        "a 200_000-token window must buy a non-zero budget"
+    );
+
+    // Doubling the window must double the budget — a flat literal would not move.
+    let wider = AgentService::format_context_inventory(
+        400_000,
+        &active_skills,
+        &std::collections::HashMap::new(),
+        &active_tools,
+        None,
+        &[],
+        0,
+    );
+    assert_eq!(
+        budget_of(&wider),
+        narrow * 2,
+        "the budget must be a RATIO of the window, not a flat count"
     );
     assert!(table.ends_with('\n'), "the card must end on a newline");
 }
