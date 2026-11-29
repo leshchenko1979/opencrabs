@@ -279,7 +279,7 @@ fn walk_rs(dir: &std::path::Path, f: &mut impl FnMut(&std::path::Path, &str)) {
         let path = entry.path();
         if path.is_dir() {
             walk_rs(&path, f);
-        } else if path.extension().is_some_and(|e| e == "rs")
+        } else if path.to_string_lossy().ends_with(".rs")
             && let Ok(text) = std::fs::read_to_string(&path)
         {
             f(&path, &text);
