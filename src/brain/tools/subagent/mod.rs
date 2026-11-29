@@ -49,7 +49,11 @@ pub use agent_type::ALWAYS_EXCLUDED;
 pub use agent_type::{build_child_registry, build_child_registry_gated, map_deprecated_agent_type};
 pub use manager::{DrainOutcome, ResolvedAgent, SubAgent, SubAgentManager, SubAgentState};
 pub use notify::SessionNotifyTool;
-pub use progress::{AgentProgressTool, ReportProgressTool, snapshot_line};
+pub use progress::{AgentProgressTool, ReportProgressTool};
+// Internal helper: `pub(crate)` visibility means it cannot ride the `pub use`
+// surface (E0364). It is re-exported at crate scope only, which is what
+// `child_watchdog` needs to render a progress line.
+pub(crate) use progress::snapshot_line;
 pub use reconcile::reconcile_orphaned_agents;
 pub use resume::ResumeAgentTool;
 pub use send_input::SendInputTool;
