@@ -2709,7 +2709,8 @@ async fn execute_plan_review_subagent(
     // function is the single caller that mints the worker.
     ctx.plan_review_worker = true;
 
-    let spawn_tool = crate::brain::tools::subagent::SpawnAgentTool::new(manager.clone(), registry);
+    let spawn_tool =
+        crate::brain::tools::subagent_host::SpawnAgentTool::new(manager.clone(), registry);
     let res = match spawn_tool.execute(input, &ctx).await {
         Ok(res) => res,
         Err(e) => {
@@ -2818,7 +2819,7 @@ async fn execute_plan_review_subagent(
     // boundary and reports a timeout as ordinary prose, so the terminal state
     // is read back rather than parsed out of its message.
     const REVIEW_WAIT_SECS: u64 = 900;
-    let wait_tool = crate::brain::tools::subagent::WaitAgentTool::new(manager.clone());
+    let wait_tool = crate::brain::tools::subagent_host::WaitAgentTool::new(manager.clone());
     let waited = wait_tool
         .execute(
             serde_json::json!({
@@ -3032,7 +3033,8 @@ async fn execute_review_impl_subagent(
     ctx.parent_tool_registry = Some(registry.clone());
     ctx.plan_session_override = Some(session_id);
 
-    let spawn_tool = crate::brain::tools::subagent::SpawnAgentTool::new(manager.clone(), registry);
+    let spawn_tool =
+        crate::brain::tools::subagent_host::SpawnAgentTool::new(manager.clone(), registry);
     let res = match spawn_tool.execute(input, &ctx).await {
         Ok(res) => res,
         Err(e) => {
@@ -3059,7 +3061,7 @@ async fn execute_review_impl_subagent(
     };
 
     const REVIEW_WAIT_SECS: u64 = 900;
-    let wait_tool = crate::brain::tools::subagent::WaitAgentTool::new(manager.clone());
+    let wait_tool = crate::brain::tools::subagent_host::WaitAgentTool::new(manager.clone());
     let waited = wait_tool
         .execute(
             serde_json::json!({

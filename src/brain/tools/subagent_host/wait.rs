@@ -1,7 +1,7 @@
 //! wait_agent tool — blocks until a child agent completes and returns its output.
 
-use super::manager::{SubAgentManager, SubAgentState};
 use crate::brain::tools::error::{Result, ToolError};
+use crate::brain::tools::subagent::{SubAgentManager, SubAgentState};
 use crate::brain::tools::r#trait::{Tool, ToolCapability, ToolExecutionContext, ToolResult};
 use async_trait::async_trait;
 use serde_json::Value;

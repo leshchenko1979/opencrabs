@@ -4,7 +4,7 @@
 //!
 //! * the Telegram card render (`channels::telegram::resume`), which applies
 //!   the budget of the wire it actually chose, and
-//! * the sender-facing delivery verdict (`brain::tools::subagent::notify`),
+//! * the sender-facing delivery verdict (`brain::tools::subagent_host::notify`),
 //!   which has to TELL the sending lane its payload was shortened. Before
 //!   #490 it read a bare `Delivered` while the tail was already gone, so the
 //!   sending lane could not learn that its closing blocks never arrived.

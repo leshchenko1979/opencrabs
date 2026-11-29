@@ -971,12 +971,7 @@ impl SubAgentManager {
             );
         }
         if should_push {
-            crate::brain::tools::subagent::spawn::push_result(
-                parent_session_id,
-                label,
-                id,
-                Ok(&output),
-            );
+            super::spawn::push_result(parent_session_id, label, id, Ok(&output));
         }
         should_push
     }

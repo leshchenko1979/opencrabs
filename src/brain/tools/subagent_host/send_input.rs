@@ -1,7 +1,7 @@
 //! send_input tool — sends follow-up input to a running child agent.
 
-use super::manager::{SubAgentManager, SubAgentState};
 use crate::brain::tools::error::{Result, ToolError};
+use crate::brain::tools::subagent::{SubAgentManager, SubAgentState};
 use crate::brain::tools::r#trait::{Tool, ToolCapability, ToolExecutionContext, ToolResult};
 use async_trait::async_trait;
 use serde_json::Value;

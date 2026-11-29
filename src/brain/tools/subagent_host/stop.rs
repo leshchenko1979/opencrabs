@@ -1,7 +1,7 @@
 //! stop_agent tool — stops a running or parked child agent.
 
-use super::manager::SubAgentManager;
 use crate::brain::tools::error::{Result, ToolError};
+use crate::brain::tools::subagent::SubAgentManager;
 use crate::brain::tools::r#trait::{Tool, ToolCapability, ToolExecutionContext, ToolResult};
 use async_trait::async_trait;
 use serde_json::Value;

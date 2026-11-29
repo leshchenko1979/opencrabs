@@ -212,7 +212,7 @@ fn paths_match(a: &Path, b: &Path) -> bool {
 ///
 /// Single source of truth for the rule: [`restrict_registry_to_read_only`] is
 /// only the mechanism, and the one place that applies it to a child registry is
-/// [`build_child_registry_gated`](super::subagent::build_child_registry_gated).
+/// [`build_child_registry_gated`](super::subagent_host::build_child_registry_gated).
 /// Callers that also need the ANSWER for a non-registry decision (does this
 /// member get its own checkout? does the report call it read-only?) ask here
 /// rather than re-reading the plan state, so the answer cannot drift between the
@@ -247,7 +247,7 @@ pub(crate) async fn editing_parent_strips(
 ///
 /// This is PLUMBING, not a decision point (#1075, #1079). Every registry a
 /// child runs with is built by
-/// [`build_child_registry_gated`](super::subagent::build_child_registry_gated),
+/// [`build_child_registry_gated`](super::subagent_host::build_child_registry_gated),
 /// which applies the caller's `read_only` grant and the Editing-parent rule in
 /// one place. Calling this directly from a spawn path is how two of the three
 /// escalation paths were born: each site re-implemented one of the two strips

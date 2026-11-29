@@ -166,22 +166,22 @@ pub(crate) fn register_core_agent_tools(
     // Phase 5: Multi-agent orchestration
     let subagent_manager = Arc::new(crate::brain::tools::subagent::SubAgentManager::new());
     tool_registry.register(Arc::new(
-        crate::brain::tools::subagent::SpawnAgentTool::new(
+        crate::brain::tools::subagent_host::SpawnAgentTool::new(
             subagent_manager.clone(),
             tool_registry.clone(),
         ),
     ));
-    tool_registry.register(Arc::new(crate::brain::tools::subagent::WaitAgentTool::new(
-        subagent_manager.clone(),
-    )));
-    tool_registry.register(Arc::new(crate::brain::tools::subagent::SendInputTool::new(
-        subagent_manager.clone(),
-    )));
-    tool_registry.register(Arc::new(crate::brain::tools::subagent::StopAgentTool::new(
-        subagent_manager.clone(),
-    )));
     tool_registry.register(Arc::new(
-        crate::brain::tools::subagent::ResumeAgentTool::new(
+        crate::brain::tools::subagent_host::WaitAgentTool::new(subagent_manager.clone()),
+    ));
+    tool_registry.register(Arc::new(
+        crate::brain::tools::subagent_host::SendInputTool::new(subagent_manager.clone()),
+    ));
+    tool_registry.register(Arc::new(
+        crate::brain::tools::subagent_host::StopAgentTool::new(subagent_manager.clone()),
+    ));
+    tool_registry.register(Arc::new(
+        crate::brain::tools::subagent_host::ResumeAgentTool::new(
             subagent_manager.clone(),
             tool_registry.clone(),
         ),
@@ -190,7 +190,7 @@ pub(crate) fn register_core_agent_tools(
     // is the child's half and is added by `build_child_registry`, so a root
     // session can read its children's progress but has nothing to report into.
     tool_registry.register(Arc::new(
-        crate::brain::tools::subagent::AgentProgressTool::new(subagent_manager.clone()),
+        crate::brain::tools::subagent_host::AgentProgressTool::new(subagent_manager.clone()),
     ));
     // Cross-session push (issue #1203): needs no manager — deliver_to_session
     // is a free function on the in-process session-route registry.
@@ -199,7 +199,9 @@ pub(crate) fn register_core_agent_tools(
     // final-message relay, proven live-fire 2026-09-07). Gated with
     // suggest_options above; the context guard backstops both.
     if !headless {
-        tool_registry.register(Arc::new(crate::brain::tools::subagent::SessionNotifyTool));
+        tool_registry.register(Arc::new(
+            crate::brain::tools::subagent_host::SessionNotifyTool,
+        ));
     }
 
     tracing::info!("Registered 6 sub-agent tools");
