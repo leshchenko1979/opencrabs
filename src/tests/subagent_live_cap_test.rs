@@ -10,8 +10,8 @@
 //! These tests pin the boundary itself and the two facts a cap must not get
 //! wrong: `cap - 1` is still admitted, and a terminal child holds no slot.
 
-use crate::brain::tools::subagent::manager::{SubAgent, SubAgentManager, SubAgentState};
-use crate::brain::tools::subagent::spawn::live_cap_refusal;
+use crate::brain::tools::subagent::live_cap_refusal;
+use crate::brain::tools::subagent::{SubAgent, SubAgentManager, SubAgentState};
 use crate::config::AgentConfig;
 use uuid::Uuid;
 

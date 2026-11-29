@@ -929,7 +929,7 @@ pub async fn recover(local: Option<MessageEnqueueCallback>) -> usize {
     // it), so the task logs its own.
     let _reconcile = tokio::spawn(async move {
         let orphans = match tokio::task::spawn_blocking(
-            crate::brain::tools::subagent::reconcile::reconcile_orphaned_agents,
+            crate::brain::tools::subagent::reconcile_orphaned_agents,
         )
         .await
         {
@@ -1148,7 +1148,7 @@ pub(crate) async fn deliver_revived_agent_outcome(
 
     let agent_id = status.id.clone();
     let label = status.label.clone();
-    let msg = crate::brain::tools::subagent::spawn::completion_message(&label, &agent_id, outcome);
+    let msg = crate::brain::tools::subagent::completion_message(&label, &agent_id, outcome);
     let delivered = matches!(
         deliver_to_session(parent, msg.clone(), true),
         Delivery::Delivered

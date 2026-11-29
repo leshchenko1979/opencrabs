@@ -182,7 +182,7 @@ pub(crate) fn resolve_state(
 /// the match. The copies are how `Interrupted` would have kept reading as
 /// `failed` here after the enum learned the distinction — and this roster is
 /// the surface a parent checks before deciding to spawn a replacement.
-fn state_label(state: &super::subagent::manager::SubAgentState) -> &'static str {
+fn state_label(state: &super::subagent::SubAgentState) -> &'static str {
     state.label()
 }
 

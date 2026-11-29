@@ -9,7 +9,7 @@
 //! The fix appends a table of still-alive agents to the summary. These tests
 //! pin what belongs in it — and, just as importantly, what must not.
 
-use crate::brain::tools::subagent::manager::{SubAgent, SubAgentManager, SubAgentState};
+use crate::brain::tools::subagent::{SubAgent, SubAgentManager, SubAgentState};
 use uuid::Uuid;
 
 fn agent(id: &str, label: &str, state: SubAgentState) -> SubAgent {

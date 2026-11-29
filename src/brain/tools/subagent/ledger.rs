@@ -149,6 +149,13 @@ pub fn read(id: &str, limit: usize) -> Vec<LedgerEntry> {
 }
 
 /// Whether an agent has recorded anything at all.
+///
+/// Test-only (#1109). It used to be reachable from anywhere because `ledger`
+/// was a `pub mod`; now that the module is crate-private and nothing in
+/// production calls this, leaving it ungated would be a `dead_code` warning
+/// under the clippy leg's `-D warnings`. Gated rather than deleted so the
+/// assertion stays.
+#[cfg(test)]
 pub fn is_empty(id: &str) -> bool {
     read(id, 1).is_empty()
 }

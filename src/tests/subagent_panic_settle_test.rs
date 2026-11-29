@@ -18,10 +18,10 @@
 
 use crate::brain::agent::service::work_status::test_override;
 use crate::brain::agent::service::work_status::{WorkState, WorkStatus};
-use crate::brain::tools::subagent::manager::{SubAgent, SubAgentManager};
 use crate::brain::tools::subagent::spawn::{
     panic_failure_message, panic_payload_detail, settle_panicked_child,
 };
+use crate::brain::tools::subagent::{SubAgent, SubAgentManager};
 use uuid::Uuid;
 
 /// Point `WorkStatus` at a throwaway directory for this test thread.
@@ -181,7 +181,7 @@ fn the_guard_does_not_overwrite_a_completed_child() {
 
     assert_eq!(
         manager.get_state("panic-2"),
-        Some(crate::brain::tools::subagent::manager::SubAgentState::Completed),
+        Some(crate::brain::tools::subagent::SubAgentState::Completed),
         "the completed state must survive the guard"
     );
     let after = WorkStatus::read("panic-2").expect("status file");
