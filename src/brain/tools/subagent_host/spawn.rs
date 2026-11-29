@@ -12,6 +12,7 @@
 use super::{brain, build_child_registry_gated};
 use crate::brain::agent::service::work_status::AgentGrant;
 use crate::brain::tools::error::{Result, ToolError};
+use crate::brain::tools::subagent::live_cap_refusal;
 use crate::brain::tools::subagent::manager::SubAgentManager;
 use crate::brain::tools::subagent::map_deprecated_agent_type;
 use crate::brain::tools::subagent::provider_pair::{self, ProviderSource};

@@ -132,7 +132,9 @@ pub fn start_resume(manager: Arc<SubAgentManager>, run: ResumeRun) {
     }
 
     let cancel_clone = cancel_token.clone();
-    let manager = manager.clone();
+    // The task gets its own handle; the one the caller passed in stays alive
+    // for `set_join_handle` below.
+    let task_manager = manager.clone();
     let agent_id_clone = agent_id.clone();
     let mut input_rx = input_rx;
 
@@ -170,7 +172,7 @@ pub fn start_resume(manager: Arc<SubAgentManager>, run: ResumeRun) {
 
             match result {
                 Ok(response) => {
-                    manager.update_output(&agent_id_clone, response.content.clone());
+                    task_manager.update_output(&agent_id_clone, response.content.clone());
                     // #1080: record the round on disk, the way spawn.rs does at
                     // its own round boundary. `reload` first, so a field another
                     // writer touched between rounds is not clobbered by this
@@ -202,7 +204,7 @@ pub fn start_resume(manager: Arc<SubAgentManager>, run: ResumeRun) {
                         break response.content;
                     }
                     // Genuinely gated: park for the next input round.
-                    manager.mark_awaiting_input(&agent_id_clone);
+                    task_manager.mark_awaiting_input(&agent_id_clone);
                     if let Some(status) = resume_status.as_mut()
                         && let Err(e) = status.mark_awaiting_input()
                     {
@@ -234,7 +236,7 @@ pub fn start_resume(manager: Arc<SubAgentManager>, run: ResumeRun) {
                             // spawn.rs (#1183). The file flips with it (#1080),
                             // or it keeps reading `AwaitingInput` while the
                             // round runs.
-                            manager.mark_running_again(&agent_id_clone);
+                            task_manager.mark_running_again(&agent_id_clone);
                             if let Some(status) = resume_status.as_mut()
                                 && let Err(e) = status.mark_running()
                             {
@@ -285,7 +287,7 @@ pub fn start_resume(manager: Arc<SubAgentManager>, run: ResumeRun) {
                             agent_id_clone
                         );
                     }
-                    manager.mark_failed(&agent_id_clone, e.to_string());
+                    task_manager.mark_failed(&agent_id_clone, e.to_string());
                     return;
                 }
             }
@@ -322,7 +324,7 @@ pub fn start_resume(manager: Arc<SubAgentManager>, run: ResumeRun) {
                 // parent was just given. Deliberately NOT duplicated here — two
                 // writers of one terminal record is how the two halves drift
                 // apart.
-                manager.complete_and_deliver(&agent_id_clone, final_output, parent, &label);
+                task_manager.complete_and_deliver(&agent_id_clone, final_output, parent, &label);
             }
             _ => {
                 // Legacy entry with no recorded parent: nothing to deliver to,
@@ -339,7 +341,7 @@ pub fn start_resume(manager: Arc<SubAgentManager>, run: ResumeRun) {
                         agent_id_clone
                     );
                 }
-                manager.mark_completed(&agent_id_clone, final_output);
+                task_manager.mark_completed(&agent_id_clone, final_output);
             }
         }
     });

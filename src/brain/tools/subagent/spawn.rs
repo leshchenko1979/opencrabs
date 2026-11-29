@@ -623,7 +623,10 @@ pub fn launch_child(manager: Arc<SubAgentManager>, launch: ChildLaunch) -> Resul
 
     // Spawn background task with input loop
     let cancel_clone = cancel_token.clone();
-    let manager = manager.clone();
+    // The task gets its own handle; the one the caller passed in stays alive
+    // for `set_join_handle` below. Cloning from the parameter instead of
+    // shadowing it is what keeps that tail legal.
+    let task_manager = manager.clone();
     let agent_id_clone = agent_id.clone();
     let worktree_for_cleanup = worktree.clone();
     let prompt_clone = full_prompt;
@@ -800,7 +803,7 @@ pub fn launch_child(manager: Arc<SubAgentManager>, launch: ChildLaunch) -> Resul
                         .update_progress(iteration, None, Some(summary))
                         .unwrap_or_else(|e| tracing::warn!("status write failed: {e}"));
 
-                    manager.update_output(&agent_id_clone, response.content.clone());
+                    task_manager.update_output(&agent_id_clone, response.content.clone());
                     // Natural completion (#1184): the internal tool loop
                     // only returns with a pending tool call when the round
                     // is genuinely gated (approval prompt or iteration
@@ -826,7 +829,7 @@ pub fn launch_child(manager: Arc<SubAgentManager>, launch: ChildLaunch) -> Resul
                     // parks too (#1183): a parked agent reading
                     // `state: "Running"` with `completed_at: null` misled
                     // every consumer into waiting on finished work.
-                    manager.mark_awaiting_input(&agent_id_clone);
+                    task_manager.mark_awaiting_input(&agent_id_clone);
                     if let Err(e) = status.mark_awaiting_input() {
                         tracing::warn!(
                             "Failed to write awaiting-input status for {}: {e}",
@@ -847,7 +850,7 @@ pub fn launch_child(manager: Arc<SubAgentManager>, launch: ChildLaunch) -> Resul
                     // unfinished. Throttled like every other attention
                     // push: a child that re-parks each round has one
                     // question, not one per round.
-                    if manager.attention_allowed(&agent_id_clone) {
+                    if task_manager.attention_allowed(&agent_id_clone) {
                         push_attention(
                             parent_session_id,
                             &label_clone,
@@ -869,7 +872,7 @@ pub fn launch_child(manager: Arc<SubAgentManager>, launch: ChildLaunch) -> Resul
 
                     match next {
                         Some(text) => {
-                            manager.mark_running_again(&agent_id_clone);
+                            task_manager.mark_running_again(&agent_id_clone);
                             if let Err(e) = status.mark_running() {
                                 tracing::warn!(
                                     "Failed to write running status for {}: {e}",
@@ -1023,7 +1026,7 @@ pub fn launch_child(manager: Arc<SubAgentManager>, launch: ChildLaunch) -> Resul
             }
             // Roster transition without a push: `cancel` is idempotent, so
             // a state the drain already set is left alone.
-            let _ = manager.cancel(&agent_id_clone);
+            let _ = task_manager.cancel(&agent_id_clone);
         } else {
             match outcome {
                 Ok(output) => {
@@ -1038,7 +1041,7 @@ pub fn launch_child(manager: Arc<SubAgentManager>, launch: ChildLaunch) -> Resul
                             agent_id_clone
                         );
                     }
-                    manager.complete_and_deliver(
+                    task_manager.complete_and_deliver(
                         &agent_id_clone,
                         output,
                         parent_session_id,
@@ -1056,7 +1059,7 @@ pub fn launch_child(manager: Arc<SubAgentManager>, launch: ChildLaunch) -> Resul
                             agent_id_clone
                         );
                     }
-                    if manager.mark_failed(&agent_id_clone, e.to_string()) {
+                    if task_manager.mark_failed(&agent_id_clone, e.to_string()) {
                         push_result(
                             parent_session_id,
                             &label_clone,
