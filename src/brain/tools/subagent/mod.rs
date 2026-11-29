@@ -13,9 +13,11 @@
 //! and the #852 progress pair — live in
 //! [`subagent_host`](super::subagent_host), one level up. They are the
 //! adapters; this is the machinery. Nothing in this directory names the tool
-//! framework, which is what makes it extractable into its own crate: the only
-//! remaining upward arrow is `AgentService::new`, the one concrete runtime type
-//! the child loop drives.
+//! framework, which is what makes it extractable into its own crate. The
+//! child's engine crosses into the run loops behind the [`ChildRunner`] seam
+//! (#1118): the host half builds the engine and implements the trait, so the
+//! concrete engine type is named on the host side only — the last upward
+//! arrow, now trait-shaped.
 //!
 //! The split is enforced by a grep: no path under this directory may name the
 //! tool framework outside `#[cfg(test)]`. That grep is the acceptance criterion
@@ -50,6 +52,7 @@ pub(crate) mod progress;
 pub(crate) mod provider_pair;
 pub(crate) mod reconcile;
 pub(crate) mod resume;
+pub(crate) mod runner;
 pub(crate) mod spawn;
 pub(crate) mod worktree;
 
@@ -58,6 +61,7 @@ pub use manager::{DrainOutcome, ResolvedAgent, SubAgent, SubAgentManager, SubAge
 pub use provider_pair::{ChildPair, ProviderSource, child_pair};
 pub use reconcile::reconcile_orphaned_agents;
 pub use resume::{ResumeRun, start_resume};
+pub use runner::{ChildRunner, ChildTurn, ChildTurnOutcome};
 pub use spawn::{completion_message, live_cap_refusal};
 // Internal helper: `pub(crate)` visibility means it cannot ride the `pub use`
 // surface (E0364). It is re-exported at crate scope only, which is what

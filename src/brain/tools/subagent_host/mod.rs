@@ -28,16 +28,20 @@
 //! machinery — status files, roster registration, the child's run loop, the
 //! panic guard, the settle block — and they need no tool-framework type. Only
 //! the input parsing, the plan-gate decision, the child registry build and the
-//! `AgentService` construction (the one upward arrow the extraction keeps) live
-//! here, and they hand the runtime a plain
+//! engine construction live here, and they hand the runtime a plain
 //! [`ChildLaunch`](crate::brain::tools::subagent::spawn::ChildLaunch) /
-//! [`ResumeRun`](crate::brain::tools::subagent::resume::ResumeRun).
+//! [`ResumeRun`](crate::brain::tools::subagent::resume::ResumeRun). The engine
+//! rides those structs behind the
+//! [`ChildRunner`](crate::brain::tools::subagent::ChildRunner) trait
+//! (#1118), which this module implements for `AgentService` in
+//! [`runner`](crate::brain::tools::subagent_host::runner).
 
 pub(crate) mod agent_type;
 pub(crate) mod brain;
 pub(crate) mod notify;
 pub(crate) mod progress;
 pub(crate) mod resume;
+pub(crate) mod runner;
 pub(crate) mod send_input;
 pub(crate) mod spawn;
 pub(crate) mod stop;

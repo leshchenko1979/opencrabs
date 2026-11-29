@@ -1,10 +1,13 @@
 //! resume_agent tool — resumes a completed/failed child agent with new input.
 //!
 //! The host half of the resume seam (#1111): input parsing, provider
-//! resolution, the frozen-grant registry rebuild and the `AgentService`
-//! construction. The round itself runs in
+//! resolution, the frozen-grant registry rebuild and the engine construction.
+//! The round itself runs in
 //! [`subagent::resume`](crate::brain::tools::subagent::resume), which this
 //! module hands a plain `ResumeRun`.
+//!
+//! The engine crosses the seam behind the `ChildRunner` trait (#1118) — the
+//! runtime sees `Arc<dyn ChildRunner>`, never the concrete engine name.
 
 use super::{brain, build_child_registry_gated};
 use crate::brain::agent::service::work_status::AgentGrant;
@@ -12,6 +15,7 @@ use crate::brain::tools::error::{Result, ToolError};
 use crate::brain::tools::subagent::manager::{SubAgentManager, SubAgentState};
 use crate::brain::tools::subagent::provider_pair::{self, ProviderSource};
 use crate::brain::tools::subagent::resume::{ResumeRun, resolve_child_dir, start_resume};
+use crate::brain::tools::subagent::runner::ChildRunner;
 use crate::brain::tools::r#trait::{Tool, ToolCapability, ToolExecutionContext, ToolResult};
 use async_trait::async_trait;
 use serde_json::Value;
@@ -358,7 +362,10 @@ impl Tool for ResumeAgentTool {
         start_resume(
             self.manager.clone(),
             ResumeRun {
-                child_service,
+                // Coercion at the literal: `Arc<AgentService>` →
+                // `Arc<dyn ChildRunner>` (#1118). Unsized-coercion sites
+                // need the target type visible, hence the annotation.
+                child_service: child_service as Arc<dyn ChildRunner>,
                 session_id,
                 agent_id: agent_id_str,
                 parent_session_id: parent_of_child,
