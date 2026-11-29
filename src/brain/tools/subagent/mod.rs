@@ -8,18 +8,39 @@
 //! Each child agent gets a forked context, its own CancellationToken,
 //! and runs in a background tokio task. The parent can wait, send input,
 //! stop, or resume any child by agent_id.
+//!
+//! # Surface (#1109)
+//!
+//! The `pub use` list below IS this module's surface: it is what the rest of
+//! the crate — and a future extraction of this module into its own crate — is
+//! allowed to name. Production code outside this directory reaches items ONLY
+//! through that list.
+//!
+//! The submodules are `pub(crate)`, not private. That is deliberate and is the
+//! weakest visibility the crate's own tests permit: the integration tests under
+//! `src/tests/` exercise internals directly (`spawn::push_result`,
+//! `ledger::append`, `progress::snapshot_line`), and demoting them to plain
+//! `mod` would force ~40 internals into the public re-export list instead —
+//! widening the surface to close it. So the compiler enforces "no module is
+//! `pub`", and the rule "production code names the surface, not the internals"
+//! is enforced by review and by the re-export list staying the only path
+//! production uses.
+//!
+//! When this module becomes its own crate, those `pub(crate)` reaches are
+//! exactly what the compiler will report — one pass, at the moment the boundary
+//! becomes real.
 
-pub mod agent_type;
-pub mod brain;
-pub mod ledger;
-pub mod manager;
+pub(crate) mod agent_type;
+pub(crate) mod brain;
+pub(crate) mod ledger;
+pub(crate) mod manager;
 pub(crate) mod notify;
-pub mod progress;
+pub(crate) mod progress;
 pub(crate) mod provider_pair;
-pub mod reconcile;
+pub(crate) mod reconcile;
 mod resume;
 mod send_input;
-pub mod spawn;
+pub(crate) mod spawn;
 mod stop;
 mod wait;
 pub(crate) mod worktree;
@@ -28,7 +49,8 @@ pub use agent_type::ALWAYS_EXCLUDED;
 pub use agent_type::{build_child_registry, build_child_registry_gated, map_deprecated_agent_type};
 pub use manager::{DrainOutcome, ResolvedAgent, SubAgent, SubAgentManager, SubAgentState};
 pub use notify::SessionNotifyTool;
-pub use progress::{AgentProgressTool, ReportProgressTool};
+pub use progress::{AgentProgressTool, ReportProgressTool, snapshot_line};
+pub use reconcile::reconcile_orphaned_agents;
 pub use resume::ResumeAgentTool;
 // #1108: the resume directory choice is a pure function, re-exported so its
 // three cases are testable without a provider, a service context or a live
@@ -36,7 +58,7 @@ pub use resume::ResumeAgentTool;
 #[cfg(test)]
 pub(crate) use resume::resolve_child_dir;
 pub use send_input::SendInputTool;
-pub use spawn::SpawnAgentTool;
+pub use spawn::{SpawnAgentTool, completion_message, live_cap_refusal};
 pub use stop::StopAgentTool;
 pub use wait::WaitAgentTool;
 

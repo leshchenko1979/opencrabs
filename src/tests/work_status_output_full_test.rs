@@ -9,7 +9,7 @@
 use crate::brain::agent::service::work_status::{
     StaleWindows, WorkState, WorkStatus, cleanup_stale, test_override,
 };
-use crate::brain::tools::subagent::spawn::completion_message;
+use crate::brain::tools::subagent::completion_message;
 use std::fs;
 use std::time::Duration;
 

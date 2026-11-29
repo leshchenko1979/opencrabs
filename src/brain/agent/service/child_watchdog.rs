@@ -36,7 +36,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 
 use crate::brain::tools::subagent::SubAgentManager;
-use crate::brain::tools::subagent::manager::SubAgentState;
+use crate::brain::tools::subagent::SubAgentState;
 
 use super::session_routes::{Delivery, deliver_to_session};
 
@@ -292,15 +292,15 @@ fn quiet_label(secs: u64) -> String {
 /// turn: this one is still `Running`, so `send_input` is the verb, not
 /// `resume_agent`.
 fn silence_message(
-    agent: &crate::brain::tools::subagent::manager::ResolvedAgent,
+    agent: &crate::brain::tools::subagent::ResolvedAgent,
     quiet_label: &str,
-    roster: &[crate::brain::tools::subagent::manager::ResolvedAgent],
+    roster: &[crate::brain::tools::subagent::ResolvedAgent],
     now: DateTime<Utc>,
 ) -> crate::brain::agent::service::types::QueuedUserMessage {
     let verb = next_verb(&agent.state);
     let state = state_word(&agent.state);
     let alive = alive_for(&agent.spawned_at, now);
-    let doing = crate::brain::tools::subagent::progress::snapshot_line(&agent.id)
+    let doing = crate::brain::tools::subagent::snapshot_line(&agent.id)
         .unwrap_or_else(|| "no progress recorded yet".to_string());
 
     let mut body = format!(

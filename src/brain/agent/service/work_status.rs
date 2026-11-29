@@ -1187,7 +1187,7 @@ impl WorkStatus {
     ///
     /// Written at spawn, because the tree exists from the child's first turn
     /// and a parent may want to read it while the child is still working. The
-    /// branch and path come from [`super::super::tools::subagent::worktree::paths`]
+    /// branch and path come from the spawn site's worktree cut
     /// at the spawn site, so this method stores them without re-deriving them.
     pub fn record_worktree(&mut self, branch: &str, path: &std::path::Path) -> std::io::Result<()> {
         self.worktree_branch = Some(branch.to_string());
@@ -1414,17 +1414,19 @@ static AGENT_INDEX: RwLock<Option<AgentIndex>> = RwLock::new(None);
 
 /// Record the session→run map the boot orphan pass built (#848).
 ///
-/// Called once, by [`crate::brain::tools::subagent::reconcile`], which has just
-/// read every agent file anyway — so the map costs nothing there and saves the
-/// boot-resume path a second walk of the status dir. A duplicated child session
-/// keeps the file the pass saw last; one session has one sub-agent in practice.
+/// Called once, by [`crate::brain::tools::subagent::reconcile_orphaned_agents`],
+/// which has just read every agent file anyway — so the map costs nothing
+/// there and saves the boot-resume path a second walk of the status dir. A
+/// duplicated child session keeps the file the pass saw last; one session has
+/// one sub-agent in practice.
 ///
 /// **The map must be COMPLETE for the status dir, not merely the files the
 /// caller touched.** A miss is final once an index describes the current dir,
 /// so an index built from a subset silently reports "no such run" for every
-/// session outside it. [`crate::brain::tools::subagent::reconcile`] satisfies
-/// this because its orphan pass collects every non-terminal agent file, which
-/// is exactly the set [`WorkStatus::find_agent_by_session`] can match.
+/// session outside it. [`crate::brain::tools::subagent::reconcile_orphaned_agents`]
+/// satisfies this because its orphan pass collects every non-terminal agent
+/// file, which is exactly the set [`WorkStatus::find_agent_by_session`] can
+/// match.
 pub fn install_agent_index(index: HashMap<String, String>) {
     let mut slot = AGENT_INDEX.write().unwrap_or_else(|e| e.into_inner());
     *slot = Some((status_dir(), index));
@@ -1463,8 +1465,8 @@ impl WorkStatus {
     ///
     /// A miss is FINAL while an index describes this dir — no walk — which is
     /// sound for the only callers (`cli::ui`'s boot resume path, after
-    /// [`crate::brain::tools::subagent::reconcile`]): every file such a row can
-    /// name was written before the restart, so the boot pass saw it. A caller
+    /// [`crate::brain::tools::subagent::reconcile_orphaned_agents`]): every file
+    /// such a row can name was written before the restart, so the boot pass saw it. A caller
     /// that runs after agents were created in this same process must re-install
     /// the index rather than read a miss as absence.
     pub fn find_agent_by_session(session_id: &str) -> Option<WorkStatus> {

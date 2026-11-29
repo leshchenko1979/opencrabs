@@ -122,10 +122,10 @@ impl SubAgentState {
 /// A spawned child agent.
 pub struct SubAgent {
     /// Unique identifier for this child
-    pub id: String,
+    pub(crate) id: String,
 
     /// Human-readable label (from the prompt summary)
-    pub label: String,
+    pub(crate) label: String,
 
     /// The brief this child was given (#960). Empty until the spawn path
     /// overrides it — `SubAgent::new` cannot know it, because the prompt is
@@ -135,7 +135,7 @@ pub struct SubAgent {
     /// restore it from `WorkStatus.task` (#960): a parent that lost its context
     /// to compaction is exactly the caller that needs to read back what it
     /// asked for, and `agent_progress` is the only surface it has.
-    pub task: String,
+    pub(crate) task: String,
 
     /// Branch of the private worktree cut for this child (#960). `None` when
     /// no tree was cut — outside a repository, or a read-only agent that keeps
@@ -144,12 +144,12 @@ pub struct SubAgent {
     /// The values are derived at spawn and were previously discarded, so a
     /// parent that wanted to review a child's work in progress had to
     /// reconstruct the naming scheme from source.
-    pub worktree_branch: Option<String>,
+    pub(crate) worktree_branch: Option<String>,
     /// Absolute path of the tree named by [`Self::worktree_branch`] (#960).
-    pub worktree_path: Option<String>,
+    pub(crate) worktree_path: Option<String>,
 
     /// Session ID the child operates on
-    pub session_id: Uuid,
+    pub(crate) session_id: Uuid,
 
     /// Session that spawned this child (#1183). The manager is process-global
     /// (one instance wired into every channel agent), so without this field a
@@ -157,19 +157,19 @@ pub struct SubAgent {
     /// children belong to the chat that just settled. Drives
     /// [`SubAgentManager::alive_counts_for`]. Not the child's session: that
     /// one is fresh per agent and nothing is listening on it.
-    pub parent_session_id: Uuid,
+    pub(crate) parent_session_id: Uuid,
 
     /// Whether this child was spawned with a read-restricted tool registry.
     ///
     /// Frozen for the agent's lifetime (#1173): resume must rebuild the same
     /// restriction, never widen it. External code should query via the
     /// manager's `get_read_only` instead of reaching through the lock.
-    pub read_only: bool,
+    pub(crate) read_only: bool,
 
     /// Whether this child was spawned with workspace brain files pre-injected (#145).
     ///
     /// Frozen for the agent's lifetime: resume re-attaches system brain when true.
-    pub include_brain: bool,
+    pub(crate) include_brain: bool,
 
     /// Whether this child may spawn further sub-agents or background tasks
     /// (#1195). Frozen for the agent's lifetime like [`SubAgent::read_only`]:
@@ -177,7 +177,7 @@ pub struct SubAgent {
     /// resumes inherit the restriction without rebuilding anything. Plan
     /// workers are spawned with this false (worker purity); root sessions
     /// are never registered here and are always unrestricted.
-    pub allow_nested: bool,
+    pub(crate) allow_nested: bool,
 
     /// Whether this child is the plan-review worker (#155), the single child
     /// exempt from the #649 Editing-parent read-only strip because rewriting
@@ -188,25 +188,25 @@ pub struct SubAgent {
     /// any caller mint the exception by guessing a string. Set deliberately at
     /// spawn, persisted on the grant (#1079), restored on rehydrate, and read
     /// by every registry build.
-    pub plan_review: bool,
+    pub(crate) plan_review: bool,
 
     /// Current state
-    pub state: SubAgentState,
+    pub(crate) state: SubAgentState,
 
     /// Cancel token — fire to terminate the child
-    pub cancel_token: CancellationToken,
+    pub(crate) cancel_token: CancellationToken,
 
     /// Join handle for the background task (None after awaited)
-    pub join_handle: Option<JoinHandle<()>>,
+    pub(crate) join_handle: Option<JoinHandle<()>>,
 
     /// Send follow-up input to the running child
-    pub input_tx: Option<mpsc::UnboundedSender<String>>,
+    pub(crate) input_tx: Option<mpsc::UnboundedSender<String>>,
 
     /// Final output collected from the child (set on completion)
-    pub output: Option<String>,
+    pub(crate) output: Option<String>,
 
     /// Timestamp when spawned
-    pub spawned_at: chrono::DateTime<chrono::Utc>,
+    pub(crate) spawned_at: chrono::DateTime<chrono::Utc>,
 
     /// How many `wait_agent` calls are currently blocked on this agent.
     ///
@@ -216,7 +216,7 @@ pub struct SubAgent {
     /// nothing to receive it and the output would otherwise be dropped
     /// (#1036). Read and written only under the manager's write lock, so the
     /// terminal transition and the decision cannot interleave.
-    pub waiters: usize,
+    pub(crate) waiters: usize,
 }
 
 impl SubAgent {
@@ -446,7 +446,13 @@ impl SubAgentManager {
     /// count as live ([`Self::live_count_for`]); a child in `Completed`,
     /// `Failed` or `Cancelled` holds nothing, so its slot is free the instant
     /// it lands there.
-    pub fn try_admit_child(
+    ///
+    /// Crate-visible on purpose (#1109): [`AdmissionGuard`] is NOT part of the
+    /// module's exported surface, and a `pub` method on a re-exported type
+    /// returning a `pub(crate)`-effective type is a `private_interfaces` error
+    /// under `-D warnings`. Only the spawn path and the live-cap tests call it,
+    /// both inside this crate.
+    pub(crate) fn try_admit_child(
         &self,
         parent_session_id: Uuid,
         cap: usize,
@@ -727,6 +733,13 @@ impl SubAgentManager {
     }
 
     /// Take the join handle (for awaiting completion).
+    ///
+    /// Test-only (#1109). It has never had a production caller — the shutdown
+    /// drain collects handles in its own single pass — and while `manager` was
+    /// a `pub mod` the `pub` was enough to keep `dead_code` quiet. Now that the
+    /// module is crate-private and only tests reach it, leaving it ungated
+    /// would warn under the clippy leg's `-D warnings`.
+    #[cfg(test)]
     pub fn take_join_handle(&self, id: &str) -> Option<JoinHandle<()>> {
         let mut agents = self.agents.write().expect("subagent manager lock poisoned");
         agents.get_mut(id).and_then(|a| a.join_handle.take())

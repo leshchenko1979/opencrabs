@@ -32,7 +32,11 @@ const HISTORY_TAIL_CHARS: usize = 2500;
 /// spawned it. Pure, so the framing is testable without spawning anything.
 ///
 /// `outcome` is the output on success or the error on failure.
-pub(crate) fn completion_message(
+///
+/// Public through the module's re-export (`subagent::completion_message`) so
+/// boot recovery can rebuild the same message a live push would have sent
+/// (#1109); the module itself stays crate-private.
+pub fn completion_message(
     label: &str,
     agent_id: &str,
     outcome: std::result::Result<&str, &str>,
@@ -365,7 +369,7 @@ pub(crate) fn live_cap() -> usize {
 ///
 /// It says "No child was created" on purpose: a refusal must cost nothing, and
 /// the caller has to be able to trust that.
-pub(crate) fn live_cap_refusal(cap: usize, live: usize) -> String {
+pub fn live_cap_refusal(cap: usize, live: usize) -> String {
     format!(
         "refused: this session already has {live} live sub-agent(s), at the \
          [agent] max_live_subagents cap of {cap}. No child was created, no session and no \

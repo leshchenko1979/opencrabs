@@ -123,7 +123,7 @@ fn stop_agent_is_inventoried_and_withheld_from_children() {
         "stop_agent must be advertised under 'agents', or tool_search never surfaces it"
     );
     assert!(
-        crate::brain::tools::subagent::agent_type::ALWAYS_EXCLUDED.contains(&"stop_agent"),
+        crate::brain::tools::subagent::ALWAYS_EXCLUDED.contains(&"stop_agent"),
         "stop_agent must be stripped from a child's registry — a child has no children of its own to stop"
     );
 }

@@ -4,7 +4,7 @@
 
 use super::error::{Result, ToolError};
 use super::r#trait::{Tool, ToolCapability, ToolExecutionContext, ToolResult};
-use crate::brain::tools::subagent::agent_type::ALWAYS_EXCLUDED;
+use crate::brain::tools::subagent::ALWAYS_EXCLUDED;
 use crate::tui::plan::{
     ApprovalSource, PlanDocument, PlanStatus, PlanTask, TaskDep, TaskScope, TaskStatus, TaskType,
 };
