@@ -90,17 +90,17 @@ fn aux_map(entries: &[(&str, &str)]) -> HashMap<String, Vec<String>> {
 #[test]
 fn the_budget_is_a_ratio_of_the_window_not_a_flat_count() {
     assert_eq!(
-        RETAINED_SET_BUDGET_RATIO, 0.05,
-        "the design's stated ratio: 10 000 tokens against a 200 000-token window"
+        RETAINED_SET_BUDGET_RATIO, 0.15,
+        "#1106: the single retained-set ratio — 30 000 tokens of a 200 000-token window"
     );
     assert_eq!(
         retained_set_budget_tokens(200_000),
-        10_000,
-        "the ratio applied to the very window the design measured"
+        30_000,
+        "the ratio applied to the design's window"
     );
     assert_eq!(
         retained_set_budget_tokens(400_000),
-        20_000,
+        60_000,
         "double the window must buy double the budget — a flat cap would not move here"
     );
     assert_ne!(
@@ -117,7 +117,7 @@ fn the_budget_never_invents_tokens_a_small_window_cannot_pay() {
     assert_eq!(
         retained_set_budget_tokens(1),
         0,
-        "5 % of one token rounds to nothing"
+        "15 % of one token rounds to nothing"
     );
     assert_eq!(retained_set_budget_tokens(20), 1);
 

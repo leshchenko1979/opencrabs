@@ -218,7 +218,20 @@ fn test_format_context_inventory() {
     assert!(table.contains("| `cost-estimate` | Skill |"));
     assert!(!table.contains("| `/cost-estimate` | Skill |"));
     assert!(table.contains("| `telegram_send` | Lazy Tool |"));
-    assert!(table.contains("Guidance: aim to keep active skills and lazy tools <= 5% target"));
+    // #1106: the guidance percentage is RENDERED from the configured ratio, so
+    // a card can never state a budget the compaction does not enforce. Assert
+    // the SHAPE, not a literal: pinning "5%" would pass while the enforcement
+    // moved to 15%, and pinning the resolved ratio would make this test depend
+    // on ambient config. The pairing itself is covered by
+    // `resolve_ratio`'s own unit tests.
+    let guidance = table
+        .lines()
+        .find(|l| l.starts_with("Guidance: aim to keep active skills and lazy tools <= "))
+        .unwrap_or_else(|| panic!("guidance line missing from:\n{table}"));
+    assert!(
+        guidance.contains("% target (~") && guidance.ends_with(" tokens)."),
+        "guidance must state a percentage and the token budget, got: {guidance}"
+    );
 }
 
 /// #216 listing property, made hermetic by #856: the parent is a BUILT-IN
@@ -444,9 +457,19 @@ fn test_format_context_inventory_without_documents_is_unchanged() {
     assert!(!table.contains("Documents re-injected on wake"));
     assert!(table.contains("| `cost-estimate` | Skill |"));
     assert!(table.contains("| `telegram_send` | Lazy Tool |"));
-    assert!(table.ends_with(
-        "Guidance: aim to keep active skills and lazy tools <= 5% target (~10000 tokens).\n"
-    ));
+    // The guidance line must still close the card, and must state the token
+    // budget it derives from the window (#1106 renders the percentage from the
+    // configured ratio; the SHAPE is what this test pins, so moving the ratio
+    // never leaves an assertion behind asserting a stale number).
+    let guidance = table
+        .lines()
+        .find(|l| l.starts_with("Guidance: aim to keep active skills and lazy tools <= "))
+        .unwrap_or_else(|| panic!("guidance line missing from:\n{table}"));
+    assert!(
+        guidance.ends_with("% target (~10000 tokens)."),
+        "guidance must close on the budget for a 200_000-token window, got: {guidance}"
+    );
+    assert!(table.ends_with('\n'), "the card must end on a newline");
 }
 
 // ---------------------------------------------------------------------

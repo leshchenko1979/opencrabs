@@ -599,11 +599,16 @@ impl CompactionPrompts {
         let max_tokens = values.snapshot_max_tokens.to_string();
         let remaining = values.remaining_budget.to_string();
         let budget_directive = self.budget_directive(values.summary_budget_tokens);
-        let budget = crate::brain::skills::retained_set_budget_tokens(values.snapshot_max_tokens)
-            .to_string();
+        // #1106: the model is told the SAME number the harness enforces — the
+        // configured ratio, not the shipped constant — because a prompt stating
+        // one budget while the compaction applies another is exactly the
+        // disagreement this design removes.
+        let budget =
+            crate::brain::skills::configured_retained_set_budget_tokens(values.snapshot_max_tokens)
+                .to_string();
         let ratio = format!(
             "{:.0}",
-            crate::brain::skills::RETAINED_SET_BUDGET_RATIO * 100.0
+            crate::brain::skills::configured_retained_set_budget_ratio() * 100.0
         );
         let window = values.snapshot_max_tokens.to_string();
         let approval = if values.auto_approve_tools {

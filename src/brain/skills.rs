@@ -867,17 +867,82 @@ pub fn active_skill_bodies(
 /// plus the auxiliary documents they carry) is allowed to occupy after a
 /// compaction.
 ///
-/// Stated as a RATIO, never as a flat token count. The design measured 10 000
-/// tokens against a 200 000-token window — 5 % — and a flat number is wrong on
-/// every other window, which is the char/token unit trap one level up. The
-/// compactor prompt (A6) and the mechanical shed (A5) both read this constant,
-/// so the number the model is given and the number the harness enforces are
-/// the same number.
-pub const RETAINED_SET_BUDGET_RATIO: f64 = 0.05;
+/// Stated as a RATIO, never as a flat token count: a flat number is wrong on
+/// every window, which is the char/token unit trap one level up. The compactor
+/// prompt (A6) and the mechanical enforcement (A5) both read this constant, so
+/// the number the model is given and the number the harness enforces are the
+/// same number.
+///
+/// #1106: this is now the ONLY skill budget. It used to have a sibling — a 5 %
+/// cap on what a compaction may persist, against this 15 % cap on what a single
+/// request carries. The per-turn cap is gone (a check at the start of every
+/// turn is a prefix-cache bust), so the distinction it drew no longer exists:
+/// the set is frozen between compactions and measured only at the compaction,
+/// where one number says everything. 15 % of a 200 000-token window is 30 000
+/// tokens.
+pub const RETAINED_SET_BUDGET_RATIO: f64 = 0.15;
 
-/// The token budget the retained set must fit, derived from the window.
+/// The token budget the retained set must fit at a GIVEN ratio, derived from
+/// the window. Pure arithmetic — no config, no IO — so the derivation is
+/// directly testable and a test never depends on the operator's config.toml.
+pub fn retained_set_budget_tokens_for(max_tokens: usize, ratio: f64) -> usize {
+    ((max_tokens as f64) * ratio).round() as usize
+}
+
+/// The token budget at the SHIPPED ratio ([`RETAINED_SET_BUDGET_RATIO`]).
+///
+/// Pure: no config read, so tests and any caller that wants the default
+/// arithmetic get a deterministic answer. Production call sites use
+/// [`configured_retained_set_budget_tokens`] instead, which honours the
+/// operator's `[agent] injection_budget_ratio`.
 pub fn retained_set_budget_tokens(max_tokens: usize) -> usize {
-    ((max_tokens as f64) * RETAINED_SET_BUDGET_RATIO).round() as usize
+    retained_set_budget_tokens_for(max_tokens, RETAINED_SET_BUDGET_RATIO)
+}
+
+/// The token budget the retained set must fit, at the operator's configured
+/// ratio.
+///
+/// #1106: reads `[agent] injection_budget_ratio` with
+/// [`RETAINED_SET_BUDGET_RATIO`] as the fallback. A ratio outside `(0, 1]` —
+/// including the `0` a half-written config would produce — falls back rather
+/// than being honoured: a zero budget would strip every skill body at every
+/// compaction, which reads as "skills are broken" and not as "the config is
+/// wrong". A misconfiguration must degrade to the shipped default, never to
+/// the destructive end of the range.
+pub fn configured_retained_set_budget_tokens(max_tokens: usize) -> usize {
+    retained_set_budget_tokens_for(max_tokens, configured_retained_set_budget_ratio())
+}
+
+/// The ratio the operator's config resolves to, after validation.
+///
+/// Exposed so the compactor prompt can state the SAME percentage the
+/// enforcement applies (#1106): a prompt telling the model "keep it under 15 %"
+/// while the harness enforces something else is the disagreement the design
+/// exists to remove.
+pub fn configured_retained_set_budget_ratio() -> f64 {
+    resolve_ratio(
+        crate::config::Config::current()
+            .agent
+            .injection_budget_ratio,
+    )
+}
+
+/// Validate a configured ratio, falling back to [`RETAINED_SET_BUDGET_RATIO`].
+///
+/// `(0, 1]` is the valid range: above zero because a zero budget sheds
+/// everything, at most one because a budget larger than the whole window can
+/// never bind.
+fn resolve_ratio(configured: f64) -> f64 {
+    if configured > 0.0 && configured <= 1.0 && configured.is_finite() {
+        configured
+    } else {
+        tracing::warn!(
+            configured,
+            fallback = RETAINED_SET_BUDGET_RATIO,
+            "#1106: [agent] injection_budget_ratio outside (0, 1]; using the shipped default"
+        );
+        RETAINED_SET_BUDGET_RATIO
+    }
 }
 
 /// #951: the floor under the RETAINED DOCUMENT budget, as a share of the

@@ -182,3 +182,38 @@ pub(crate) fn append_skill_stamp_with(
     text.push_str(&prompts.skill_stamp(&names.join(", ")));
     text
 }
+
+/// #1106: the compaction-time budget receipt, appended to the continuation
+/// prompt when the retained set was over budget and something was dropped.
+///
+/// Deliberately states what the APPLY DID — the measured size, the budget it
+/// had to fit, and the specs that were actually unregistered — never what the
+/// manifest asked for. The #1099 defect was a card that reported the
+/// manifest's intent (`dropped: editor.md`) while the refusal above had kept
+/// the file, so the notice claimed a state the registry did not hold.
+///
+/// The restore line matters as much as the drop list: a shed is sticky for
+/// the session, so the agent must be told the exact way back rather than
+/// discover the skill missing on its next turn.
+pub fn budget_notice(measured: usize, budget: usize, shed: &[String]) -> String {
+    if shed.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    out.push_str("\n\n## Retained-set budget\n\n");
+    out.push_str(&format!(
+        "The retained set measured **{measured} tokens** against a budget of \
+         **{budget} tokens**, so the surplus was dropped from the ACTIVE set. \
+         These are no longer re-injected into your system prompt:\n\n"
+    ));
+    for spec in shed {
+        out.push_str(&format!("- `{spec}`\n"));
+    }
+    out.push_str(
+        "\nThe drop is sticky for this session. To restore any of them, invoke it \
+         again by its slash name (for example `/opencrabs-dev`); it takes effect \
+         on the next compaction, because the ACTIVE set is part of the system \
+         prompt and is only rewritten then.\n",
+    );
+    out
+}

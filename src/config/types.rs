@@ -1947,6 +1947,20 @@ pub struct AgentConfig {
     #[serde(default = "default_max_tokens")]
     pub max_tokens: u32,
 
+    /// Share of the context window the RETAINED set (active skill bodies plus
+    /// the auxiliary documents they carry) may occupy after a compaction
+    /// (default: 0.15 — 15 %, i.e. 30 000 tokens of a 200 000-token window).
+    ///
+    /// Enforced once per compaction, unconditionally: the ACTIVE set IS the
+    /// system prompt, so it is only ever changed at the one instant the prompt
+    /// is rewritten anyway. Between compactions the set is frozen and the
+    /// prompt is byte-identical turn to turn, which is what keeps the
+    /// provider's prefix cache warm (#1106). `0` is not a valid value — it
+    /// would strip every body at every compaction — so it falls back to the
+    /// default; see `skills::retained_set_budget_tokens`.
+    #[serde(default = "default_injection_budget_ratio")]
+    pub injection_budget_ratio: f64,
+
     /// Default provider for spawned sub-agents (e.g., "openrouter", "anthropic", "custom:lmstudio").
     /// If unset, sub-agents inherit the parent session's active provider.
     #[serde(default)]
@@ -2606,6 +2620,10 @@ fn default_max_tokens() -> u32 {
     65536
 }
 
+fn default_injection_budget_ratio() -> f64 {
+    0.15
+}
+
 fn default_evolve_allow_root() -> bool {
     true
 }
@@ -2641,6 +2659,7 @@ impl Default for AgentConfig {
             max_live_subagents: default_max_live_subagents(),
             context_limit: default_context_limit(),
             max_tokens: default_max_tokens(),
+            injection_budget_ratio: default_injection_budget_ratio(),
             subagent_provider: None,
             subagent_model: None,
             child_silence_secs: default_child_silence_secs(),

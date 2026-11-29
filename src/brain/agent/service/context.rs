@@ -2511,11 +2511,16 @@ impl AgentService {
         } else {
             0.0
         };
-        let target_tokens = crate::brain::skills::retained_set_budget_tokens(snapshot_max_tokens);
+        let target_tokens =
+            crate::brain::skills::configured_retained_set_budget_tokens(snapshot_max_tokens);
+        // #1106: the percentage is RENDERED from the configured ratio, never
+        // typed. A card telling the model "5%" while the compaction enforces
+        // 15% is the prompt/enforcement disagreement the design removes.
+        let target_pct = crate::brain::skills::configured_retained_set_budget_ratio() * 100.0;
         out.push_str(&format!(
             "\nTotal active skills & tools: {} tokens ({:.1}% of context window, {} total tokens).\n\
-             Guidance: aim to keep active skills and lazy tools <= 5% target (~{} tokens).\n",
-            total_tokens, total_pct, snapshot_max_tokens, target_tokens
+             Guidance: aim to keep active skills and lazy tools <= {:.0}% target (~{} tokens).\n",
+            total_tokens, total_pct, snapshot_max_tokens, target_pct, target_tokens
         ));
         if !documents.is_empty() {
             out.push_str(

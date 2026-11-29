@@ -418,7 +418,7 @@ impl Tool for SlashCommandTool {
             | "/new" | "/clear" | "/cowork" | "/skills" => {
                 Ok(ToolResult::success(channel_command_guidance(command)))
             }
-            _ => self.handle_user_command(command, args),
+            _ => self.handle_user_command(command, args, context.session_id),
         }
     }
 }
@@ -1035,7 +1035,12 @@ impl SlashCommandTool {
         Ok(ToolResult::success(lines.join("\n")))
     }
 
-    fn handle_user_command(&self, command: &str, _args: &str) -> Result<ToolResult> {
+    fn handle_user_command(
+        &self,
+        command: &str,
+        _args: &str,
+        session_id: uuid::Uuid,
+    ) -> Result<ToolResult> {
         let brain_path = crate::brain::BrainLoader::resolve_path();
         let loader = crate::brain::CommandLoader::from_brain_path(&brain_path);
         let commands = loader.load();
@@ -1069,6 +1074,14 @@ impl SlashCommandTool {
             // `review_gate: true` skill, and the #406 size warning. Calling
             // either helper directly here would reintroduce the second call
             // site that #406 exists to eliminate.
+            //
+            // #1106: mark SEEN, never ACTIVE. The ACTIVE set IS the system
+            // prompt, so activating here would move the prompt mid-session and
+            // miss the provider's prefix cache for the whole conversation. The
+            // body is already additive — it is this tool's RESULT, a message —
+            // and `promote_seen_to_active` carries the skill into ACTIVE at the
+            // next compaction, the one instant the prompt is rewritten anyway.
+            crate::brain::tools::seen_skills::mark_seen(session_id, &skill.slash_name);
             Ok(ToolResult::success(format!(
                 "Skill '{}' ({}): {}",
                 skill.name,

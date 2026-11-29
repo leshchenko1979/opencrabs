@@ -35,6 +35,26 @@ pub struct BrainRebuild {
     inner: Arc<BrainRebuildInner>,
 }
 
+/// #1106: what the compaction-time budget enforcement DID, for the
+/// continuation notice. Reported from the applied outcome, never from the
+/// manifest's intent (the #1099 defect: a card claimed `dropped: editor.md`
+/// while the refusal had kept the file).
+///
+/// The enforcement carries NO streak constant: the budget is applied at EVERY
+/// compaction, not after a run of them. A compaction is the one instant the
+/// system prompt is rewritten anyway, so enforcing there costs nothing, while
+/// deferring charged the window for every turn in between. `compaction_streak`
+/// itself survives — it still feeds `compaction_loop_guard` (#226) — but it no
+/// longer gates the budget.
+pub(crate) struct RetainedSetEnforcement {
+    /// Retained-set tokens measured BEFORE any shed, against `budget`.
+    pub measured_before: usize,
+    /// The token budget the set had to fit.
+    pub budget: usize,
+    /// The specs actually unregistered, in the order `shed_order` chose.
+    pub shed: Vec<String>,
+}
+
 struct BrainRebuildInner {
     loader: crate::brain::prompt_builder::BrainLoader,
     runtime_info: Option<crate::brain::prompt_builder::RuntimeInfo>,
@@ -2710,13 +2730,15 @@ impl AgentService {
     /// #438 A5 — enforce the retained-set budget mechanically, once the model
     /// has shown it cannot.
     ///
-    /// The compactor prompt (A6) states the budget and asks the model to fit
-    /// the retained set inside it. A single compaction that comes in slightly
-    /// over is the model's call to make; a RUN of them —
-    /// [`SHED_STREAK_THRESHOLD`] or more compactions with no completed tool
-    /// call between them — is the #226 loop, where the floor is not coming
-    /// down and asking again will not bring it down. That run is the only case
-    /// this fires in.
+    /// #1106: this is the ONE instant the retained set may change. The ACTIVE
+    /// set IS the system prompt, so a mid-session change moves the prompt and
+    /// misses the provider's prefix cache for the whole conversation; between
+    /// compactions the set is therefore frozen and the render is a pure
+    /// function of it. The compaction is where a rewrite costs nothing extra,
+    /// so the budget is enforced here, unconditionally — the streak gate that
+    /// used to defer it (#438 A5) is gone: deferring only ever charged the
+    /// window for longer, and the model's own answer to the budget has already
+    /// had its say in the manifest applied immediately before this call.
     ///
     /// The order comes from [`crate::brain::skills::shed_order`]: auxiliary
     /// documents first (a procedure for a finished task is the cheapest thing
@@ -2725,45 +2747,51 @@ impl AgentService {
     /// dropped specs stop being active — and reversible: asking for the skill
     /// again re-registers it.
     ///
-    /// Returns the dropped specs so the caller can report them; the log line
-    /// names the streak and the budget that triggered the shed.
-    pub(super) fn shed_retained_set_if_degraded(
+    /// Returns the dropped specs so the caller can report them.
+    pub(super) fn enforce_retained_set_budget(
         &self,
         session_id: Uuid,
         max_tokens: usize,
-    ) -> Vec<String> {
+    ) -> RetainedSetEnforcement {
         let skills = crate::brain::skills::load_all_skills();
-        self.shed_retained_set(session_id, max_tokens, &skills)
+        self.shed_retained_set_detailed(session_id, max_tokens, &skills)
     }
 
     /// The shed's decision and application, with the skill list supplied.
     ///
-    /// Split from [`Self::shed_retained_set_if_degraded`] so the behaviour is
+    /// Split from [`Self::enforce_retained_set_budget`] so the behaviour is
     /// testable against synthetic skills; the production wrapper's only job is
     /// to read the real set off disk.
     ///
-    /// Crate-visible rather than module-private so the tests can supply
-    /// synthetic skills: `shed_retained_set_if_degraded` above is the only
-    /// production caller and its own job is to read the real set off disk.
-    pub(crate) fn shed_retained_set(
+    /// The numbers it returns are measured BEFORE the shed, against the budget,
+    /// so the continuation notice states what the apply DID — never what the
+    /// manifest asked for. That distinction is the #1099 defect: a card claimed
+    /// `dropped: editor.md` while the refusal above had kept the file, because
+    /// it reported the manifest's intent rather than the applied outcome.
+    pub(crate) fn shed_retained_set_detailed(
         &self,
         session_id: Uuid,
         max_tokens: usize,
         skills: &[crate::brain::skills::Skill],
-    ) -> Vec<String> {
-        let trend = self.compaction_state(session_id);
-        if trend.compaction_streak < SHED_STREAK_THRESHOLD {
-            return Vec::new();
-        }
+    ) -> RetainedSetEnforcement {
+        let budget = crate::brain::skills::configured_retained_set_budget_tokens(max_tokens);
         let active = self.active_skills_for_session(session_id);
         if active.is_empty() {
-            return Vec::new();
+            return RetainedSetEnforcement {
+                measured_before: 0,
+                budget,
+                shed: Vec::new(),
+            };
         }
         let seen_aux = crate::brain::tools::seen_skills::aux_seen_for_session(session_id);
-        let budget = crate::brain::skills::retained_set_budget_tokens(max_tokens);
+        let measured_before = crate::brain::skills::retained_set_tokens(&active, skills, &seen_aux);
         let shed = crate::brain::skills::shed_order(&active, skills, &seen_aux, budget);
         if shed.is_empty() {
-            return shed;
+            return RetainedSetEnforcement {
+                measured_before,
+                budget,
+                shed,
+            };
         }
         // Applying the order is what makes it sticky: the dropped specs stop
         // being active, so the next turn re-injects only what survived.
@@ -2771,14 +2799,18 @@ impl AgentService {
             self.unregister_active_skill(session_id, spec);
         }
         tracing::info!(
-            "compaction shed (#438): dropped {} retained-set entries after {} consecutive \
-             compactions with no completed tool call, over the {}-token budget: {:?}",
+            "compaction shed (#1106): dropped {} retained-set entries over the {}-token budget \
+             (measured {}): {:?}",
             shed.len(),
-            trend.compaction_streak,
             budget,
+            measured_before,
             shed,
         );
-        shed
+        RetainedSetEnforcement {
+            measured_before,
+            budget,
+            shed,
+        }
     }
 
     /// Register the `Arc` wrapper so detached idle-compaction tasks can upgrade (#1023).
@@ -2808,9 +2840,3 @@ impl AgentService {
             .and_then(|mut map| map.remove(&session_id))
     }
 }
-
-/// #438 A5: the streak at which the harness stops asking the model to fit the
-/// retained-set budget and enforces it itself. Two, because the first
-/// compaction that lands over budget is the model's call to make and the
-/// second one is a pattern.
-pub(super) const SHED_STREAK_THRESHOLD: u32 = 2;

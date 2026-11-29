@@ -721,6 +721,7 @@ impl AgentService {
         &self,
         session_id: Uuid,
         kind: super::compaction_prompts::CompactionKind,
+        enforcement: &super::builder::RetainedSetEnforcement,
     ) -> String {
         // Union (issue #131): slash-invoked skills (#219 registry) plus
         // skills the session CONSUMED by reading (seen_skills registry) —
@@ -750,7 +751,7 @@ impl AgentService {
             seen.len(),
             skills.len()
         );
-        super::compaction_prompts::append_skill_stamp(
+        let mut text = super::compaction_prompts::append_skill_stamp(
             super::compaction_prompts::build_continuation(
                 kind,
                 self.silent_compaction,
@@ -758,7 +759,20 @@ impl AgentService {
                 super::compaction_prompts::PlanRecovery::for_session(session_id).await,
             ),
             &skills,
-        )
+        );
+        // #1106: the enforcement's own receipt, appended only when it actually
+        // shed something. It states what the APPLY did — measured, budget, what
+        // went — never what the manifest asked for (#1099: a card claimed a
+        // drop the refusal had prevented). A notice on every compaction would
+        // be noise; this one only appears when the set was over budget.
+        if !enforcement.shed.is_empty() {
+            text.push_str(&super::compaction_prompts::budget_notice(
+                enforcement.measured_before,
+                enforcement.budget,
+                &enforcement.shed,
+            ));
+        }
+        text
     }
 
     /// Persist the compaction marker, then inject the stamped continuation
@@ -887,16 +901,16 @@ impl AgentService {
             }
         }
 
-        // #438 A5: the manifest is the model's answer to the retained-set
-        // budget. A DEGRADED run of compactions means that answer is not
-        // working, so the harness enforces the budget itself — auxiliary
-        // documents first, whole skills only after that. A healthy session
-        // (any completed tool call between compactions) is never touched, and
-        // a spec dropped here is reversible: asking for the skill re-registers
-        // it.
-        self.shed_retained_set_if_degraded(session_id, context.max_tokens);
+        // #1106: the manifest above is the model's answer to the retained-set
+        // budget, and this is the harness's. It runs UNCONDITIONALLY, at the
+        // one instant the system prompt is rewritten anyway — the ACTIVE set is
+        // the prompt, so a mid-session change would miss the provider's prefix
+        // cache for the whole conversation, and this is the only place a change
+        // is free. A spec dropped here is reversible: asking for the skill
+        // again re-registers it, and the continuation below names what went.
+        let shed = self.enforce_retained_set_budget(session_id, context.max_tokens);
 
-        let cont_text = self.continuation_prompt(session_id, kind).await;
+        let cont_text = self.continuation_prompt(session_id, kind, &shed).await;
         if persist {
             message_service
                 .create_message(session_id, "user".to_string(), cont_text.clone())
@@ -1750,8 +1764,8 @@ impl AgentService {
         //
         // Documents and skills share one envelope, so the budget starts as the
         // retained set's LEFTOVER — but skills are charged first and in a real
-        // skill tree they alone exceed the 5 % envelope, which clamps the
-        // leftover to zero and starves every document (#951). The leftover is
+        // skill tree they alone exceed the envelope, which clamps the leftover
+        // to zero and starves every document (#951). The leftover is
         // therefore floored at 10 % of the window: one envelope, one number
         // given to the model, and the floor cannot grow with anything the
         // session registers. The registered set is read first because computing
@@ -1760,7 +1774,8 @@ impl AgentService {
         if crate::brain::tools::retained_docs::has_retained_set(session_id) {
             let skills = crate::brain::skills::load_all_skills();
             let seen_aux = crate::brain::tools::seen_skills::aux_seen_for_session(session_id);
-            let total = crate::brain::skills::retained_set_budget_tokens(context.max_tokens);
+            let total =
+                crate::brain::skills::configured_retained_set_budget_tokens(context.max_tokens);
             let used =
                 crate::brain::skills::retained_set_tokens(&active_skills, &skills, &seen_aux);
             let leftover = total.saturating_sub(used);
@@ -1775,7 +1790,7 @@ impl AgentService {
                 // that a compaction kept (or refused) a document (#831).
                 //
                 // `budget_tokens` is what the documents were actually allowed,
-                // while `leftover_tokens` is what the skills left of the 5 %
+                // while `leftover_tokens` is what the skills left of the
                 // envelope: when the two differ the floor applied, and the log
                 // must not be misread as "documents got the whole envelope".
                 tracing::info!(

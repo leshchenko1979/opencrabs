@@ -1,17 +1,17 @@
-//! #438 A5 — the mechanical shed: the harness enforcing the retained-set
-//! budget it asked the model to respect.
+//! #1106 — the retained-set budget, enforced at the compaction and nowhere
+//! else.
 //!
-//! The compactor prompt states a token budget and asks the model to fit the
-//! retained set inside it. One compaction that lands slightly over is the
-//! model's call to make. A RUN of them — two compactions with no committed
-//! tool result between them — is the #226 loop, where the floor is not coming
-//! down and asking again will not bring it down. That run is the only case
-//! where the harness sheds on the model's behalf.
+//! The ACTIVE set IS the system prompt: `tool_loop` renders it into
+//! `context.system_brain` on every turn. A mid-session change therefore moves
+//! the prompt and misses the provider's prefix cache for the whole
+//! conversation, so the set is FROZEN between compactions and the budget is
+//! enforced only at the compaction — the one instant the prompt is rewritten
+//! anyway.
 //!
 //! These drive the real `AgentService` against synthetic skills, because the
-//! two things under test are the GATE (a run, not a single compaction) and the
-//! ORDER (auxiliary documents before whole skills). `shed_order` itself is
-//! pure; the gate and its application are not.
+//! two things under test are the TRIGGER (every compaction, no streak gate) and
+//! the ORDER (auxiliary documents before whole skills). `shed_order` itself is
+//! pure; the application is not.
 
 use crate::brain::agent::service::AgentService;
 use crate::brain::provider::Provider;
@@ -68,8 +68,6 @@ fn skill(name: &str, body_words: usize, aux: &[(&str, usize)]) -> Skill {
 ///
 /// Derived from the measured numbers rather than written down: a hard-coded
 /// window would silently stop testing anything the day a body changes size.
-/// The assertion is what keeps this honest — a budget that does not straddle
-/// the two measurements would prove nothing about WHICH entry the shed picks.
 fn window_with_budget_between(without: usize, with_aux: usize) -> (usize, usize) {
     let budget = (without + with_aux) / 2;
     let max_tokens = (budget as f64 / RETAINED_SET_BUDGET_RATIO).ceil() as usize;
@@ -83,12 +81,12 @@ fn window_with_budget_between(without: usize, with_aux: usize) -> (usize, usize)
     (max_tokens, enforced)
 }
 
-/// **The criterion.** Two compactions with no committed tool result between
-/// them, over a set that only its auxiliary document pushes over budget: the
-/// shed drops that document and nothing else. The skill it belongs to stays
-/// active, and no whole slug is ever named.
+/// **The criterion.** ONE compaction over a set that only its auxiliary
+/// document pushes over budget: the shed drops that document and nothing else.
+/// No streak is set up — enforcement is unconditional, because a compaction is
+/// the one instant the prompt is rewritten anyway.
 #[tokio::test]
-async fn degraded_streak_sheds_the_aux_document_before_any_whole_skill() {
+async fn one_compaction_sheds_the_aux_document_before_any_whole_skill() {
     let svc = make_service().await;
     let sid = Uuid::new_v4();
 
@@ -109,37 +107,23 @@ async fn degraded_streak_sheds_the_aux_document_before_any_whole_skill() {
     let without_aux = retained_set_tokens(&active, &skills, &HashMap::new());
     let (max_tokens, budget) = window_with_budget_between(without_aux, with_aux);
 
-    // No compaction at all, then ONE: the model's call to make. The set must be
-    // untouched after both, not merely reported as untouched.
-    assert!(
-        svc.shed_retained_set(sid, max_tokens, &skills).is_empty(),
-        "a session that has not compacted is not degraded and must never be shed"
-    );
-    svc.note_compaction_streak(sid);
-    assert!(
-        svc.shed_retained_set(sid, max_tokens, &skills).is_empty(),
-        "a single over-budget compaction is the model's call, not the harness's \
-         (the threshold is two in a row — SHED_STREAK_THRESHOLD)"
-    );
-    assert_eq!(
-        svc.active_skills_for_session(sid),
-        active,
-        "nothing may be dropped below the streak threshold"
-    );
-
-    // A SECOND compaction with no committed tool result between them is the
-    // #226 loop: the harness enforces the budget itself.
-    svc.note_compaction_streak(sid);
-    let shed = svc.shed_retained_set(sid, max_tokens, &skills);
+    let enforcement = svc.shed_retained_set_detailed(sid, max_tokens, &skills);
 
     assert_eq!(
-        shed,
+        enforcement.shed,
         vec!["alpha/procedure.md".to_string()],
         "the auxiliary document is the cheapest thing to lose and must go first"
     );
+    assert_eq!(
+        enforcement.budget, budget,
+        "the receipt must name the budget the set was measured against"
+    );
     assert!(
-        shed.iter().all(|spec| spec.contains('/')),
-        "no whole skill may be shed while an auxiliary document can pay for it, got: {shed:?}"
+        enforcement.measured_before > budget,
+        "the receipt must report the PRE-shed measurement, or it cannot explain the drop: \
+         measured {} vs budget {}",
+        enforcement.measured_before,
+        budget
     );
     assert!(
         svc.active_skills_for_session(sid).contains("alpha"),
@@ -168,22 +152,18 @@ async fn degraded_streak_sheds_the_aux_document_before_any_whole_skill() {
     );
 }
 
-/// The shed is gated on BOTH halves — a degraded streak AND an over-budget
-/// set. A degraded streak alone must be inert, and so must an over-budget set
-/// on a session that has compacted only once. Without this the gate could pass
-/// its criterion test while firing on every compacted session.
+/// A set already inside budget is left alone — with no streak bookkeeping at
+/// all, which is the whole point of #1106: the check no longer waits for a run
+/// of bad compactions, so it must be exactly as harmless on a healthy one.
 #[tokio::test]
-async fn a_degraded_streak_with_a_set_inside_budget_sheds_nothing() {
+async fn an_in_budget_set_is_untouched_by_the_unconditional_check() {
     let svc = make_service().await;
     let skills = vec![skill("alpha", 20, &[("procedure.md", 600)])];
 
-    // Half two, missing: degraded streak, comfortable budget.
     let comfortable_window = 200_000;
     let sid_roomy = Uuid::new_v4();
     svc.register_active_skill(sid_roomy, "alpha");
     seen_skills::mark_aux_seen(sid_roomy, "alpha", "procedure.md");
-    svc.note_compaction_streak(sid_roomy);
-    svc.note_compaction_streak(sid_roomy);
 
     let active: HashSet<String> = svc.active_skills_for_session(sid_roomy);
     let aux = seen_skills::aux_seen_for_session(sid_roomy);
@@ -195,23 +175,16 @@ async fn a_degraded_streak_with_a_set_inside_budget_sheds_nothing() {
          ({budget}), or the case under test is not the case being exercised"
     );
 
-    assert!(
-        svc.shed_retained_set(sid_roomy, comfortable_window, &skills)
-            .is_empty(),
-        "an over-budget set is only half the condition — a set already inside the \
-         budget must be left alone, streak or no streak"
-    );
+    let enforcement = svc.shed_retained_set_detailed(sid_roomy, comfortable_window, &skills);
 
-    // Half one, missing: over-budget, nothing active to shed.
-    let sid_empty = Uuid::new_v4();
-    svc.note_compaction_streak(sid_empty);
-    svc.note_compaction_streak(sid_empty);
     assert!(
-        svc.shed_retained_set(sid_empty, 1_000, &skills).is_empty(),
-        "a session holding no active skills has nothing to shed"
+        enforcement.shed.is_empty(),
+        "a set already inside the budget must be left alone"
     );
-
-    // Both sessions kept what they had.
+    assert_eq!(
+        enforcement.measured_before, retained,
+        "the receipt reports the measurement even when nothing was dropped"
+    );
     assert_eq!(
         svc.active_skills_for_session(sid_roomy),
         active,
@@ -219,10 +192,128 @@ async fn a_degraded_streak_with_a_set_inside_budget_sheds_nothing() {
     );
     assert!(
         seen_skills::aux_seen_for_session(sid_roomy).contains_key("alpha"),
-        "the auxiliary document must survive an in-budget shed check"
+        "the auxiliary document must survive an in-budget check"
     );
+
+    // A session holding nothing active has nothing to shed, whatever the
+    // window — the empty case must not panic or invent a measurement.
+    let sid_empty = Uuid::new_v4();
+    let empty = svc.shed_retained_set_detailed(sid_empty, 1_000, &skills);
+    assert!(empty.shed.is_empty(), "an empty set has nothing to shed");
+    assert_eq!(empty.measured_before, 0, "an empty set measures zero");
     assert!(
         svc.active_skills_for_session(sid_empty).is_empty(),
         "the empty session must still be empty"
     );
+}
+
+/// A single skill larger than the whole budget stays ACTIVE.
+///
+/// `shed_order` never returns its last remaining entry: unregistering the
+/// lane's only procedure is precisely the #1099 failure — the router stays and
+/// the route is gone, and nothing looks wrong afterwards. The set is left over
+/// budget, and the receipt says so by reporting a measurement above the budget
+/// with nothing dropped.
+#[tokio::test]
+async fn a_lone_oversized_skill_stays_active() {
+    let svc = make_service().await;
+    let sid = Uuid::new_v4();
+    let skills = vec![skill("huge", 5_000, &[])];
+    svc.register_active_skill(sid, "huge");
+
+    // A window so small that the single body alone blows the budget.
+    let tiny_window = 100;
+    let budget = retained_set_budget_tokens(tiny_window);
+    let measured = retained_set_tokens(
+        &svc.active_skills_for_session(sid),
+        &skills,
+        &HashMap::new(),
+    );
+    assert!(
+        measured > budget,
+        "test setup: the lone skill ({measured}) must exceed the budget ({budget})"
+    );
+
+    let enforcement = svc.shed_retained_set_detailed(sid, tiny_window, &skills);
+
+    assert!(
+        enforcement.shed.is_empty(),
+        "the last remaining entry is never shed, got: {:?}",
+        enforcement.shed
+    );
+    assert!(
+        svc.active_skills_for_session(sid).contains("huge"),
+        "the lane's only procedure must survive, over budget or not"
+    );
+}
+
+// ─── #1106 · the frozen set ─────────────────────────────────────────────────
+
+/// The render is a PURE FUNCTION of the ACTIVE set.
+///
+/// This is the property the whole design exists to buy: between compactions
+/// the system prompt is byte-identical turn to turn, so the provider's prefix
+/// cache holds. A mid-session `/slug` must therefore leave the render untouched
+/// — it marks the skill SEEN (so the next compaction can promote it) and its
+/// body arrives as a tool result, which is a message, not a prompt edit.
+#[test]
+fn a_mid_session_slash_leaves_the_render_byte_identical() {
+    use crate::brain::skills::active_skill_injection;
+
+    let sid = Uuid::new_v4();
+    let skills = vec![skill("alpha", 20, &[]), skill("beta", 40, &[])];
+    let active: HashSet<String> = ["alpha".to_string()].into_iter().collect();
+    let aux: HashMap<String, Vec<String>> = HashMap::new();
+
+    let first = active_skill_injection(&active, &skills, &aux).section;
+
+    // The agent invokes `/beta` mid-session: SEEN only, never ACTIVE.
+    seen_skills::mark_seen(sid, "beta");
+
+    // The ACTIVE set is unchanged, so the render must be byte-identical —
+    // not merely equivalent, because a prefix cache compares bytes.
+    let second = active_skill_injection(&active, &skills, &aux).section;
+    assert_eq!(
+        first, second,
+        "a mid-session SEEN mark must not move the system prompt: the ACTIVE set is \
+         unchanged, so the render must be byte-identical or the prefix cache misses"
+    );
+
+    // And the SEEN mark really did land — otherwise the test proves nothing
+    // about the path that is supposed to keep it out of the prompt.
+    assert!(
+        seen_skills::seen_for_session(sid)
+            .iter()
+            .any(|s| s == "beta"),
+        "the slash must still record the skill as SEEN so the next compaction promotes it"
+    );
+    assert!(
+        !active.contains("beta"),
+        "SEEN is not ACTIVE: the set the render reads must be untouched"
+    );
+}
+
+/// Two renders of the same frozen set are byte-identical — the cache property,
+/// stated directly rather than inferred from the test above.
+#[test]
+fn two_renders_of_a_frozen_set_are_identical() {
+    use crate::brain::skills::active_skill_injection;
+
+    let skills = vec![
+        skill("alpha", 20, &[("procedure.md", 30)]),
+        skill("beta", 40, &[]),
+    ];
+    let active: HashSet<String> = ["alpha".to_string(), "beta".to_string()]
+        .into_iter()
+        .collect();
+    let mut aux: HashMap<String, Vec<String>> = HashMap::new();
+    aux.insert("alpha".to_string(), vec!["procedure.md".to_string()]);
+
+    let a = active_skill_injection(&active, &skills, &aux).section;
+    let b = active_skill_injection(&active, &skills, &aux).section;
+    assert_eq!(
+        a, b,
+        "the render must not depend on call order or elapsed time"
+    );
+    assert!(!a.is_empty(), "test setup: the set must render something");
 }

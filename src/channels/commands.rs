@@ -763,7 +763,15 @@ pub async fn handle_command(
                 .iter()
                 .find(|s| norm_command_key(&s.slash_name) == key)
             {
-                agent.register_active_skill(session_id, &skill.slash_name);
+                // #1106: SEEN, never ACTIVE. The ACTIVE set IS the system
+                // prompt, so registering here would move the prompt mid-session
+                // and miss the provider's prefix cache for the whole
+                // conversation. The body still reaches the model this turn as
+                // the UserPrompt built above; `promote_seen_to_active` carries
+                // the skill into ACTIVE at the next compaction — the one
+                // instant the prompt is rewritten anyway. Marking seen keeps
+                // the #138 stamp union (and its DB persistence) intact.
+                crate::brain::tools::seen_skills::mark_seen(session_id, &skill.slash_name);
             }
         }
     }
