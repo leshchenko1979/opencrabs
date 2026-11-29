@@ -759,6 +759,7 @@ pub mod plan_card_persist_test;
 pub mod plan_card_prose_budget_test;
 pub mod plan_card_rate_limit_test;
 pub mod plan_card_render_report_test;
+pub mod plan_card_required_sections_test;
 pub mod plan_completed_persist_test;
 pub mod plan_document_test;
 pub mod plan_files_test;

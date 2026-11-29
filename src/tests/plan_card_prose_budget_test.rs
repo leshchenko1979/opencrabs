@@ -9,7 +9,12 @@
 //! never reached the message at all.
 //!
 //! These tests pin the replacement: every section gets a share, any section
-//! that loses text says so inline, and the total stays inside the budget.
+//! that loses text says so inline, and OPTIONAL detail stays inside the budget.
+//!
+//! #1110 later narrowed the cap: `## Context` and `## Implementation steps`
+//! carry the approval decision and are exempt, so the budget now binds the
+//! supporting detail only. The required-section guarantees themselves live in
+//! `plan_card_required_sections_test.rs`.
 //!
 //! Distinct from `plan_card_budget_test.rs`, which covers the TUI card HEIGHT
 //! budget (#1750) — different budget, different surface.
@@ -106,23 +111,24 @@ async fn every_section_renders_when_budget_is_overspent() {
     );
 }
 
-/// #983 — the budget is a cap, not a suggestion: the prose the card carries
-/// must still fit inside CARD_PROSE_BUDGET (2400), or it overruns the
-/// 4096-char message cap the budget exists to protect.
+/// #983 + #1110 — the budget now binds the OPTIONAL prose only.
 ///
-/// Counted on the RAW bodies the renderer was handed, cross-checked against
-/// what reached the HTML: markup is not part of the budget, but a body that
-/// vanished from the HTML must not be counted as if it fitted.
+/// #983 made the budget a hard cap on total prose. #1110 changed the contract:
+/// `## Context` and `## Implementation steps` carry the approval decision and
+/// are exempt, so the cap applies to supporting detail. This test states the
+/// new contract in both directions rather than dropping the bound — the
+/// optional share is still capped, and the required sections are still the
+/// reason the total exceeds it.
 #[tokio::test]
-async fn prose_total_stays_within_budget() {
+async fn optional_prose_stays_within_budget_while_required_prose_is_exempt() {
     let sections = live_fixture();
     let html = render_plan_card_html(Some("Fix CI Ship Process"), None, Some(&sections), None)
         .await
         .expect("a plan with prose renders a card");
 
-    // The rendered prose, stripped of markup: each blockquote body minus its
-    // bold heading line.
-    let prose_chars: usize = html
+    // Per-section rendered prose, stripped of markup: each blockquote body
+    // minus its bold heading line.
+    let rendered: Vec<usize> = html
         .split("<blockquote expandable>")
         .skip(1)
         .map(|chunk| {
@@ -130,17 +136,46 @@ async fn prose_total_stays_within_budget() {
             let without_heading = body.split('\n').skip(1).collect::<String>();
             strip_tags(&without_heading).chars().count()
         })
-        .sum();
+        .collect();
+    assert_eq!(rendered.len(), HEADINGS.len(), "one block per section");
 
+    // Optional sections (1, 2, 4 in document order) share the budget.
+    let optional_total: usize = [1usize, 2, 4].iter().map(|&i| rendered[i]).sum();
     assert!(
-        prose_chars <= 2400,
-        "rendered prose is {prose_chars} chars, over the 2400 budget"
+        optional_total <= 2400,
+        "optional prose is {optional_total} chars, over the 2400 budget: the \
+         cap still binds supporting detail"
     );
-    // A zero here would satisfy the bound vacuously.
     assert!(
-        prose_chars > 1000,
-        "the fixture must actually render prose ({prose_chars} chars), else \
-         the bound proves nothing"
+        optional_total > 0,
+        "the fixture must actually render optional prose, else the bound \
+         proves nothing"
+    );
+
+    // The required sections are exempt, so the grand total is over budget by
+    // design. Asserted as a lower bound rather than an exact count: markup
+    // normalisation makes the exact rendered width the renderer's business,
+    // while "the required prose alone exceeds the budget" is the contract.
+    let required_total: usize = rendered[0] + rendered[3];
+    assert!(
+        required_total > 2400,
+        "Context + Implementation steps render {required_total} chars; if they \
+         fitted the budget this test would not be exercising the exemption"
+    );
+    // Thresholds, not exact widths: the bodies are passed through the markdown
+    // renderer, which trims, so the rendered count is the renderer's business.
+    // The pre-#1110 numbers are what these discriminate against — Context was
+    // cut to 1,395 and Implementation steps received 0 and vanished entirely.
+    assert!(
+        rendered[0] > 3000,
+        "Context must render whole regardless of the budget, got {} (pre-fix: 1395)",
+        rendered[0]
+    );
+    assert!(
+        rendered[3] > 11000,
+        "Implementation steps must render whole regardless of the budget, got {} (pre-fix: 0, \
+         the section did not appear at all)",
+        rendered[3]
     );
 }
 
