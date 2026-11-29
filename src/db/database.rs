@@ -828,8 +828,12 @@ fn vacuum_if_fragmented(
 /// 1. Run `PRAGMA optimize;` to update SQLite query planner index statistics.
 /// 2. Run `PRAGMA wal_checkpoint(PASSIVE);` to checkpoint WAL pages without blocking active readers/writers.
 /// 3. Convert the file to incremental auto-vacuum if it is not already (#321 Part A1).
+///    This is the ONLY rowid-renumbering `VACUUM` in the sweep, and it is a
+///    one-time event: `PRAGMA auto_vacuum = 2` early-returns once converted.
 /// 4. Inspect `PRAGMA freelist_count`: if free pages >= `knobs.min_freelist_pages`,
-///    reclaim up to `knobs.reclaim_pages_per_sweep` pages.
+///    reclaim up to `knobs.reclaim_pages_per_sweep` pages. The reclaim is
+///    `PRAGMA incremental_vacuum`, which frees pages without moving any row, so
+///    it cannot renumber a rowid (see the return value below).
 /// 5. If the `-wal` sidecar exceeds `knobs.wal_truncate_min_bytes`, run
 ///    `PRAGMA wal_checkpoint(TRUNCATE);` to return the reclaimed space to disk (#298).
 /// 6. Catches `SQLITE_BUSY` (code 5) / `SQLITE_LOCKED` on vacuum to yield gracefully to high-priority queries.
@@ -839,7 +843,23 @@ fn vacuum_if_fragmented(
 /// reclaim beneath that cap rather than the mechanism that bounds the file: it
 /// wins only when no reader holds a snapshot below the current frame (#354).
 ///
-/// Returns whether a `VACUUM` was performed.
+/// Returns whether a rowid-renumbering `VACUUM` was performed.
+///
+/// `true` means exactly one thing: step 3 converted the file to incremental
+/// auto-vacuum, i.e. a full `VACUUM` ran and every rowid in the file may have
+/// moved (#1120). The bounded reclaim in step 4 is `PRAGMA incremental_vacuum`,
+/// which frees pages from the freelist WITHOUT relocating a single row, so it
+/// never renumbers a rowid — and `VACUUM INTO` (the migration snapshot) writes
+/// a different file and never touches this one. Consumers that hold rowid
+/// references — the external-content `messages_fts` index above all — must read
+/// this flag, not "did the sweep touch the database", because only this one
+/// operation invalidates them.
+///
+/// Measured 2026-11-29: the sweep previously treated this as "did we reclaim
+/// anything", so the FTS `integrity-check` ran on every sweep once the freelist
+/// crossed 1024 pages — an O(all content) WRITE transaction whose hold reached
+/// 8m15s on `ops` (5.4x the 91.75 s writer retry budget), losing a Telegram
+/// message to `database is locked`.
 pub fn execute_safe_maintenance(
     conn: &rusqlite::Connection,
     db_name: &str,
@@ -857,17 +877,25 @@ pub fn execute_safe_maintenance(
 
     // 3. One-time conversion to incremental auto-vacuum, so the reclaim
     //    below is bounded instead of proportional to the whole file.
-    ensure_incremental_autovacuum(conn, db_name)?;
+    //
+    //    `renumbered` is the return value of the whole function and it means
+    //    "a full `VACUUM` ran, so rowids may have moved" (#1120). Only this
+    //    conversion can do that, and only once per database — `auto_vacuum = 2`
+    //    early-returns on every later sweep.
+    let renumbered = ensure_incremental_autovacuum(conn, db_name)?;
 
-    // 4. Conditional reclaim
-    let vacuumed = vacuum_if_fragmented(conn, db_name, knobs)?;
+    // 4. Conditional reclaim. `PRAGMA incremental_vacuum` frees freelist pages
+    //    without relocating a row, so its result is deliberately NOT the return
+    //    value: a reclaim is not a renumbering, and reporting it as one made the
+    //    FTS verify leg pay an O(all content) write on every sweep (#1120).
+    let _reclaimed = vacuum_if_fragmented(conn, db_name, knobs)?;
 
     // 5. Reclaim the WAL sidecar. Runs on every sweep regardless of whether
     //    VACUUM ran: a WAL can reach its high-water mark without one, and the
     //    VACUUM path is the case that pushes it to the database size (#298).
     truncate_wal_if_large(conn, db_name, knobs.wal_truncate_min_bytes);
 
-    Ok(vacuumed)
+    Ok(renumbered)
 }
 
 /// Helper to check if a rusqlite error is SQLITE_BUSY or SQLITE_LOCKED.
@@ -1036,19 +1064,23 @@ impl Database {
     /// The sidecar is capped at [`WAL_JOURNAL_SIZE_LIMIT`] on every pooled
     /// connection, so step 4 is a best-effort immediate reclaim beneath that
     /// cap, not the mechanism that bounds the file (#354).
+    ///
+    /// Returns whether a rowid-renumbering `VACUUM` ran — i.e. whether this
+    /// sweep performed the one-time incremental auto-vacuum conversion (#1120).
+    /// A bounded reclaim is not a renumbering and reads `false`.
     pub async fn vacuum_database(&self) -> Result<bool> {
         let conn = self
             .pool
             .get()
             .await
             .context("Failed to get connection for vacuum")?;
-        let vacuumed = conn
+        let renumbered = conn
             .interact(|conn| {
                 execute_safe_maintenance(conn, "opencrabs.db", MaintenanceKnobs::default())
             })
             .await
             .map_err(|e| anyhow::anyhow!("vacuum_database interact error: {e}"))??;
-        Ok(vacuumed)
+        Ok(renumbered)
     }
 
     /// Total number of migrations, derived from `MIGRATION_SQL` so it can

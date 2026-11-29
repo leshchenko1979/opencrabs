@@ -141,9 +141,20 @@ fn test_memory_gc_orphans() {
     assert_eq!(report2.orphaned_embeddings_pruned, 0);
     assert_eq!(report2.unreferenced_content_pruned, 0);
 
-    // Test vacuum_memory: in-memory or empty freelist skips vacuum gracefully and returns Ok(false)
-    let vacuumed = store.vacuum_memory().expect("vacuum_memory");
-    assert!(!vacuumed);
+    // Test vacuum_memory: a FRESH file is `auto_vacuum = 0`, so the first call
+    // performs the one-time incremental auto-vacuum conversion — the only
+    // rowid-renumbering `VACUUM` in the sweep (#1120) — and reports it. The
+    // second call finds `auto_vacuum = 2` and an empty freelist, so it reclaims
+    // nothing and reports no renumbering: the sweep stays graceful and does no
+    // spurious work.
+    assert!(
+        store.vacuum_memory().expect("vacuum_memory"),
+        "the first sweep converts a fresh file and must report the renumbering VACUUM"
+    );
+    assert!(
+        !store.vacuum_memory().expect("vacuum_memory again"),
+        "a converted file with an empty freelist must report no rowid renumbering"
+    );
 }
 
 #[tokio::test]
