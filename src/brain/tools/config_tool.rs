@@ -21,7 +21,9 @@ impl Tool for ConfigTool {
          add/remove user slash commands, change working directory, or trigger a config reload. \
          write_config is validated against the compiled config schema: a section that exists in \
          config.toml (like [memory]) is accepted, while a path the schema would silently drop \
-         on load is hard-denied."
+         on load is hard-denied. write_config's value may be a JSON array or object, so \
+         array-of-table settings (memory.extra_paths) are writable here instead of by hand-editing \
+         config.toml."
     }
 
     fn input_schema(&self) -> Value {
@@ -50,8 +52,14 @@ impl Tool for ConfigTool {
                     "description": "Config key within the section for write_config (e.g. 'approval_policy')"
                 },
                 "value": {
-                    "type": "string",
-                    "description": "Value to write for write_config (e.g. 'auto-always')"
+                    "description": "Value to write for write_config. A JSON string is type-inferred ('auto-always' → string, '300' → integer, '[\"a\"]' → array). A JSON array or object is written as a real TOML array/inline table, so array-of-table settings such as memory.extra_paths can be set without hand-editing config.toml: [\"skills\", {\"path\":\"skills\",\"pattern\":\"**/*.py\"}]. Null is refused (TOML has no null).",
+                    "anyOf": [
+                        { "type": "string" },
+                        { "type": "array", "items": {} },
+                        { "type": "object" },
+                        { "type": "number" },
+                        { "type": "boolean" }
+                    ]
                 },
                 "command_name": {
                     "type": "string",
@@ -200,16 +208,35 @@ impl ConfigTool {
                 ));
             }
         };
-        let value = match input.get("value").and_then(|v| v.as_str()) {
-            Some(v) => v,
-            None => {
+        let value = match input.get("value") {
+            Some(Value::String(s)) => s.clone(),
+            // A structured value (JSON array/object/number/bool) is already
+            // typed — hand it to `write_key_json` instead of stringifying it,
+            // which is where the quoting used to go wrong (#1093): a JSON
+            // array pre-stringified into `value` landed in config.toml as a
+            // TOML *string*, and array-of-table settings like
+            // `memory.extra_paths` could not be written at all. Both paths run
+            // the same parse guard and schema gate in `Config::write_item`.
+            Some(structured) if !structured.is_null() => {
+                return match crate::config::Config::write_key_json(section, key, structured) {
+                    Ok(written) => Ok(ToolResult::success(format!(
+                        "Set [{section}].{key} = {written} in config.toml"
+                    ))),
+                    Err(e) => Ok(ToolResult::error(format!("Failed to write config: {}", e))),
+                };
+            }
+            // TOML has no null, so an explicit null is the same caller error
+            // as an absent value (#1093).
+            _ => {
                 return Ok(ToolResult::error(
-                    "'value' is required for write_config".into(),
+                    "'value' is required for write_config, and TOML has no null — pass a \
+                     string, number, boolean, array or object"
+                        .into(),
                 ));
             }
         };
 
-        match crate::config::Config::write_key(section, key, value) {
+        match crate::config::Config::write_key(section, key, &value) {
             Ok(written) => Ok(ToolResult::success(format!(
                 "Set [{section}].{key} = {written} in config.toml"
             ))),
