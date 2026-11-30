@@ -8,6 +8,11 @@ on:
   # the v0.3.80 attempt on 2026-08-12), trigger the release from the API instead:
   #   gh workflow run release.yml --ref v<version>
   workflow_dispatch:
+    inputs:
+      with_monty:
+        description: "Bundle the monty worker (CodeMode sandbox)"
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -304,6 +309,44 @@ jobs:
           echo "RTK binary bundled at: $RELEASE_DIR/$(basename $RTK_BINARY)"
           ls -lh "$RELEASE_DIR/$(basename $RTK_BINARY)"
 
+      # CodeMode's sandbox worker, built beside the daemon so worker.rs finds it
+      # in the "bundled slot" before PATH. The `codemode` Cargo feature (already
+      # in `default`, and always on here because the build passes --all-features)
+      # is what compiles `run_code` in and makes the daemon look for this worker;
+      # this step supplies the binary that feature expects. monty-runtime is
+      # [[bin]]-only (hence the missing lib target the Cargo.toml comment
+      # mentions) and is pinned to the same 1.7.0 as the monty-* crates so
+      # worker and protocol cannot skew.
+      #
+      # `inputs.with_monty != false` rather than plain truthiness: this workflow
+      # is triggered by a tag push, where `inputs` is empty and a bare
+      # `inputs.with_monty` would evaluate false and silently ship no worker.
+      #
+      # Built from /tmp so it does not inherit this repo's .cargo/config.toml
+      # (aarch64 cross-linker, Homebrew openssl CPATH) — the worker needs
+      # neither and CPATH is not rewritten per target.
+      - name: Build and bundle monty worker
+        if: inputs.with_monty != false
+        shell: bash
+        run: |
+          MONTY_VERSION="1.7.0"
+          ( cd /tmp && cargo install monty-runtime --version "=${MONTY_VERSION}" \
+              --locked --root /tmp/monty --target ${{ matrix.target }} )
+          RELEASE_DIR="target/${{ matrix.target }}/release"
+          if [ "${{ matrix.os }}" = "windows-latest" ]; then
+            cp /tmp/monty/bin/monty.exe "$RELEASE_DIR/monty.exe"
+            # worker.rs pins the bundled slot to the literal `monty` on every
+            # platform and on Windows only checks that the file exists, while
+            # Rust's spawner appends `.exe` to an extensionless absolute path.
+            # Ship both names: `monty` satisfies the resolver, `monty.exe` is
+            # what Windows tooling expects.
+            cp /tmp/monty/bin/monty.exe "$RELEASE_DIR/monty"
+          else
+            cp /tmp/monty/bin/monty "$RELEASE_DIR/monty"
+            chmod +x "$RELEASE_DIR/monty"
+          fi
+          ls -lh "$RELEASE_DIR"/monty*
+
       - name: Strip binary (Unix)
         if: matrix.os != 'windows-latest'
         run: strip target/${{ matrix.target }}/release/${{ matrix.artifact_name }}
@@ -313,10 +356,17 @@ jobs:
         run: |
           ASSET_NAME="opencrabs-v${{ steps.version.outputs.version }}-${{ matrix.asset_suffix }}"
           cd target/${{ matrix.target }}/release
+          # monty is listed only if the bundle step put it there, so the archive
+          # never names a missing file (which would fail the whole release).
           if [ "${{ matrix.os }}" = "windows-latest" ]; then
-            7z a ../../../${ASSET_NAME}.zip ${{ matrix.artifact_name }} rtk.exe
+            FILES="${{ matrix.artifact_name }} rtk.exe"
+            if [ -f monty.exe ]; then FILES="$FILES monty.exe"; fi
+            if [ -f monty ]; then FILES="$FILES monty"; fi
+            7z a ../../../${ASSET_NAME}.zip $FILES
           else
-            tar czf ../../../${ASSET_NAME}.tar.gz ${{ matrix.artifact_name }} rtk
+            FILES="${{ matrix.artifact_name }} rtk"
+            if [ -f monty ]; then FILES="$FILES monty"; fi
+            tar czf ../../../${ASSET_NAME}.tar.gz $FILES
           fi
 
       - name: Upload artifact

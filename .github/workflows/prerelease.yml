@@ -17,6 +17,10 @@ on:
         description: "What is in this build (shown in the pre-release body)"
         required: false
         default: ""
+      with_monty:
+        description: "Bundle the monty worker (CodeMode sandbox)"
+        type: boolean
+        default: true
 
 permissions:
   contents: write
@@ -68,6 +72,28 @@ jobs:
           cp "$RTK_BIN" "target/${{ matrix.target }}/release/"
           chmod +x "target/${{ matrix.target }}/release/rtk"
 
+      # CodeMode's sandbox worker. The `codemode` Cargo feature (already in
+      # `default`, and always on here because every build passes --all-features)
+      # is what compiles `run_code` in and makes the daemon look for a worker;
+      # this step supplies the binary that feature expects. monty-runtime is
+      # [[bin]]-only, which is exactly why it cannot be a dependency (Cargo warns
+      # about the missing lib target): build it here and drop it beside the
+      # daemon, the "bundled slot" worker.rs searches before PATH. Pinned to the
+      # same 1.7.0 as the monty-* crates so worker and protocol cannot skew.
+      #
+      # Built from /tmp on purpose: this repo's .cargo/config.toml carries the
+      # daemon's needs (an aarch64 cross-linker and Homebrew openssl CPATH) and
+      # the worker needs neither, so it must not inherit them.
+      - name: Build and bundle monty worker
+        if: inputs.with_monty != false
+        shell: bash
+        run: |
+          MONTY_VERSION="1.7.0"
+          ( cd /tmp && cargo install monty-runtime --version "=${MONTY_VERSION}" \
+              --locked --root /tmp/monty --target ${{ matrix.target }} )
+          cp /tmp/monty/bin/monty "target/${{ matrix.target }}/release/monty"
+          chmod +x "target/${{ matrix.target }}/release/monty"
+
       - name: Strip
         run: strip target/${{ matrix.target }}/release/opencrabs
 
@@ -78,7 +104,13 @@ jobs:
           VERSION=$(grep '^version' Cargo.toml | head -1 | sed 's/.*"\(.*\)"/\1/')
           ARCHIVE="opencrabs-v${VERSION}-pre-${SHA}-${{ matrix.asset_suffix }}"
           cd target/${{ matrix.target }}/release
-          tar czf "../../../${ARCHIVE}.tar.gz" opencrabs rtk
+          # monty is listed only when the bundle step actually put it there.
+          # Testing for the file instead of repeating the input condition means
+          # the archive can never name a binary that is missing (tar would fail
+          # the whole job on a file that does not exist).
+          FILES="opencrabs rtk"
+          if [ -f monty ]; then FILES="$FILES monty"; fi
+          tar czf "../../../${ARCHIVE}.tar.gz" $FILES
 
       - name: Upload artifact
         uses: actions/upload-artifact@v6
@@ -130,6 +162,28 @@ jobs:
           cp "$RTK_BIN" "target/${{ matrix.target }}/release/"
           chmod +x "target/${{ matrix.target }}/release/rtk"
 
+      # CodeMode's sandbox worker. The `codemode` Cargo feature (already in
+      # `default`, and always on here because every build passes --all-features)
+      # is what compiles `run_code` in and makes the daemon look for a worker;
+      # this step supplies the binary that feature expects. monty-runtime is
+      # [[bin]]-only, which is exactly why it cannot be a dependency (Cargo warns
+      # about the missing lib target): build it here and drop it beside the
+      # daemon, the "bundled slot" worker.rs searches before PATH. Pinned to the
+      # same 1.7.0 as the monty-* crates so worker and protocol cannot skew.
+      #
+      # Built from /tmp on purpose: this repo's .cargo/config.toml carries the
+      # daemon's needs (an aarch64 cross-linker and Homebrew openssl CPATH) and
+      # the worker needs neither, so it must not inherit them.
+      - name: Build and bundle monty worker
+        if: inputs.with_monty != false
+        shell: bash
+        run: |
+          MONTY_VERSION="1.7.0"
+          ( cd /tmp && cargo install monty-runtime --version "=${MONTY_VERSION}" \
+              --locked --root /tmp/monty --target ${{ matrix.target }} )
+          cp /tmp/monty/bin/monty "target/${{ matrix.target }}/release/monty"
+          chmod +x "target/${{ matrix.target }}/release/monty"
+
       - name: Strip
         run: strip target/${{ matrix.target }}/release/opencrabs
 
@@ -140,7 +194,13 @@ jobs:
           VERSION=$(grep '^version' Cargo.toml | head -1 | sed 's/.*"\(.*\)"/\1/')
           ARCHIVE="opencrabs-v${VERSION}-pre-${SHA}-${{ matrix.asset_suffix }}"
           cd target/${{ matrix.target }}/release
-          tar czf "../../../${ARCHIVE}.tar.gz" opencrabs rtk
+          # monty is listed only when the bundle step actually put it there.
+          # Testing for the file instead of repeating the input condition means
+          # the archive can never name a binary that is missing (tar would fail
+          # the whole job on a file that does not exist).
+          FILES="opencrabs rtk"
+          if [ -f monty ]; then FILES="$FILES monty"; fi
+          tar czf "../../../${ARCHIVE}.tar.gz" $FILES
 
       - name: Upload artifact
         uses: actions/upload-artifact@v6
@@ -185,6 +245,23 @@ jobs:
           RTK_BIN=$(find /tmp/rtk-extract -name "rtk.exe" | head -1)
           cp "$RTK_BIN" "target/x86_64-pc-windows-msvc/release/"
 
+      # See the macOS/Linux step: same pinned build, same bundled slot.
+      - name: Build and bundle monty worker
+        if: inputs.with_monty != false
+        shell: bash
+        run: |
+          MONTY_VERSION="1.7.0"
+          ( cd /tmp && cargo install monty-runtime --version "=${MONTY_VERSION}" \
+              --locked --root /tmp/monty --target x86_64-pc-windows-msvc )
+          RELEASE_DIR="target/x86_64-pc-windows-msvc/release"
+          cp /tmp/monty/bin/monty.exe "$RELEASE_DIR/monty.exe"
+          # worker.rs pins the bundled slot to the literal name `monty` on every
+          # platform (MONTY_BIN_NAME has no Windows variant) and on Windows only
+          # requires the file to exist, while Rust's spawner appends `.exe` to an
+          # extensionless absolute path. Ship both: `monty` satisfies the
+          # resolver, `monty.exe` is the name Windows tooling expects.
+          cp /tmp/monty/bin/monty.exe "$RELEASE_DIR/monty"
+
       - name: Create archive
         shell: bash
         run: |
@@ -192,7 +269,10 @@ jobs:
           VERSION=$(grep '^version' Cargo.toml | head -1 | sed 's/.*"\(.*\)"/\1/')
           ARCHIVE="opencrabs-v${VERSION}-pre-${SHA}-windows-amd64"
           cd target/x86_64-pc-windows-msvc/release
-          7z a "../../../${ARCHIVE}.zip" opencrabs.exe rtk.exe
+          FILES="opencrabs.exe rtk.exe"
+          if [ -f monty.exe ]; then FILES="$FILES monty.exe"; fi
+          if [ -f monty ]; then FILES="$FILES monty"; fi
+          7z a "../../../${ARCHIVE}.zip" $FILES
 
       - name: Upload artifact
         uses: actions/upload-artifact@v6
@@ -243,6 +323,7 @@ jobs:
           - 5 platform binaries (linux-amd64, linux-arm64, macos-amd64, macos-arm64, windows-amd64)
           - SHA256 checksums
           - RTK 0.40.0 bundled
+          ${{ inputs.with_monty != false && '- monty 1.7.0 worker bundled (CodeMode sandbox)' || '' }}
 
           ### Install
           Download the archive for your platform, extract, and run \`./opencrabs\`.
