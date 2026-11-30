@@ -21,11 +21,12 @@ use super::{BashCorpus, GRAPH_SEMANTICS_VERSION, SymbolExtractor, SymbolKind};
 /// silent `true` on a failed write claims work that did not happen, and on the
 /// unchanged-content path it claims it again on every pass, because no stamp
 /// means the retry gate stays open forever (#1074).
+#[cfg(test)]
 pub(crate) fn extract_and_store(store: &Store, key: &str, body: &str) -> bool {
     extract_and_store_with_corpus(store, key, body, None)
 }
 
-/// [`extract_and_store`], with the corpus bash's inter-file callee tier
+/// `extract_and_store`, with the corpus bash's inter-file callee tier
 /// resolves against (#1094).
 ///
 /// Only the external walk builds one, from the file list it is about to index;
