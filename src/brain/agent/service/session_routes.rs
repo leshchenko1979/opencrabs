@@ -17,7 +17,7 @@ use std::time::Instant;
 
 use uuid::Uuid;
 
-use super::types::{MessageEnqueueCallback, QueuedUserMessage};
+use super::types::{MessageEnqueueCallback, MessageQueueCallback, QueuedUserMessage};
 
 /// Where a session's background-task completion must be delivered, keyed by
 /// session rather than by whichever surface happened to run the command.
@@ -527,4 +527,166 @@ pub fn claim_for_channel(session_id: Uuid, enqueue: Option<MessageEnqueueCallbac
     if let Some(enqueue) = enqueue {
         register_session_route(session_id, enqueue);
     }
+}
+
+/// A surface's direct per-session queue drain: take EVERYTHING queued for the
+/// session and return it as one joined message, or `None` when nothing waits.
+///
+/// Same contract as [`MessageQueueCallback`](super::types::MessageQueueCallback)
+/// minus the async wrapper. A drain takes the whole stack because the tool loop
+/// calls its callback once per round-end (#1837), so a one-item pop would turn a
+/// burst into N injections.
+pub type QueueDrain = Arc<dyn Fn(Uuid) -> Option<QueuedUserMessage> + Send + Sync>;
+
+/// Registered drains, keyed by surface name so a re-registration (a channel
+/// restart, a reconnect) REPLACES rather than accumulates.
+static QUEUE_DRAINS: Mutex<Vec<(&'static str, QueueDrain)>> = Mutex::new(Vec::new());
+
+/// Register (or replace) `name`'s per-session drain.
+///
+/// The drain side of [`SESSION_ROUTES`]: that table decides where a completion
+/// is DELIVERED, this one decides where a mid-turn message is COLLECTED FROM.
+/// Both exist because a session's traffic is a property of the SESSION, never of
+/// whichever surface's agent happens to be running the turn.
+pub fn register_queue_drain(name: &'static str, drain: QueueDrain) {
+    match QUEUE_DRAINS.lock() {
+        Ok(mut drains) => {
+            if let Some(slot) = drains.iter_mut().find(|(n, _)| *n == name) {
+                slot.1 = drain;
+            } else {
+                drains.push((name, drain));
+            }
+        }
+        Err(e) => {
+            // Without the registration this surface's queued messages are
+            // invisible to a turn running on any other surface's agent — the
+            // whole of #1134.
+            tracing::error!("Could not register the {name} queue drain: {e}");
+        }
+    }
+}
+
+/// Drain every surface EXCEPT `own` for `session_id` (#1134).
+///
+/// A surface's queue callback drains its own map first, then asks here, so a
+/// turn running on the WRONG surface's agent for a session still reaches that
+/// session's queue. Boot recovery is the measured instance: it resumes every
+/// interrupted turn on the TUI agent, so a resumed Telegram turn consulted the
+/// TUI map and found nothing while the inbound message sat in
+/// `TelegramState::pending_reactions` until turn end (93 min, 2026-11-30).
+///
+/// `own` is the caller's registered name and is SKIPPED, which is what keeps a
+/// callback from re-entering itself. Each registered drain is a direct map
+/// operation, never a composed callback, so consulting the table cannot recurse.
+///
+/// Drains are cloned out under the registry lock and called after it is
+/// released: each takes its own surface's queue lock, so calling one while
+/// holding `QUEUE_DRAINS` would order two unrelated locks against each other.
+///
+/// The first surface holding anything wins for this round; the tool loop calls
+/// the callback again at the next round-end, so a second surface's backlog is
+/// injected then rather than lost.
+pub fn drain_other_surfaces(session_id: Uuid, own: &'static str) -> Option<QueuedUserMessage> {
+    let drains: Vec<(&'static str, QueueDrain)> = match QUEUE_DRAINS.lock() {
+        Ok(drains) => drains
+            .iter()
+            .filter(|(name, _)| *name != own)
+            .map(|(name, drain)| (*name, drain.clone()))
+            .collect(),
+        Err(e) => {
+            tracing::error!("Could not read the queue drains: {e}");
+            return None;
+        }
+    };
+    drains.into_iter().find_map(|(_, drain)| drain(session_id))
+}
+
+/// Held for the duration of a test that consults [`QUEUE_DRAINS`] (#1134).
+///
+/// Both guards are held, not just the drain lock: `drain_reaction` calls
+/// `notify_queue::clear_on_delivery`, which reaches the parked-queue state
+/// `restart_recovery::test_guard` serializes — and the suites that register a
+/// telegram drain take THAT lock, so holding it here is what makes this suite
+/// mutually exclusive with them. Acquisition order is always parked → drains;
+/// nothing takes them the other way, so the pair cannot deadlock.
+#[cfg(test)]
+pub(crate) struct QueueDrainTestGuard {
+    _drains: std::sync::MutexGuard<'static, ()>,
+    _parked: std::sync::MutexGuard<'static, ()>,
+}
+
+/// Serialize tests that touch [`QUEUE_DRAINS`], and start each from an EMPTY
+/// table (#1134).
+///
+/// The table is keyed by surface NAME, so a sibling suite's `"telegram"`
+/// registration would otherwise answer this suite's fall-through query with a
+/// foreign, empty queue — and the failure lands in whichever test happened to be
+/// running. Same shape #1206 fixed for the parked queue: the lock lives beside
+/// the state it guards. Production never calls this.
+#[cfg(test)]
+pub(crate) fn queue_drain_test_guard() -> QueueDrainTestGuard {
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+    let parked = super::restart_recovery::test_guard();
+    let drains = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Ok(mut registered) = QUEUE_DRAINS.lock() {
+        registered.clear();
+    }
+    QueueDrainTestGuard {
+        _drains: drains,
+        _parked: parked,
+    }
+}
+
+/// The TUI's name in [`QUEUE_DRAINS`]: a TUI turn drains its own map directly
+/// and skips itself here, and any other surface's turn drains it by this name.
+pub const TUI_SURFACE: &str = "tui";
+
+/// The TUI's mid-turn queue callback, made surface-aware (#1134).
+///
+/// Drains the caller's own `App::queued_messages` entry FIRST — unchanged
+/// behaviour for every TUI turn, and the regression this must not touch — then
+/// falls through to [`drain_other_surfaces`]. That fall-through is the fix: a
+/// turn running on the TUI agent for a CHANNEL-bound session (boot recovery
+/// resumes every interrupted turn there, `src/cli/ui.rs`) finds the channel's
+/// queued messages instead of an empty TUI map.
+///
+/// The two halves are joined SEPARATELY by `QueuedUserMessage::join`: collapsing
+/// a synthetic entry's full context into its display text published a
+/// background task's whole `[System: ...]` block into the transcript (#765).
+pub fn tui_queue_callback(
+    queued_messages: Arc<Mutex<HashMap<Uuid, Vec<QueuedUserMessage>>>>,
+) -> MessageQueueCallback {
+    // Register the map as a drain source first, so a turn running on ANOTHER
+    // surface's agent for a TUI-owned session reaches it (the mirror of the
+    // fix above). Registering here rather than at the boot site means the two
+    // cannot be wired apart.
+    let for_other_surfaces = queued_messages.clone();
+    register_queue_drain(
+        TUI_SURFACE,
+        Arc::new(move |session_id| drain_tui_queue(&for_other_surfaces, session_id)),
+    );
+    Arc::new(move |session_id| {
+        let queued_messages = queued_messages.clone();
+        Box::pin(async move {
+            drain_tui_queue(&queued_messages, session_id)
+                .or_else(|| drain_other_surfaces(session_id, TUI_SURFACE))
+        })
+    })
+}
+
+/// Take everything `session_id` has queued in the TUI map, as one joined
+/// message. `None` when nothing (or nothing non-empty) is waiting.
+fn drain_tui_queue(
+    queued_messages: &Mutex<HashMap<Uuid, Vec<QueuedUserMessage>>>,
+    session_id: Uuid,
+) -> Option<QueuedUserMessage> {
+    let mut map = queued_messages.lock().ok()?;
+    let entry = map.get_mut(&session_id)?;
+    if entry.is_empty() {
+        map.remove(&session_id);
+        return None;
+    }
+    let drained = std::mem::take(entry);
+    map.remove(&session_id);
+    QueuedUserMessage::join(&drained)
 }

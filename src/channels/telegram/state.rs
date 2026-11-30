@@ -2085,17 +2085,41 @@ impl TelegramState {
             .unwrap_or(0)
     }
 
+    /// This surface's name in the per-session drain registry (#1134).
+    pub(crate) const QUEUE_SURFACE: &'static str = "telegram";
+
     /// A [`MessageQueueCallback`](crate::brain::agent::MessageQueueCallback) that
     /// drains this state's pending reactions, keyed per session. Wired into the
     /// Telegram `AgentService` so the tool loop injects a queued reaction between
     /// rounds (the same rail the TUI uses for follow-up messages).
+    ///
+    /// Also REGISTERS the drain process-wide (#1134). The callback alone is
+    /// agent-local, and boot recovery runs every interrupted turn on the TUI
+    /// agent — so a resumed Telegram turn used to consult the TUI map, find
+    /// nothing, and leave the inbound message in `pending_reactions` until the
+    /// end-of-turn flush (93 min measured, 2026-11-30). With the drain
+    /// registered, that same turn reaches this map through
+    /// [`drain_other_surfaces`](crate::brain::agent::service::session_routes::drain_other_surfaces)
+    /// no matter which agent is driving it.
     pub(crate) fn reaction_queue_callback(
         self: &std::sync::Arc<Self>,
     ) -> crate::brain::agent::MessageQueueCallback {
         let state = self.clone();
+        crate::brain::agent::service::session_routes::register_queue_drain(
+            Self::QUEUE_SURFACE,
+            std::sync::Arc::new(move |session_id: Uuid| state.drain_reaction(session_id)),
+        );
+        let state = self.clone();
         std::sync::Arc::new(move |session_id: Uuid| {
             let state = state.clone();
-            Box::pin(async move { state.drain_reaction(session_id) })
+            Box::pin(async move {
+                state.drain_reaction(session_id).or_else(|| {
+                    crate::brain::agent::service::session_routes::drain_other_surfaces(
+                        session_id,
+                        Self::QUEUE_SURFACE,
+                    )
+                })
+            })
         })
     }
 

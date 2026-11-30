@@ -897,35 +897,16 @@ async fn cmd_chat_inner(
     // FOR THE CALLER'S session_id specifically — the agent task in pane B
     // can't accidentally drain pane A's queue because the lookup key is
     // the caller's own session id (the bug fix from 2026-04-27).
-    let queued_messages = app.queued_messages.clone();
+    //
+    // #1134: the callback is SURFACE-AWARE, not agent-local. This agent is
+    // also the one boot recovery hands every interrupted turn, including
+    // channel-bound ones — so it must be able to reach a channel's queued
+    // messages, which live in that channel's own map. The TUI map is drained
+    // first (unchanged), then the registry of every other surface's drain.
     let message_queue_callback: crate::brain::agent::MessageQueueCallback =
-        Arc::new(move |session_id| {
-            let queued_messages = queued_messages.clone();
-            Box::pin(async move {
-                let mut map = match queued_messages.lock() {
-                    Ok(g) => g,
-                    Err(_) => return None,
-                };
-                let entry = map.get_mut(&session_id)?;
-                if entry.is_empty() {
-                    map.remove(&session_id);
-                    return None;
-                }
-                // Drain the entire stack and join with newlines — same
-                // semantics as the prior shared-slot implementation,
-                // which also joined accumulated sends.
-                //
-                // The two halves are joined SEPARATELY. Collapsing them here
-                // (the old `plain(joined)`) meant a synthetic entry's full
-                // context became its display text, publishing a background
-                // task's whole `[System: ...]` block into the transcript
-                // (#765). A typed message carries the same text in both, so
-                // this is identical for the common case.
-                let drained = std::mem::take(entry);
-                map.remove(&session_id);
-                crate::brain::agent::QueuedUserMessage::join(&drained)
-            })
-        });
+        crate::brain::agent::service::session_routes::tui_queue_callback(
+            app.queued_messages.clone(),
+        );
 
     // Register evolve tool (binary self-update from GitHub releases)
     tool_registry.register(Arc::new(crate::brain::tools::evolve::EvolveTool::new(

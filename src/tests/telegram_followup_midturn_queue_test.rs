@@ -149,7 +149,11 @@ fn voice_marker_is_applied_once() {
 }
 
 #[tokio::test]
+// The callback registers a process-global drain (#1134); serialize with the
+// other suites that build one.
+#[allow(clippy::await_holding_lock)]
 async fn reaction_queue_callback_drains_midturn_followup_tap() {
+    let _guard = crate::brain::agent::service::restart_recovery::test_guard();
     let state = Arc::new(TelegramState::new());
     let sid = Uuid::new_v4();
 

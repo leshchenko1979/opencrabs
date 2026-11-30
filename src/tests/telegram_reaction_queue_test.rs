@@ -83,7 +83,12 @@ fn active_turns_are_independent_per_session() {
 }
 
 #[tokio::test]
+// `reaction_queue_callback` registers the surface in the process-global drain
+// table (#1134), so this suite serializes with every other one that builds a
+// callback — otherwise a sibling's registration replaces this one mid-test.
+#[allow(clippy::await_holding_lock)]
 async fn queue_callback_drains_the_same_state() {
+    let _guard = crate::brain::agent::service::restart_recovery::test_guard();
     // The callback the tool loop invokes between rounds must pull from the very
     // queue handle_reaction enqueues into.
     let state = Arc::new(TelegramState::new());

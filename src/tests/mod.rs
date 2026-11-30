@@ -1199,6 +1199,7 @@ pub mod telegram_plan_finalize_test;
 pub mod telegram_plan_render_test;
 pub mod telegram_plan_review_test;
 pub mod telegram_pre_tool_rolling_test;
+pub mod telegram_queue_surface_route_test;
 pub mod telegram_quiet_mode_test;
 pub mod telegram_quote_reply_test;
 pub mod telegram_react_delivery_test;
