@@ -1166,7 +1166,9 @@ fn bash_flow_row_names_the_work_not_the_preamble() {
     let line = bash_line(FLOW_909);
     let context = match &line {
         FlowLine::Tool { context, .. } => context.clone(),
-        other => panic!("expected a FlowLine::Tool, got: {other:?}"),
+        // No `{other:?}` here: `FlowLine` has no `Debug` derive, and adding one
+        // would expose `raw_context` (unredacted commands) in any log line.
+        _ => panic!("expected a FlowLine::Tool from bash_line()"),
     };
 
     assert!(
