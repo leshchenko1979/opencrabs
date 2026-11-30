@@ -331,3 +331,137 @@ async fn a_second_pass_skips_while_the_first_holds_the_slot() {
     assert!(try_enter(), "the slot must be reusable after release");
     leave();
 }
+
+// -------------------------------------- kind-agnostic selection (#1139)
+
+#[tokio::test]
+async fn the_sweep_selects_local_run_and_child_agent_by_age_not_kind() {
+    // `local_run` and `child_agent` are the two kinds #1139 adds. The sweep
+    // must reach them WITHOUT a new branch: `stale_bindings` filters on
+    // `await_at` age alone, and the kind appears only in a log line. A sweep
+    // that switched on kind would leave both parked forever — the coma #344
+    // exists to remove, reintroduced by a closed set.
+    let _g = guard().await;
+    let db = test_db().await;
+    let pool = db.pool().clone();
+
+    let local = Uuid::new_v4();
+    bind(&db, local, "-100123", Some(249)).await;
+    declare_await(&db, local, "local_run", Some("run-abc")).await;
+    backdate_await(&db, local, 7_200).await;
+
+    let child = Uuid::new_v4();
+    bind(&db, child, "-100456", Some(250)).await;
+    declare_await(&db, child, "child_agent", Some("kid0001")).await;
+    backdate_await(&db, child, 7_200).await;
+
+    // The sweep's OWN read, then its OWN selection fn. Re-implementing either
+    // here would prove nothing about the sweep.
+    let rows = SessionBindingRepository::new(pool.clone())
+        .awaiting_for_channel("telegram")
+        .await
+        .expect("awaiting_for_channel failed");
+    let stale = stale_bindings(rows, chrono::Utc::now().timestamp(), 3_600);
+
+    let mut selected: Vec<(String, String)> = stale
+        .iter()
+        .map(|b| {
+            (
+                b.session_id.clone(),
+                b.await_kind.clone().unwrap_or_default(),
+            )
+        })
+        .collect();
+    selected.sort();
+    let mut expected = vec![
+        (local.to_string(), "local_run".to_string()),
+        (child.to_string(), "child_agent".to_string()),
+    ];
+    expected.sort();
+    assert_eq!(
+        selected, expected,
+        "both #1139 kinds must be selected by age alone, with no kind-specific code"
+    );
+
+    // And the real pass hands both to the wake in ONE batch.
+    let mut batches: Vec<ResumeTargets> = Vec::new();
+    let woken = run_once(&pool, 3_600, |t| batches.push(t)).await;
+    assert_eq!(woken, 2, "one pass must wake both parked lanes");
+    assert_eq!(batches.len(), 1, "the pass has exactly one wake boundary");
+    let mut targets = batches[0].clone();
+    targets.sort();
+    let mut expected_targets = vec![(child, -100456, Some(250)), (local, -100123, Some(249))];
+    expected_targets.sort();
+    assert_eq!(
+        targets, expected_targets,
+        "each wake routes through its OWN binding row"
+    );
+}
+
+// ----------------------------------- owner resolution by session (#1139)
+
+#[tokio::test]
+async fn a_park_with_no_routable_chat_id_is_skipped_not_woken_elsewhere() {
+    // Both wake paths resolve the owner by SESSION: this sweep pushes
+    // `(session_id, chat_id, thread_id)` read from the binding row, and
+    // `deliver_completion` calls `session_routes::deliver_to_session(session_id, …)`.
+    // Neither guesses a surface. The consequence to pin is the one a reader
+    // would fear: a parked session whose binding carries no numeric chat id
+    // cannot be addressed on Telegram, and the sweep must SKIP it — logging a
+    // reason — rather than wake the wrong chat or the wrong lane.
+    //
+    // The routable companion lane is what makes this a targeted skip rather
+    // than a blanket stand-down: if the unaddressable row poisoned the pass,
+    // this would wake nobody and the assertion below would fail.
+    let _g = guard().await;
+    let db = test_db().await;
+    let pool = db.pool().clone();
+
+    let routable = Uuid::new_v4();
+    bind(&db, routable, "-100123", Some(249)).await;
+    declare_await(&db, routable, "owner_gate", Some("approve-42")).await;
+    backdate_await(&db, routable, 7_200).await;
+
+    // A binding with no chat id recorded: the column is TEXT NOT NULL, so the
+    // unaddressable shape is an empty string, not NULL.
+    let unreachable = Uuid::new_v4();
+    bind(&db, unreachable, "", None).await;
+    declare_await(&db, unreachable, "local_run", Some("run-abc")).await;
+    backdate_await(&db, unreachable, 7_200).await;
+
+    let mut batches: Vec<ResumeTargets> = Vec::new();
+    let woken = run_once(&pool, 3_600, |t| batches.push(t)).await;
+
+    assert_eq!(woken, 1, "only the addressable lane may be woken");
+    assert_eq!(batches.len(), 1);
+    assert_eq!(
+        batches[0],
+        vec![(routable, -100123, Some(249))],
+        "the wake must route to the addressable lane and nowhere else — the \
+         unaddressable one is skipped with a logged reason, never redirected to a \
+         surface it does not own"
+    );
+    // The skip must be AUDIBLE, not a silent drop: the arm that refuses to
+    // route carries a `tracing::warn!` naming the session and the offending
+    // chat id. Asserted against the source because the sweep's log line is the
+    // only record of a lane that was selected and then could not be woken —
+    // capturing it here would need a process-global subscriber that the rest
+    // of the suite shares.
+    let sweep = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src/channels/telegram/await_sweep.rs"),
+    )
+    .expect("read await_sweep.rs");
+    assert!(
+        sweep.contains("cannot route a wake to it"),
+        "the unroutable-chat-id arm must log a reason, or the skip is a silent drop"
+    );
+
+    // Deliberately NOT asserted: whether the unaddressable lane keeps or loses
+    // its await row. `sweep_inner` consumes the record before it parses the
+    // chat id, so today it loses it (one warn line, then never re-selected);
+    // leaving it would re-select an un-routable row every tick forever. Both
+    // are defensible and the choice belongs to whoever fixes the routing, so
+    // this test pins only what #1139 needs: the pass never invents a
+    // destination for it.
+}

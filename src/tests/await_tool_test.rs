@@ -561,3 +561,75 @@ async fn another_sessions_await_is_untouched() {
     );
     assert!(!rows.contains(&mine_sid));
 }
+
+// -------------------------------------------- the no-waiter invariant (#1036)
+
+#[tokio::test]
+async fn await_registers_no_subagent_waiter() {
+    // The module doc claims `await` takes NO waiter on any path. A comment is
+    // not proof, so this drives the one path where a waiter would matter — a
+    // park on a CHILD — against a REAL `SubAgentManager` and reads the
+    // manager's own waiter counter back.
+    //
+    // What it proves: the park did not call `enter_wait`, so the child's
+    // completion is still PUSHED into the session. `mark_completed` returns
+    // true only when nobody is waiting, and for a park the push IS the wake —
+    // suppressing it is the coma this tool must not create.
+    //
+    // What it cannot prove: that no waiter exists anywhere else in the process.
+    // The manager asserted on is the one the context was handed, and the
+    // run-block path has no manager at all (a detached run has no completion
+    // push to suppress, which is the whole reason `WaitGuard` is irrelevant
+    // there).
+    use crate::brain::tools::subagent::{SubAgent, SubAgentManager};
+    use std::sync::Arc;
+
+    let db = test_db().await;
+    let session = Uuid::new_v4();
+    let sid = make_session(&db, session, Some(("-100123", Some(249)))).await;
+
+    let mgr = Arc::new(SubAgentManager::new());
+    mgr.insert(SubAgent::new(
+        "kid0001",
+        "child-research",
+        Uuid::new_v4(),
+        session,
+    ));
+    assert_eq!(
+        mgr.waiter_count("kid0001"),
+        Some(0),
+        "precondition: the child is on the roster and nobody waits on it yet"
+    );
+
+    let mut ctx = ToolExecutionContext::new(session);
+    ctx.subagent_manager = Some(mgr.clone());
+
+    let res = tool_for(&db)
+        .execute(
+            serde_json::json!({"action": "set", "subject": "child", "ref": "kid0001"}),
+            &ctx,
+        )
+        .await
+        .expect("tool execution must not error at the Result level");
+
+    assert!(
+        res.success,
+        "a park on a live child must succeed: {:?}",
+        res.error
+    );
+    assert_eq!(
+        mgr.waiter_count("kid0001"),
+        Some(0),
+        "the park must take NO waiter: `await` parks, and for a child the push IS the wake"
+    );
+    assert_eq!(
+        awaiting(&db).await,
+        vec![sid],
+        "the row must be written and be readable by the same reader the sweep uses"
+    );
+    assert!(
+        mgr.mark_completed("kid0001", "done".to_string()),
+        "the completion path must still push into the session: a registered waiter would \
+         have suppressed it (#1036)"
+    );
+}
