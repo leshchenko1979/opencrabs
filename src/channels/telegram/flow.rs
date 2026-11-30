@@ -279,6 +279,21 @@ pub(crate) struct StreamingState {
     pub(crate) tool_msgs: Vec<ToolMsg>,
     /// Ordered queue of new display items (tools + intermediates in chronological order)
     pub(crate) display_queue: Vec<DisplayItem>,
+    /// Whether a live turn still owns a `stream_loop` that drains
+    /// `display_queue` (#1140). `true` at construction, cleared in the SAME
+    /// lock guard that takes the queue at turn end — the instant the last
+    /// continuous drainer stops.
+    ///
+    /// It exists because a `ProgressEvent` can arrive AFTER the turn ended:
+    /// `idle_post_turn` consolidation is spawned at the end of a turn and
+    /// applies 30 s – 3 min later, so its `IdleCompactionSummary` reaches a
+    /// callback bound to a `StreamingState` whose `stream_loop` has already
+    /// `break`-ed and whose terminal take has already run. Pushing into
+    /// `display_queue` there is a silent loss — nothing will ever drain it.
+    /// The flag is the discriminator between "a live turn will drain my
+    /// queue" and "nobody will", and the notice arm uses it to deliver
+    /// directly instead of queueing into a dead queue.
+    pub(crate) turn_live: bool,
     /// Message ID of the open processing-log message. Tool calls and
     /// intermediate text are appended to this one message (edited in place) so
     /// the whole procedural trace of a turn collapses into a single growing

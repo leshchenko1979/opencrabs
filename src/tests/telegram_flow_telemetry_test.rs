@@ -41,6 +41,7 @@ pub(crate) fn base_test_state() -> StreamingState {
             },
         ],
         display_queue: Vec::new(),
+        turn_live: true,
         open_group_msg_id: Some(MessageId(42)),
         rich_transport_failures: 0,
         flow_entries: vec![FlowEntry::Tool(0), FlowEntry::Tool(1)],

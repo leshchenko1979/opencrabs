@@ -23,6 +23,7 @@ fn open_roll() -> std::sync::Arc<std::sync::Mutex<StreamingState>> {
         thinking: String::new(),
         tool_msgs: Vec::new(),
         display_queue: Vec::new(),
+        turn_live: true,
         open_group_msg_id: Some(teloxide::types::MessageId(1)),
         rich_transport_failures: 0,
         flow_entries: Vec::new(),

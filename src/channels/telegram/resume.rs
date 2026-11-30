@@ -736,6 +736,7 @@ pub(crate) async fn resume_session_inner(
         thinking: String::new(),
         tool_msgs: Vec::new(),
         display_queue: Vec::new(),
+        turn_live: true,
         open_group_msg_id: None,
         rich_transport_failures: 0,
         flow_entries: Vec::new(),
@@ -809,7 +810,12 @@ pub(crate) async fn resume_session_inner(
         let bot_typing = bot.clone();
         let chat_typing = chat_id;
         let ctx_max = agent.context_limit_for_session(session_id);
-        Arc::new(move |_sid, event| match event {
+        // #1140: the delivery context an idle-consolidation notice needs when
+        // it arrives after this turn ended. Same two values `handle_message`
+        // threads through `progress::build_progress_cb`.
+        let tg_deliver = telegram_state.clone();
+        let cwd_deliver = agent.get_working_directory_for_session(session_id);
+        Arc::new(move |sid, event| match event {
             // Auto-compaction silent window — immediate typing refresh plus
             // the visible start line in the flow body (#29).
             // See handle_message for the full rationale.
@@ -1051,10 +1057,20 @@ pub(crate) async fn resume_session_inner(
                 } else {
                     None
                 };
-                if let Ok(mut s) = st.lock()
-                    && let Some(text) = notice
-                {
-                    s.display_queue.push(DisplayItem::Intermediate(text));
+                if let Some(text) = notice {
+                    // #1140: parity with the live-turn arm in `progress.rs` —
+                    // queue when a drainer is still live, deliver directly when
+                    // the turn already took the queue.
+                    super::progress::queue_or_deliver_idle_notice(
+                        &st,
+                        &bot_typing,
+                        chat_typing,
+                        thread_id,
+                        &tg_deliver,
+                        cwd_deliver.as_path(),
+                        sid,
+                        text,
+                    );
                 }
             }
             ProgressEvent::CompactionSummary {
@@ -1241,9 +1257,13 @@ pub(crate) async fn resume_session_inner(
     );
 
     // ── Final delivery ─────────────────────────────────────────────────────
+    // #1140: the terminal take — same lock guard, same reason as the
+    // handle_message site: clear `turn_live` in the guard that takes the queue
+    // so a late idle-consolidation notice knows no drainer is left.
     let (streaming_msg_id, remaining_display) = {
         let mut s = streaming.lock().unwrap_or_else(|e| e.into_inner());
         let display: Vec<DisplayItem> = std::mem::take(&mut s.display_queue);
+        s.turn_live = false;
         (s.msg_id, display)
     };
 

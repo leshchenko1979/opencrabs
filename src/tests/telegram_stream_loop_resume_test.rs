@@ -186,6 +186,7 @@ async fn resume_shape_loop_edits_tools_in_place_and_never_reacts() {
             DisplayItem::NewTool(0),
             DisplayItem::Intermediate("<<react:🔥>> checking the logs".into()),
         ],
+        turn_live: true,
         open_group_msg_id: None,
         rich_transport_failures: 0,
         flow_entries: Vec::new(),

@@ -3004,6 +3004,7 @@ pub(crate) async fn handle_message(
         thinking: String::new(),
         tool_msgs: Vec::new(),
         display_queue: Vec::new(),
+        turn_live: true,
         open_group_msg_id: None,
         rich_transport_failures: 0,
         flow_entries: Vec::new(),
@@ -3067,13 +3068,20 @@ pub(crate) async fn handle_message(
         session_id,
     );
 
-    // Progress callback: accumulates streaming chunks + tool status into shared state
+    // Progress callback: accumulates streaming chunks + tool status into shared state.
+    // #1140: `tg` and `cwd` ride along so the idle-consolidation notice can
+    // DELIVER itself when it arrives after this turn ended and there is no
+    // drainer left for `display_queue`. `cwd` is the same session working
+    // directory `deliver_final_response` and the turn tail's drain use.
+    let progress_cwd = agent.get_working_directory_for_session(session_id);
     let progress_cb: ProgressCallback = progress::build_progress_cb(
         &streaming,
         &bot,
         msg.chat.id,
         thread_id,
         agent.context_limit_for_session(session_id),
+        &telegram_state,
+        progress_cwd.as_path(),
     );
 
     // Build Telegram-native approval + follow-up-question callbacks
@@ -3183,10 +3191,17 @@ pub(crate) async fn handle_message(
     }
     // _typing_guard drop cancels typing loop
 
-    // Grab streaming message id and drain queued display items
+    // Grab streaming message id and drain queued display items.
+    // #1140: this is the instant the LAST continuous drainer of
+    // `display_queue` stops — the edit loop is cancelled and joined above, and
+    // the queue is taken here. `turn_live` is cleared inside the SAME guard so
+    // a late `ProgressEvent` (an `idle_post_turn` consolidation applies 30 s –
+    // 3 min after the turn ends) sees a consistent verdict: either the queue it
+    // pushes into is still being drained, or it is told to deliver directly.
     let (streaming_msg_id, remaining_display) = {
         let mut s = streaming.lock().unwrap_or_else(|e| e.into_inner());
         let display: Vec<DisplayItem> = std::mem::take(&mut s.display_queue);
+        s.turn_live = false;
         (s.msg_id, display)
     };
 

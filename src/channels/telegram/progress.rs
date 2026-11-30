@@ -24,11 +24,19 @@ pub(crate) fn build_progress_cb(
     chat_id: ChatId,
     thread_id: Option<ThreadId>,
     ctx_max: u32,
+    // #1140: the delivery context the idle-consolidation notice needs when it
+    // arrives after the turn ended. Both call sites already hold them — the
+    // Telegram state and the session working directory the intermediate
+    // pipeline resolves relative references against.
+    tg: &Arc<super::state::TelegramState>,
+    cwd: &std::path::Path,
 ) -> ProgressCallback {
     let st = streaming.clone();
     let bot_typing = bot.clone();
     let chat_typing = chat_id;
-    Arc::new(move |_sid, event| {
+    let tg_deliver = tg.clone();
+    let cwd_deliver = cwd.to_path_buf();
+    Arc::new(move |sid, event| {
         match event {
             // Auto-compaction produces zero streaming chunks for 10-60s.
             // The 4s typing pinger upstream stays alive, but fire an
@@ -292,11 +300,21 @@ pub(crate) fn build_progress_cb(
                 } else {
                     None
                 };
-                if let Ok(mut s) = st.lock() {
-                    // Idle merge never sets the compacting pin (#1016) — only enqueue notice.
-                    if let Some(text) = notice {
-                        s.display_queue.push(DisplayItem::Intermediate(text));
-                    }
+                if let Some(text) = notice {
+                    // Idle merge never sets the compacting pin (#1016) — the
+                    // notice is the whole surface. #1140: WHERE it lands depends
+                    // on whether a live turn still exists to drain it, which is
+                    // what `queue_or_deliver_idle_notice` decides.
+                    queue_or_deliver_idle_notice(
+                        &st,
+                        &bot_typing,
+                        chat_typing,
+                        thread_id,
+                        &tg_deliver,
+                        cwd_deliver.as_path(),
+                        sid,
+                        text,
+                    );
                 }
             }
             ProgressEvent::CompactionSummary {
@@ -358,4 +376,97 @@ pub(crate) fn build_progress_cb(
             _ => {}
         }
     })
+}
+
+/// Which route an idle-consolidation notice takes (#1140).
+///
+/// The card is a STANDALONE notice — it never belongs to a turn's flow body —
+/// so it needs no ordering against turn content. That is what makes direct
+/// delivery safe here, and it is the same shape the `bg-resume` arm
+/// (`resume.rs`) already uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IdleNoticeRoute {
+    /// A live turn still owns a `stream_loop` that drains `display_queue`:
+    /// enqueue exactly as before, so the notice folds into the running block.
+    Queue,
+    /// No drainer is left — the turn ended (or the state was never live).
+    /// Deliver now through the shared intermediate pipeline.
+    Deliver,
+}
+
+/// The `turn_live` discriminator as a pure decision (#1140), so both arms are
+/// assertable without a bot.
+pub(crate) fn idle_notice_route(turn_live: bool) -> IdleNoticeRoute {
+    if turn_live {
+        IdleNoticeRoute::Queue
+    } else {
+        IdleNoticeRoute::Deliver
+    }
+}
+
+/// Route one idle-consolidation notice (#1140).
+///
+/// `idle_post_turn` consolidation is spawned at the END of a turn and applies
+/// 30 s – 3 min later, so this event routinely reaches a `StreamingState` whose
+/// `stream_loop` has already `break`-ed on `edit_cancel` and whose terminal take
+/// has already emptied `display_queue`. Pushing into that queue is a silent
+/// loss — nothing will ever drain it (measured: 3 of 6 notices never arrived).
+///
+/// The decision and the enqueue happen in ONE lock acquisition. The terminal
+/// take clears `turn_live` inside the guard that takes the queue, so the two
+/// can never interleave: either the take already ran (we read `false` and
+/// deliver) or it has not (our item is in the queue it takes).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn queue_or_deliver_idle_notice(
+    st: &Arc<std::sync::Mutex<StreamingState>>,
+    bot: &Bot,
+    chat: ChatId,
+    thread_id: Option<ThreadId>,
+    tg: &Arc<super::state::TelegramState>,
+    cwd: &std::path::Path,
+    session_id: uuid::Uuid,
+    text: String,
+) {
+    let for_delivery: Option<String> = match st.lock() {
+        Ok(mut s) => match idle_notice_route(s.turn_live) {
+            IdleNoticeRoute::Queue => {
+                s.display_queue.push(DisplayItem::Intermediate(text));
+                None
+            }
+            IdleNoticeRoute::Deliver => Some(text),
+        },
+        // A poisoned lock means the queue's owner is gone: treat it as a dead
+        // turn and deliver, because queueing would be the loss this fixes.
+        Err(_) => Some(text),
+    };
+    let Some(text) = for_delivery else {
+        return;
+    };
+    tracing::info!(
+        "Telegram: idle-consolidation notice for session {} delivered directly — no live turn \
+         to drain the display queue (#1140)",
+        session_id
+    );
+    let st = st.clone();
+    let bot = bot.clone();
+    let tg = tg.clone();
+    let cwd = cwd.to_path_buf();
+    tokio::spawn(async move {
+        // The SAME shared drain the turn tail uses (#470/#502), so the card
+        // takes the identical fold/promote/dedup path instead of a bespoke
+        // send: a promoted bubble, sanitized and scoped exactly like a live
+        // intermediate.
+        super::delivery::drain_remaining_display(
+            session_id,
+            &bot,
+            chat,
+            thread_id,
+            &st,
+            tg.as_ref(),
+            cwd.as_path(),
+            vec![DisplayItem::Intermediate(text)],
+            None,
+        )
+        .await;
+    });
 }

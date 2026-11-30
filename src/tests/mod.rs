@@ -1181,6 +1181,8 @@ pub mod telegram_group_sender_label_test;
 pub mod telegram_handed_over_marker_test;
 pub mod telegram_handler_test;
 pub mod telegram_history_dedup_test;
+#[cfg(feature = "telegram")]
+pub mod telegram_idle_notice_delivery_test;
 pub mod telegram_impersonation_test;
 pub mod telegram_ingestion_order_test;
 pub mod telegram_join_detection_test;
