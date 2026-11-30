@@ -1,0 +1,358 @@
+//! A bare extra path must reach the extensionless scripts no glob can name
+//! (#1144).
+//!
+//! #1094 shipped bash symbol extraction and it worked — but every configured
+//! root resolved to `**/*.md` / `**/*.py` / `**/*.rs`, so no root admitted the
+//! fleet's extensionless `oc-*` tools. `Language::for_source` recognises those
+//! by shebang, a check that cannot fire for a file the glob never yields: the
+//! extractor was sound and the graph covered the empty set.
+//!
+//! Every test here writes a real script to a real temp dir, configures it as a
+//! real extra path, runs the real sweep, and asks the real `symbols` table.
+//! Nothing is asserted about the predicate in isolation, because a predicate
+//! test is exactly what would have passed while the walk was broken.
+
+#![cfg(feature = "code-graph")]
+
+use crate::config::ExtraPath;
+use crate::memory::COLLECTION_EXTERNAL;
+use crate::memory::db::Store;
+use crate::memory::external::resolve_roots_from;
+use crate::memory::external_sweep::sweep_external_with;
+use glob::Pattern;
+
+/// A script in the shape the fleet actually ships: no suffix, shell shebang,
+/// one function.
+const LEDGER_SCRIPT: &str = "#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+    echo \"usage: oc-ledger <verb>\"
+}
+
+main() {
+    usage
+}
+
+main \"$@\"
+";
+
+fn symbols_in(store: &Store, key: &str) -> Vec<String> {
+    let mut stmt = store
+        .conn()
+        .prepare("SELECT symbol_name FROM symbols WHERE file_path = ?1 ORDER BY symbol_name")
+        .expect("prepare symbols query");
+    let rows = stmt
+        .query_map([key], |r| r.get::<_, String>(0))
+        .expect("query symbols");
+    rows.map(|r| r.expect("symbol row")).collect()
+}
+
+fn active_paths(store: &Store) -> Vec<String> {
+    let mut paths = store
+        .get_active_document_paths(COLLECTION_EXTERNAL)
+        .expect("active paths");
+    paths.sort();
+    paths
+}
+
+/// The regression. Before the fix this indexed ZERO documents and the script
+/// carried no symbols at all, because `**/*.md` refused it at the walk.
+#[test]
+fn bare_root_indexes_an_extensionless_shell_script_and_yields_symbols() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().join("tools");
+    std::fs::create_dir_all(&root).unwrap();
+    let script = root.join("oc-ledger");
+    std::fs::write(&script, LEDGER_SCRIPT).unwrap();
+
+    let store = Store::open(&tmp.path().join("mem.db")).expect("store");
+    store.ensure_symbol_tables().expect("symbol tables");
+
+    // A BARE entry — the live config's `"skills"` shape, no pattern of its own.
+    let entries = [ExtraPath::Simple(root.to_string_lossy().to_string())];
+    let (roots, report) = resolve_roots_from(&entries);
+    assert_eq!(report.missing_roots, Vec::<String>::new());
+    assert_eq!(roots.len(), 1, "the bare entry resolves to one root");
+    assert!(
+        roots[0].admits_source,
+        "a bare entry carries the source leg; a patterned one does not"
+    );
+
+    let (sweep, _dirs) = sweep_external_with(&store, &roots, &[], None);
+    assert_eq!(
+        sweep.on_disk, 1,
+        "the extensionless script is on disk under a bare root"
+    );
+    assert_eq!(sweep.indexed, 1, "and it is READ and indexed");
+
+    let key = script.to_string_lossy().to_string();
+    assert_eq!(
+        active_paths(&store),
+        vec![key.clone()],
+        "the document is keyed by its absolute path"
+    );
+
+    let names = symbols_in(&store, &key);
+    assert!(
+        names.iter().any(|n| n == "usage"),
+        "the bash walk must yield the `usage` function; got {names:?}"
+    );
+    assert!(
+        names.iter().any(|n| n == "main"),
+        "and `main`; got {names:?}"
+    );
+}
+
+/// The counter-case that makes the fix honest: an EXPLICIT pattern is the whole
+/// contract, so `{ path, pattern = "**/*.md" }` still does not reach the script.
+///
+/// This is what separates the fix from "widen everything": a user who names a
+/// glob gets exactly that glob, and only a bare entry gets the directory's
+/// default corpus.
+#[test]
+fn explicit_md_pattern_still_does_not_reach_the_script() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().join("tools");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("oc-ledger"), LEDGER_SCRIPT).unwrap();
+    std::fs::write(root.join("README.md"), "# docs\n").unwrap();
+
+    let store = Store::open(&tmp.path().join("mem.db")).expect("store");
+    store.ensure_symbol_tables().expect("symbol tables");
+
+    let entries = [ExtraPath::WithPattern {
+        path: root.to_string_lossy().to_string(),
+        pattern: "**/*.md".to_string(),
+    }];
+    let (roots, _report) = resolve_roots_from(&entries);
+    assert!(!roots[0].admits_source, "an explicit pattern opts out");
+
+    let (sweep, _dirs) = sweep_external_with(&store, &roots, &[], None);
+    assert_eq!(sweep.on_disk, 1, "only the markdown matches");
+    assert_eq!(sweep.indexed, 1);
+    assert_eq!(
+        active_paths(&store).len(),
+        1,
+        "the script is not indexed: {:#?}",
+        active_paths(&store)
+    );
+    assert!(
+        symbols_in(&store, &root.join("oc-ledger").to_string_lossy()).is_empty(),
+        "an explicit **/*.md root mints no bash symbols"
+    );
+}
+
+/// Not every suffixless file is a script. A `Makefile` has no shebang, so a
+/// bare root must leave it alone — otherwise the fix trades an empty graph for
+/// a text index full of build files.
+#[test]
+fn bare_root_still_refuses_a_suffixless_file_that_is_not_a_script() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().join("tools");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("Makefile"), "all:\n\techo hi\n").unwrap();
+    std::fs::write(root.join("oc-ledger"), LEDGER_SCRIPT).unwrap();
+
+    let store = Store::open(&tmp.path().join("mem.db")).expect("store");
+    store.ensure_symbol_tables().expect("symbol tables");
+
+    let entries = [ExtraPath::Simple(root.to_string_lossy().to_string())];
+    let (roots, _report) = resolve_roots_from(&entries);
+    let (sweep, _dirs) = sweep_external_with(&store, &roots, &[], None);
+
+    assert_eq!(
+        sweep.on_disk, 1,
+        "only the script is admitted, not the Makefile"
+    );
+    let paths = active_paths(&store);
+    assert!(
+        paths.iter().any(|p| p.ends_with("oc-ledger")),
+        "the script is indexed: {paths:?}"
+    );
+    assert!(
+        !paths.iter().any(|p| p.ends_with("Makefile")),
+        "the Makefile is not: {paths:?}"
+    );
+}
+
+/// The #1092 interaction: `"skills"` (bare) and `{ path = "skills", pattern =
+/// "**/*.md" }` share a pattern STRING but not a file set, so the sweep's
+/// fingerprint must tell them apart or one entry's directory stamps will stand
+/// in for the other's — the permanent-limbo trap, one layer over.
+#[test]
+fn bare_and_explicit_md_entries_do_not_share_a_fingerprint() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().join("tools");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("oc-ledger"), LEDGER_SCRIPT).unwrap();
+    std::fs::write(root.join("a.md"), "# a\n").unwrap();
+
+    let store = Store::open(&tmp.path().join("mem.db")).expect("store");
+    store.ensure_symbol_tables().expect("symbol tables");
+    let raw = root.to_string_lossy().to_string();
+
+    // Pass 1: explicit `**/*.md` only. The script is invisible.
+    let explicit = [ExtraPath::WithPattern {
+        path: raw.clone(),
+        pattern: "**/*.md".to_string(),
+    }];
+    let (roots1, _) = resolve_roots_from(&explicit);
+    let (r1, dirs1) = sweep_external_with(&store, &roots1, &[], None);
+    assert_eq!(r1.on_disk, 1, "only a.md");
+
+    // Pass 2: the SAME directory as a BARE entry, nothing on disk changed.
+    let bare = [ExtraPath::Simple(raw)];
+    let (roots2, _) = resolve_roots_from(&bare);
+    let (r2, _dirs2) = sweep_external_with(&store, &roots2, &[], Some(&dirs1));
+
+    assert_eq!(r2.on_disk, 2, "the bare entry sees both files");
+    assert_eq!(
+        r2.indexed, 1,
+        "the script is READ, not merely counted in on_disk (#1092 limbo)"
+    );
+    assert!(
+        active_paths(&store)
+            .iter()
+            .any(|p| p.ends_with("oc-ledger")),
+        "and it reaches the index"
+    );
+}
+
+/// A bare entry whose directory holds only non-source must not mint symbols,
+/// and a `.bak` copy of a script must never be indexed twice (#1094 Blocker 3,
+/// re-pinned here because the walk changed underneath it).
+#[test]
+fn bare_root_skips_backup_copies_of_scripts() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().join("tools");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("oc-ship"), LEDGER_SCRIPT).unwrap();
+    std::fs::write(root.join("oc-ship.2026-11-28T093740.bak"), LEDGER_SCRIPT).unwrap();
+
+    let store = Store::open(&tmp.path().join("mem.db")).expect("store");
+    store.ensure_symbol_tables().expect("symbol tables");
+
+    let entries = [ExtraPath::Simple(root.to_string_lossy().to_string())];
+    let (roots, _) = resolve_roots_from(&entries);
+    let (sweep, _dirs) = sweep_external_with(&store, &roots, &[], None);
+
+    assert_eq!(sweep.on_disk, 1, "the .bak copy is not admitted");
+    let paths = active_paths(&store);
+    assert_eq!(paths.len(), 1, "{paths:?}");
+    assert!(
+        !paths[0].ends_with(".bak"),
+        "a backup copy must never be indexed: {paths:?}"
+    );
+}
+
+/// The admission predicate and the extractor must not disagree — the defect
+/// this issue is. For a table of real files, whatever the walk admits as a
+/// source must be a file `is_parseable_source` accepts, and vice versa.
+#[test]
+fn the_walk_and_the_extractor_agree_about_what_is_source() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().join("mixed");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("oc-ledger"), LEDGER_SCRIPT).unwrap();
+    std::fs::write(root.join("Makefile"), "all:\n\techo hi\n").unwrap();
+    std::fs::write(root.join("a.rs"), "fn alpha() {}\n").unwrap();
+    std::fs::write(root.join("b.py"), "def beta():\n    pass\n").unwrap();
+    std::fs::write(root.join("c.md"), "# c\n").unwrap();
+    std::fs::write(root.join("d.sh"), "#!/bin/sh\necho d\n").unwrap();
+    std::fs::write(root.join("notes.txt"), "#!not-a-shebang\n").unwrap();
+
+    let entries = [ExtraPath::Simple(root.to_string_lossy().to_string())];
+    let (roots, _) = resolve_roots_from(&entries);
+    let resolved = &roots[0];
+    let excludes = Vec::new();
+    let walked = crate::memory::external::walk_root(resolved, &excludes);
+    let walked: Vec<String> = walked
+        .iter()
+        .map(|p| {
+            p.strip_prefix(&resolved.root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/")
+        })
+        .collect();
+
+    // What the walk admits, split by whether the graph can parse it.
+    let mut admitted_source = Vec::new();
+    let mut admitted_text = Vec::new();
+    for rel in &walked {
+        let abs = resolved.root.join(rel);
+        let body = std::fs::read_to_string(&abs).expect("read fixture");
+        if crate::memory::symbol_extractor::is_parseable_source(&abs.to_string_lossy(), &body) {
+            admitted_source.push(rel.clone());
+        } else {
+            admitted_text.push(rel.clone());
+        }
+    }
+
+    for expected in ["oc-ledger", "a.rs", "b.py", "c.md", "d.sh"] {
+        assert!(
+            admitted_source.iter().any(|r| r == expected),
+            "{expected} must be admitted AND parseable; walked={walked:?}"
+        );
+    }
+    for refused in ["Makefile", "notes.txt"] {
+        assert!(
+            !walked.iter().any(|r| r == refused),
+            "{refused} must not be admitted at all; walked={walked:?}"
+        );
+    }
+    assert!(
+        admitted_text.is_empty(),
+        "nothing the walk admits should be unparseable: {admitted_text:?}"
+    );
+}
+
+/// A bare root is not a licence to re-walk the world: with the pattern set
+/// unchanged, a second pass reads nothing. The fix must not turn every sweep
+/// into a full re-read.
+#[test]
+fn a_settled_bare_root_reads_nothing_on_the_next_pass() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().join("tools");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("oc-ledger"), LEDGER_SCRIPT).unwrap();
+
+    let store = Store::open(&tmp.path().join("mem.db")).expect("store");
+    store.ensure_symbol_tables().expect("symbol tables");
+
+    let entries = [ExtraPath::Simple(root.to_string_lossy().to_string())];
+    let (roots, _) = resolve_roots_from(&entries);
+    let (r1, dirs1) = sweep_external_with(&store, &roots, &[], None);
+    assert_eq!(r1.indexed, 1);
+
+    let (r2, _dirs2) = sweep_external_with(&store, &roots, &[], Some(&dirs1));
+    assert_eq!(r2.reads, 0, "a settled tree reads nothing");
+    assert_eq!(r2.indexed, 0);
+    assert_eq!(r2.rewalked, 0, "fingerprint stable across passes");
+    assert_eq!(r2.on_disk, 1);
+}
+
+/// Sanity: the fingerprint input the sweep keys on must be reachable through
+/// the public shape the walk uses — a bare root's `pattern` string is still
+/// `**/*.md`, so a reader who greps for the literal is not misled about what a
+/// bare entry indexes.
+#[test]
+fn a_bare_entry_still_reports_the_md_pattern_as_its_document_leg() {
+    let entry = ExtraPath::Simple("/tmp/x".to_string());
+    assert_eq!(entry.pattern(), "**/*.md", "the document leg is unchanged");
+    assert_eq!(Pattern::new(entry.pattern()).unwrap().as_str(), "**/*.md");
+    assert!(
+        entry.admits_source(),
+        "and the source leg is what a bare entry adds"
+    );
+
+    let patterned = ExtraPath::WithPattern {
+        path: "/tmp/x".to_string(),
+        pattern: "**/*.md".to_string(),
+    };
+    assert!(
+        !patterned.admits_source(),
+        "an explicit pattern, even the default string, opts out"
+    );
+}
