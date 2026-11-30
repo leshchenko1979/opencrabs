@@ -63,9 +63,10 @@ impl Tool for SpawnAgentTool {
          with tell <id>, and continue one that ended its turn with the same tell <id> — it \
          starts the child again with your text. status with a wait_secs is the EXCEPTION, for \
          a genuine precondition, never to wait for work you will be woken for. A child that \
-         goes QUIET is watched too: when it has produced no new output for ten minutes the \
-         daemon tells you in your own context, unprompted — you will be told, so do not \
-         poll it and do not spawn a replacement for work that is still running. \
+         goes QUIET is watched too: when it has recorded no activity for ten minutes — no \
+         tool call, no report_progress line — the daemon tells you in your own context, \
+         unprompted, and says whether its run task is still executing — you will be told, so \
+         do not poll it and do not spawn a replacement for work that is still running. \
          There is also a hard cap on how many children this session may have ALIVE at once \
          (`[agent] max_live_subagents`, default 8): a spawn past it is refused with the \
          current count, so cancel one you no longer need before spawning more. Finished \

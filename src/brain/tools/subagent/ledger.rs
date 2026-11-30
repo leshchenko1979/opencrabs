@@ -148,6 +148,55 @@ pub fn read(id: &str, limit: usize) -> Vec<LedgerEntry> {
     entries[start..].to_vec()
 }
 
+/// Bytes read back from the end of a ledger by [`tail_last`].
+///
+/// The silence watchdog asks for the newest entry on EVERY tick for every live
+/// child (#1145), so the cost of the question must not grow with the history: a
+/// child that has narrated 4,000 lines must cost the same as one that has
+/// narrated four. One line is bounded by [`MAX_TEXT`] plus a short JSON
+/// envelope, so 8 KiB always holds several complete lines.
+const TAIL_WINDOW: u64 = 8 * 1024;
+
+/// The newest entry, read from the TAIL of the file (#1145).
+///
+/// [`read`] slurps and parses the whole ledger — right for a reader that runs
+/// once (the notice body, `agent_progress`) and wrong for one that runs on a
+/// timer. This seeks to the last [`TAIL_WINDOW`] bytes and walks backwards to
+/// the first line that parses, so the cost is the window, never the file.
+///
+/// A torn final line — the expected shape after a crash mid-write — is skipped,
+/// exactly as in [`read`]. A window that opens mid-entry drops its first
+/// fragment for the same reason: it is not a record. An absent ledger is
+/// `None`, which callers read as "nothing recorded yet".
+pub fn tail_last(id: &str) -> Option<LedgerEntry> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let path = progress_path(id);
+    let mut file = std::fs::File::open(&path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let start = len.saturating_sub(TAIL_WINDOW);
+    if start > 0 {
+        file.seek(SeekFrom::Start(start)).ok()?;
+    }
+    // Bounded by construction: the seek leaves at most TAIL_WINDOW bytes, and a
+    // file shorter than the window is read whole.
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf).ok()?;
+
+    // Lossy, not strict: a window boundary can cut a multi-byte character, and
+    // that must cost one entry, not the whole answer.
+    let text = String::from_utf8_lossy(&buf);
+    let mut lines: Vec<&str> = text.lines().collect();
+    if start > 0 && !lines.is_empty() {
+        lines.remove(0);
+    }
+    lines
+        .iter()
+        .rev()
+        .filter(|line| !line.trim().is_empty())
+        .find_map(|line| serde_json::from_str::<LedgerEntry>(line).ok())
+}
+
 /// Whether an agent has recorded anything at all.
 ///
 /// Test-only (#1109). It used to be reachable from anywhere because `ledger`

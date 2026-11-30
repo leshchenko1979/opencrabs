@@ -1146,6 +1146,29 @@ impl SubAgentManager {
             .collect()
     }
 
+    /// Whether the child's RUN TASK has ended — the only liveness fact this
+    /// process can actually establish (#1145).
+    ///
+    /// `None` when the roster holds no task handle for the id (a rehydrated
+    /// entry, or one whose handle was already collected), `Some(true)` when the
+    /// handle reports finished, `Some(false)` while it is still executing.
+    ///
+    /// This is what lets the silence notice stop asserting "it is running" on
+    /// the strength of a roster entry alone: an entry outlives the task it
+    /// describes, and on 2026-11-30 that produced a notice claiming a child
+    /// dead for 81 minutes was still running. `None` is NOT evidence of life and
+    /// the caller must not render it as such.
+    ///
+    /// `is_finished` is non-destructive, so this is safe on a timer.
+    pub fn task_finished(&self, id: &str) -> Option<bool> {
+        self.agents
+            .read()
+            .expect("subagent manager lock poisoned")
+            .get(id)
+            .and_then(|a| a.join_handle.as_ref())
+            .map(|h| h.is_finished())
+    }
+
     /// How many callers are blocked in [`Self::wait_agent`] on `id` (#1056).
     ///
     /// Deliberately NOT a field on [`ResolvedAgent`]: that view is also built

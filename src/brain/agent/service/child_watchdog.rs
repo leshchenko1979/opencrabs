@@ -25,6 +25,48 @@
 //! while a live child hung silently. Files stay the BOOT source — they answer
 //! "what died while the process was down", which memory cannot. Memory answers
 //! "what is quiet while it is up".
+//!
+//! # What the clock measures (#1145)
+//!
+//! The silence interval means **time since the child last DID something**, and
+//! it is driven by the child's own records, not by `SubAgent::output`. That
+//! field is written only at a ROUND boundary (`update_output`) and on the
+//! terminal path, so a child doing ninety-eight tool calls inside one round
+//! never moved it: the fingerprint stayed constant, the clock stayed seeded at
+//! `spawned_at`, and `quiet_for` reported the child's AGE as its idle time.
+//! Measured live 2026-11-30 — "quiet for 1h01m" about a child whose newest file
+//! was three minutes old.
+//!
+//! Two triggers, in order of how much they know:
+//!
+//! 1. **The child's activity record** ([`activity_of`]): the newest of its
+//!    progress snapshot's `updated_at` — restamped on EVERY tool call by the
+//!    spawn loop's progress callback — and its newest progress-ledger entry,
+//!    which is the only per-call signal the resume loop leaves. This carries
+//!    the EVENT instant, so the clock is the moment of the last tool call, not
+//!    the moment of the tick that noticed it.
+//! 2. **The round boundary** (`SubAgent::output`): kept as a second trigger,
+//!    never the only one. It carries no event time, so the clock restarts at
+//!    the observation.
+//!
+//! A child that has recorded nothing at all falls back to `spawned_at`, which
+//! is the right answer there: nothing has been recorded because nothing has
+//! happened yet.
+//!
+//! # What the notice may not claim (#1145)
+//!
+//! The state word comes from the roster, and a roster entry can outlive the
+//! child it describes — the notice used to say "it is running after 1h21m
+//! alive, not finished" about a child that had been dead for 81 minutes. The
+//! notice therefore states what was MEASURED (which signal produced the newest
+//! activity instant, and whether the run task has ended) and attributes the
+//! state word to the roster instead of asserting it.
+//!
+//! It also states ONE duration. An earlier draft printed the quiet interval
+//! beside a second, independently derived "last activity N ago", and the two
+//! disagreed by construction — the quiet interval is the max over all evidence,
+//! so it is the shorter of the two. Two true numbers about different clocks
+//! still read as a contradiction, so the source is named without a duration.
 
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
@@ -36,6 +78,7 @@ use chrono::{DateTime, Utc};
 
 use crate::brain::tools::subagent::SubAgentManager;
 use crate::brain::tools::subagent::SubAgentState;
+use crate::brain::tools::subagent::activity_of;
 
 use super::session_routes::{Delivery, deliver_to_session};
 
@@ -52,13 +95,15 @@ const TICK: Duration = Duration::from_secs(60);
 /// whole of the watchdog's state.
 #[derive(Debug, Default, Clone)]
 struct WatchState {
-    /// Fingerprint of the child's last observed output, and when it last
-    /// CHANGED. Seeded from the child's own spawn instant, so a child that
-    /// never completes a round at all — wedged inside its FIRST provider call,
-    /// the commonest hang there is — is still measured from birth rather than
-    /// from the watchdog's first look.
-    fingerprint: u64,
-    fingerprint_changed_at: DateTime<Utc>,
+    /// Fingerprint of the child's last observed ROUND output, so a round
+    /// boundary is still a trigger (#1145 keeps it as the second one, never the
+    /// only one).
+    output_fingerprint: u64,
+    /// The instant the child last showed a sign of life. Seeded from the
+    /// child's own spawn instant, so a child that never records anything at all
+    /// — wedged inside its FIRST provider call, the commonest hang there is —
+    /// is still measured from birth rather than from the watchdog's first look.
+    quiet_since: DateTime<Utc>,
     /// When the parent was last told about this child, so the repeat cadence is
     /// measured from the last notice rather than from the first.
     last_notice_at: Option<DateTime<Utc>>,
@@ -80,9 +125,13 @@ fn with_state<T>(f: impl FnOnce(&mut HashMap<String, WatchState>) -> T) -> T {
     f(guard.get_or_insert_with(HashMap::new))
 }
 
-/// Fingerprint a child's output. `None` (no output yet) hashes as the empty
-/// string rather than being skipped: "still nothing" IS a stable observation,
-/// and the spawn-instant seed is what gives it an age.
+/// Fingerprint a child's ROUND output. `None` (no round has returned yet)
+/// hashes as the empty string rather than being skipped: "still nothing" IS a
+/// stable observation, and the spawn-instant seed is what gives it an age.
+///
+/// This is the SECOND trigger (#1145). It used to be the only one, which is the
+/// defect: `output` is assigned at a round boundary and on the terminal path,
+/// so inside a long round it never moves and the clock never restarted.
 fn fingerprint_of(output: Option<&str>) -> u64 {
     let mut hasher = DefaultHasher::new();
     output.unwrap_or("").hash(&mut hasher);
@@ -167,27 +216,48 @@ pub(crate) fn pass(manager: &SubAgentManager, now: DateTime<Utc>, silence: u64, 
             continue;
         }
 
+        // #1145: what the child has RECORDED doing, which moves inside a round.
+        let activity = activity_of(&agent.id);
+        // Clamped to `now`: a stamp from a skewed or future-dated clock must not
+        // push `quiet_for` negative and silently suppress a notice.
+        let recorded_at = activity.at.map(|at| at.min(now));
+
+        // The birth stamp, with the recorded activity as the fallback when the
+        // record's own stamp is unreadable: measuring an undateable child from
+        // `now` would buy it a whole fresh silence window at every restart.
         let spawned_at = DateTime::parse_from_rfc3339(&agent.spawned_at)
             .map(|d| d.with_timezone(&Utc))
-            .unwrap_or(now);
+            .unwrap_or_else(|| recorded_at.unwrap_or(now));
 
         let fp = fingerprint_of(manager.get_output(&agent.id).as_deref());
 
         let (quiet_since, last_notice) = with_state(|s| {
             let entry = s.entry(agent.id.clone()).or_insert_with(|| WatchState {
-                fingerprint: fp,
+                output_fingerprint: fp,
                 // Seed from the child's OWN birth, not from this observation.
-                fingerprint_changed_at: spawned_at,
+                quiet_since: spawned_at,
                 last_notice_at: None,
                 orphan_warned: false,
             });
-            if entry.fingerprint != fp {
-                // It produced something: the child is working again, and the
-                // ladder restarts from here rather than resuming a stale count.
-                entry.fingerprint = fp;
-                entry.fingerprint_changed_at = now;
+            // Monotonic, and for a reason: every source here is EVIDENCE, and
+            // evidence can only move the clock forward. A status file rewritten
+            // by a later writer, or a ledger re-read after the sweep, must not
+            // resurrect a silence the parent was already told about.
+            if let Some(at) = recorded_at
+                && at > entry.quiet_since
+            {
+                entry.quiet_since = at;
             }
-            (entry.fingerprint_changed_at, entry.last_notice_at)
+            if entry.output_fingerprint != fp {
+                // A round boundary. It carries no event instant, so the clock
+                // restarts at this observation — the second trigger, and never
+                // the only one.
+                entry.output_fingerprint = fp;
+                if now > entry.quiet_since {
+                    entry.quiet_since = now;
+                }
+            }
+            (entry.quiet_since, entry.last_notice_at)
         });
 
         let quiet_for = (now - quiet_since).num_seconds().max(0) as u64;
@@ -206,7 +276,7 @@ pub(crate) fn pass(manager: &SubAgentManager, now: DateTime<Utc>, silence: u64, 
         }
 
         let quiet = quiet_label(quiet_for);
-        let msg = silence_message(agent, &quiet, &roster, now);
+        let msg = silence_message(agent, &quiet, &activity, &roster, now, manager);
 
         match deliver_to_session(agent.parent_session_id, msg, true) {
             Delivery::Delivered => {
@@ -293,8 +363,10 @@ fn quiet_label(secs: u64) -> String {
 fn silence_message(
     agent: &crate::brain::tools::subagent::ResolvedAgent,
     quiet_label: &str,
+    activity: &crate::brain::tools::subagent::Activity,
     roster: &[crate::brain::tools::subagent::ResolvedAgent],
     now: DateTime<Utc>,
+    manager: &SubAgentManager,
 ) -> crate::brain::agent::service::types::QueuedUserMessage {
     let verb = next_verb(&agent.state);
     let state = state_word(&agent.state);
@@ -302,9 +374,38 @@ fn silence_message(
     let doing = crate::brain::tools::subagent::snapshot_line(&agent.id)
         .unwrap_or_else(|| "no progress recorded yet".to_string());
 
+    // #1145: say what was MEASURED, and name the source. The old wording
+    // asserted "it is {state} ... not finished" on the strength of a roster
+    // entry alone — and that entry outlives the child, which is how a child
+    // dead for 81 minutes was reported as running.
+    // ONE duration, not two. Printing "nothing new for 10m12s" beside "last
+    // activity 28s ago" is what made the notice read as self-contradictory even
+    // when both numbers were true of different clocks (#1145): the interval is
+    // the conservative max over all evidence, so it can only ever be the
+    // SHORTER of the two. The source is named without a second duration, which
+    // keeps the provenance and loses the contradiction.
+    let evidence = match (activity.source, activity.at) {
+        (Some(source), Some(_)) => format!("The newest evidence is from its {source}."),
+        _ => "It has recorded no activity at all since it spawned.".to_string(),
+    };
+
+    // The one liveness fact this process can actually establish. `None` means
+    // the roster has no handle for it (a rehydrated entry), which is NOT
+    // evidence of life and must not be rendered as such.
+    let task = match manager.task_finished(&agent.id) {
+        Some(true) => "its run task has ENDED, so nothing is executing it — the \
+                       state it reports is stale"
+            .to_string(),
+        Some(false) => "its run task is still executing".to_string(),
+        None => "this process holds no handle for it, so its liveness is NOT \
+                 established"
+            .to_string(),
+    };
+
     let mut body = format!(
-        "Sub-agent {id} [{label}] has produced no new output for {quiet_label} — it is \
-         {state} after {alive} alive, not finished. Nothing was stopped.\n\
+        "Sub-agent {id} [{label}] has recorded no activity for {quiet_label}. \
+         {evidence} Its own record says {state}, {alive} after spawning; {task}. \
+         Nothing was stopped.\n\
          \n\
          What it is doing: {doing}\n",
         id = agent.id,
@@ -347,13 +448,25 @@ fn silence_message(
         ));
     }
 
-    let steer = if matches!(
-        agent.state,
-        SubAgentState::Running | SubAgentState::AwaitingInput
-    ) {
-        "it is still mid-run, so you can steer it"
-    } else {
-        "its turn has ended, so you continue it rather than steering it"
+    // Wording follows the MEASURED task state where there is one (#1145): a
+    // child whose task has ended is not "mid-run" whatever its roster entry
+    // says. The steer sentence used to be picked from the verb, and the verb
+    // used to be picked from the roster — which is how the notice told a parent
+    // to steer a child that no longer existed.
+    //
+    // The verb is ONE now (#1137): `tell` steers a live child and starts a
+    // finished one again, so the sentence never names a second verb — it says
+    // which of the two things `tell` will actually do for this child.
+    let steer = match manager.task_finished(&agent.id) {
+        Some(true) => {
+            "its run task has ENDED, so nothing is executing it — `tell` starts it again \
+             with your text rather than reaching a live round"
+        }
+        Some(false) => "its run task is still executing, so `tell` reaches it mid-round",
+        None => {
+            "this process holds no handle for it, so its liveness is NOT established — \
+             read its record before deciding whether to steer or continue it"
+        }
     };
     body.push_str(&format!(
         "\nWhat to do: `{verb}` reaches it — {steer}.\n\
@@ -536,8 +649,8 @@ mod tests {
             s.insert(
                 "kept".to_string(),
                 WatchState {
-                    fingerprint: 0,
-                    fingerprint_changed_at: Utc::now(),
+                    output_fingerprint: 0,
+                    quiet_since: Utc::now(),
                     last_notice_at: None,
                     orphan_warned: false,
                 },
@@ -604,7 +717,7 @@ mod tests {
         // attempting a delivery it has no route for.
         pass(&m, now, 7200, 600);
 
-        let quiet_at = with_state(|s| s.get("old").map(|e| e.fingerprint_changed_at));
+        let quiet_at = with_state(|s| s.get("old").map(|e| e.quiet_since));
         let quiet_at = quiet_at.expect("the child is tracked");
         let age = (now - quiet_at).num_seconds();
         assert!(
@@ -612,6 +725,298 @@ mod tests {
             "the seed is the child's birth, not this observation: age {age}s"
         );
         with_state(|s| s.clear());
+    }
+
+    // ---------------------------------------------------------------------
+    // #1145 — the clock measures ACTIVITY, not age
+    // ---------------------------------------------------------------------
+
+    /// Per-test status dir, so a test that writes a ledger never touches the
+    /// real profile home. `test_override` is thread-local and the runner reuses
+    /// threads, so the tag must be unique per test, not per file.
+    fn isolate(tag: &str) {
+        let dir = std::env::temp_dir().join(format!(
+            "opencrabs-1145-watchdog-{}-{}",
+            tag,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::brain::agent::service::work_status::test_override::set(dir.join("detached"));
+    }
+
+    /// Append a ledger line stamped at `at`, so a test can drive the clock with
+    /// an injected timeline instead of sleeping.
+    fn append_at(id: &str, at: DateTime<Utc>, text: &str) {
+        crate::brain::tools::subagent::ledger::append(
+            id,
+            &crate::brain::tools::subagent::ledger::LedgerEntry {
+                ts: at.to_rfc3339(),
+                kind: crate::brain::tools::subagent::ledger::LedgerKind::Note,
+                text: text.to_string(),
+            },
+        );
+    }
+
+    /// THE REGRESSION (#1145).
+    ///
+    /// A child that works for an hour inside ONE round writes no round output,
+    /// so the old clock — which hashed `agent.output` — never moved and reported
+    /// the child's AGE as its idle time. Measured live: "quiet for 1h01m" about
+    /// a child whose newest file was three minutes old.
+    ///
+    /// Here the child is an hour old and records activity three times. Each
+    /// append must RESTART the clock, so `quiet_for` stays at the gap since that
+    /// append while the child's age keeps growing.
+    #[test]
+    fn the_clock_restarts_at_each_recorded_activity_instead_of_at_birth() {
+        let _guard = lock_tests();
+        isolate("clock_restarts");
+        let m = SubAgentManager::new();
+        let born = Utc::now() - chrono::Duration::seconds(3600);
+        let mut child = SubAgent::new("busy", "working", Uuid::new_v4(), Uuid::new_v4());
+        child.spawned_at = born;
+        m.insert(child);
+
+        // Nothing recorded yet: counting from birth is CORRECT here, and it is
+        // the one case the old behaviour got right.
+        pass(&m, born + chrono::Duration::seconds(30), 7200, 600);
+        let seeded = with_state(|s| s.get("busy").map(|e| e.quiet_since)).expect("tracked");
+        assert_eq!(
+            (born + chrono::Duration::seconds(30) - seeded).num_seconds(),
+            30,
+            "with nothing recorded, the clock is the child's own birth"
+        );
+
+        for step in 1..=3u32 {
+            let at = born + chrono::Duration::seconds(i64::from(step) * 900);
+            append_at("busy", at, &format!("step {step}"));
+            let tick = at + chrono::Duration::seconds(30);
+            pass(&m, tick, 7200, 600);
+
+            let quiet_since =
+                with_state(|s| s.get("busy").map(|e| e.quiet_since)).expect("tracked");
+            let quiet_for = (tick - quiet_since).num_seconds();
+            let age = (tick - born).num_seconds();
+            assert!(
+                quiet_for <= 30,
+                "step {step}: the clock must restart at the append, got quiet_for \
+                 {quiet_for}s while the child is {age}s old — counting from birth \
+                 is exactly the #1145 defect"
+            );
+            assert!(
+                age >= 900,
+                "step {step}: the fixture must age the child, or the assertion \
+                 above proves nothing (age {age}s)"
+            );
+        }
+        with_state(|s| s.clear());
+    }
+
+    /// The ledger is the ONLY per-call signal a resumed child leaves — the
+    /// resume loop carries no progress callback — so it must drive the clock
+    /// alone, with no status snapshot to help it (#1145).
+    #[test]
+    fn a_ledger_entry_alone_restarts_the_clock() {
+        let _guard = lock_tests();
+        isolate("ledger_only");
+        let m = SubAgentManager::new();
+        let born = Utc::now() - chrono::Duration::seconds(7200);
+        let mut child = SubAgent::new("resumed", "worker", Uuid::new_v4(), Uuid::new_v4());
+        child.spawned_at = born;
+        m.insert(child);
+
+        let at = born + chrono::Duration::seconds(7100);
+        append_at("resumed", at, "still working");
+        let tick = at + chrono::Duration::seconds(20);
+        pass(&m, tick, 7200, 600);
+
+        let quiet_since = with_state(|s| s.get("resumed").map(|e| e.quiet_since)).expect("tracked");
+        assert_eq!(
+            (tick - quiet_since).num_seconds(),
+            20,
+            "a ledger append alone must restart the clock"
+        );
+        with_state(|s| s.clear());
+    }
+
+    /// Evidence moves the clock FORWARD only. A rewound stamp — an older ledger
+    /// line, a status file rewritten by a later writer — must not resurrect a
+    /// silence the parent has already been told about.
+    #[test]
+    fn an_older_stamp_never_moves_the_clock_backwards() {
+        let _guard = lock_tests();
+        isolate("monotonic");
+        let m = SubAgentManager::new();
+        let born = Utc::now() - chrono::Duration::seconds(3600);
+        let mut child = SubAgent::new("mono", "worker", Uuid::new_v4(), Uuid::new_v4());
+        child.spawned_at = born;
+        m.insert(child);
+
+        let recent = born + chrono::Duration::seconds(3000);
+        append_at("mono", recent, "recent");
+        let tick = recent + chrono::Duration::seconds(10);
+        pass(&m, tick, 7200, 600);
+        let after_recent = with_state(|s| s.get("mono").map(|e| e.quiet_since)).expect("tracked");
+        assert_eq!((tick - after_recent).num_seconds(), 10);
+
+        // A later tick that observes an EARLIER instant (the tail re-read after a
+        // sweep, say) must not pull the clock back.
+        pass(&m, tick + chrono::Duration::seconds(1), 7200, 600);
+        let after_second = with_state(|s| s.get("mono").map(|e| e.quiet_since)).expect("tracked");
+        assert!(
+            after_second >= after_recent,
+            "the clock must be monotonic: {after_second} < {after_recent}"
+        );
+        with_state(|s| s.clear());
+    }
+
+    /// #1145, second face: the notice must not claim liveness it never checked.
+    ///
+    /// A roster entry outlives the task it describes, which is how a child dead
+    /// for 81 minutes was reported as "running after 1h21m alive, not finished".
+    /// With no task handle in this process, the notice must SAY so.
+    #[test]
+    fn a_child_with_no_task_handle_is_not_reported_as_running() {
+        let _guard = lock_tests();
+        isolate("no_handle");
+        let m = SubAgentManager::new();
+        let mut child = SubAgent::new("nohandle", "rehydrated", Uuid::new_v4(), Uuid::new_v4());
+        child.spawned_at = Utc::now() - chrono::Duration::seconds(5000);
+        m.insert(child);
+
+        let roster = m.resolved_all();
+        let agent = roster.iter().find(|a| a.id == "nohandle").expect("roster");
+        assert_eq!(
+            m.task_finished("nohandle"),
+            None,
+            "no handle was installed, so liveness is unknown"
+        );
+
+        let msg = silence_message(
+            agent,
+            "1h23m",
+            &activity_of("nohandle"),
+            &roster,
+            Utc::now(),
+            &m,
+        );
+        assert!(
+            msg.context_text.contains("liveness is NOT established"),
+            "an unprobed child must say so, got:\n{}",
+            msg.context_text
+        );
+        assert!(
+            !msg.context_text.contains("not finished"),
+            "and must not assert the very thing it did not measure:\n{}",
+            msg.context_text
+        );
+        with_state(|s| s.clear());
+    }
+
+    /// The notice states ONE duration (#1145, third face).
+    ///
+    /// Measured live: "no new output for 10m17s" in one breath and "last
+    /// activity 0s ago" in the next. Both were true of their own clock — the
+    /// interval counts from the watchdog's high-water mark, the second from the
+    /// newest record — and together they read as a message that does not know
+    /// what it is saying. A parent cannot act on a contradiction, so there must
+    /// be exactly one duration in the body and the provenance must be prose
+    /// without a number.
+    #[test]
+    fn the_notice_carries_one_duration_not_two() {
+        isolate("one_duration");
+        let m = SubAgentManager::new();
+        let mut child = SubAgent::new("onedur", "worker", Uuid::new_v4(), Uuid::new_v4());
+        let born = Utc::now() - chrono::Duration::seconds(5000);
+        child.spawned_at = born;
+        m.insert(child);
+
+        // Activity 40s ago, while the child is 5000s old: the two clocks the old
+        // wording rendered side by side, disagreeing by two orders of magnitude.
+        let at = born + chrono::Duration::seconds(4960);
+        append_at("onedur", at, "still working");
+
+        let roster = m.resolved_all();
+        let agent = roster.iter().find(|a| a.id == "onedur").expect("roster");
+        // A quiet label that cannot collide with the age label (5000 s renders
+        // "1h23m"), or the count below would be measuring the wrong thing.
+        let msg = silence_message(
+            agent,
+            "2h05m",
+            &activity_of("onedur"),
+            &roster,
+            Utc::now(),
+            &m,
+        );
+
+        let body = &msg.context_text;
+        assert_eq!(
+            body.matches("2h05m").count(),
+            1,
+            "the quiet interval must appear exactly once:\n{body}"
+        );
+        // And the evidence clause names its source WITHOUT a second duration.
+        assert!(
+            body.contains("The newest evidence is from its progress ledger."),
+            "the source must be named as prose, with no duration of its own:\n{body}"
+        );
+        assert!(
+            !body.contains("40s ago"),
+            "a second, independently derived duration is the contradiction:\n{body}"
+        );
+        assert!(
+            !body.contains("ago, from its"),
+            "the old two-duration phrasing must be gone:\n{body}"
+        );
+        // No `lock_tests()` and no `with_state(|s| s.clear())`: this test never
+        // touches the process-global map, and clearing it unlocked would race a
+        // sibling test that holds the lock.
+    }
+
+    /// And when the process CAN tell, it tells: a finished task is reported as
+    /// ENDED, and the steer sentence stops promising a mid-round reach it cannot
+    /// make — `tell` starts such a child again instead (#1137, #1145).
+    /// No `lock_tests()` here on purpose: this test touches no process-global
+    /// `STATE` (`silence_message` reads only the manager and the isolated disk
+    /// dir), and holding a `std::sync::MutexGuard` across an `.await` is
+    /// `clippy::await_holding_lock` under the clippy leg's `-D warnings`.
+    #[tokio::test]
+    async fn a_child_whose_task_ended_is_reported_as_ended() {
+        isolate("task_ended");
+        let m = SubAgentManager::new();
+        let mut child = SubAgent::new("ended", "gone", Uuid::new_v4(), Uuid::new_v4());
+        child.spawned_at = Utc::now() - chrono::Duration::seconds(5000);
+        m.insert(child);
+
+        let handle = tokio::spawn(async {});
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        m.set_join_handle("ended", handle);
+        assert_eq!(
+            m.task_finished("ended"),
+            Some(true),
+            "fixture precondition: the task has finished"
+        );
+
+        let roster = m.resolved_all();
+        let agent = roster.iter().find(|a| a.id == "ended").expect("roster");
+        let msg = silence_message(
+            agent,
+            "1h23m",
+            &activity_of("ended"),
+            &roster,
+            Utc::now(),
+            &m,
+        );
+        assert!(
+            msg.context_text.contains("has ENDED"),
+            "a finished task must be reported as ended, got:\n{}",
+            msg.context_text
+        );
+        assert!(
+            !msg.context_text.contains("still executing"),
+            "and must not be described as still executing:\n{}",
+            msg.context_text
+        );
     }
 
     #[test]
@@ -622,8 +1027,8 @@ mod tests {
             s.insert(
                 "gone".to_string(),
                 WatchState {
-                    fingerprint: 0,
-                    fingerprint_changed_at: Utc::now(),
+                    output_fingerprint: 0,
+                    quiet_since: Utc::now(),
                     last_notice_at: None,
                     orphan_warned: false,
                 },
