@@ -7899,6 +7899,7 @@ impl AgentService {
                                         // #1139: `await`'s park path asks for the turn to end.
                                         if result.requests_turn_end() {
                                             end_turn_requested = true;
+                                            end_turn_note = Some(result.output.clone());
                                         }
                                         // #787: a detached run's row is keyed by its run id, so the
                                         // completion can write the run's real outcome back onto it.
@@ -8280,7 +8281,10 @@ impl AgentService {
                         // persisted (see the post-batch check below).
                         if result.requests_turn_end() {
                             end_turn_requested = true;
-                            end_turn_note = Some(result_output_for_evidence.clone());
+                            // `result_output_for_evidence` is declared below
+                            // (it must be read before `images` moves out), so
+                            // take the note from `result` directly here.
+                            end_turn_note = Some(result.output.clone());
                         }
                         // #787: a detached run's row is keyed by its run id, so the
                         // completion can write the run's real outcome back onto it.
