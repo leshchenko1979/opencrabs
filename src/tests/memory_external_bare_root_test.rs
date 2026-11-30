@@ -252,8 +252,9 @@ fn bare_root_skips_backup_copies_of_scripts() {
 }
 
 /// The admission predicate and the extractor must not disagree — the defect
-/// this issue is. For a table of real files, whatever the walk admits as a
-/// source must be a file `is_parseable_source` accepts, and vice versa.
+/// this issue is. For a mixed fixture: every file the walk admits is a file
+/// `is_parseable_source` accepts, and every file it refuses is one the graph
+/// either cannot parse or can already reach by suffix.
 #[test]
 fn the_walk_and_the_extractor_agree_about_what_is_source() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -270,8 +271,7 @@ fn the_walk_and_the_extractor_agree_about_what_is_source() {
     let entries = [ExtraPath::Simple(root.to_string_lossy().to_string())];
     let (roots, _) = resolve_roots_from(&entries);
     let resolved = &roots[0];
-    let excludes = Vec::new();
-    let walked = crate::memory::external::walk_root(resolved, &excludes);
+    let walked = crate::memory::external::walk_root(resolved, &[]);
     let walked: Vec<String> = walked
         .iter()
         .map(|p| {
@@ -282,34 +282,92 @@ fn the_walk_and_the_extractor_agree_about_what_is_source() {
         })
         .collect();
 
-    // What the walk admits, split by whether the graph can parse it.
-    let mut admitted_source = Vec::new();
-    let mut admitted_text = Vec::new();
-    for rel in &walked {
-        let abs = resolved.root.join(rel);
-        let body = std::fs::read_to_string(&abs).expect("read fixture");
-        if crate::memory::symbol_extractor::is_parseable_source(&abs.to_string_lossy(), &body) {
-            admitted_source.push(rel.clone());
-        } else {
-            admitted_text.push(rel.clone());
-        }
-    }
-
-    for expected in ["oc-ledger", "a.rs", "b.py", "c.md", "d.sh"] {
+    // Admitted AND parseable: the script no glob can name, plus the markdown
+    // its document leg names.
+    for expected in ["oc-ledger", "c.md"] {
         assert!(
-            admitted_source.iter().any(|r| r == expected),
-            "{expected} must be admitted AND parseable; walked={walked:?}"
+            walked.iter().any(|r| r == expected),
+            "{expected} must be admitted; walked={walked:?}"
         );
     }
+    // Refused: no shebang, or a suffix that is not a source type.
     for refused in ["Makefile", "notes.txt"] {
         assert!(
             !walked.iter().any(|r| r == refused),
-            "{refused} must not be admitted at all; walked={walked:?}"
+            "{refused} must not be admitted; walked={walked:?}"
         );
     }
+    // Refused, but for a documented reason: suffixed source is reachable by an
+    // explicit pattern, so a bare entry does not pull it in (see
+    // `ExtraPath::admits_source`).
+    for suffixed in ["a.rs", "b.py", "d.sh"] {
+        assert!(
+            !walked.iter().any(|r| r == suffixed),
+            "{suffixed} is not a bare entry's business; walked={walked:?}"
+        );
+    }
+
+    // The invariant that matters: nothing admitted is unparseable. This is what
+    // the pre-fix code violated in the other direction — the script was
+    // parseable and never admitted.
+    for rel in &walked {
+        let abs = resolved.root.join(rel);
+        let body = std::fs::read_to_string(&abs).expect("read fixture");
+        assert!(
+            crate::memory::symbol_extractor::is_parseable_source(&abs.to_string_lossy(), &body),
+            "{rel} was admitted but the graph cannot parse it — the walk and the \
+             extractor disagree, which is exactly #1144"
+        );
+    }
+}
+
+/// The other half of the narrowing: suffixed source is NOT lost, it is just not
+/// a bare entry's business. Naming the pattern still reaches it, which is what
+/// makes `{ path = "skills", pattern = "**/*.py" }` in the live config still
+/// mean something after this change.
+#[test]
+fn an_explicit_source_pattern_still_reaches_suffixed_source() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().join("src");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("a.rs"), "fn alpha() {}\n").unwrap();
+    std::fs::write(root.join("b.py"), "def beta():\n    pass\n").unwrap();
+    std::fs::write(root.join("c.md"), "# c\n").unwrap();
+
+    let store = Store::open(&tmp.path().join("mem.db")).expect("store");
+    store.ensure_symbol_tables().expect("symbol tables");
+
+    let raw = root.to_string_lossy().to_string();
+    let entries = [
+        ExtraPath::WithPattern {
+            path: raw.clone(),
+            pattern: "**/*.rs".to_string(),
+        },
+        ExtraPath::WithPattern {
+            path: raw,
+            pattern: "**/*.py".to_string(),
+        },
+    ];
+    let (roots, _report) = resolve_roots_from(&entries);
     assert!(
-        admitted_text.is_empty(),
-        "nothing the walk admits should be unparseable: {admitted_text:?}"
+        roots.iter().all(|r| !r.admits_source),
+        "both entries carry an explicit pattern and opt out of the source leg"
+    );
+
+    let (sweep, _dirs) = sweep_external_with(&store, &roots, &[], None);
+    assert_eq!(sweep.on_disk, 2, "a.rs and b.py, via their named globs");
+    let paths = active_paths(&store);
+    assert!(
+        paths.iter().any(|p| p.ends_with("a.rs")),
+        "**/*.rs still reaches the Rust file: {paths:?}"
+    );
+    assert!(
+        paths.iter().any(|p| p.ends_with("b.py")),
+        "**/*.py still reaches the Python file: {paths:?}"
+    );
+    assert!(
+        !paths.iter().any(|p| p.ends_with("c.md")),
+        "and neither glob silently widened to the markdown: {paths:?}"
     );
 }
 

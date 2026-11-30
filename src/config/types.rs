@@ -3028,8 +3028,8 @@ pub struct MemoryConfig {
 #[serde(untagged)]
 pub enum ExtraPath {
     /// Bare path: indexed with the default corpus — the markdown documents
-    /// `**/*.md` names, PLUS every file the code graph can parse. See
-    /// [`Self::admits_source`] for why the second half exists and what it
+    /// `**/*.md` names, PLUS any extensionless `bash`/`sh` script. See
+    /// [`Self::admits_source`] for why that second leg exists and what it
     /// deliberately does not widen to.
     Simple(String),
     /// Path with an explicit glob, matched against root-relative paths. The
@@ -3065,15 +3065,14 @@ impl ExtraPath {
         }
     }
 
-    /// Does this entry also admit the files the markdown glob cannot name?
+    /// Does this entry also admit the extensionless scripts no glob can name?
     ///
     /// Only a bare entry does (#1144). A bare entry has no glob of its own, so
     /// its corpus is the directory's default one; an entry that carries an
     /// explicit pattern has said what it wants and gets exactly that.
     ///
-    /// The added set is the graph's own parseable set: a registered source suffix
-    /// (`.rs`, `.py`, `.sh`, `.bash`) or a file with NO suffix whose first line
-    /// is a `bash`/`sh` shebang. The second half is the defect this fixes. The
+    /// The added set is one class of file: a shell script with NO SUFFIX whose
+    /// first line is a `bash`/`sh` shebang. That is the class this fixes. The
     /// fleet's tooling is extensionless — `tools/state/oc-ledger`,
     /// `tools/ship/oc-ship` — and `Language::for_source` recognises those by
     /// their shebang, a check that can never fire for a file a glob refused to
@@ -3086,14 +3085,19 @@ impl ExtraPath {
     /// - It does not widen to `**/*`. That would index every binary, lock file
     ///   and build artefact under the root — a worse defect than the one it
     ///   fixes, and one the user cannot see.
+    /// - It does not add suffixed source (`.rs`, `.py`, `.sh`). Those are
+    ///   already reachable by an explicit pattern, and adding them would make a
+    ///   bare entry pointed at a docs directory silently index a source tree.
+    ///   The live `{ path = "skills", pattern = "**/*.py" }` entry is therefore
+    ///   still doing real work and stays as it is.
     /// - It does not touch an EXPLICIT pattern. `{ path = "src", pattern =
     ///   "**/*.rs" }` still means exactly one thing.
     ///
-    /// So a bare `skills` root gains `skills/**/*.py` where it previously had
-    /// only the markdown, and `{ path = "skills", pattern = "**/*.py" }`
-    /// beside it becomes redundant (harmless: both resolve to the same
-    /// absolute keys, and the second is a no-op on an already-indexed file).
-    ///
+    /// The shebang test is `memory::types::is_extensionless_shell_script` — the
+    /// same `bash`/`sh` rule the graph selector applies to a body — so a
+    /// `Makefile` or `Dockerfile` is not admitted, and an admitted file still
+    /// only becomes SYMBOLS if `is_parseable_source` accepts it at the indexing
+    /// chokepoint.
     pub fn admits_source(&self) -> bool {
         matches!(self, ExtraPath::Simple(_))
     }
@@ -3103,9 +3107,9 @@ impl ExtraPath {
 /// `pattern` falls back to.
 ///
 /// This is the DOCUMENT leg only. A bare entry's corpus is this pattern plus
-/// [`ExtraPath::admits_source`] — the files the indexer can parse — which is
-/// why the string itself stays the honest, narrow `**/*.md` rather than being
-/// widened to `**/*` (#1144).
+/// [`ExtraPath::admits_source`] — extensionless shell scripts, and nothing
+/// else — which is why the string itself stays the honest, narrow `**/*.md`
+/// rather than being widened to `**/*` (#1144).
 const DEFAULT_EXTRA_PATTERN: &str = "**/*.md";
 
 fn default_extra_pattern() -> String {

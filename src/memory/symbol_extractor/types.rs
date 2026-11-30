@@ -191,51 +191,6 @@ pub(crate) fn is_parseable_source(key: &str, body: &str) -> bool {
     Language::for_source(Path::new(key), body).is_some()
 }
 
-/// Would [`Language::for_source`] accept the file at `path`?
-///
-/// Suffix first, which reads nothing. Only an extensionless name needs the
-/// shebang, and that peek is bounded by [`SHEBANG_PEEK_BYTES`] — a shebang is
-/// one short line, and the caller is a directory walk that may meet a
-/// multi-gigabyte extensionless binary.
-///
-/// This exists for #1144. The external walk has to decide whether a root
-/// ADMITS a file before it can index it, and a bare root's corpus is defined as
-/// "what the graph can parse". Re-deriving the suffix list or the shebang rule
-/// in the walk is the drift that made the bash graph cover an empty set, so the
-/// walk asks this instead and the answer cannot disagree with the extractor.
-pub(crate) fn file_is_graph_source(path: &Path) -> bool {
-    if Language::for_path(path).is_some() {
-        return true;
-    }
-    path.extension().is_none() && file_has_shell_shebang(path)
-}
-
-/// How much of a file the shebang peek reads.
-const SHEBANG_PEEK_BYTES: u64 = 256;
-
-/// Does the file at `path` start with a `bash`/`sh` shebang?
-///
-/// Reads at most [`SHEBANG_PEEK_BYTES`] and applies [`shebang_is_shell`] to the
-/// head, so this is the same rule the graph selector applies to a body — never
-/// a second opinion about what a shell script is.
-pub(crate) fn file_has_shell_shebang(path: &Path) -> bool {
-    use std::io::Read;
-    let Ok(file) = std::fs::File::open(path) else {
-        return false;
-    };
-    let mut head = Vec::new();
-    if file
-        .take(SHEBANG_PEEK_BYTES)
-        .read_to_end(&mut head)
-        .is_err()
-    {
-        return false;
-    }
-    // Lossy on purpose: a first line that is not UTF-8 cannot carry a valid
-    // shebang, and the replacement characters make `shebang_is_shell` refuse it.
-    shebang_is_shell(&String::from_utf8_lossy(&head))
-}
-
 /// The UTF-8 text of a node, or `""` for a node spanning invalid UTF-8.
 pub(crate) fn node_text<'a>(node: Node<'_>, source: &'a str) -> &'a str {
     node.utf8_text(source.as_bytes()).unwrap_or("")
