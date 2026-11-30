@@ -43,6 +43,8 @@ fn rs_root(path: &std::path::Path) -> ResolvedRoot {
     ResolvedRoot {
         root: path.to_path_buf(),
         pattern: Pattern::new("**/*.rs").unwrap(),
+        // Explicit pattern entry: the glob is the whole contract (#1144).
+        admits_source: false,
     }
 }
 

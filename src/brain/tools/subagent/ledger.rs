@@ -160,7 +160,7 @@ const TAIL_WINDOW: u64 = 8 * 1024;
 /// The newest entry, read from the TAIL of the file (#1145).
 ///
 /// [`read`] slurps and parses the whole ledger — right for a reader that runs
-/// once (the notice body, `agent_progress`) and wrong for one that runs on a
+/// once (the notice body, the `status` reader) and wrong for one that runs on a
 /// timer. This seeks to the last [`TAIL_WINDOW`] bytes and walks backwards to
 /// the first line that parses, so the cost is the window, never the file.
 ///

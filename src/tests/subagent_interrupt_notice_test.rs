@@ -139,8 +139,9 @@ async fn a_shutdown_killed_child_is_reported_once_across_two_boots() {
         rows[0].context_text
     );
     assert!(
-        rows[0].context_text.contains("resume_agent"),
-        "the remedy must survive the durable round-trip: {}",
+        rows[0].context_text.contains("`tell`"),
+        "the remedy must survive the durable round-trip — and it is `tell`, the \
+         single verb the 2026-11-30 surface collapse left (#1137): {}",
         rows[0].context_text
     );
 

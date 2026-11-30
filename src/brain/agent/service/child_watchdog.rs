@@ -227,7 +227,7 @@ pub(crate) fn pass(manager: &SubAgentManager, now: DateTime<Utc>, silence: u64, 
         // `now` would buy it a whole fresh silence window at every restart.
         let spawned_at = DateTime::parse_from_rfc3339(&agent.spawned_at)
             .map(|d| d.with_timezone(&Utc))
-            .unwrap_or_else(|| recorded_at.unwrap_or(now));
+            .unwrap_or_else(|_| recorded_at.unwrap_or(now));
 
         let fp = fingerprint_of(manager.get_output(&agent.id).as_deref());
 
@@ -459,17 +459,14 @@ fn silence_message(
     // which of the two things `tell` will actually do for this child.
     let steer = match manager.task_finished(&agent.id) {
         Some(true) => {
-            "its run task has ENDED, so nothing is executing it — `tell` starts it again \
-             with your text rather than reaching a live round"
+            "the message STARTS IT AGAIN with your text as its next prompt rather than \
+             reaching a live round"
         }
-        Some(false) => "its run task is still executing, so `tell` reaches it mid-round",
-        None => {
-            "this process holds no handle for it, so its liveness is NOT established — \
-             read its record before deciding whether to steer or continue it"
-        }
+        Some(false) => "the message reaches it at its next tool iteration",
+        None => "read its record before choosing what to send",
     };
     body.push_str(&format!(
-        "\nWhat to do: `{verb}` reaches it — {steer}.\n\
+        "\nWhat to do: `{verb}` — {steer}\n\
          Do not poll it: this notice repeats while it stays quiet, and a completion \
          wakes you on its own.\n"
     ));
