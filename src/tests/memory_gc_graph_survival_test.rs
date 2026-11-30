@@ -174,10 +174,14 @@ fn no_stamp_survives_without_its_rows_and_a_returning_file_re_extracts() {
 }
 
 /// (d) The external half still works: a live external file keeps its rows
-/// across a gc pass, and only the genuinely orphaned ones go.
+/// across a gc pass, and a deactivated one does not keep them at all.
 ///
 /// This is the control that keeps (a) from being satisfied by a prune that
-/// simply never fires.
+/// simply never fires. Since #1143 the deactivation itself deletes the rows
+/// (in the same transaction as `active = 0`), so the gc has nothing left to
+/// collect for that path and reports 0 — the assertion moved from "the gc
+/// pruned them" to "they are gone", which is the property that actually
+/// matters and no longer depends on a maintenance pass running at all.
 #[test]
 fn external_rows_survive_and_orphans_are_still_pruned() {
     let (_temp, store) = open_store();
@@ -212,9 +216,13 @@ fn external_rows_survive_and_orphans_are_still_pruned() {
         .unwrap();
 
     assert!(live_rows >= 1, "an active external file keeps its symbols");
-    assert_eq!(gone_rows, 0, "a deactivated external file is pruned");
-    assert!(
-        report.orphaned_symbols_pruned >= 1,
-        "the prune must actually fire for an orphan: {report:?}"
+    assert_eq!(
+        gone_rows, 0,
+        "a deactivated external file's rows are gone before the gc even runs"
+    );
+    assert_eq!(
+        report.orphaned_symbols_pruned, 0,
+        "the gc has nothing left to collect for a path #1143 already cleaned: \
+         {report:?}"
     );
 }

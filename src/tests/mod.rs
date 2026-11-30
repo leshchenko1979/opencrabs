@@ -436,6 +436,8 @@ pub mod memory_fts_stopword_test;
 #[cfg(feature = "code-graph")]
 pub mod memory_gc_graph_survival_test;
 #[cfg(feature = "code-graph")]
+pub mod memory_graph_prune_on_deactivate_test;
+#[cfg(feature = "code-graph")]
 pub mod memory_graph_semantics_stamp_test;
 pub mod memory_health_report_test;
 pub mod memory_local_engine_test;

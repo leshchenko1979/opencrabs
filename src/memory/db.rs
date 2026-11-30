@@ -414,13 +414,46 @@ impl Store {
     /// deactivate + re-insert pair into one transaction so no reader, in any
     /// process, ever observes the document as inactive and prunes vectors
     /// that are still correct (#1069's treadmill).
+    ///
+    /// The document's graph rows go with it, in the same transaction (#1143).
+    /// They are not a cache of anything: the file is gone, so the rows can
+    /// only ever be answered from, and every answer is a file that does not
+    /// exist. `gc_orphans` would eventually collect them, but it is a
+    /// maintenance leg that is skipped whenever the freelist is over cap, and
+    /// it runs on a 24 h path — the index would answer from deleted files for
+    /// up to a day in the normal case, and indefinitely in the skipped one.
+    /// The readers also carry a dead-path filter (so a stale row can never be
+    /// served even if this delete is somehow missed), but the filter is a
+    /// guard, not a licence to hoard garbage: 618 symbol rows and 4,074 edges
+    /// were still answering on the live store, and the graph tables are the
+    /// ones that grow without bound.
+    ///
+    /// Ordering inside the transaction matters. The `active = 0` UPDATE runs
+    /// FIRST, so the moment any reader can observe the rows the document is
+    /// already inactive and the dead-path filter hides them; deleting the
+    /// rows first would instead leave a window where the path is still active
+    /// with no graph at all. Either way the transaction is atomic, so an
+    /// outside reader sees before-or-after, never a hole.
+    ///
+    /// Scoped to the PRUNE leg: this is a hard delete of the graph, so it must
+    /// never run on the re-index path. `replace_document` does not call this
+    /// method (it inlines its own keyed UPDATE), which is what keeps the
+    /// #1069 no-hole guarantee intact — the re-extract writes the new graph
+    /// itself through `replace_file_graph`.
     pub fn deactivate_document(&self, collection: &str, path: &str) -> Result<(), String> {
-        self.conn
-            .execute(
-                "UPDATE documents SET active = 0 WHERE collection = ?1 AND path = ?2",
-                params![collection, path],
-            )
-            .map_err(|e| format!("deactivate_document: {e}"))?;
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| format!("deactivate_document begin: {e}"))?;
+        tx.execute(
+            "UPDATE documents SET active = 0 WHERE collection = ?1 AND path = ?2",
+            params![collection, path],
+        )
+        .map_err(|e| format!("deactivate_document: {e}"))?;
+        Self::delete_graph_rows_for_path(&tx, path)
+            .map_err(|e| format!("deactivate_document graph rows: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("deactivate_document commit: {e}"))?;
         Ok(())
     }
 
@@ -844,6 +877,74 @@ impl Store {
             .query_row("SELECT COUNT(*) FROM imports", [], |r| r.get(0))
             .map_err(|e| format!("symbol_graph_counts imports: {e}"))?;
         Ok((symbols, edges, imports))
+    }
+
+    /// Delete the graph rows a file owns, but ONLY when no active document
+    /// still names that path (#1143).
+    ///
+    /// Split out of [`Store::deactivate_document`] so the transaction and the
+    /// delete can be read separately, and so the guard lives in one place. The
+    /// `NOT EXISTS` clause is inside each DELETE rather than in a preceding
+    /// read: a concurrent activation of the same path must not be able to slip
+    /// between "is it dead?" and "delete it".
+    ///
+    /// Why the guard at all: the graph's row identity is the PATH, not the
+    /// (collection, path) pair — the same rule `gc_orphans` states at length
+    /// (#1074) — so a path active in one collection must keep its rows even
+    /// when another collection deactivates it. `brain`/`AGENTS.md` and an
+    /// external `/somewhere/AGENTS.md` are different rows but the same path,
+    /// and only the pair-keyed predicate can tell them apart.
+    ///
+    /// The `graph_semantics` stamp goes with the rows it describes. A
+    /// surviving stamp is the "wiped once and empty forever" landmine
+    /// documented on `gc_orphans`: `index_file_sync_keyed`'s unchanged-content
+    /// path trusts the stamp, so a file that came back with identical bytes
+    /// would be declared already-extracted while its graph is empty, and
+    /// nothing would ever revisit it.
+    ///
+    /// No-op on a store whose graph tables were never created: the tables are
+    /// an opt-in (`ensure_symbol_tables`), and pruning must not fail because a
+    /// fixture or a non-graph build never made them.
+    fn delete_graph_rows_for_path(conn: &Connection, file_path: &str) -> Result<(), String> {
+        let has_symbols: bool = conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='symbols'",
+                [],
+                |_| Ok(true),
+            )
+            .unwrap_or(false);
+        if !has_symbols {
+            return Ok(());
+        }
+
+        // The live-in-any-collection test, spelled once and reused below.
+        const NOT_STILL_ACTIVE: &str =
+            "NOT EXISTS (SELECT 1 FROM documents WHERE path = ?1 AND active = 1)";
+
+        for table in ["symbols", "call_edges", "imports"] {
+            conn.execute(
+                &format!("DELETE FROM {table} WHERE file_path = ?1 AND {NOT_STILL_ACTIVE}"),
+                params![file_path],
+            )
+            .map_err(|e| format!("delete_graph_rows_for_path {table}: {e}"))?;
+        }
+
+        let has_stamps: bool = conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='graph_semantics'",
+                [],
+                |_| Ok(true),
+            )
+            .unwrap_or(false);
+        if has_stamps {
+            conn.execute(
+                &format!("DELETE FROM graph_semantics WHERE file_path = ?1 AND {NOT_STILL_ACTIVE}"),
+                params![file_path],
+            )
+            .map_err(|e| format!("delete_graph_rows_for_path graph_semantics: {e}"))?;
+        }
+
+        Ok(())
     }
 
     /// Drop every graph row owned by one file so the next extract REPLACES it
