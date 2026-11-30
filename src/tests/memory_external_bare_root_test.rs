@@ -439,8 +439,12 @@ fn a_directory_named_twice_keeps_two_roots_with_disjoint_file_sets() {
         .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
         .collect();
     assert!(
-        bare_names.contains(&"tool.py".to_string()),
+        !bare_names.contains(&"tool.py".to_string()),
         "the bare root must not admit the suffixed Python file: {bare_names:?}"
+    );
+    assert!(
+        bare_names.contains(&"oc-ledger".to_string()),
+        "but it does admit the extensionless script: {bare_names:?}"
     );
     assert_eq!(
         py_names,
