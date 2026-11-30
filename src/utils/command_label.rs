@@ -189,14 +189,14 @@ fn compress_paths(text: &str) -> String {
         if starts_token {
             let mut matched = false;
             for (prefix, short) in ROOT_PREFIXES {
-                if let Some(after) = text[idx..].strip_prefix(prefix) {
-                    if ends_token(after) {
-                        out.push_str(short);
-                        prev = short.chars().next_back();
-                        idx += prefix.len();
-                        matched = true;
-                        break;
-                    }
+                if let Some(after) = text[idx..].strip_prefix(prefix)
+                    && ends_token(after)
+                {
+                    out.push_str(short);
+                    prev = short.chars().next_back();
+                    idx += prefix.len();
+                    matched = true;
+                    break;
                 }
             }
             if matched {
