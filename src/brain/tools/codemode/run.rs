@@ -54,12 +54,14 @@ pub const MAX_CODEMODE_TIMEOUT_SECS: u64 = 300;
 /// dependent chain) and the boundaries (read-only, Python subset).
 const RUN_CODE_LEAD: &str = "\
 Run ONE Python program that calls our read-only tools as ordinary functions, so a chain of \
-dependent calls (grep -> read -> grep) costs one round-trip instead of many. Use it when the \
-ARGUMENTS of later calls depend on earlier RESULTS: loop over search hits, filter with \
-conditionals, gather what survives. It cannot touch the filesystem directly, import third-party \
-packages, spawn processes, or use `enum`/`logging` (Python subset only). Every bound call is a \
-REAL tool execution with real cost, so loop over results rather than re-running the same search. \
-Each bound function returns text; a call that fails raises a Python exception you can catch.";
+dependent calls (grep -> read -> grep) costs one round-trip instead of many. Each call starts \
+from a CLEAN interpreter — variables, imports and open files from an earlier call do NOT exist, \
+so rebuild state or pass it in as a literal. Use it when the ARGUMENTS of later calls depend on \
+earlier RESULTS: loop over search hits, filter with conditionals, gather what survives. It cannot \
+touch the filesystem directly, import third-party packages, spawn processes, or use \
+`enum`/`logging` (Python subset only). Every bound call is a REAL tool execution with real cost, \
+so loop over results rather than re-running the same search. Each bound function returns text; a \
+call that fails raises a Python exception you can catch.";
 
 /// Extra time the POOL's own per-turn backstop allows past our deadline, so our
 /// deadline is the one that normally fires and we keep ownership of the worker
@@ -195,12 +197,17 @@ impl Tool for RunCodeTool {
     }
 
     fn hints(&self) -> ToolHints {
-        // NOT `read_only: true`, and the distinction is deliberate. Two bound
-        // tools do write, additively: `session_context` persists the session's
-        // own scratch store, and `plan` is narrowed to `show_plan` but is the
-        // plan tool. Claiming otherwise would be a lie the plan gate acts on
-        // (`plan_gate.rs` exempts `read_only` tools from its session-`.md`
-        // write check).
+        // `read_only: true` — and it is TRUE only because nothing bound writes.
+        // `plan` and `session_context` were removed from the whitelist on the
+        // owner's ruling (2026-11-30), so every bound tool is genuinely
+        // read-only. `no_bound_tool_declares_additive_write_capabilities` in
+        // `codemode_test.rs` is the guard: if a writer is ever bound again, that
+        // test fails, and this flag must be flipped back with it.
+        //
+        // The flag is load-bearing: `plan_gate.rs` exempts `read_only` tools
+        // from its session-`.md` write check. A false claim here would silently
+        // disable that gate — which is exactly why the binding and this hint
+        // must change together, never separately.
         //
         // `destructive: false` is accurate — nothing reachable here removes or
         // overwrites workspace content — and it is what keeps
@@ -211,7 +218,7 @@ impl Tool for RunCodeTool {
         //
         // `open_world` because a bound GET reaches the network.
         ToolHints {
-            read_only: false,
+            read_only: true,
             destructive: false,
             idempotent: false,
             open_world: true,
