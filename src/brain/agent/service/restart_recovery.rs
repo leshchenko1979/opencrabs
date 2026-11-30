@@ -1096,7 +1096,25 @@ pub(crate) async fn persist_tombstone(session_id: Uuid, msg: &QueuedUserMessage)
     let Some(repo) = tombstone_repo() else {
         return;
     };
-    if let Err(e) = repo
+    record_tombstone_row(&repo, session_id, msg).await;
+}
+
+/// The durable write itself, against a repo the caller already holds (#1141).
+///
+/// Split out so the shutdown path can report an honest `bool` and so a test can
+/// drive the exact same SQL against an in-memory pool — `tombstone_repo()`
+/// resolves the process-wide `global_pool()` `OnceLock`, which only a real
+/// file-backed `Database::connect` sets.
+///
+/// Returns whether the row was written. A failure is logged loudly and is never
+/// fatal: a report that only lives in memory still beats a report that panics
+/// the boot.
+pub(crate) async fn record_tombstone_row(
+    repo: &crate::db::PendingTombstoneRepository,
+    session_id: Uuid,
+    msg: &QueuedUserMessage,
+) -> bool {
+    match repo
         .record(
             Uuid::new_v4(),
             session_id,
@@ -1106,12 +1124,164 @@ pub(crate) async fn persist_tombstone(session_id: Uuid, msg: &QueuedUserMessage)
         )
         .await
     {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::error!(
+                target: "background_task",
+                "Could not persist sub-agent tombstone for session {session_id}: it rides the \
+                 in-memory queue alone and the next restart will lose it: {e:#}"
+            );
+            false
+        }
+    }
+}
+
+/// The durable row id for a shutdown-interruption report about `agent_id`
+/// (#1141).
+///
+/// Derived from the child rather than random, because two writers can produce
+/// the same report and must land on the SAME row: the child's own exit block
+/// and the shutdown drain both queue, and they race at exactly the moment the
+/// drain's bounded wait expires. A random id would give the parent two notices
+/// for one dead child; a derived one makes the second write a no-op.
+///
+/// Agent ids are 8 lowercase hex characters (`SubAgentManager::generate_id`),
+/// which is 4 bytes — so the first four bytes of the row id carry the child and
+/// the remaining twelve carry a fixed marker that cannot collide with a random
+/// v4 uuid (its version nibble would be `4`, this one is `e`). An id that does
+/// not parse as 8 hex characters cannot come from a real agent, and falls back
+/// to a random uuid: a report is worth more than its de-duplication.
+pub(crate) fn shutdown_report_row_id(agent_id: &str) -> Uuid {
+    const MARKER: [u8; 12] = [
+        0xe1, 0x14, 0x1e, 0xee, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+    ];
+    let bytes = agent_id.as_bytes();
+    if bytes.len() != 8 {
+        return Uuid::new_v4();
+    }
+    let mut head = [0u8; 4];
+    for (i, pair) in bytes.chunks(2).enumerate() {
+        let hex = std::str::from_utf8(pair).ok();
+        let Some(byte) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) else {
+            return Uuid::new_v4();
+        };
+        head[i] = byte;
+    }
+    let mut raw = [0u8; 16];
+    raw[..4].copy_from_slice(&head);
+    raw[4..].copy_from_slice(&MARKER);
+    Uuid::from_bytes(raw)
+}
+
+/// Queue the report for a child the SHUTDOWN DRAIN just recorded `Interrupted`
+/// (#1141).
+///
+/// This is the missing half of #1086. The shutdown drain stamps the record
+/// `Interrupted` and, correctly, delivers nothing: the parent is exiting with
+/// us, and a completion there would hand it a half-finished round. But
+/// `Interrupted` is TERMINAL, and the boot reconcile that could have reported
+/// the child selects only `!state.is_terminal()` records — so the one path that
+/// knows about the interruption was also the one path that stayed silent, and
+/// the parent was never told. Measured on this box: 55 restart notices in one
+/// session, **zero** naming a sub-agent.
+///
+/// So the drain leaves a DURABLE row instead of a live push, exactly the way
+/// [`persist_tombstone`] already covers an undeliverable report. Boot's
+/// [`redeliver_persisted_tombstones`] delivers it the moment a route exists and
+/// clears the row on delivery, which is the exactly-once contract this needs: a
+/// restart loop re-offers the row every boot without ever re-notifying a parent
+/// that has already been told.
+///
+/// The wording comes from [`subagent_interrupted_message`] — one source for the
+/// notice text, so this path cannot drift from the boot-reconcile path that
+/// produces the same message.
+///
+/// Returns whether a durable row was written. `false` means there is no
+/// database pool (an early-failure shutdown) or no routable session, in which
+/// case the caller logs it rather than claiming a report it did not make.
+pub(crate) async fn queue_shutdown_interruption(
+    status: &crate::brain::agent::service::work_status::WorkStatus,
+) -> bool {
+    let Some(repo) = tombstone_repo() else {
         tracing::error!(
             target: "background_task",
-            "Could not persist sub-agent tombstone for session {session_id}: it rides the \
-             in-memory queue alone and the next restart will lose it: {e:#}"
+            "Sub-agent '{}' was cut off by shutdown but there is no database pool to queue its \
+             interruption report in, so the parent will never be told about it",
+            status.label,
+        );
+        return false;
+    };
+    queue_shutdown_interruption_to(&repo, status).await
+}
+
+/// The durable write for a shutdown-interruption report (#1141).
+///
+/// Uses [`shutdown_report_row_id`], so the two writers that can report the same
+/// child — its own exit block and the drain — collapse onto one row instead of
+/// producing two notices. See [`PendingTombstoneRepository::record_idempotent`].
+async fn record_shutdown_report(
+    repo: &crate::db::PendingTombstoneRepository,
+    session_id: Uuid,
+    status: &crate::brain::agent::service::work_status::WorkStatus,
+    msg: &QueuedUserMessage,
+) -> bool {
+    match repo
+        .record_idempotent(
+            shutdown_report_row_id(&status.id),
+            session_id,
+            &msg.context_text,
+            &msg.display_text,
+            msg.history_text.as_deref(),
+        )
+        .await
+    {
+        // `false` here means the other writer already queued this child's report,
+        // which is a success for the parent and a no-op for the caller's counter.
+        Ok(inserted) => inserted,
+        Err(e) => {
+            tracing::error!(
+                target: "background_task",
+                "Could not queue the interruption report for sub-agent '{}' ({}): the parent \
+                 will not be told it was cut off by the shutdown: {e:#}",
+                status.label,
+                status.id,
+            );
+            false
+        }
+    }
+}
+
+/// The queueing itself, against a repo the caller already holds (#1141).
+///
+/// Split from [`queue_shutdown_interruption`] for the same reason
+/// [`record_tombstone_row`] is: the test needs the real SQL without the
+/// process-wide pool.
+pub(crate) async fn queue_shutdown_interruption_to(
+    repo: &crate::db::PendingTombstoneRepository,
+    status: &crate::brain::agent::service::work_status::WorkStatus,
+) -> bool {
+    let Some(session_id) = interrupted_report_target(status) else {
+        tracing::error!(
+            target: "background_task",
+            "Sub-agent '{}' was cut off by shutdown but neither its parent session '{}' nor its \
+             own session id parses, so no interruption report can be queued for it",
+            status.label,
+            status.parent_session_id.as_deref().unwrap_or(&status.session_id),
+        );
+        return false;
+    };
+    let msg = subagent_interrupted_message(status);
+    let queued = record_shutdown_report(repo, session_id, status, &msg).await;
+    if queued {
+        tracing::warn!(
+            target: "background_task",
+            "Sub-agent '{}' ({}) was cut off by shutdown; its interruption report is queued for \
+             session {session_id} and will be delivered on the next boot",
+            status.label,
+            status.id,
         );
     }
+    queued
 }
 
 /// Deliver a boot-resumed sub-agent's outcome to the session that spawned it,
@@ -1191,6 +1361,23 @@ async fn redeliver_persisted_tombstones() -> usize {
     let Some(repo) = tombstone_repo() else {
         return 0;
     };
+    redeliver_tombstones_with(&repo).await
+}
+
+/// The redelivery pass itself, against a repo the caller already holds (#1141).
+///
+/// Split out for the same reason [`record_tombstone_row`] is: the regression
+/// test that proves a shutdown-queued report is delivered EXACTLY once needs
+/// the real delivery-and-clear SQL without the process-wide pool.
+///
+/// The exactly-once guarantee lives entirely in this function's shape: a row is
+/// cleared the moment its report reaches a live route, and a report with no
+/// route is re-parked (in memory only) while its row survives. So a boot loop
+/// re-offers the same row every time, and a parent that has already been told
+/// is never told again.
+pub(crate) async fn redeliver_tombstones_with(
+    repo: &crate::db::PendingTombstoneRepository,
+) -> usize {
     let rows = match repo.all().await {
         Ok(rows) => rows,
         Err(e) => {

@@ -76,6 +76,47 @@ impl PendingTombstoneRepository {
         Ok(())
     }
 
+    /// Persist an undelivered tombstone without duplicating an existing row
+    /// (#1141).
+    ///
+    /// Two writers can produce the same report — the shutdown drain and the
+    /// child's own exit block — and they race, so both may reach this store for
+    /// one dead child. The caller therefore supplies an id derived from the
+    /// CHILD rather than a random one, and `INSERT OR IGNORE` makes the second
+    /// write a no-op instead of a duplicate notice.
+    ///
+    /// Returns whether a row was actually inserted, so a caller can tell "I
+    /// reported it" from "it was already reported".
+    pub async fn record_idempotent(
+        &self,
+        id: Uuid,
+        session_id: Uuid,
+        context_text: &str,
+        display_text: &str,
+        history_text: Option<&str>,
+    ) -> Result<bool> {
+        let (id, session_id) = (id.to_string(), session_id.to_string());
+        let (context_text, display_text) = (context_text.to_string(), display_text.to_string());
+        let history_text = history_text.map(str::to_string);
+        let inserted = self
+            .pool
+            .get()
+            .await
+            .context("Failed to get connection")?
+            .interact(move |conn| {
+                conn.execute(
+                    "INSERT OR IGNORE INTO pending_tombstones \
+                     (id, session_id, context_text, display_text, history_text, created_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, strftime('%s','now'))",
+                    params![id, session_id, context_text, display_text, history_text],
+                )
+            })
+            .await
+            .map_err(interact_err)?
+            .context("Failed to record pending tombstone")?;
+        Ok(inserted > 0)
+    }
+
     /// Every surviving row, oldest first.
     pub async fn all(&self) -> Result<Vec<PendingTombstoneRow>> {
         let rows = self

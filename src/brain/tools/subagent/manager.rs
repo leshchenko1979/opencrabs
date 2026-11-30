@@ -332,6 +332,12 @@ pub struct DrainOutcome {
     /// Children that had no terminal record of their own, recorded as
     /// `Interrupted` by the drain.
     pub interrupted: usize,
+    /// Children whose interruption report was handed to the durable queue
+    /// (#1141). This is the count the PARENT will be told about on the next
+    /// boot, and it is deliberately separate from `interrupted`: a child that
+    /// wrote its own `Interrupted` during the bounded wait counts here but not
+    /// there, because there was nothing left for the drain to correct.
+    pub reported: usize,
 }
 
 /// Move a child's status record to `Interrupted`, unless it already reached a
@@ -345,25 +351,28 @@ pub struct DrainOutcome {
 /// `Interrupted` is exactly what boot recovery would have written for it a few
 /// seconds later, from a process that could only guess.
 ///
-/// Returns whether a record was written.
-fn record_interrupted_if_unfinished(id: &str) -> bool {
+/// Returns the stamped record when one was written, so the caller can queue the
+/// report it implies (#1141). `None` means the child already had a terminal
+/// record of its own — nothing to correct, and nothing for this function to
+/// say about it.
+fn record_interrupted_if_unfinished(id: &str) -> Option<WorkStatus> {
     let Some(mut status) = WorkStatus::read(id) else {
         // No record on disk: a child that never got as far as writing one, or
         // a manager entry created outside a spawn. Nothing to correct.
-        return false;
+        return None;
     };
     if status.state.is_terminal() {
-        return false;
+        return None;
     }
     match status.mark_interrupted() {
-        Ok(()) => true,
+        Ok(()) => Some(status),
         Err(e) => {
             tracing::error!(
                 target: "subagent",
                 "Sub-agent {id} was cut off by shutdown but its interrupted status could not be \
                  written, so it will keep reading as running until the next boot reconcile: {e}"
             );
-            false
+            None
         }
     }
 }
@@ -840,19 +849,52 @@ impl SubAgentManager {
         }
 
         // Step 3: one record per touched child, terminal states respected.
+        //
+        // #1141: stamping the record is only half the job. `Interrupted` is
+        // TERMINAL, so the boot reconcile that reports interrupted children
+        // (`reconcile.rs`'s `!state.is_terminal()` predicate) will never select
+        // this record — the process that stamped it is also the only one that
+        // could have told the parent, and it is exiting. So a durable
+        // interruption report is queued here for boot's
+        // `redeliver_persisted_tombstones` to deliver. Without it the parent is
+        // told nothing and its watchdog later reports the dead child as still
+        // running.
+        //
+        // EXACTLY ONCE, and the split is structural rather than a de-duplicating
+        // check. Two writers can produce the record:
+        //
+        // * the child's own exit block, when it settled inside the bounded wait
+        //   above (`spawn.rs`'s `interrupted_by_shutdown` branch) — that branch
+        //   queues its own report, and `record_interrupted_if_unfinished` then
+        //   answers `None` here because the record is already terminal;
+        // * this drain, for a child whose task was dropped before it got that
+        //   far — the only case in which the `Some` arm below runs.
+        //
+        // The two sets are disjoint because `mark_interrupted` is idempotent and
+        // first-writer-wins: whoever writes it, the other sees a terminal record.
+        // So this loop queues only for children it stamped ITSELF, and no child
+        // is reported twice.
         for (id, _) in &drained {
-            if record_interrupted_if_unfinished(id) {
-                outcome.interrupted += 1;
+            let Some(status) = record_interrupted_if_unfinished(id) else {
+                continue;
+            };
+            outcome.interrupted += 1;
+            if crate::brain::agent::service::restart_recovery::queue_shutdown_interruption(&status)
+                .await
+            {
+                outcome.reported += 1;
             }
         }
 
         tracing::warn!(
             target: "subagent",
-            "Shutdown drain: {} live child(ren), {} settled within {:?}, {} recorded interrupted",
+            "Shutdown drain: {} live child(ren), {} settled within {:?}, {} recorded interrupted, \
+             {} interruption report(s) queued for the next boot",
             outcome.live,
             outcome.settled,
             deadline,
-            outcome.interrupted
+            outcome.interrupted,
+            outcome.reported
         );
         outcome
     }

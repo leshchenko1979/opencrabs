@@ -1038,6 +1038,24 @@ pub fn launch_child(manager: Arc<SubAgentManager>, launch: ChildLaunch) -> Resul
                     agent_id_clone
                 );
             }
+            // #1141: the record is now TERMINAL, which is exactly why nothing
+            // downstream will report it. Boot reconcile selects only
+            // non-terminal records, so a child stamped here would be silently
+            // lost — measured on the host that filed #1141, 55 restart notices
+            // in one session and ZERO naming a sub-agent.
+            //
+            // So leave a DURABLE report behind instead of a live push: the
+            // parent is exiting with us, but its session row is not, and boot's
+            // `redeliver_persisted_tombstones` delivers this the moment the
+            // parent's route exists. The row is keyed by the agent id, so a
+            // drain that also tries to report this child writes the SAME row
+            // rather than a second notice (exactly-once across both writers).
+            let record = WorkStatus::read(&agent_id_clone).unwrap_or_else(|| {
+                // The write above failed; still report, from the copy in hand.
+                status.clone()
+            });
+            crate::brain::agent::service::restart_recovery::queue_shutdown_interruption(&record)
+                .await;
             // Roster transition without a push: `cancel` is idempotent, so
             // a state the drain already set is left alone.
             let _ = task_manager.cancel(&agent_id_clone);
