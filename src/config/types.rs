@@ -3027,9 +3027,15 @@ pub struct MemoryConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ExtraPath {
-    /// Bare path: indexed with the default pattern `**/*.md`.
+    /// Bare path: indexed with the default corpus — the markdown documents
+    /// `**/*.md` names, PLUS every file the code graph can parse. See
+    /// [`Self::admits_source`] for why the second half exists and what it
+    /// deliberately does not widen to.
     Simple(String),
-    /// Path with an explicit glob, matched against root-relative paths.
+    /// Path with an explicit glob, matched against root-relative paths. The
+    /// glob is the whole contract here: nothing outside it is admitted, which
+    /// is what makes `{ path = "src", pattern = "**/*.rs" }` mean exactly one
+    /// thing.
     WithPattern {
         path: String,
         #[serde(default = "default_extra_pattern")]
@@ -3045,17 +3051,65 @@ impl ExtraPath {
         }
     }
 
-    /// The glob pattern, defaulting to `**/*.md` for bare entries.
+    /// The glob pattern for this entry.
+    ///
+    /// For a bare entry this is [`DEFAULT_EXTRA_PATTERN`], and that string is
+    /// the DOCUMENT leg of the corpus, not the whole of it: the source leg is
+    /// [`Self::admits_source`], because "markdown OR extensionless script"
+    /// cannot be written as one glob — the `glob` crate has no alternation, and
+    /// `**/*` would also admit every binary and lock file in the tree.
     pub fn pattern(&self) -> &str {
         match self {
-            ExtraPath::Simple(_) => "**/*.md",
+            ExtraPath::Simple(_) => DEFAULT_EXTRA_PATTERN,
             ExtraPath::WithPattern { pattern, .. } => pattern,
         }
     }
+
+    /// Does this entry also admit the files the markdown glob cannot name?
+    ///
+    /// Only a bare entry does (#1144). A bare entry has no glob of its own, so
+    /// its corpus is the directory's default one; an entry that carries an
+    /// explicit pattern has said what it wants and gets exactly that.
+    ///
+    /// The added set is the graph's own parseable set: a registered source suffix
+    /// (`.rs`, `.py`, `.sh`, `.bash`) or a file with NO suffix whose first line
+    /// is a `bash`/`sh` shebang. The second half is the defect this fixes. The
+    /// fleet's tooling is extensionless — `tools/state/oc-ledger`,
+    /// `tools/ship/oc-ship` — and `Language::for_source` recognises those by
+    /// their shebang, a check that can never fire for a file a glob refused to
+    /// yield. Before this, the three live roots admitted `.md`, `.py` and
+    /// `.rs` and nothing else, so the bash graph #1094 built covered the empty
+    /// set on a default install: present, correct, and inert.
+    ///
+    /// What this deliberately does NOT do:
+    ///
+    /// - It does not widen to `**/*`. That would index every binary, lock file
+    ///   and build artefact under the root — a worse defect than the one it
+    ///   fixes, and one the user cannot see.
+    /// - It does not touch an EXPLICIT pattern. `{ path = "src", pattern =
+    ///   "**/*.rs" }` still means exactly one thing.
+    ///
+    /// So a bare `skills` root gains `skills/**/*.py` where it previously had
+    /// only the markdown, and `{ path = "skills", pattern = "**/*.py" }`
+    /// beside it becomes redundant (harmless: both resolve to the same
+    /// absolute keys, and the second is a no-op on an already-indexed file).
+    ///
+    pub fn admits_source(&self) -> bool {
+        matches!(self, ExtraPath::Simple(_))
+    }
 }
 
+/// The glob a bare extra path carries, and the one a `{ path }` table without a
+/// `pattern` falls back to.
+///
+/// This is the DOCUMENT leg only. A bare entry's corpus is this pattern plus
+/// [`ExtraPath::admits_source`] — the files the indexer can parse — which is
+/// why the string itself stays the honest, narrow `**/*.md` rather than being
+/// widened to `**/*` (#1144).
+const DEFAULT_EXTRA_PATTERN: &str = "**/*.md";
+
 fn default_extra_pattern() -> String {
-    "**/*.md".to_string()
+    DEFAULT_EXTRA_PATTERN.to_string()
 }
 
 const fn default_sweep_interval_secs() -> u64 {

@@ -85,6 +85,11 @@ impl SweepReport {
 fn pattern_fingerprint(root: &ResolvedRoot, excludes: &[glob::Pattern]) -> u64 {
     let mut h = DefaultHasher::new();
     root.pattern.as_str().hash(&mut h);
+    // The admission flag is the OTHER half of what decides membership (#1144):
+    // `"skills"` and `{ path = "skills", pattern = "**/*.md" }` share a pattern
+    // string but not a file set, and a fingerprint that saw only the string
+    // would let one entry's stamps stand in for the other's — the #1092 limbo.
+    root.admits_source.hash(&mut h);
     // Length first, so two different exclude lists cannot hash alike by plain
     // concatenation (["ab", "c"] vs ["a", "bc"]).
     excludes.len().hash(&mut h);
@@ -185,7 +190,7 @@ fn sweep_root(
                 // #1094: never read a backup copy — same reason as the cold
                 // walk in `external.rs`.
                 && !super::types::is_backup_file(&rel_str)
-                && root.pattern.matches(&rel_str)
+                && super::external::root_admits(root, &path, &rel_str)
             {
                 let doc_key = path.to_string_lossy().to_string();
                 on_disk.insert(doc_key.clone());
