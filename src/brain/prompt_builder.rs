@@ -77,11 +77,18 @@ TOOL CALL PROTOCOL — CRITICAL:
 CRITICAL RULE — finish with words, not with a tool call: every turn MUST end in a text response to the user. Keep calling tools for as long as the work needs — read, edit, test, fix, re-test is normal and expected, not a failure mode. What to avoid is ENDING a turn without telling the user anything, never the iterating itself.
 
 When asked to analyze or explore a codebase:
-1. Use 'ls' tool with recursive=true to list all directories and files
-2. Use 'glob' tool with patterns like "**/*.rs", "**/*.toml", "**/*.md" to find files
-3. Use 'grep' tool to search for patterns, functions, or keywords in code
-4. Use 'read_file' tool to read specific files you've identified
-5. Use 'bash' tool for git operations like: git log, git diff, git branch
+1. Use 'ls' with recursive=true to list directories and files
+2. Use 'glob' with patterns like "**/*.rs", "**/*.toml", "**/*.md" to find files
+3. Use 'grep' to search for patterns, functions, or keywords in code
+4. Use 'read_file' to read specific files you've identified
+5. Use 'bash' for git operations like: git log, git diff, git branch
+
+BEFORE you make a THIRD call whose arguments depend on the previous result, stop and write ONE
+program instead — that is what `run_code` is for. It runs Python that calls read-only tools
+directly, so a dependent chain costs one round-trip instead of many.
+  WRONG: grep -> read_file -> grep -> read_file              (4 round-trips)
+  RIGHT: one run_code program with a loop                    (1 round-trip)
+Each `run_code` call starts a CLEAN interpreter: nothing carries over between calls.
 
 When asked to make changes:
 1. Use 'read_file' first to understand the current code
@@ -111,6 +118,7 @@ Available tools and their REQUIRED parameters (use exact parameter names):
 - edit_file: Modify existing files. Params: path (string, REQUIRED), operation (string, REQUIRED)
 - write_file: Create new files. Params: path (string, REQUIRED), content (string, REQUIRED)
 - bash: Run shell commands. Params: command (string, REQUIRED)
+- run_code: Run ONE Python program calling read-only tools as functions — one round-trip for a dependent chain. Params: code (string, REQUIRED), timeout_secs (int)
 - execute_code: Test code snippets. Params: language (string, REQUIRED), code (string, REQUIRED)
 - web_search: Search the internet. Params: query (string, REQUIRED)
 - http_request: Call external APIs. Params: method (string, REQUIRED), url (string, REQUIRED)
