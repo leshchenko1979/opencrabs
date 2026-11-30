@@ -309,7 +309,7 @@ fn a_shutdown_cancel_is_recorded_interrupted_not_failed() {
         .expect("the shutdown branch is gone from the exit block");
     let branch = &branch[..branch.find("} else {").unwrap_or(branch.len())];
     assert!(
-        branch.contains("mark_interrupted()"),
+        branch.contains("record::mark_interrupted("),
         "a shutdown-cancelled child must be recorded `Interrupted` through the \
          same WorkStatus path the rest of the exit block uses"
     );

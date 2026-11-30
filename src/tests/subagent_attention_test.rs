@@ -191,7 +191,7 @@ fn the_round_boundary_park_notifies_through_the_throttle() {
         .expect("cannot read spawn.rs");
 
     let park = src
-        .find("mark_awaiting_input(&agent_id_clone)")
+        .find("record::mark_awaiting_input(&task_manager, &agent_id_clone)")
         .expect("the round-boundary park moved; this pin needs updating");
     let tail = &src[park..];
     let push = tail
