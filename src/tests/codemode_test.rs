@@ -112,6 +112,8 @@ fn find_resolves_exactly_the_whitelist_and_nothing_else() {
         "discord_send",
         "execute_code",
         "notebook_edit",
+        "plan",
+        "session_context",
         "plan_gate",
         "task_output",
     ] {
@@ -129,13 +131,9 @@ fn find_resolves_exactly_the_whitelist_and_nothing_else() {
 /// do. A future edit that swaps `ReadTool` for `BashTool` under the same name
 /// passes the name check and fails here.
 ///
-/// `WriteFiles` and `PlanManagement` are NOT in the forbidden set, and that is
-/// a deliberate, documented concession rather than an oversight: exactly two
-/// bound tools declare them — `session_context` persists the session's own
-/// scratch store, and `plan` is narrowed to `show_plan` by
-/// [`Restriction::ShowPlanOnly`]. Both are additive to session state and never
-/// touch workspace content. The next test pins that concession to those two
-/// names so it cannot quietly grow.
+/// `WriteFiles` and `PlanManagement` are NOT in the forbidden set here, but
+/// that is no longer a concession: no bound tool declares them at all, and the
+/// next test asserts exactly that.
 #[test]
 fn no_bound_tool_reaches_the_shell_or_the_system() {
     use crate::brain::tools::r#trait::ToolCapability;
@@ -155,15 +153,14 @@ fn no_bound_tool_reaches_the_shell_or_the_system() {
     }
 }
 
-/// The two additive writers are exactly `session_context` and `plan`, and each
-/// is accounted for.
+/// NO bound tool declares an additive write capability.
 ///
-/// This is the guard on the concession above. It fails if a THIRD bound tool
-/// starts declaring `WriteFiles`/`PlanManagement`, which is the moment someone
-/// must justify it in review — and it fails if `plan`'s narrowing is ever
-/// dropped, which would turn a read-only binding into a plan-mutating one.
+/// This is the guard that fails the moment a writer is re-added to
+/// `bound_tools()`. It is what keeps `run_code`'s `read_only: true` hint honest:
+/// `plan_gate.rs` exempts `read_only` tools from its session-`.md` write check,
+/// so a writer in this set would silently disable that gate.
 #[test]
-fn only_the_two_known_tools_declare_additive_write_capabilities() {
+fn no_bound_tool_declares_additive_write_capabilities() {
     use crate::brain::tools::r#trait::ToolCapability;
 
     let mut additive: Vec<&str> = Vec::new();
@@ -176,42 +173,53 @@ fn only_the_two_known_tools_declare_additive_write_capabilities() {
         }
     }
     additive.sort_unstable();
-    assert_eq!(
-        additive,
-        vec!["plan", "session_context"],
-        "the set of bound tools declaring WriteFiles/PlanManagement changed. Each new entry is a \
-         widening of the CodeMode boundary and must be justified in BOUND_TOOL_NAMES' doc comment \
-         and narrowed if possible."
-    );
-
-    // The plan binding MUST carry its narrowing; an unrestricted plan tool in a
-    // program can finalize, discard and complete plans.
-    let plan = find("plan").expect("plan is bound");
-    assert_eq!(
-        plan.restriction,
-        Restriction::ShowPlanOnly,
-        "`plan` must stay narrowed to show_plan; without the narrowing a program can mutate plan \
-         state, which is not read-only"
+    assert!(
+        additive.is_empty(),
+        "bound tools declaring WriteFiles/PlanManagement: {additive:?}. No CodeMode program may \
+         write session or plan state; adding one back widens the boundary AND invalidates \
+         run_code's read_only hint, which plan_gate.rs trusts."
     );
 }
 
-/// `run_code`'s own hints must not claim `read_only`, because two bound tools
-/// write additively.
+/// `run_code` claims `read_only` — and that claim is safe only because nothing
+/// bound writes.
 ///
 /// `plan_gate.rs` exempts `read_only` tools from its session-`.md` write check,
-/// so a false claim here would silently disable a safety gate.
+/// so the flag is load-bearing. This test asserts the claim AND its
+/// precondition: the second assertion is the real guard, because it fails the
+/// moment a writer is bound back in, which is the only thing that could make the
+/// first assertion a lie.
 #[test]
-fn run_code_does_not_claim_to_be_read_only() {
+fn run_code_claims_read_only_only_because_nothing_bound_writes() {
+    use crate::brain::tools::r#trait::ToolCapability;
+
     let tool = RunCodeTool::new(DEFAULT_CODEMODE_TIMEOUT_SECS);
     let hints = tool.hints();
     assert!(
-        !hints.read_only,
-        "run_code must not declare read_only: `session_context` persists session state and `plan` \
-         is the plan tool. `plan_gate.rs` trusts this flag to skip its write check."
+        hints.read_only,
+        "run_code declares read_only; `plan` and `session_context` were removed from the \
+         whitelist, so every bound tool is read-only"
     );
     assert!(
         !hints.destructive,
         "run_code is additive, not destructive — nothing reachable here removes workspace content"
+    );
+
+    // The precondition. Without this, `read_only: true` is an unchecked claim.
+    let mut writers: Vec<&str> = Vec::new();
+    for bound in bound_tools() {
+        let caps = bound.tool.capabilities();
+        if caps.contains(&ToolCapability::WriteFiles)
+            || caps.contains(&ToolCapability::PlanManagement)
+        {
+            writers.push(bound.name);
+        }
+    }
+    assert!(
+        writers.is_empty(),
+        "run_code declares read_only but {writers:?} write session/plan state. Either drop the \
+         writer from BOUND_TOOL_NAMES or flip read_only back to false — `plan_gate.rs` trusts \
+         this flag to skip its write check."
     );
 }
 
@@ -233,7 +241,7 @@ fn bound_names_match_the_tools_own_names() {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// 2. The narrowing: http_request is GET-only, plan is show_plan-only
+// 2. The narrowing: http_request is GET-only
 // ═══════════════════════════════════════════════════════════════════════════
 
 /// `http_request` accepts GET and refuses every mutating method, naming the fix.
@@ -280,36 +288,6 @@ fn http_request_without_a_method_is_refused() {
         Restriction::GetOnly.check("http_request", &input).is_err(),
         "an absent method must not be read as GET — the narrowing allows exactly one value"
     );
-}
-
-/// `plan` is bound to `show_plan` and refuses every state-changing operation.
-#[test]
-fn plan_is_bound_show_plan_only() {
-    let show = json!({"operation": "show_plan"});
-    assert!(
-        Restriction::ShowPlanOnly.check("plan", &show).is_ok(),
-        "show_plan is the one read-only plan operation"
-    );
-
-    // Every other operation in the tool's own enum changes state.
-    for operation in [
-        "init",
-        "add_tasks",
-        "add_task",
-        "start",
-        "complete",
-        "discard",
-    ] {
-        let input = json!({"operation": operation});
-        let err = Restriction::ShowPlanOnly
-            .check("plan", &input)
-            .expect_err("a state-changing plan operation must be refused");
-        let message = err.to_string();
-        assert!(
-            message.contains("show_plan"),
-            "the refusal must name the allowed operation: {message}"
-        );
-    }
 }
 
 /// The unrestricted tools really are unrestricted (a sanity check that the
@@ -653,6 +631,24 @@ fn the_description_teaches_the_four_required_things() {
         description.contains("REAL tool execution"),
         "the description must say each bound call is a real execution with real cost: \
          {description}"
+    );
+    // (e) NON-PERSISTENCE — the contract that cost 5 of 15 calls in the HQ
+    // session (0117dd29): a program wrote `lines = open(...)` in one call and
+    // read `lines[...]` in the next, and got `NameError`. Both surfaces must
+    // state it, because the lead is what the model reads first and the sandbox
+    // rules are what it re-reads when a name fails to resolve.
+    assert!(
+        description.contains("CLEAN interpreter"),
+        "the description lead must state that each call starts a clean interpreter: {description}"
+    );
+    let pre = preamble();
+    assert!(
+        pre.contains("CLEAN interpreter"),
+        "the generated sandbox rules must state non-persistence too, as an instruction: {pre}"
+    );
+    assert!(
+        pre.contains("Rebuild state"),
+        "the sandbox rules must say what to DO about non-persistence, not only that it exists: {pre}"
     );
 }
 

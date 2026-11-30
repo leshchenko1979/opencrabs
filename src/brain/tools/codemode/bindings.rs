@@ -17,13 +17,16 @@
 //! There is no runtime check to get wrong — a name that is not in the table
 //! cannot be called, and there is no path that consults the wider registry.
 //!
-//! Two bound tools are narrowed further, because their unrestricted form is not
+//! One bound tool is narrowed further, because its unrestricted form is not
 //! read-only:
 //! - `http_request` is **GET only** — POST/PUT/PATCH/DELETE mutate remote state.
-//! - `plan` is **`show_plan` only** — every other operation changes plan state.
 //!
-//! `session_context` is bound unrestricted: it is the session's own scratch
-//! memory, additive by nature, and the owner ruling names it as allowed.
+//! Nothing in this set writes session or plan state. `plan` and
+//! `session_context` were removed on the owner's ruling (2026-11-30): both are
+//! writers, and a writer in the set forces `run_code` to declare
+//! `read_only: false`, which is the flag `plan_gate.rs` trusts to decide whether
+//! to skip its session-`.md` write check. With the writers gone the hint can say
+//! `read_only: true` and be telling the truth.
 //!
 //! One consequence worth stating plainly: `http_request` also declares
 //! `requires_approval() == true` for itself, so a GET inside a program is
@@ -49,8 +52,6 @@ pub const BOUND_TOOL_NAMES: &[&str] = &[
     "grep",
     "memory_search",
     "http_request",
-    "session_context",
-    "plan",
 ];
 
 /// A narrowing applied on top of a tool's own behaviour.
@@ -60,8 +61,6 @@ pub enum Restriction {
     None,
     /// `http_request`: only `method = "GET"` is allowed.
     GetOnly,
-    /// `plan`: only `operation = "show_plan"` is allowed.
-    ShowPlanOnly,
 }
 
 impl Restriction {
@@ -82,17 +81,6 @@ impl Restriction {
                     Err(ToolError::PermissionDenied(format!(
                         "`{tool}` is bound read-only in CodeMode: only method=\"GET\" is allowed \
                          (got {method:?}). Mutating HTTP methods are not available inside run_code."
-                    )))
-                }
-            }
-            Self::ShowPlanOnly => {
-                let operation = input.get("operation").and_then(Value::as_str).unwrap_or("");
-                if operation == "show_plan" {
-                    Ok(())
-                } else {
-                    Err(ToolError::PermissionDenied(format!(
-                        "`{tool}` is bound read-only in CodeMode: only operation=\"show_plan\" is \
-                         allowed (got {operation:?}). Every other plan operation changes state."
                     )))
                 }
             }
@@ -118,8 +106,8 @@ pub struct BoundTool {
 #[must_use]
 pub fn bound_tools() -> Vec<BoundTool> {
     use crate::brain::tools::{
-        context::ContextTool, glob::GlobTool, grep::GrepTool, http::HttpClientTool, ls::LsTool,
-        memory_search::MemorySearchTool, plan_tool::PlanTool, read::ReadTool,
+        glob::GlobTool, grep::GrepTool, http::HttpClientTool, ls::LsTool,
+        memory_search::MemorySearchTool, read::ReadTool,
     };
 
     vec![
@@ -152,16 +140,6 @@ pub fn bound_tools() -> Vec<BoundTool> {
             name: "http_request",
             tool: Arc::new(HttpClientTool),
             restriction: Restriction::GetOnly,
-        },
-        BoundTool {
-            name: "session_context",
-            tool: Arc::new(ContextTool),
-            restriction: Restriction::None,
-        },
-        BoundTool {
-            name: "plan",
-            tool: Arc::new(PlanTool),
-            restriction: Restriction::ShowPlanOnly,
         },
     ]
 }
@@ -220,6 +198,9 @@ pub fn preamble() -> String {
         "\nSandbox rules:\n\
          - A Python subset only: no third-party packages, no filesystem, no network, no subprocess.\n\
          - Not supported: `enum`, `logging`, and other stdlib modules outside the subset.\n\
+         - Each call starts a CLEAN interpreter: variables, imports and open files from an earlier\n\
+           call do NOT exist. Rebuild state, or pass it in as a literal — do not assume a name you\n\
+           bound last call still resolves.\n\
          - Each bound call is a REAL tool execution with real cost — loop over results, do not \
          re-run the same search.\n\
          - A bound call that fails raises a Python exception you can catch and handle.\n",
