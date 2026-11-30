@@ -1098,6 +1098,9 @@ pub(crate) fn compiled_features() -> Vec<&'static str> {
     if cfg!(feature = "code-graph") {
         out.push("code-graph");
     }
+    if cfg!(feature = "codemode") {
+        out.push("codemode");
+    }
     if cfg!(feature = "profiling") {
         out.push("profiling");
     }
