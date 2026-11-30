@@ -16,7 +16,7 @@
 //! what it had done; that full render moved with the reader tool.
 
 use super::ledger;
-use crate::brain::agent::service::work_status::{WorkState, WorkStatus};
+use crate::brain::agent::service::work_status::WorkStatus;
 
 /// How long ago the agent spawned, in the coarsest useful unit.
 pub(crate) fn elapsed_label(spawned_at: &str) -> String {
@@ -134,15 +134,13 @@ pub(crate) fn snapshot_line(agent_id: &str) -> Option<String> {
 /// `spawned_at` there.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Activity {
-    /// The newest instant the child demonstrably acted.
+    /// The newest instant the child demonstrably acted. `None` means it has
+    /// recorded nothing at all, which is the truth for a brand-new child and
+    /// the reason the watchdog falls back to `spawned_at` there.
     pub at: Option<chrono::DateTime<chrono::Utc>>,
     /// Which signal produced [`Self::at`], named in the notice so a parent can
     /// see WHAT was measured instead of being told a duration on trust.
     pub source: Option<&'static str>,
-    /// The state the child's OWN status record carries. Memory holds the state
-    /// the run loop last wrote; the record is what survives the process, so a
-    /// disagreement between the two is worth reporting rather than hiding.
-    pub recorded_state: Option<WorkState>,
 }
 
 /// Gather [`Activity`] for one child (#1145).
@@ -169,15 +167,11 @@ pub(crate) fn activity_of(agent_id: &str) -> Activity {
         && let Ok(ts) = chrono::DateTime::parse_from_rfc3339(ts)
     {
         let ts = ts.with_timezone(&chrono::Utc);
-        if at.is_none_or(|prev| ts > prev) {
+        if at.map(|prev| ts > prev).unwrap_or(true) {
             at = Some(ts);
             source = Some("tool-call snapshot");
         }
     }
 
-    Activity {
-        at,
-        source,
-        recorded_state: status.map(|s| s.state),
-    }
+    Activity { at, source }
 }

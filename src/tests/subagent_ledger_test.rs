@@ -215,6 +215,104 @@ fn an_absent_ledger_is_an_empty_history_not_an_error() {
     assert!(ledger::is_empty("never-existed"));
 }
 
+/// #1145: the silence watchdog asks for the newest entry on EVERY tick, for
+/// every live child. `read` slurps and parses the whole file, which would turn
+/// a 60 s timer into an O(history) scan on a chatty child, so the watchdog uses
+/// this bounded tail read instead.
+#[test]
+fn tail_last_returns_the_newest_entry() {
+    isolate("tail_last");
+    for i in 0..5 {
+        ledger::append(
+            "tail-last-1",
+            &LedgerEntry::new(LedgerKind::Note, format!("step {i}")),
+        );
+    }
+    let last = ledger::tail_last("tail-last-1").expect("the newest entry");
+    assert_eq!(last.text, "step 4", "the LAST line, not the first");
+    assert!(
+        ledger::tail_last("tail-last-absent").is_none(),
+        "an absent ledger is None, not an error"
+    );
+}
+
+/// The tail window is what keeps the per-tick cost flat, so it must still be
+/// correct when the history is far longer than the window: a long ledger, and a
+/// torn final line (the expected shape after a crash mid-write), both have to
+/// yield the newest COMPLETE entry.
+#[test]
+fn tail_last_survives_a_long_history_and_a_torn_final_line() {
+    isolate("tail_long");
+    // ~300 chars each, 60 entries: comfortably past the 8 KiB tail window, so
+    // the answer can only come from the window and not from a whole-file read.
+    let filler = "x".repeat(300);
+    for i in 0..60 {
+        ledger::append(
+            "tail-last-2",
+            &LedgerEntry::new(LedgerKind::Note, format!("{i} {filler}")),
+        );
+    }
+    let mut raw = fs::read_to_string(progress_path("tail-last-2")).expect("ledger");
+    assert!(
+        raw.len() as u64 > 8 * 1024,
+        "fixture precondition: the history must exceed the tail window, got {} bytes",
+        raw.len()
+    );
+    raw.push_str("{\"ts\":\"2026-11-15T00:00:00Z\",\"kind\":\"no");
+    fs::write(progress_path("tail-last-2"), raw).expect("rewrite with a torn tail");
+
+    let last = ledger::tail_last("tail-last-2").expect("newest complete entry");
+    assert!(
+        last.text.starts_with("59 "),
+        "the newest complete entry wins over the torn tail, got {:?}",
+        &last.text[..last.text.len().min(20)]
+    );
+}
+
+/// #1145: the watchdog's clock must also move on a status-snapshot restamp,
+/// which the spawn loop writes on EVERY tool call — that is the signal that
+/// makes a long single round visible at all.
+#[test]
+fn the_snapshot_stamp_is_the_newest_activity_when_it_is_newer_than_the_ledger() {
+    isolate("activity_snapshot");
+    ledger::append(
+        "act-1",
+        &LedgerEntry {
+            ts: "2026-01-01T00:00:00Z".to_string(),
+            kind: LedgerKind::Note,
+            text: "long ago".to_string(),
+        },
+    );
+    let mut status =
+        WorkStatus::new_agent("act-1", "worker", "sess", "task", None, None).expect("status");
+    status
+        .update_progress_tool_count(3, 7, Some("grep".to_string()), None)
+        .expect("snapshot");
+
+    let activity = crate::brain::tools::subagent::activity_of("act-1");
+    let at = activity.at.expect("an activity instant");
+    assert!(
+        at > chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc),
+        "the tool-call snapshot must outrank an older ledger line"
+    );
+    assert_eq!(
+        activity.source,
+        Some("tool-call snapshot"),
+        "and the notice must be able to say which signal it measured"
+    );
+
+    // With no record at all there is no activity: that is the truth for a
+    // brand-new child, and the reason the watchdog falls back to `spawned_at`.
+    assert!(
+        crate::brain::tools::subagent::activity_of("never-1")
+            .at
+            .is_none(),
+        "nothing recorded is None, not a made-up instant"
+    );
+}
+
 #[test]
 fn the_ledger_dies_with_its_status_record() {
     // A ledger has no lifetime of its own, and the stale sweep never sees a
