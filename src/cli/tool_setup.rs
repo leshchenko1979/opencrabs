@@ -62,6 +62,16 @@ pub(crate) fn register_core_agent_tools(
     // Phase 2: Advanced features
     tool_registry.register(Arc::new(WebSearchTool::default()));
     tool_registry.register(Arc::new(CodeExecTool));
+    // CodeMode (#1127): one Python program chaining our READ-ONLY tools, so a
+    // dependent chain costs one round-trip instead of N. Registered ONLY when
+    // `[agent] codemode_enabled` is true — a tool that is advertised but dead
+    // (no `monty` worker on this host) is a phantom-call magnet, so the gate is
+    // at registration, not inside the tool.
+    if config.agent.codemode_enabled {
+        tool_registry.register(Arc::new(crate::brain::tools::codemode::RunCodeTool::new(
+            config.agent.codemode_timeout_secs,
+        )));
+    }
     tool_registry.register(Arc::new(NotebookEditTool));
     tool_registry.register(Arc::new(DocParserTool));
     tool_registry.register(Arc::new(GenerateDocumentTool));

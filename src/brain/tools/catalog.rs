@@ -81,6 +81,13 @@ pub const CORE_TOOLS: &[&str] = &[
     // Vision — always available when configured (only registered if vision backend exists)
     "analyze_image",
     "analyze_video",
+    // CodeMode (#1127) — same "core when configured" shape as the vision pair:
+    // registered ONLY when `[agent] codemode_enabled` is true, so an unset flag
+    // ships no schema at all. Listed here rather than in the extended inventory
+    // because, when it IS registered, its schema must always ship — a
+    // `tool_search` round-trip to discover a tool whose whole value is cutting
+    // round-trips would be self-defeating.
+    "run_code",
     // #852: a sub-agent's only channel back to its parent. Core because the
     // child registry gets it from `build_child_registry` with no `tool_search`
     // round-trip available in a headless one-shot turn; a name that is not in
@@ -288,6 +295,7 @@ pub fn is_protected_builtin(name: &str) -> bool {
                 | "task_wait"
                 | "tool_manage"
                 | "execute_code"
+                | "run_code"
                 | "notebook_edit"
                 | "parse_document"
                 | "pdf_to_images"
