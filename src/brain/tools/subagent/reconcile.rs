@@ -227,14 +227,11 @@ pub fn reconcile() -> Vec<WorkStatus> {
                             );
                             continue;
                         }
-                        if let Err(e) = orphan.mark_interrupted() {
-                            tracing::error!(
-                                target: "subagent",
-                                "Sub-agent {} was interrupted by a restart but its status could \
-                                 not be updated, so it will keep reading as running: {e}",
-                                orphan.id
-                            );
-                        }
+                        // The write lives in the single writer module
+                        // (#862 step 10). It takes the record this pass
+                        // already read and mtime-validated rather than
+                        // reopening the window that check just closed.
+                        super::record::mark_interrupted_status(&mut orphan);
                         tracing::warn!(
                             target: "subagent",
                             "Sub-agent '{}' ({}) for session {} was interrupted by a restart",

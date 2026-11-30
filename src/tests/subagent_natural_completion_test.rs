@@ -78,7 +78,9 @@ fn parking_is_now_the_exception_not_the_default() {
         let src = std::fs::read_to_string(repo_path(rel))
             .unwrap_or_else(|e| panic!("cannot read {rel}: {e}"));
 
-        let parks = src.matches("mark_awaiting_input(&agent_id_clone)").count();
+        let parks = src
+            .matches("record::mark_awaiting_input(&task_manager, &agent_id_clone)")
+            .count();
         assert_eq!(
             parks, 1,
             "{name}: expected exactly 1 gated parking site, found {parks}"
@@ -89,7 +91,7 @@ fn parking_is_now_the_exception_not_the_default() {
             .find("Natural completion (#1184)")
             .expect("{name}: guard not found");
         let park = src
-            .find("mark_awaiting_input(&agent_id_clone)")
+            .find("record::mark_awaiting_input(&task_manager, &agent_id_clone)")
             .expect("{name}: park not found");
         assert!(
             guard < park,

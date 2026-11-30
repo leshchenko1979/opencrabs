@@ -343,27 +343,11 @@ pub struct DrainOutcome {
 /// `Interrupted` is exactly what boot recovery would have written for it a few
 /// seconds later, from a process that could only guess.
 ///
-/// Returns whether a record was written.
+/// The write itself lives in [`super::record::mark_interrupted_on_disk`] — the
+/// single writer module (#862 step 10), which carries this same terminal gate
+/// and returns whether it wrote.
 fn record_interrupted_if_unfinished(id: &str) -> bool {
-    let Some(mut status) = WorkStatus::read(id) else {
-        // No record on disk: a child that never got as far as writing one, or
-        // a manager entry created outside a spawn. Nothing to correct.
-        return false;
-    };
-    if status.state.is_terminal() {
-        return false;
-    }
-    match status.mark_interrupted() {
-        Ok(()) => true,
-        Err(e) => {
-            tracing::error!(
-                target: "subagent",
-                "Sub-agent {id} was cut off by shutdown but its interrupted status could not be \
-                 written, so it will keep reading as running until the next boot reconcile: {e}"
-            );
-            false
-        }
-    }
+    super::record::mark_interrupted_on_disk(id)
 }
 
 /// Manages all sub-agents for a parent agent instance.
@@ -952,11 +936,11 @@ impl SubAgentManager {
     /// after a resume read `Interrupted` to every disk-based surface
     /// (`task_output`, `tasks_list`, `agent_progress`) while it had in fact
     /// succeeded — the parent's transcript said one thing and the record it
-    /// could re-read said another. Callers that already wrote the terminal
-    /// record through their own handle (spawn.rs, resume.rs) are left alone:
-    /// the write is skipped when the record is already `Completed`, so this is
-    /// a no-op for them and the fix for a legacy record whose spawner owns no
-    /// handle.
+    /// could re-read said another. The disk half is
+    /// `super::record::mark_completed_on_disk`, the same writer every other
+    /// transition uses (#862 step 10); it skips a record already reading
+    /// `Completed` and never invents one that does not exist, so a legacy
+    /// spawner with no handle of its own is covered without being overwritten.
     pub fn complete_and_deliver(
         &self,
         id: &str,
@@ -965,18 +949,12 @@ impl SubAgentManager {
         label: &str,
     ) -> bool {
         let should_push = self.mark_completed(id, output.clone());
-        // A record that does not exist is not created here: a legacy spawner may
-        // never have written one, and inventing a file would make it visible to
-        // every disk-based surface as an agent it never was.
-        if let Some(mut status) = WorkStatus::read(id)
-            && status.state != WorkState::Completed
-            && let Err(e) = status.mark_completed(output.clone())
-        {
-            tracing::error!(
-                "Sub-agent {id} completed but its status could not be written, so it will \
-                 keep reading as unfinished on disk: {e}"
-            );
-        }
+        // The disk half, through the single writer module (#862 step 10). The
+        // roster half is `mark_completed` above, whose `bool` is the whole
+        // reason this method does not call `record::mark_completed`: that
+        // would take the roster lock a second time and discard the should-push
+        // decision this caller must return.
+        super::record::mark_completed_on_disk(id, &output);
         if should_push {
             super::spawn::push_result(parent_session_id, label, id, Ok(&output));
         }

@@ -23,10 +23,11 @@
 //! so the main orchestrator can track status without session_search.
 
 use super::manager::{SubAgent, SubAgentManager};
+use super::record;
 use super::runner::{ChildRunner, ChildTurn};
 use super::worktree::SubagentWorktree;
 use crate::brain::agent::error::AgentError;
-use crate::brain::agent::service::work_status::{AgentGrant, WorkState, WorkStatus};
+use crate::brain::agent::service::work_status::{AgentGrant, WorkStatus};
 use futures::FutureExt;
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -479,23 +480,10 @@ pub(crate) fn settle_panicked_child(
 
     // 1. The DURABLE record, only when it is not already terminal. This is
     //    what every disk-based surface reads (`task_output`, `tasks_list`,
-    //    `status`).
-    match WorkStatus::read(agent_id) {
-        Some(mut status) if !status.state.is_terminal() => {
-            match status.mark_failed(message.clone()) {
-                Ok(()) => settled = true,
-                Err(e) => tracing::error!(
-                    target: "subagent",
-                    "Sub-agent {agent_id} panicked and its failure status could not be written, \
-                     so it will keep reading as running until the next boot reconcile: {e}"
-                ),
-            }
-        }
-        Some(_) => {}
-        None => tracing::warn!(
-            target: "subagent",
-            "Sub-agent {agent_id} panicked but has no status record to settle"
-        ),
+    //    `status`). The gate and the write both live in the single writer
+    //    module (#862 step 10); its `bool` is what `settled` reports.
+    if record::mark_failed_on_disk_if_unfinished(agent_id, &message) {
+        settled = true;
     }
 
     // 2. The roster, then 3. the parent. `mark_failed_if_unfinished` does the
@@ -515,23 +503,10 @@ pub(crate) fn settle_panicked_child(
 /// stopped, which then panicked on its way out. Settles the file only — the
 /// roster was already moved by `manager.cancel()`, and a stop pushes nothing.
 fn settle_cancelled_panic(agent_id: &str) -> bool {
-    let Some(mut status) = WorkStatus::read(agent_id) else {
-        return false;
-    };
-    if status.state.is_terminal() {
-        return false;
-    }
-    match status.mark_cancelled() {
-        Ok(()) => true,
-        Err(e) => {
-            tracing::error!(
-                target: "subagent",
-                "Sub-agent {agent_id} was stopped and panicked; its cancelled status could not \
-                 be written, so it will keep reading as running: {e}"
-            );
-            false
-        }
-    }
+    // Disk only, and only when unfinished: the roster was already moved by
+    // `manager.cancel()`, and this helper is called without a manager handle.
+    // The write lives in the single writer module (#862 step 10).
+    record::mark_cancelled_on_disk_if_unfinished(agent_id)
 }
 
 /// Everything the child's run loop needs that the HOST half resolved.
@@ -728,13 +703,11 @@ pub fn launch_child(manager: Arc<SubAgentManager>, launch: ChildLaunch) -> Resul
             )
             .expect("status file")
         });
-        if !matches!(status.state, WorkState::Completed | WorkState::Failed)
-            && let Err(e) = status.mark_running()
-        {
-            tracing::warn!("Failed to write running status: {e}");
-        }
-
-        // Reload with correct state.
+        // The record is already `Pending` (freshly written above) or was read
+        // back from disk; `record::mark_running` re-reads it, skips a terminal
+        // record, and moves the roster too — a no-op there, since the early
+        // `manager.insert` already put the entry in `Running`.
+        record::mark_running(&task_manager, &agent_id_clone);
 
         let mut current_prompt = prompt_clone;
         let mut iteration: usize = 0;
@@ -828,13 +801,7 @@ pub fn launch_child(manager: Arc<SubAgentManager>, launch: ChildLaunch) -> Resul
                     // parks too (#1183): a parked agent reading
                     // `state: "Running"` with `completed_at: null` misled
                     // every consumer into waiting on finished work.
-                    task_manager.mark_awaiting_input(&agent_id_clone);
-                    if let Err(e) = status.mark_awaiting_input() {
-                        tracing::warn!(
-                            "Failed to write awaiting-input status for {}: {e}",
-                            agent_id_clone
-                        );
-                    }
+                    record::mark_awaiting_input(&task_manager, &agent_id_clone);
                     tracing::info!(
                         "Sub-agent {} round {} complete, waiting for input",
                         agent_id_clone,
@@ -883,13 +850,7 @@ pub fn launch_child(manager: Arc<SubAgentManager>, launch: ChildLaunch) -> Resul
 
                     match next {
                         Some(text) => {
-                            task_manager.mark_running_again(&agent_id_clone);
-                            if let Err(e) = status.mark_running() {
-                                tracing::warn!(
-                                    "Failed to write running status for {}: {e}",
-                                    agent_id_clone
-                                );
-                            }
+                            record::mark_running(&task_manager, &agent_id_clone);
                             tracing::info!(
                                 "Sub-agent {} received follow-up input",
                                 agent_id_clone
@@ -986,13 +947,7 @@ pub fn launch_child(manager: Arc<SubAgentManager>, launch: ChildLaunch) -> Resul
                 "Sub-agent {} stopped deliberately by its parent",
                 agent_id_clone
             );
-            if let Err(write_err) = status.mark_cancelled() {
-                tracing::error!(
-                    "Sub-agent {} was stopped but its cancelled status could not be written, \
-                     so it will keep reading as running: {write_err}",
-                    agent_id_clone
-                );
-            }
+            record::mark_cancelled(&task_manager, &agent_id_clone);
             // The tree still settles: a stop is not a licence to throw away
             // uncommitted work, so a dirty tree survives. The notice is
             // logged rather than pushed, because silence is the point.
@@ -1028,16 +983,11 @@ pub fn launch_child(manager: Arc<SubAgentManager>, launch: ChildLaunch) -> Resul
                     notice.trim()
                 );
             }
-            if let Err(write_err) = status.mark_interrupted() {
-                tracing::error!(
-                    "Sub-agent {} was cut off by shutdown but its interrupted status could \
-                     not be written, so it will keep reading as running: {write_err}",
-                    agent_id_clone
-                );
-            }
-            // Roster transition without a push: `cancel` is idempotent, so
-            // a state the drain already set is left alone.
-            let _ = task_manager.cancel(&agent_id_clone);
+            // Both stores, no push: `record::mark_interrupted` writes
+            // `Interrupted` to the file and moves the roster to its terminal
+            // state through `cancel`, which is idempotent — a state the drain
+            // already set is left alone.
+            record::mark_interrupted(&task_manager, &agent_id_clone);
         } else {
             match outcome {
                 Ok(output) => {
@@ -1045,13 +995,10 @@ pub fn launch_child(manager: Arc<SubAgentManager>, launch: ChildLaunch) -> Resul
                     // #147: persist the COMPLETE output — the 200-char stub
                     // lost every full report to restarts/compaction, and
                     // nothing in production ever read the summary's content.
-                    if let Err(write_err) = status.mark_completed(output.clone()) {
-                        tracing::error!(
-                            "Sub-agent {} completed but its status could not be written, so \
-                             it will keep reading as running: {write_err}",
-                            agent_id_clone
-                        );
-                    }
+                    // `complete_and_deliver` owns BOTH the roster transition
+                    // and the disk terminal write (via
+                    // `record::mark_completed_on_disk`), plus the push decision
+                    // — one writer, no pair to keep in step here.
                     task_manager.complete_and_deliver(
                         &agent_id_clone,
                         output,
@@ -1063,14 +1010,7 @@ pub fn launch_child(manager: Arc<SubAgentManager>, launch: ChildLaunch) -> Resul
                     // A dropped write here loses the record of a failure
                     // that already happened, and leaves the file reading
                     // `Running` forever. Proceed either way, but say so.
-                    if let Err(write_err) = status.mark_failed(e.to_string()) {
-                        tracing::error!(
-                            "Sub-agent {} failed and its failure status could not be written, \
-                             so it will keep reading as running: {write_err}",
-                            agent_id_clone
-                        );
-                    }
-                    if task_manager.mark_failed(&agent_id_clone, e.to_string()) {
+                    if record::mark_failed(&task_manager, &agent_id_clone, e.to_string()) {
                         push_result(
                             parent_session_id,
                             &label_clone,

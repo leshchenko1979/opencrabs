@@ -20,6 +20,7 @@
 //! the trait (#1118), never as a concrete name.
 
 use super::manager::SubAgentManager;
+use super::record;
 use super::runner::{ChildRunner, ChildTurn};
 use crate::brain::agent::service::work_status::WorkStatus;
 use std::sync::Arc;
@@ -208,15 +209,7 @@ pub fn start_resume(manager: Arc<SubAgentManager>, run: ResumeRun) {
                         break response.content;
                     }
                     // Genuinely gated: park for the next input round.
-                    task_manager.mark_awaiting_input(&agent_id_clone);
-                    if let Some(status) = resume_status.as_mut()
-                        && let Err(e) = status.mark_awaiting_input()
-                    {
-                        tracing::warn!(
-                            "Failed to write awaiting-input status for {}: {e}",
-                            agent_id_clone
-                        );
-                    }
+                    record::mark_awaiting_input(&task_manager, &agent_id_clone);
                     tracing::info!(
                         "Sub-agent {} round complete, waiting for input",
                         agent_id_clone
@@ -247,15 +240,7 @@ pub fn start_resume(manager: Arc<SubAgentManager>, run: ResumeRun) {
                             // spawn.rs (#1183). The file flips with it (#1080),
                             // or it keeps reading `AwaitingInput` while the
                             // round runs.
-                            task_manager.mark_running_again(&agent_id_clone);
-                            if let Some(status) = resume_status.as_mut()
-                                && let Err(e) = status.mark_running()
-                            {
-                                tracing::warn!(
-                                    "Failed to write running status for {}: {e}",
-                                    agent_id_clone
-                                );
-                            }
+                            record::mark_running(&task_manager, &agent_id_clone);
                             tracing::info!("Sub-agent {} received follow-up input", agent_id_clone);
                             current_prompt = text;
                         }
@@ -273,32 +258,14 @@ pub fn start_resume(manager: Arc<SubAgentManager>, run: ResumeRun) {
                             "Sub-agent {} stopped deliberately by its parent mid-round",
                             agent_id_clone
                         );
-                        if let Some(status) = resume_status.as_mut()
-                            && let Err(write_err) = status.mark_cancelled()
-                        {
-                            tracing::error!(
-                                "Sub-agent {} was stopped but its cancelled status could \
-                                 not be written, so it will keep reading as running: \
-                                 {write_err}",
-                                agent_id_clone
-                            );
-                        }
+                        record::mark_cancelled(&task_manager, &agent_id_clone);
                         return;
                     }
                     tracing::error!("Sub-agent {} resumed and failed: {}", agent_id_clone, e);
                     // #1080: the failure reaches disk too. A dropped write here
                     // would leave the record reading `Running` for ever, which
                     // every liveness reader takes as "still working".
-                    if let Some(status) = resume_status.as_mut()
-                        && let Err(write_err) = status.mark_failed(e.to_string())
-                    {
-                        tracing::error!(
-                            "Sub-agent {} failed and its failure status could not be \
-                             written, so it will keep reading as running: {write_err}",
-                            agent_id_clone
-                        );
-                    }
-                    task_manager.mark_failed(&agent_id_clone, e.to_string());
+                    record::mark_failed(&task_manager, &agent_id_clone, e.to_string());
                     return;
                 }
             }
@@ -315,15 +282,7 @@ pub fn start_resume(manager: Arc<SubAgentManager>, run: ResumeRun) {
                 "Sub-agent {} stopped deliberately by its parent",
                 agent_id_clone
             );
-            if let Some(status) = resume_status.as_mut()
-                && let Err(write_err) = status.mark_cancelled()
-            {
-                tracing::error!(
-                    "Sub-agent {} was stopped but its cancelled status could not be \
-                     written, so it will keep reading as running: {write_err}",
-                    agent_id_clone
-                );
-            }
+            record::mark_cancelled(&task_manager, &agent_id_clone);
             return;
         }
 
@@ -339,20 +298,11 @@ pub fn start_resume(manager: Arc<SubAgentManager>, run: ResumeRun) {
             }
             _ => {
                 // Legacy entry with no recorded parent: nothing to deliver to,
-                // so this branch bypasses `complete_and_deliver` and writes the
-                // terminal record through the handle instead (#1080) —
+                // so this branch bypasses `complete_and_deliver` and settles
+                // both stores through the single writer (#862 step 10) —
                 // otherwise the file keeps reading `Running` for a child that
                 // finished.
-                if let Some(status) = resume_status.as_mut()
-                    && let Err(write_err) = status.mark_completed(final_output.clone())
-                {
-                    tracing::error!(
-                        "Sub-agent {} completed but its status could not be written, so \
-                         it will keep reading as running: {write_err}",
-                        agent_id_clone
-                    );
-                }
-                task_manager.mark_completed(&agent_id_clone, final_output);
+                record::mark_completed(&task_manager, &agent_id_clone, final_output);
             }
         }
     });

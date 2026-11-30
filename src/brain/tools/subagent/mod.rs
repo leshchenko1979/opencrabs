@@ -55,6 +55,7 @@ pub(crate) mod manager;
 pub(crate) mod progress;
 pub(crate) mod provider_pair;
 pub(crate) mod reconcile;
+pub(crate) mod record;
 pub(crate) mod resume;
 pub(crate) mod runner;
 pub(crate) mod spawn;
