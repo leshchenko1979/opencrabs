@@ -7,7 +7,11 @@
 //! - genuinely unknown sections and keys are refused with the file left
 //!   byte-identical;
 //! - the post-write TOML parse guard still hard-denies schema-breaking
-//!   writes (#714, untouched by #83).
+//!   writes (#714, untouched by #83);
+//! - a STRUCTURED `value` (a real JSON array/object, not a string) writes as
+//!   the TOML structure it is and still passes the same schema gate — the
+//!   path that makes `memory.extra_paths` writable without hand-editing
+//!   config.toml (#1093).
 //!
 //! Tool-level tests use a sync poll of the `execute` future: the write path
 //! never awaits, and a tokio runtime's task-local home override would not
@@ -238,15 +242,38 @@ fn null_value_is_a_hard_error_and_file_untouched() {
     });
 }
 
-/// TOML v1.0 arrays must be homogeneous; a JSON array mixing a number and a
-/// string is unrepresentable — hard error, file untouched.
+/// A JSON array whose elements are not `ExtraPath` values (an integer here)
+/// still cannot be written: it converts, and then the schema gate refuses it
+/// because `Config` would fail to load the candidate file (#1093 — the gate
+/// that matters runs on the CONVERTED document, not on the caller's text).
 #[test]
-fn mixed_type_array_is_a_hard_error_and_file_untouched() {
+fn schema_gate_rejects_an_array_the_config_cannot_load() {
     let (_temp, home) = seeded_home();
     with_home_override(home.clone(), || {
         let err = Config::write_key("memory", "extra_paths", r#"[1, "x"]"#)
-            .expect_err("mixed-type array must be a hard error");
-        assert!(err.to_string().contains("mixes types"), "{}", err);
+            .expect_err("a non-ExtraPath element must be refused");
+        assert!(err.to_string().contains("NOT changed"), "{}", err);
+        assert_eq!(
+            config_content(&home),
+            "[memory]\nvector_enabled = false\n",
+            "failed write must leave the file byte-identical"
+        );
+    });
+}
+
+/// The same gate through the structured entry point: a key the `Config`
+/// struct does not have is refused however the value arrived.
+#[test]
+fn structured_value_still_hits_the_schema_gate_on_an_unknown_key() {
+    let (_temp, home) = seeded_home();
+    with_home_override(home.clone(), || {
+        let err = Config::write_key_json(
+            "memory",
+            "definitely_not_a_memory_field",
+            &serde_json::json!(["skills"]),
+        )
+        .expect_err("unknown key must be refused");
+        assert!(err.to_string().contains("unknown config path"), "{}", err);
         assert_eq!(
             config_content(&home),
             "[memory]\nvector_enabled = false\n",
@@ -316,6 +343,135 @@ fn the_tool_still_refuses_an_unknown_new_section() {
         assert!(!result.success);
         let msg = result.error.expect("error message");
         assert!(msg.contains("opencode"), "{msg}");
+        assert_eq!(config_content(&home), "[memory]\nvector_enabled = false\n");
+    });
+}
+
+// ------------------------------- structured values through the tool (#1093) --
+
+/// The #1093 headline case at the TOOL boundary: the model passes a real
+/// JSON array, the tool writes a real TOML array-of-tables, and the file
+/// round-trips. Before this, `value` was read with `as_str()`, so a
+/// structured value was refused outright and the only route to
+/// `memory.extra_paths` was hand-editing config.toml — bypassing the very
+/// validation this tool exists to provide.
+#[test]
+fn the_tool_writes_a_structured_array_of_tables() {
+    let (_temp, home) = seeded_home();
+    with_home_override(home.clone(), || {
+        let result = execute_now(
+            &ConfigTool,
+            serde_json::json!({
+                "operation": "write_config",
+                "section": "memory",
+                "key": "extra_paths",
+                "value": [
+                    "skills",
+                    { "path": "skills", "pattern": "**/*.py" },
+                    { "path": "/root/opencrabs/src", "pattern": "**/*.rs" }
+                ]
+            }),
+        );
+        assert!(
+            result.success,
+            "structured write must succeed: {}",
+            result.error.as_deref().unwrap_or("")
+        );
+
+        // Round-trip: the file holds an ARRAY of the three entries, the bare
+        // string first, and the success echo renders what actually landed.
+        let doc: toml_edit::DocumentMut = config_content(&home).parse().expect("valid TOML");
+        let arr = doc["memory"]["extra_paths"]
+            .as_array()
+            .expect("array written, never a quoted string");
+        assert_eq!(arr.len(), 3, "all three entries kept");
+        assert_eq!(arr.get(0).and_then(|v| v.as_str()), Some("skills"));
+        assert!(
+            arr.get(1).and_then(|v| v.as_inline_table()).is_some(),
+            "table entry stays a table"
+        );
+        assert!(
+            result.output.contains("path = \"skills\""),
+            "echo shows the TOML actually written: {}",
+            result.output
+        );
+
+        // And the schema's own reader accepts the file it produced.
+        let cfg = Config::load().expect("config still loads after the write");
+        assert_eq!(cfg.memory.extra_paths.len(), 3);
+    });
+}
+
+/// The schema gate is NOT bypassed by the structured path (#1093): a value
+/// the compiled `Config` cannot deserialize is refused and the file keeps
+/// its exact bytes, exactly as on the string path (#714/#83).
+#[test]
+fn the_tool_still_rejects_an_invalid_structured_value() {
+    let (_temp, home) = seeded_home();
+    with_home_override(home.clone(), || {
+        let result = execute_now(
+            &ConfigTool,
+            serde_json::json!({
+                "operation": "write_config",
+                "section": "memory",
+                "key": "extra_paths",
+                "value": [1, "x"]
+            }),
+        );
+        assert!(
+            !result.success,
+            "an element that is not an ExtraPath is refused"
+        );
+        let msg = result.error.expect("error message");
+        assert!(msg.contains("NOT changed"), "{msg}");
+        assert_eq!(
+            config_content(&home),
+            "[memory]\nvector_enabled = false\n",
+            "refused write leaves the file byte-identical"
+        );
+    });
+}
+
+/// A structured value on a key the `Config` struct does not know is refused
+/// by the same gate — the structured path adds no way around it.
+#[test]
+fn the_tool_rejects_a_structured_value_on_an_unknown_key() {
+    let (_temp, home) = seeded_home();
+    with_home_override(home.clone(), || {
+        let result = execute_now(
+            &ConfigTool,
+            serde_json::json!({
+                "operation": "write_config",
+                "section": "memory",
+                "key": "not_a_memory_field",
+                "value": ["skills"]
+            }),
+        );
+        assert!(!result.success);
+        let msg = result.error.expect("error message");
+        assert!(msg.contains("unknown config path"), "{msg}");
+        assert_eq!(config_content(&home), "[memory]\nvector_enabled = false\n");
+    });
+}
+
+/// An explicit JSON `null` names the real limitation (TOML has no null)
+/// instead of a generic missing-field refusal.
+#[test]
+fn the_tool_refuses_a_null_value_with_a_named_reason() {
+    let (_temp, home) = seeded_home();
+    with_home_override(home.clone(), || {
+        let result = execute_now(
+            &ConfigTool,
+            serde_json::json!({
+                "operation": "write_config",
+                "section": "memory",
+                "key": "extra_paths",
+                "value": null
+            }),
+        );
+        assert!(!result.success);
+        let msg = result.error.expect("error message");
+        assert!(msg.contains("no null"), "{msg}");
         assert_eq!(config_content(&home), "[memory]\nvector_enabled = false\n");
     });
 }

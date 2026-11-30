@@ -1,8 +1,10 @@
-//! End-to-end coverage for recursive `Config::write_key` value handling
-//! (leshchenko1979/opencrabs#87): arrays-of-tables and objects survive as
-//! real TOML structures, never silently dropped or stringified;
-//! unrepresentable values (null, mixed-type arrays) are hard errors raised
-//! BEFORE the file is touched, so config.toml keeps its exact bytes.
+//! End-to-end coverage for recursive `Config::write_key` / `write_key_json`
+//! value handling (leshchenko1979/opencrabs#87, #1093): arrays-of-tables and
+//! objects survive as real TOML structures, never silently dropped or
+//! stringified; arrays may mix a bare string with an inline table, which is
+//! exactly what `memory.extra_paths` documents (#1051); `null` is a hard
+//! error raised BEFORE the file is touched, so config.toml keeps its exact
+//! bytes.
 //!
 //! Ported standalone for the upstream contribution: the fork's twin coverage
 //! lives in `config_write_existing_section_test.rs` (fork-only write-guard
@@ -149,15 +151,130 @@ fn null_value_is_a_hard_error_and_file_untouched() {
     });
 }
 
-/// TOML v1.0 arrays must be homogeneous; a JSON array mixing a number and a
-/// string is unrepresentable — hard error, file untouched.
+/// `memory.extra_paths` is `#[serde(untagged)]` over a bare string OR an
+/// inline table, and the shipped README example uses both in one array
+/// (#1051). The reader this crate uses accepts that shape — see
+/// `config_memory_external_test::mixed_forms_parse_together` — so the writer
+/// refusing it was the only thing standing between the tool and a documented
+/// config value (#1093).
 #[test]
-fn mixed_type_array_is_a_hard_error_and_file_untouched() {
+fn mixed_array_forms_write_as_a_real_array() {
     let (_temp, home) = seeded_home();
     with_home_override(home.clone(), || {
-        let err = Config::write_key("memory", "extra_paths", r#"[1, "x"]"#)
-            .expect_err("mixed-type array must be a hard error");
-        assert!(err.to_string().contains("mixes types"), "{}", err);
+        let written = Config::write_key(
+            "memory",
+            "extra_paths",
+            r#"["~/notes", {"path": "/srv/docs", "pattern": "**/*.py"}]"#,
+        )
+        .expect("mixed string+table array writes");
+        assert!(written.contains("~/notes"), "{written}");
+
+        let doc: toml_edit::DocumentMut = config_content(&home).parse().expect("valid TOML");
+        let arr = doc["memory"]["extra_paths"]
+            .as_array()
+            .expect("array written, not a string");
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr.get(0).and_then(|v| v.as_str()), Some("~/notes"));
+        let tbl = arr
+            .get(1)
+            .and_then(|v| v.as_inline_table())
+            .expect("second element is an inline table");
+        assert_eq!(tbl.get("path").and_then(|v| v.as_str()), Some("/srv/docs"));
+        assert_eq!(tbl.get("pattern").and_then(|v| v.as_str()), Some("**/*.py"));
+
+        // The real consumer: the untagged enum parses both forms out of one
+        // array, which is the whole reason the homogeneity rule was wrong here.
+        let cfg = Config::load().expect("config still loads");
+        assert_eq!(cfg.memory.extra_paths.len(), 2);
+        assert!(matches!(
+            cfg.memory.extra_paths[0],
+            crate::config::ExtraPath::Simple(_)
+        ));
+        assert!(matches!(
+            cfg.memory.extra_paths[1],
+            crate::config::ExtraPath::WithPattern { .. }
+        ));
+    });
+}
+
+/// The #1093 headline case, through the STRUCTURED entry point: the caller
+/// holds a real JSON array (as the tool receives it from a model), so no
+/// string is ever built and no quoting can go wrong. Every element survives
+/// as its own TOML type — bare strings stay strings, objects become inline
+/// tables — in one array.
+#[test]
+fn structured_array_of_tables_round_trips_through_the_file() {
+    let (_temp, home) = seeded_home();
+    with_home_override(home.clone(), || {
+        let written = Config::write_key_json(
+            "memory",
+            "extra_paths",
+            &serde_json::json!([
+                "skills",
+                { "path": "skills", "pattern": "**/*.py" },
+                { "path": "/root/opencrabs/src", "pattern": "**/*.rs" }
+            ]),
+        )
+        .expect("structured array-of-tables writes");
+
+        // The echo is TOML of what landed, not the JSON that was passed in.
+        assert!(written.starts_with('['), "echo is a TOML array: {written}");
+        assert!(
+            written.contains("path = \"skills\""),
+            "echo renders the inline table: {written}"
+        );
+
+        let doc: toml_edit::DocumentMut = config_content(&home).parse().expect("valid TOML");
+        let arr = doc["memory"]["extra_paths"]
+            .as_array()
+            .expect("array written, not a string");
+        assert_eq!(arr.len(), 3, "all three entries kept: {arr:?}");
+        assert_eq!(arr.get(0).and_then(|v| v.as_str()), Some("skills"));
+        assert_eq!(
+            arr.get(1)
+                .and_then(|v| v.as_inline_table())
+                .and_then(|t| t.get("pattern"))
+                .and_then(|v| v.as_str()),
+            Some("**/*.py")
+        );
+
+        // And the live consumer sees the three entries in order.
+        let cfg = Config::load().expect("config still loads");
+        let paths = &cfg.memory.extra_paths;
+        assert_eq!(paths.len(), 3);
+        assert_eq!(paths[0].path(), "skills");
+        assert_eq!(paths[0].pattern(), "**/*.md");
+        assert_eq!(paths[1].pattern(), "**/*.py");
+        assert_eq!(paths[2].path(), "/root/opencrabs/src");
+        assert_eq!(paths[2].pattern(), "**/*.rs");
+    });
+}
+
+/// Structured scalars keep their types too — a JSON number is not silently
+/// stringified into a TOML string, which would break the typed field.
+#[test]
+fn structured_scalar_keeps_its_type() {
+    let (_temp, home) = seeded_home();
+    with_home_override(home.clone(), || {
+        let written =
+            Config::write_key_json("memory", "sweep_interval_secs", &serde_json::json!(45))
+                .expect("structured integer writes");
+        assert_eq!(written, "45");
+
+        let doc: toml_edit::DocumentMut = config_content(&home).parse().expect("valid TOML");
+        assert_eq!(doc["memory"]["sweep_interval_secs"].as_integer(), Some(45));
+    });
+}
+
+/// `null` is still refused through the structured entry point, and before
+/// the file is touched — TOML has no null, so there is nothing to write.
+#[test]
+fn structured_null_is_a_hard_error_and_file_untouched() {
+    let (_temp, home) = seeded_home();
+    with_home_override(home.clone(), || {
+        let err = Config::write_key_json("memory", "extra_paths", &serde_json::Value::Null)
+            .expect_err("null must be a hard error");
+        assert!(err.to_string().contains("null"), "{}", err);
         assert_eq!(
             config_content(&home),
             "[memory]\nvector_enabled = false\n",

@@ -1093,10 +1093,16 @@ impl Config {
     ///
     /// JSON arrays and objects convert faithfully — objects become inline
     /// tables, arrays recurse (so arrays-of-tables like `memory.extra_paths`
-    /// survive instead of being silently dropped, #87). Values TOML cannot
-    /// represent (`null`, mixed-type arrays) hard-error BEFORE the file is
+    /// survive instead of being silently dropped, #87), and arrays may mix
+    /// element types, which TOML v1.0 allows and `ExtraPath`'s untagged enum
+    /// needs (`["~/notes", { path = "docs", pattern = "**/*.py" }]`, #1093).
+    /// `null` has no TOML representation and hard-errors BEFORE the file is
     /// touched. On success the returned `String` is the TOML rendering of the
     /// value actually written, so callers can echo reality, not the raw input.
+    ///
+    /// Use [`Self::write_key_json`] when the caller already holds a structured
+    /// JSON value: this method infers a type from TEXT, so a JSON string
+    /// arrives as the characters `["skills", …]` and is re-parsed.
     pub fn write_key(section: &str, key: &str, value: &str) -> Result<String> {
         // Sanitize: trim whitespace/newlines that may leak from TUI input
         let value = value.trim();
@@ -1120,6 +1126,27 @@ impl Config {
             toml_edit::value(value)
         };
 
+        let written = parsed.to_string();
+        Self::write_item(section, key, parsed)?;
+        Ok(written)
+    }
+
+    /// Write a config key from a STRUCTURED JSON value (#1093).
+    ///
+    /// [`Self::write_key`] takes text and infers a type, so a caller holding a
+    /// real JSON array or object has to stringify it first — and that is where
+    /// quoting goes wrong: `["skills", { path = "skills" }]` pre-stringified
+    /// arrives as the characters `"[\"skills\", …]"` and lands in config.toml
+    /// as a TOML *string*, not an array. This entry point skips the guessing:
+    /// the value is already typed, it converts through the same
+    /// `json_to_toml_value` path, and the write still passes the parse guard
+    /// and the schema gate in `Config::write_item` — so an array-of-tables
+    /// like `memory.extra_paths` is writable through `config_manager` instead
+    /// of needing a hand-edit that bypasses validation entirely.
+    ///
+    /// Returns the TOML rendering of the value actually written.
+    pub fn write_key_json(section: &str, key: &str, value: &serde_json::Value) -> Result<String> {
+        let parsed = toml_edit::Item::Value(json_to_toml_value(value)?);
         let written = parsed.to_string();
         Self::write_item(section, key, parsed)?;
         Ok(written)
@@ -1821,13 +1848,17 @@ fn inject_into_agent_section(content: &str, comment_block: &str) -> Result<Strin
 /// Recursively convert a JSON value into a `toml_edit::Value`.
 ///
 /// Faithful for every JSON shape TOML can represent: strings, integers,
-/// floats, booleans, arrays (recursively) and objects → inline tables. Two
-/// shapes hard-error BEFORE any file access because TOML cannot represent
-/// them without silent loss (#87):
-/// - `null` — TOML has no null;
-/// - mixed-type arrays — TOML v1.0 arrays must be homogeneous; integer and
-///   float count as one family (`[0.1, 1, 2]` is legal TOML), but e.g. a
-///   string next to a table would have to be dropped or stringified.
+/// floats, booleans, arrays (recursively) and objects → inline tables.
+/// Arrays keep their element order and MAY mix element types: the config
+/// schema requires it, because `memory.extra_paths` is `#[serde(untagged)]`
+/// over a bare string or an inline table and the shipped example uses both
+/// in one array (#1051), which the `toml` reader accepts — see
+/// `config_memory_external_test::mixed_forms_parse_together`. A writer-only
+/// homogeneity rule here made that documented value unwritable (#1093).
+/// What still hard-errors BEFORE any file access is `null`, which TOML has
+/// no representation for (#87); every other mistake is caught downstream by
+/// the parse guard and the schema gate in `Config::write_item`, which are
+/// the authority on whether the value actually loads.
 fn json_to_toml_value(json: &serde_json::Value) -> Result<toml_edit::Value> {
     use serde_json::Value as J;
     let v = match json {
@@ -1850,21 +1881,8 @@ fn json_to_toml_value(json: &serde_json::Value) -> Result<toml_edit::Value> {
         J::Bool(b) => toml_edit::Value::from(*b),
         J::Array(items) => {
             let mut arr = toml_edit::Array::new();
-            let mut family: Option<&'static str> = None;
             for item in items {
-                let value = json_to_toml_value(item)?;
-                let fam = toml_family(&value);
-                if let Some(prev) = family {
-                    if prev != fam {
-                        anyhow::bail!(
-                            "array mixes types `{prev}` and `{fam}` — TOML arrays must be \
-                             homogeneous (#87). The value was NOT written."
-                        );
-                    }
-                } else {
-                    family = Some(fam);
-                }
-                arr.push(value);
+                arr.push(json_to_toml_value(item)?);
             }
             toml_edit::Value::from(arr)
         }
@@ -1877,19 +1895,6 @@ fn json_to_toml_value(json: &serde_json::Value) -> Result<toml_edit::Value> {
         }
     };
     Ok(v)
-}
-
-/// The TOML type family of a value, used for the array-homogeneity check.
-/// Integer and float share one family (`[0.1, 1, 2]` is legal TOML #87).
-fn toml_family(v: &toml_edit::Value) -> &'static str {
-    match v {
-        toml_edit::Value::Integer(_) | toml_edit::Value::Float(_) => "number",
-        toml_edit::Value::String(_) => "string",
-        toml_edit::Value::Boolean(_) => "boolean",
-        toml_edit::Value::Array(_) => "array",
-        toml_edit::Value::InlineTable(_) => "table",
-        toml_edit::Value::Datetime(_) => "datetime",
-    }
 }
 
 /// Resolve provider display name and model from config.
