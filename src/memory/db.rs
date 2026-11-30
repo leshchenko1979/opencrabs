@@ -16,6 +16,48 @@ use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
+/// SQL predicate for the code-graph readers: true when the column it is
+/// applied to (a graph table's `file_path`) is NOT a dead path (#1143).
+///
+/// A file that leaves the index is DEACTIVATED, not deleted — its `documents`
+/// row survives with `active = 0` — while its `symbols`/`call_edges`/`imports`
+/// rows used to survive with it and every graph query answered from them, so a
+/// deleted file kept answering `who calls X` (measured live 2026-11-30: 60
+/// inactive files still answering, 618 symbol rows, 4,074 edges).
+///
+/// A path is dead only when EVERY `documents` row naming it is inactive. The
+/// narrower reading — "no active document row" — would also hide rows whose
+/// path has no `documents` row at all, which is how a good deal of the graph
+/// tests insert fixtures and which the caller cannot see; and a path active in
+/// one collection but not another must keep its rows (`gc_orphans` keys its
+/// prune on the same rule, deliberately: under-pruning costs space,
+/// over-pruning costs correctness).
+///
+/// `{col}` is substituted by [`dead_path_predicate`]; this doc comment names
+/// the shape once so the five call sites do not each re-argue it.
+#[cfg(feature = "code-graph")]
+const DEAD_PATH_PREDICATE_TEMPLATE: &str = "{col} NOT IN (
+                    SELECT d.path FROM documents d
+                    WHERE d.active = 0
+                      AND NOT EXISTS (
+                          SELECT 1 FROM documents a
+                          WHERE a.path = d.path AND a.active = 1
+                      )
+                )";
+
+/// [`DEAD_PATH_PREDICATE_TEMPLATE`] for one column, ready to paste into a
+/// WHERE clause.
+///
+/// The column name is interpolated rather than bound because it is a compile-
+/// time literal at every call site, never user input; the values in the
+/// predicate stay bound parameters. Keeping the shape in one constant is what
+/// stops the five readers from drifting apart — the same failure mode the
+/// `is_parseable_source` chokepoint exists to prevent on the write side.
+#[cfg(feature = "code-graph")]
+fn dead_path_predicate(col: &str) -> String {
+    DEAD_PATH_PREDICATE_TEMPLATE.replace("{col}", col)
+}
+
 /// One indexed document row plus its body when loaded.
 #[derive(Debug, Clone)]
 pub struct DocumentResult {
@@ -962,6 +1004,22 @@ impl Store {
     }
 
     /// Query symbols by name (exact match).
+    ///
+    /// Only rows whose `file_path` is still a LIVE document are returned
+    /// (#1143). A file that left the index is deactivated, not deleted — its
+    /// `documents` row stays with `active = 0` — so without this filter a
+    /// deleted file keeps answering `where is X defined` until the next
+    /// `gc_orphans` pass, and forever if that pass is skipped (it is skipped
+    /// whenever the freelist is over cap) or the store never runs one.
+    ///
+    /// The predicate is the dead-path set, not an allowlist: a path is dead
+    /// only when EVERY document row naming it is inactive. Keying the other
+    /// way (`file_path IN (SELECT path ... active = 1)`) would silently drop
+    /// rows for a path with no `documents` row at all — which is how the
+    /// graph tests insert fixtures — and, worse, it would make the query's
+    /// answer depend on document bookkeeping that a caller cannot see. The
+    /// dead-path form only ever removes a row that bookkeeping has already
+    /// declared gone.
     #[cfg(feature = "code-graph")]
     pub fn query_symbols_by_name(
         &self,
@@ -969,14 +1027,16 @@ impl Store {
     ) -> Result<Vec<(String, String, usize, usize)>, String> {
         let mut stmt = self
             .conn
-            .prepare(
+            .prepare(&format!(
                 r"
                 SELECT kind, file_path, start_line, end_line
                 FROM symbols
                 WHERE symbol_name = ?1
+                  AND {}
                 ORDER BY (file_path LIKE '%/tests/%'), kind, file_path, start_line
                 ",
-            )
+                dead_path_predicate("file_path")
+            ))
             .map_err(|e| format!("query_symbols_by_name prepare: {e}"))?;
 
         let rows = stmt
@@ -995,18 +1055,23 @@ impl Store {
     }
 
     /// Query call edges where the given symbol is the callee (who calls this function?).
+    ///
+    /// Dead paths are excluded — see [`dead_path_predicate`] (#1143): a
+    /// deleted file must not answer `who calls X`.
     #[cfg(feature = "code-graph")]
     pub fn query_callers_of(&self, callee: &str) -> Result<Vec<(String, String, usize)>, String> {
         let mut stmt = self
             .conn
-            .prepare(
+            .prepare(&format!(
                 r"
                 SELECT caller_symbol, file_path, call_line
                 FROM call_edges
                 WHERE callee_symbol = ?1
+                  AND {}
                 ORDER BY caller_symbol, file_path, call_line
                 ",
-            )
+                dead_path_predicate("file_path")
+            ))
             .map_err(|e| format!("query_callers_of prepare: {e}"))?;
 
         let rows = stmt
@@ -1024,18 +1089,22 @@ impl Store {
     }
 
     /// Query call edges where the given symbol is the caller (what does this function call?).
+    ///
+    /// Dead paths are excluded — see [`dead_path_predicate`] (#1143).
     #[cfg(feature = "code-graph")]
     pub fn query_callees_of(&self, caller: &str) -> Result<Vec<(String, String, usize)>, String> {
         let mut stmt = self
             .conn
-            .prepare(
+            .prepare(&format!(
                 r"
                 SELECT callee_symbol, file_path, call_line
                 FROM call_edges
                 WHERE caller_symbol = ?1
+                  AND {}
                 ORDER BY callee_symbol, file_path, call_line
                 ",
-            )
+                dead_path_predicate("file_path")
+            ))
             .map_err(|e| format!("query_callees_of prepare: {e}"))?;
 
         let rows = stmt
@@ -1070,6 +1139,11 @@ impl Store {
     /// Call `query_callers_of` FIRST — the exact match is the cheap, common
     /// case (78% of live edges are stored bare) and keeps existing behaviour
     /// untouched; this method is the fallback for the qualified remainder.
+    ///
+    /// Dead paths are excluded — see [`dead_path_predicate`] (#1143). The
+    /// filter is added to the WHERE clause WITHOUT touching the projection
+    /// expression the `idx_call_edges_callee_bare` index is built on, so the
+    /// plan stays index-driven.
     #[cfg(feature = "code-graph")]
     pub fn query_callers_of_qualified(
         &self,
@@ -1077,14 +1151,16 @@ impl Store {
     ) -> Result<Vec<QualifiedCallerRow>, String> {
         let mut stmt = self
             .conn
-            .prepare(
+            .prepare(&format!(
                 r"
                 SELECT caller_symbol, file_path, call_line, callee_symbol
                 FROM call_edges
                 WHERE substr(callee_symbol, length(rtrim(callee_symbol,'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_'))+1) = ?1
+                  AND {}
                 ORDER BY caller_symbol, file_path, call_line
                 ",
-            )
+                dead_path_predicate("file_path")
+            ))
             .map_err(|e| format!("query_callers_of_qualified prepare: {e}"))?;
 
         let rows = stmt
@@ -1149,6 +1225,11 @@ impl Store {
     /// `imp.depth < ?2`, so an A→B→A cycle in corrupt data terminates at the
     /// depth cap instead of walking forever; UNION (not UNION ALL) keeps the
     /// intermediate row set from fanning out on repeated identical edges.
+    ///
+    /// #1143: every member carries the dead-path filter, the RECURSIVE one
+    /// included. Filtering only the seeds would leave the hop free to step
+    /// into an edge owned by a deleted file whenever a live caller's name
+    /// matched a dead edge's callee — the same stale answer, one hop later.
     #[cfg(feature = "code-graph")]
     pub fn query_transitive_callers(
         &self,
@@ -1157,7 +1238,7 @@ impl Store {
     ) -> Result<Vec<(String, String, usize, usize)>, String> {
         let mut stmt = self
             .conn
-            .prepare(
+            .prepare(&format!(
                 r"
                 SELECT caller_symbol, file_path, call_line, MIN(depth) AS depth
                 FROM (
@@ -1165,23 +1246,28 @@ impl Store {
                         SELECT caller_symbol, file_path, call_line, 1
                         FROM call_edges
                         WHERE callee_symbol = ?1
+                          AND {dead}
                         UNION
                         SELECT caller_symbol, file_path, call_line, 1
                         FROM call_edges
                         WHERE callee_symbol <> ?1
                           AND substr(callee_symbol, length(rtrim(callee_symbol,'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_'))+1) = ?1
+                          AND {dead}
                         UNION
                         SELECT ce.caller_symbol, ce.file_path, ce.call_line, imp.depth + 1
                         FROM call_edges ce
                         JOIN impact imp ON ce.callee_symbol = imp.caller_symbol
                         WHERE imp.depth < ?2
+                          AND {dead_ce}
                     )
                     SELECT caller_symbol, file_path, call_line, depth FROM impact
                 )
                 GROUP BY caller_symbol
                 ORDER BY depth, caller_symbol, file_path, call_line
                 ",
-            )
+                dead = dead_path_predicate("file_path"),
+                dead_ce = dead_path_predicate("ce.file_path"),
+            ))
             .map_err(|e| format!("query_transitive_callers prepare: {e}"))?;
 
         let rows = stmt
