@@ -407,12 +407,19 @@ pub(crate) fn guard_cross_provider_model_leak(
     }
 }
 
-/// Strip ANSI escape codes from raw tool output before persisting to DB.
-/// Prevents garbled artifacts in session history.
+/// Char cap on tool output handed back to the model from the
+/// capture/truncate path below. One constant, because two would drift: the
+/// pre-existing literal here was 8000 in three places.
+pub(crate) const MAX_TOOL_OUTPUT_CHARS: usize = 8000;
+
 /// Build the content string sent to the LLM for a tool result.
 ///
+/// Strip ANSI escape codes from raw tool output before persisting to DB.
+/// Prevents garbled artifacts in session history.
+///
 /// On success, returns the raw output. On failure, includes the error
-/// message plus captured output (ANSI-stripped, size-capped to 8000 chars).
+/// message plus captured output (ANSI-stripped, size-capped to
+/// [`MAX_TOOL_OUTPUT_CHARS`]).
 pub(crate) fn build_tool_result_content(
     success: bool,
     error: Option<String>,
@@ -424,15 +431,34 @@ pub(crate) fn build_tool_result_content(
         let mut msg =
             strip_ansi_output(&error.unwrap_or_else(|| "Tool execution failed".to_string()));
         if !output.is_empty() {
-            let captured: String = strip_ansi_output(output).chars().take(8000).collect();
+            let captured: String = strip_ansi_output(output)
+                .chars()
+                .take(MAX_TOOL_OUTPUT_CHARS)
+                .collect();
             msg.push_str("\n\n-- output captured before error --\n");
             msg.push_str(&captured);
-            if output.len() > 8000 {
+            if output.len() > MAX_TOOL_OUTPUT_CHARS {
                 msg.push_str("\n... (output truncated)");
             }
         }
         msg
     }
+}
+
+/// ANSI-strip `text` and cap it at [`MAX_TOOL_OUTPUT_CHARS`] characters,
+/// appending the same truncation notice the error path uses.
+///
+/// This is the one truncation path for a tool that produces its output itself
+/// rather than through [`build_tool_result_content`] — `run_code` (#1127)
+/// reuses it instead of inventing a second cap.
+pub(crate) fn truncate_tool_output(text: &str) -> String {
+    let cleaned = strip_ansi_output(text);
+    if cleaned.chars().count() <= MAX_TOOL_OUTPUT_CHARS {
+        return cleaned;
+    }
+    let mut out: String = cleaned.chars().take(MAX_TOOL_OUTPUT_CHARS).collect();
+    out.push_str("\n... (output truncated)");
+    out
 }
 
 pub(crate) fn strip_ansi_output(raw: &str) -> String {

@@ -1,16 +1,47 @@
 //! Grep Content Search Tool
 //!
 //! Search file contents for matching patterns.
+//!
+//! #1131 brought this tool to parity with `grep -rn` on four measured defects:
+//!
+//! * **dot-directories were skipped with no override** — `.github/workflows`
+//!   returned a silent zero for a string that is plainly there. `include_hidden`
+//!   (default `false`) now descends into dot-directories; `.git`, `target`,
+//!   `node_modules` and friends stay pruned either way ([`SKIP_DIRS`]).
+//! * **unreadable/binary files vanished** — they are counted now, and the count
+//!   rides in the summary, because a zero with 500 unreadable files in it is not
+//!   a zero.
+//! * **output was two lines per hit** (`path:LINE:` newline `> text`), which
+//!   doubled the bytes and made the result unparseable by `cut`/`awk`. One line
+//!   per hit now: `path:line:text`; context lines use `path-line-text`, the same
+//!   shape `grep -C` prints.
+//! * **results were unordered**, so `limit` truncation was non-deterministic.
+//!   Hits are sorted by path then line before `limit` is applied.
+//!
+//! The reported total was also fabricated: the old loop returned as soon as
+//! `matches.len()` reached `limit`, one iteration *after* incrementing the
+//! counter, so `grep(limit=10)` printed "11 total" whatever the real count was
+//! (limit=50 printed "51"). Counting now runs to the end of the scan, and the
+//! summary says "at least N" whenever a bound (entry cap, timeout) stopped it.
+//!
+//! `file_pattern` is brace-aware (`*.{rs,md}`) via the shared
+//! [`super::glob::expand_braces`] helper — no new dependency, no lock change.
+//!
+//! The walk keeps the bounds `glob.rs` gained after a 16-minute production
+//! hang: symlinks are never followed, entries and wall-clock time are capped,
+//! and every cap is reported rather than silently truncating.
 
 use super::error::{Result, ToolError};
+use super::glob::expand_braces;
 use super::r#trait::{Tool, ToolCapability, ToolExecutionContext, ToolResult};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-use tokio::fs;
+use std::time::{Duration, Instant};
 
-/// Directories that are almost never useful to grep through.
+/// Directories that are almost never useful to grep through. Applied at every
+/// depth, with or without `include_hidden`.
 const SKIP_DIRS: &[&str] = &[
     "target",
     "node_modules",
@@ -24,6 +55,23 @@ const SKIP_DIRS: &[&str] = &[
     "vendor",
     ".bundle",
 ];
+
+/// Hard bound on directory entries visited. Mirrors `glob.rs`: a pathological
+/// tree must not be able to hang the turn, and a truncated scan says so instead
+/// of returning a confident zero.
+pub(crate) const MAX_ENTRIES: usize = 500_000;
+
+/// Hard bound on wall-clock time for the walk, same reasoning as
+/// [`MAX_ENTRIES`].
+pub(crate) const WALK_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Files above this size are skipped and counted. Reading a multi-gigabyte
+/// file whole is a hang, not a search; no source file is anywhere near this.
+pub(crate) const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Cap on hits held in memory. The *count* keeps going past this, so the
+/// reported total stays honest while memory stays bounded.
+pub(crate) const MAX_COLLECTED_MATCHES: usize = 100_000;
 
 /// Grep search tool
 pub struct GrepTool;
@@ -60,10 +108,60 @@ struct GrepInput {
     /// Maximum number of matches to return
     #[serde(default)]
     limit: Option<usize>,
+
+    /// Descend into hidden (dot) files and directories
+    #[serde(default)]
+    include_hidden: bool,
 }
 
 fn default_true() -> bool {
     true
+}
+
+/// The rendering knobs, copied out of [`GrepInput`] so the walk can run on a
+/// blocking thread without borrowing the request.
+#[derive(Debug, Clone, Copy)]
+struct Opts {
+    line_numbers: bool,
+    context: Option<usize>,
+    include_hidden: bool,
+}
+
+/// One matching line, pre-rendered, plus the sort key that makes `limit`
+/// truncation deterministic (#1131 A3).
+struct Hit {
+    path: PathBuf,
+    line: usize,
+    rendered: String,
+}
+
+/// Everything one scan learned, including what it could *not* read. Built on a
+/// blocking thread, rendered on the async one.
+#[derive(Default)]
+struct Report {
+    hits: Vec<Hit>,
+    total_matches: usize,
+    files_scanned: usize,
+    files_binary: usize,
+    files_unreadable: usize,
+    dirs_unreadable: usize,
+    /// Dot-entries and dot-directories the walk declined to enter because
+    /// `include_hidden` was false. Reported because a zero that skipped
+    /// `.github/workflows` is not a zero (#1131 A1).
+    hidden_skipped: usize,
+    files_too_large: usize,
+    entries: usize,
+    stopped_entries: bool,
+    stopped_time: bool,
+    hits_capped: bool,
+}
+
+impl Report {
+    /// True when the *count* is exact: neither bound stopped the walk. A
+    /// dropped render (`hits_capped`) does not affect the count, only the body.
+    fn count_is_exact(&self) -> bool {
+        !self.stopped_entries && !self.stopped_time
+    }
 }
 
 #[async_trait]
@@ -73,7 +171,10 @@ impl Tool for GrepTool {
     }
 
     fn description(&self) -> &str {
-        "Search for patterns in file contents. Supports literal string or regex search with context lines."
+        "Search for patterns in file contents. Supports literal string or regex search, one line per \
+         hit (`path:line:text`), and optional context lines. Hidden (dot) files and directories are \
+         skipped unless `include_hidden` is true; `.git`, `target`, `node_modules` and similar \
+         build/vendor trees are always skipped. Results are sorted by path then line."
     }
 
     fn input_schema(&self) -> Value {
@@ -105,17 +206,22 @@ impl Tool for GrepTool {
                 },
                 "context": {
                     "type": "integer",
-                    "description": "Number of context lines to show before and after match",
+                    "description": "Number of context lines to show before and after each match (context lines print as 'path-line-text')",
                     "minimum": 0
                 },
                 "file_pattern": {
                     "type": "string",
-                    "description": "File pattern to filter (e.g., '*.rs', '*.{js,ts}')"
+                    "description": "File pattern to filter, matched against the file name and the path relative to 'path' (e.g. '*.rs', '*.{js,ts}')"
                 },
                 "limit": {
                     "type": "integer",
-                    "description": "Maximum number of matches to return",
+                    "description": "Maximum number of matches to return (default 200); the summary still reports the true total",
                     "minimum": 1
+                },
+                "include_hidden": {
+                    "type": "boolean",
+                    "description": "Descend into hidden (dot) directories and search hidden (dot) files. Off by default, so '.github/workflows' is invisible without it. '.git', 'target', 'node_modules' stay skipped regardless.",
+                    "default": false
                 }
             },
             "required": ["pattern"]
@@ -146,7 +252,7 @@ impl Tool for GrepTool {
     async fn execute(&self, input: Value, context: &ToolExecutionContext) -> Result<ToolResult> {
         let mut input: GrepInput = serde_json::from_value(input)?;
 
-        // Default limit to prevent runaway searches
+        // Default limit to prevent runaway output
         if input.limit.is_none() {
             input.limit = Some(200);
         }
@@ -181,169 +287,415 @@ impl Tool for GrepTool {
             )));
         }
 
-        let mut matches = Vec::new();
-        let mut total_matches = 0;
-
-        if search_path.is_file() {
-            self.search_file(
-                &search_path,
-                &regex,
-                &input,
-                &mut matches,
-                &mut total_matches,
-            )
-            .await?;
-        } else {
-            self.search_directory(
-                &search_path,
-                &regex,
-                &input,
-                &mut matches,
-                &mut total_matches,
-            )
-            .await?;
-        }
-
-        if matches.is_empty() {
-            return Ok(ToolResult::success(format!(
-                "No matches found for pattern: '{}'",
-                input.pattern
-            )));
-        }
-
-        let output = matches.join("\n\n");
-        let summary = if let Some(_limit) = input.limit {
-            if total_matches > matches.len() {
-                format!(
-                    "\n\n({} matches shown, {} total)",
-                    matches.len(),
-                    total_matches
-                )
-            } else {
-                format!("\n\n({} matches)", total_matches)
+        // Compile the file filter once, brace-aware (#1131 B2).
+        let mut file_patterns: Vec<glob::Pattern> = Vec::new();
+        if let Some(ref raw) = input.file_pattern {
+            for expanded in expand_braces(raw) {
+                let compiled = glob::Pattern::new(&expanded).map_err(|e| {
+                    ToolError::InvalidInput(format!("Invalid file pattern '{}': {}", expanded, e))
+                })?;
+                file_patterns.push(compiled);
             }
-        } else {
-            format!("\n\n({} matches)", total_matches)
+        }
+
+        let opts = Opts {
+            line_numbers: input.line_numbers,
+            context: input.context,
+            include_hidden: input.include_hidden,
         };
 
-        Ok(ToolResult::success(format!("{}{}", output, summary)))
+        // The walk is blocking — run it off the async executor, exactly as
+        // `glob.rs` does after its 16-minute hang.
+        let root = search_path.clone();
+        let scan =
+            tokio::task::spawn_blocking(move || scan_tree(root, &regex, &file_patterns, opts));
+
+        // Backstop: the inner loop checks the same deadline, so this only fires
+        // if a single filesystem call blocks past it (a stuck network mount).
+        let mut report =
+            match tokio::time::timeout(WALK_TIMEOUT + Duration::from_secs(5), scan).await {
+                Ok(Ok(report)) => report,
+                Ok(Err(e)) => {
+                    return Ok(ToolResult::error(format!("grep scan failed: {e}")));
+                }
+                Err(_) => {
+                    return Ok(ToolResult::error(format!(
+                        "grep timed out after {}s scanning '{}'. The tree is too large or a \
+                     filesystem call is stuck — narrow `path` or pass a more specific \
+                     `file_pattern`.",
+                        WALK_TIMEOUT.as_secs(),
+                        search_path.display()
+                    )));
+                }
+            };
+
+        Ok(ToolResult::success(render(&input, &mut report)))
     }
 }
 
-impl GrepTool {
-    async fn search_file(
-        &self,
-        path: &Path,
-        regex: &regex::Regex,
-        input: &GrepInput,
-        matches: &mut Vec<String>,
-        total_matches: &mut usize,
-    ) -> Result<()> {
-        // Check file pattern filter
-        if let Some(ref pattern) = input.file_pattern {
-            let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            let glob_pattern = glob::Pattern::new(pattern)
-                .map_err(|e| ToolError::InvalidInput(format!("Invalid file pattern: {}", e)))?;
+/// Walk `root` and collect every matching line. Blocking on purpose: it is
+/// driven from [`tokio::task::spawn_blocking`], so the async executor is never
+/// held hostage by a slow tree.
+fn scan_tree(
+    root: PathBuf,
+    regex: &regex::Regex,
+    file_patterns: &[glob::Pattern],
+    opts: Opts,
+) -> Report {
+    let mut report = Report::default();
+    let deadline = Instant::now() + WALK_TIMEOUT;
 
-            if !glob_pattern.matches(file_name) {
-                return Ok(());
+    // A single file is searched directly — no walker, no pruning.
+    if root.is_file() {
+        report.entries = 1;
+        scan_file(&root, &root, regex, file_patterns, opts, &mut report);
+        return report;
+    }
+
+    let base = root.clone();
+    let include_hidden = opts.include_hidden;
+
+    // `filter_entry` is a pure predicate, so what it prunes is tallied through
+    // a shared counter and folded into the report after the walk. It must be
+    // `Send + Sync` because `WalkBuilder` requires that of its filter.
+    let hidden_skipped = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    // Cloned into the filter closure, which must own what it captures; the
+    // outer handle stays valid for the tally afterwards.
+    let hidden_skipped_in_filter = std::sync::Arc::clone(&hidden_skipped);
+
+    let mut builder = ignore::WalkBuilder::new(&root);
+    builder
+        // NEVER follow symlinks: a loop otherwise never terminates.
+        .follow_links(false)
+        // Descend into dot-directories (the override for #1131 A1) and disable
+        // every gitignore source, because a `.gitignore` (or the `*` one in
+        // ~/.opencrabs) must not hide the very files we were asked to search.
+        .hidden(false)
+        .git_ignore(false)
+        .git_global(false)
+        .git_exclude(false)
+        .ignore(false)
+        .parents(false)
+        // Prune build/vendor trees, and dot-directories when they were not
+        // asked for. `filter_entry` prunes the whole subtree, so a skipped
+        // directory costs one stat instead of a full descent.
+        //
+        // Pruned dot-directories are COUNTED: a zero that skipped
+        // `.github/workflows` is the headline defect in #1131, and it must be
+        // distinguishable from a genuine zero.
+        .filter_entry(move |e| {
+            if e.depth() == 0 {
+                return true;
             }
+            // `to_str()` is `Option<&str>`; a non-UTF-8 name simply is not one
+            // of the names we prune on.
+            let Some(name) = e.file_name().to_str() else {
+                return true;
+            };
+            if SKIP_DIRS.contains(&name) {
+                return false;
+            }
+            // Prune dot-DIRECTORIES here (the subtree is the expensive part)
+            // and let dot-FILES fall through to the loop, which counts them
+            // into the same tally.
+            if !include_hidden && name.starts_with('.') && e.file_type().is_some_and(|t| t.is_dir())
+            {
+                hidden_skipped_in_filter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return false;
+            }
+            true
+        });
+
+    for dent in builder.build() {
+        report.entries += 1;
+        if report.entries > MAX_ENTRIES {
+            report.stopped_entries = true;
+            break;
+        }
+        if Instant::now() >= deadline {
+            report.stopped_time = true;
+            break;
         }
 
-        let content = match fs::read_to_string(path).await {
-            Ok(c) => c,
-            Err(_) => return Ok(()), // Skip binary files or unreadable files
+        let dent = match dent {
+            Ok(d) => d,
+            // An unreadable directory is a hole in the answer, so it is counted
+            // rather than dropped (#1131 A2).
+            Err(_) => {
+                report.dirs_unreadable += 1;
+                continue;
+            }
         };
 
-        let lines: Vec<&str> = content.lines().collect();
-        let display_path = path.display().to_string();
-
-        for (line_num, line) in lines.iter().enumerate() {
-            if regex.is_match(line) {
-                *total_matches += 1;
-
-                // Check limit
-                if let Some(limit) = input.limit
-                    && matches.len() >= limit
-                {
-                    return Ok(());
-                }
-
-                let mut result = String::new();
-                result.push_str(&format!("{}:", display_path));
-
-                if input.line_numbers {
-                    result.push_str(&format!("{}:", line_num + 1));
-                }
-
-                // Add context before
-                if let Some(ctx) = input.context {
-                    let start = line_num.saturating_sub(ctx);
-                    for (i, line) in lines.iter().enumerate().skip(start).take(line_num - start) {
-                        result.push_str(&format!("\n  {}: {}", i + 1, line));
-                    }
-                }
-
-                // Add matching line
-                result.push_str(&format!("\n> {}", line));
-
-                // Add context after
-                if let Some(ctx) = input.context {
-                    let end = (line_num + ctx + 1).min(lines.len());
-                    for (i, line) in lines
-                        .iter()
-                        .enumerate()
-                        .skip(line_num + 1)
-                        .take(end - line_num - 1)
-                    {
-                        result.push_str(&format!("\n  {}: {}", i + 1, line));
-                    }
-                }
-
-                matches.push(result);
-            }
+        // Depth 0 is the root itself, which the filter already admitted.
+        if dent.depth() == 0 {
+            continue;
         }
 
-        Ok(())
+        let Some(file_type) = dent.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            continue;
+        }
+
+        let path = dent.path();
+
+        // `filter_entry` prunes dot-DIRECTORIES (counted there); dot-FILES are
+        // filtered here so the one flag means the same thing in `grep`, `glob`
+        // and `ls`. Both paths feed the same counter.
+        if !include_hidden
+            && path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with('.'))
+        {
+            report.hidden_skipped += 1;
+            continue;
+        }
+
+        if file_type.is_file() {
+            scan_file(path, &base, regex, file_patterns, opts, &mut report);
+        } else if file_type.is_symlink() && path.is_file() {
+            // A symlink to a regular file is searched (the old
+            // `path.is_file()` followed it); a symlink to a directory is not
+            // descended into, because that is the loop.
+            scan_file(path, &base, regex, file_patterns, opts, &mut report);
+        }
     }
 
-    fn search_directory<'a>(
-        &'a self,
-        dir: &'a PathBuf,
-        regex: &'a regex::Regex,
-        input: &'a GrepInput,
-        matches: &'a mut Vec<String>,
-        total_matches: &'a mut usize,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
-        Box::pin(async move {
-            let mut entries = fs::read_dir(dir).await.map_err(ToolError::Io)?;
+    report.hidden_skipped += hidden_skipped.load(std::sync::atomic::Ordering::Relaxed);
+    report
+}
 
-            while let Some(entry) = entries.next_entry().await.map_err(ToolError::Io)? {
-                let path = entry.path();
+/// Search one file, counting it in the report either way.
+fn scan_file(
+    path: &Path,
+    root: &Path,
+    regex: &regex::Regex,
+    file_patterns: &[glob::Pattern],
+    opts: Opts,
+    report: &mut Report,
+) {
+    // File pattern filter: matched against the file name AND the path relative
+    // to the search root, so both `*.rs` and `src/**/*.rs` work.
+    if !file_patterns.is_empty() {
+        let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let rel = path.strip_prefix(root).unwrap_or(path);
+        let matched = file_patterns
+            .iter()
+            .any(|pattern| pattern.matches(file_name) || pattern.matches_path(rel));
+        if !matched {
+            return;
+        }
+    }
 
-                // Check limit
-                if let Some(limit) = input.limit
-                    && matches.len() >= limit
-                {
-                    return Ok(());
-                }
+    // A grep that reads a multi-gigabyte file whole is a hang wearing a
+    // result. The cap is generous enough that no source file approaches it,
+    // and a skipped file is counted rather than dropped.
+    if let Ok(md) = std::fs::metadata(path)
+        && md.len() > MAX_FILE_BYTES
+    {
+        report.files_too_large += 1;
+        return;
+    }
 
-                if path.is_file() {
-                    self.search_file(&path, regex, input, matches, total_matches)
-                        .await?;
-                } else if path.is_dir() {
-                    // Skip hidden and heavy directories
-                    if let Some(name) = path.file_name().and_then(|n| n.to_str())
-                        && (name.starts_with('.') || SKIP_DIRS.contains(&name))
-                    {
-                        continue;
-                    }
-                    self.search_directory(&path, regex, input, matches, total_matches)
-                        .await?;
-                }
+    // Read bytes first so an unreadable file and a binary file are counted
+    // apart: they mean different things to whoever reads the summary.
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(_) => {
+            report.files_unreadable += 1;
+            return;
+        }
+    };
+    let content = match String::from_utf8(bytes) {
+        Ok(c) => c,
+        Err(_) => {
+            report.files_binary += 1;
+            return;
+        }
+    };
+    report.files_scanned += 1;
+
+    let lines: Vec<&str> = content.lines().collect();
+
+    for (idx, line) in lines.iter().enumerate() {
+        if !regex.is_match(line) {
+            continue;
+        }
+        // Count every match, even past the render cap, so the total in the
+        // summary is a real number rather than an artefact of `limit`.
+        report.total_matches += 1;
+        if report.hits.len() >= MAX_COLLECTED_MATCHES {
+            report.hits_capped = true;
+            continue;
+        }
+        report.hits.push(Hit {
+            path: path.to_path_buf(),
+            line: idx + 1,
+            rendered: render_hit(path, &lines, idx, opts),
+        });
+    }
+}
+
+/// Body of the result: one line per hit, sorted, truncated to `limit`, with a
+/// summary that never claims more certainty than the scan has.
+fn render(input: &GrepInput, report: &mut Report) -> String {
+    // Deterministic truncation (#1131 A3): readdir order must not decide which
+    // matches survive `limit`.
+    report
+        .hits
+        .sort_by(|a, b| a.path.cmp(&b.path).then(a.line.cmp(&b.line)));
+
+    let limit = input.limit.unwrap_or(usize::MAX);
+    let shown = report.hits.len().min(limit);
+    let total = report.total_matches;
+    let exact = report.count_is_exact();
+
+    let mut out = if total == 0 {
+        format!("No matches found for pattern: '{}'", input.pattern)
+    } else {
+        // With `context` each hit is a multi-line block; `--` between blocks is
+        // what `grep -C` prints and keeps two adjacent blocks distinguishable.
+        let separator = if input.context.is_some() {
+            "\n--\n"
+        } else {
+            "\n"
+        };
+        report
+            .hits
+            .iter()
+            .take(shown)
+            .map(|hit| hit.rendered.as_str())
+            .collect::<Vec<_>>()
+            .join(separator)
+    };
+
+    // Summary. `total` is exact only when the scan completed; otherwise it is a
+    // lower bound and says so — a fabricated exact count is worse than an
+    // honest floor.
+    if total == 0 {
+        out.push_str(&format!(
+            "\n\n(0 matches in {} file{})",
+            report.files_scanned,
+            plural(report.files_scanned)
+        ));
+    } else if shown < total || !exact {
+        out.push_str(&format!(
+            "\n\n({} shown of {}{} matches, sorted by path then line)",
+            shown,
+            if exact { "" } else { "at least " },
+            total
+        ));
+    } else {
+        out.push_str(&format!(
+            "\n\n({} match{} in {} file{})",
+            total,
+            if total == 1 { "" } else { "es" },
+            report.files_scanned,
+            plural(report.files_scanned)
+        ));
+    }
+
+    // What the walk declined to look at. A zero that skipped `.github/workflows`
+    // is the headline defect in #1131, so a caller must be able to tell it from
+    // a real zero — and, with `include_hidden` off, that is one flag away.
+    if report.hidden_skipped > 0 {
+        out.push_str(&format!(
+            "\n({} hidden entr{} skipped — pass `include_hidden: true` to search them)",
+            report.hidden_skipped,
+            if report.hidden_skipped == 1 {
+                "y"
+            } else {
+                "ies"
             }
-
-            Ok(())
-        })
+        ));
     }
+    if report.files_too_large > 0 {
+        out.push_str(&format!(
+            "\n({} file{} larger than {} MiB skipped)",
+            report.files_too_large,
+            plural(report.files_too_large),
+            MAX_FILE_BYTES / (1024 * 1024)
+        ));
+    }
+
+    // What could not be read (#1131 A2). A zero with unread files in it is not
+    // a clean zero, so this rides in the result rather than a log line.
+    if report.files_binary > 0 || report.files_unreadable > 0 || report.dirs_unreadable > 0 {
+        out.push_str(&format!(
+            "\n(scanned {} files; skipped {} binary/non-UTF-8, {} unreadable files, \
+             {} unreadable directories)",
+            report.files_scanned,
+            report.files_binary,
+            report.files_unreadable,
+            report.dirs_unreadable
+        ));
+    }
+
+    // Bounds. Each one is loud: a truncated scan must never read as a complete
+    // answer.
+    if report.stopped_entries {
+        out.push_str(&format!(
+            "\n(stopped after {MAX_ENTRIES} entries — tree too large; pass a narrower `path`)"
+        ));
+    }
+    if report.stopped_time {
+        out.push_str(&format!(
+            "\n(timed out after {}s — results are INCOMPLETE; pass a narrower `path` or a more \
+             specific `file_pattern`)",
+            WALK_TIMEOUT.as_secs()
+        ));
+    }
+    if report.hits_capped {
+        out.push_str(&format!(
+            "\n(stopped rendering hits after {MAX_COLLECTED_MATCHES}; the match count above is \
+             still exact)"
+        ));
+    }
+
+    out
+}
+
+fn plural(n: usize) -> &'static str {
+    if n == 1 { "" } else { "s" }
+}
+
+/// Render one hit as `path:line:text` (#1131 B1). With `context`, the match line
+/// keeps `:` separators and its neighbours use `-`, which is exactly the shape
+/// `grep -C` prints and what `cut`/`awk` already understand.
+fn render_hit(path: &Path, lines: &[&str], idx: usize, opts: Opts) -> String {
+    let p = path.display();
+    let ctx = opts.context.unwrap_or(0);
+
+    if ctx == 0 {
+        return if opts.line_numbers {
+            format!("{p}:{}:{}", idx + 1, lines[idx])
+        } else {
+            format!("{p}:{}", lines[idx])
+        };
+    }
+
+    let start = idx.saturating_sub(ctx);
+    let end = (idx + ctx + 1).min(lines.len());
+    let mut out = String::new();
+
+    // Enumerate the slice rather than ranging over indices: clippy's
+    // `needless_range_loop` is right that this is clearer, and `-D warnings`
+    // makes it a build error.
+    for (i, line) in lines[start..end].iter().enumerate() {
+        let offset = start + i;
+        if i > 0 {
+            out.push('\n');
+        }
+        let sep = if offset == idx { ':' } else { '-' };
+        if opts.line_numbers {
+            out.push_str(&format!("{p}{sep}{}{sep}{line}", offset + 1));
+        } else {
+            out.push_str(&format!("{p}{sep}{line}"));
+        }
+    }
+
+    out
 }

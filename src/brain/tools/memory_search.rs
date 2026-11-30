@@ -54,7 +54,7 @@ impl Tool for MemorySearchTool {
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": "Natural language search query. For code structure over indexed external paths (callers, definitions, references), phrase it naturally: \"who calls X\", \"where is X defined\" — routes to the code symbol graph."
+                    "description": "Natural language search query. For code structure over indexed external paths (callers, definitions, references), phrase it naturally: \"who calls X\", \"where is X defined\" — routes to the code symbol graph. X may be path-qualified (\"who calls importlib.util.spec_from_loader\", \"who calls a::b::c\"): the whole dotted or `::` name is matched, and its bare tail is used only as a fallback."
                 },
                 "n": {
                     "type": "integer",

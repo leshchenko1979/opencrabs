@@ -1,6 +1,19 @@
 //! Glob Pattern Matching Tool
 //!
 //! Find files matching glob patterns.
+//!
+//! #1131 added brace expansion (`{a,b}`), which the schema had advertised since
+//! the tool shipped and which `glob::Pattern` has never supported: it treats
+//! `{` and `}` as literal characters, so `src/brain/tools/{grep,glob}.rs`
+//! matched nothing at all. The expansion is done here, in
+//! [`expand_braces`], rather than by switching to `globset` — `globset` is in
+//! the tree only as a transitive dependency of `ignore`, and promoting it would
+//! mean a `Cargo.lock` regeneration.
+//!
+//! It also added `respect_gitignore` (default `false`, so nothing changes for
+//! existing callers). The walk deliberately ignores `.gitignore` by default: a
+//! `*`-style ignore file in `~/.opencrabs` would hide the very files a
+//! file-find was asked for.
 
 use super::error::{Result, ToolError};
 use super::r#trait::{Tool, ToolCapability, ToolExecutionContext, ToolResult};
@@ -28,6 +41,103 @@ struct GlobInput {
     /// Include hidden files
     #[serde(default)]
     include_hidden: bool,
+
+    /// Honour `.gitignore` / `.ignore` files while walking
+    #[serde(default)]
+    respect_gitignore: bool,
+}
+
+/// Expand `{a,b,c}` alternations into a list of plain glob patterns.
+///
+/// `*.{rs,md}` becomes `["*.rs", "*.md"]`; nested groups
+/// (`src/{a,{b,c}}/*.rs`) expand recursively. A brace group with no top-level
+/// comma is **not** an alternation — bash leaves `{a}` literal — so it is
+/// returned unchanged. An unterminated `{` is also left alone: silently
+/// rewriting a malformed pattern would hide the caller's mistake.
+///
+/// Returns at least one pattern, so callers can always iterate.
+pub fn expand_braces(pattern: &str) -> Vec<String> {
+    match find_brace_group(pattern) {
+        None => vec![pattern.to_string()],
+        Some((start, end, alternatives)) => {
+            let prefix = &pattern[..start];
+            let suffix = &pattern[end + 1..];
+            let mut out = Vec::new();
+            for alt in alternatives {
+                let candidate = format!("{prefix}{alt}{suffix}");
+                for expanded in expand_braces(&candidate) {
+                    if !out.contains(&expanded) {
+                        out.push(expanded);
+                    }
+                }
+            }
+            out
+        }
+    }
+}
+
+/// Locate the first brace group that is a real alternation.
+///
+/// Returns `(open_index, close_index, alternatives)`, where the indices span
+/// `{` through `}` inclusive. `None` when there is no `{`, when a group is
+/// unterminated, or when the first group has no top-level comma.
+fn find_brace_group(pattern: &str) -> Option<(usize, usize, Vec<String>)> {
+    let bytes = pattern.as_bytes();
+    let mut open = None;
+    let mut depth = 0usize;
+
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'{' => {
+                if open.is_none() {
+                    open = Some(i);
+                }
+                depth += 1;
+            }
+            b'}' => {
+                let Some(start) = open else { continue };
+                depth -= 1;
+                if depth == 0 {
+                    let alternatives = split_top_level(&pattern[start + 1..i]);
+                    // A single alternative with no comma is literal braces.
+                    if alternatives.len() > 1 {
+                        return Some((start, i, alternatives));
+                    }
+                    // Not an alternation: keep looking past this group.
+                    open = None;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    None
+}
+
+/// Split a brace body on commas that are not inside a nested brace group.
+fn split_top_level(body: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut current = String::new();
+
+    for ch in body.chars() {
+        match ch {
+            '{' => {
+                depth += 1;
+                current.push(ch);
+            }
+            '}' => {
+                depth = depth.saturating_sub(1);
+                current.push(ch);
+            }
+            ',' if depth == 0 => {
+                parts.push(std::mem::take(&mut current));
+            }
+            _ => current.push(ch),
+        }
+    }
+    parts.push(current);
+    parts
 }
 
 #[async_trait]
@@ -37,7 +147,9 @@ impl Tool for GlobTool {
     }
 
     fn description(&self) -> &str {
-        "Find files matching a glob pattern. Supports wildcards: * (any chars), ** (recursive directories), ? (single char), [abc] (char class)."
+        "Find files matching a glob pattern. Supports wildcards: * (any chars), ** (recursive \
+         directories), ? (single char), [abc] (char class), and {a,b} alternation. Hidden (dot) \
+         files are excluded unless `include_hidden` is true."
     }
 
     fn input_schema(&self) -> Value {
@@ -60,6 +172,11 @@ impl Tool for GlobTool {
                 "include_hidden": {
                     "type": "boolean",
                     "description": "Include hidden files (starting with .)",
+                    "default": false
+                },
+                "respect_gitignore": {
+                    "type": "boolean",
+                    "description": "Honour .gitignore/.ignore files while walking. Off by default: an ignore file must not hide the files a find was asked for.",
                     "default": false
                 }
             },
@@ -105,15 +222,24 @@ impl Tool for GlobTool {
             )));
         }
 
-        // Compile the pattern once and match it against each walked path,
+        // Compile the pattern(s) once and match each against every walked path,
         // rather than letting the `glob` crate drive the filesystem walk. The
         // crate's walk follows symlinks (a loop hangs forever), has no time or
         // entry bound, and runs synchronously on the async executor — a `**`
         // from a large home dir once hung for 16+ minutes in production.
-        let pattern = glob::Pattern::new(&input.pattern)
-            .map_err(|e| ToolError::InvalidInput(format!("Invalid glob pattern: {}", e)))?;
+        //
+        // Brace alternation (#1131 C1) expands to N plain patterns matched
+        // with OR semantics; a single pattern compiles to a one-element list.
+        let patterns: Vec<glob::Pattern> = expand_braces(&input.pattern)
+            .iter()
+            .map(|p| {
+                glob::Pattern::new(p)
+                    .map_err(|e| ToolError::InvalidInput(format!("Invalid glob pattern: {}", e)))
+            })
+            .collect::<Result<Vec<_>>>()?;
 
         let include_hidden = input.include_hidden;
+        let respect_gitignore = input.respect_gitignore;
         let limit = input.limit;
         let base = base_dir.clone();
 
@@ -128,14 +254,14 @@ impl Tool for GlobTool {
             builder
                 // NEVER follow symlinks — this is the loop that hung for minutes.
                 .follow_links(false)
-                // Descend into dotdirs (the target may live under ~/.opencrabs),
-                // but disable all gitignore handling so a `.gitignore` (e.g. the
-                // `*` one in ~/.opencrabs) doesn't hide the very files we seek.
+                // Descend into dotdirs (the target may live under ~/.opencrabs).
                 .hidden(false)
-                .git_ignore(false)
-                .git_global(false)
-                .git_exclude(false)
-                .ignore(false)
+                // Gitignore handling is opt-in: a `.gitignore` (e.g. the `*` one
+                // in ~/.opencrabs) must not hide the very files we seek.
+                .git_ignore(respect_gitignore)
+                .git_global(respect_gitignore)
+                .git_exclude(respect_gitignore)
+                .ignore(respect_gitignore)
                 .parents(false)
                 // Prune notorious heavyweight dirs that blow up walk time and are
                 // never what a file-find wants.
@@ -164,7 +290,7 @@ impl Tool for GlobTool {
                 };
                 let path = dent.path();
                 let rel = path.strip_prefix(&base).unwrap_or(path);
-                if !pattern.matches_path(rel) {
+                if !patterns.iter().any(|p| p.matches_path(rel)) {
                     continue;
                 }
                 // Preserve the original "skip dot-FILES unless include_hidden"

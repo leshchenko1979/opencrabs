@@ -356,6 +356,7 @@ Born from two real incidents (#646, #1178): hard-coded fixture constants broke o
 | Tests — Memory Chunker | 8 | `src/tests/memory_chunker_test.rs` |
 | Tests — Memory Collection Routing | 4 | `src/tests/memory_collection_routing_test.rs` |
 | Tests — Memory Db | 7 | `src/tests/memory_db_test.rs` |
+| Tests — Memory Dotted Callee Query | 8 | `src/tests/memory_dotted_callee_query_test.rs` |
 | Tests — Memory Embedding Gate | 5 | `src/tests/memory_embedding_gate_test.rs` |
 | Tests — Memory Embedding Key | 7 | `src/tests/memory_embedding_key_test.rs` |
 | Tests — Memory External Sweep | 4 | `src/tests/memory_external_sweep_test.rs` |
@@ -375,6 +376,7 @@ Born from two real incidents (#646, #1178): hard-coded fixture constants broke o
 | Tests — Memory Store | 8 | `src/tests/memory_store_test.rs` |
 | Tests — Memory Symbol Extractor | 5 | `src/tests/memory_symbol_extractor_test.rs` |
 | Tests — Memory Symbol Extractor Tree | 11 | `src/tests/memory_symbol_extractor_tree_test.rs` |
+| Tests — Memory Vector Scan Cap | 3 | `src/tests/memory_vector_scan_cap_test.rs` |
 | Tests — Menu Auto Solo | 6 | `src/tests/menu_auto_solo_test.rs` |
 | Tests — Menu Refresh | 5 | `src/tests/menu_refresh_test.rs` |
 | Tests — Merge Provider Keys | 12 | `src/tests/merge_provider_keys_test.rs` |
@@ -777,6 +779,7 @@ Born from two real incidents (#646, #1178): hard-coded fixture constants broke o
 | Tests — Tool Execution Stats | 2 | `src/tests/tool_execution_stats_test.rs` |
 | Tests — Tool Loop Helpers | 40 | `src/tests/tool_loop_helpers_test.rs` |
 | Tests — Tool Name Heal | 11 | `src/tests/tool_name_heal_test.rs` |
+| Tests — Tool Parity 1131 | 25 | `src/tests/tool_parity_1131_test.rs` |
 | Tests — Tool Process Kill On Drop | 2 | `src/tests/tool_process_kill_on_drop_test.rs` |
 | Tests — Tool Repeat | 13 | `src/tests/tool_repeat_test.rs` |
 | Tests — Tool Search Activation | 5 | `src/tests/tool_search_activation_test.rs` |

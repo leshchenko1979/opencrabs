@@ -217,6 +217,8 @@ pub mod cli_silent_failure_test;
 pub mod cli_supported_models_test;
 pub mod cli_test;
 pub mod clipboard_image_paste_test;
+#[cfg(feature = "codemode")]
+pub mod codemode_test;
 pub mod codex_cli_test;
 pub mod collapse_build_output_test;
 pub mod collapse_home_test;
@@ -425,9 +427,12 @@ pub mod memory_chunker_test;
 pub mod memory_code_graph_line_contract_test;
 pub mod memory_collection_routing_test;
 pub mod memory_db_test;
+#[cfg(feature = "code-graph")]
+pub mod memory_dotted_callee_query_test;
 pub mod memory_embedding_key_test;
 pub mod memory_external_sweep_test;
 pub mod memory_external_test;
+pub mod memory_fts_stopword_test;
 #[cfg(feature = "code-graph")]
 pub mod memory_gc_graph_survival_test;
 #[cfg(feature = "code-graph")]
@@ -452,6 +457,7 @@ pub mod memory_store_profile_test;
 pub mod memory_store_test;
 #[cfg(feature = "code-graph")]
 pub mod memory_symbol_extractor_test;
+pub mod memory_vector_scan_cap_test;
 pub mod menu_auto_solo_test;
 #[cfg(feature = "telegram")]
 pub mod menu_refresh_test;
@@ -628,6 +634,7 @@ pub mod telegram_video_tool_arm_test;
 pub mod telegram_voice_thread_test;
 pub mod thinking_drop_on_receipt_test;
 pub mod timeout_resolution_test;
+pub mod tool_parity_1131_test;
 pub mod tool_search_child_registry_test;
 pub mod tool_spill_preview_cap_test;
 pub mod tools_md_regression_test;
@@ -1197,6 +1204,7 @@ pub mod telegram_plan_finalize_test;
 pub mod telegram_plan_render_test;
 pub mod telegram_plan_review_test;
 pub mod telegram_pre_tool_rolling_test;
+pub mod telegram_queue_surface_route_test;
 pub mod telegram_quiet_mode_test;
 pub mod telegram_quote_reply_test;
 pub mod telegram_react_delivery_test;

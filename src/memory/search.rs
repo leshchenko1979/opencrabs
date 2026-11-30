@@ -29,6 +29,21 @@ pub(crate) const IMPACT_MAX_DEPTH: usize = 2;
 #[cfg(feature = "code-graph")]
 pub(crate) const MAX_IMPACT_ROWS: usize = 50;
 
+/// The symbol class every structural pattern captures (#1091): one identifier
+/// segment followed by any number of `.`- or `::`-joined segments.
+///
+/// A symbol in the graph is EITHER bare (`clone`) or path-qualified
+/// (`importlib.util.spec_from_loader`, `super::embedding::run_api_backfill`,
+/// `Vec::new`) and the qualified form is stored WHOLE — so the query parser
+/// must capture it whole. The identifier-only class this replaces truncated
+/// `who calls a.b.c` to `a` before the lookup ever ran, which made the 49% of
+/// Python edges that carry a module path (2,310 of 4,698 on the live index)
+/// unaddressable by any structural verb. Same defect class as #1071, one
+/// layer earlier: #1071 taught the LOOKUP to reach a qualified edge from a
+/// bare name, this teaches the PARSER to hand it the qualified name.
+#[cfg(feature = "code-graph")]
+const SYMBOL_PATH: &str = r"[a-zA-Z_][a-zA-Z0-9_]*(?:(?:\.|::)[a-zA-Z_][a-zA-Z0-9_]*)*";
+
 /// Detect if a query is asking for structural code relationships.
 ///
 /// Returns `Some((query_type, symbol))` where query_type is one of:
@@ -45,62 +60,86 @@ pub(crate) fn detect_structural_query(query: &str) -> Option<(String, String)> {
     // "who calls X transitively" / "transitive callers of X" → impact chain (#89).
     // MUST precede the plain "who calls X" pattern, which would otherwise
     // swallow the same query and answer depth-0 only.
-    if let Some(caps) = regex::Regex::new(
-        r"(?i)(?:who\s+calls|transitive\s+callers\s+of)\s+([a-zA-Z_][a-zA-Z0-9_]*)\s+transitively",
+    if let Some(caps) = structural_regex(
+        r"(?i)(?:who\s+calls|transitive\s+callers\s+of)\s+({SYMBOL_PATH})\s+transitively",
     )
-    .ok()
     .and_then(|re| re.captures(&query_lower))
     {
         return Some(("impact".to_string(), caps[1].to_string()));
     }
 
     // "impact of X" / "what breaks if I change X" → impact chain (#89)
-    if let Some(caps) = regex::Regex::new(
-        r"(?i)(?:impact\s+(?:of|for)|what\s+breaks\s+if\s+(?:i|we)\s+(?:change|touch|modify))\s+([a-zA-Z_][a-zA-Z0-9_]*)",
+    if let Some(caps) = structural_regex(
+        r"(?i)(?:impact\s+(?:of|for)|what\s+breaks\s+if\s+(?:i|we)\s+(?:change|touch|modify))\s+({SYMBOL_PATH})",
     )
-    .ok()
     .and_then(|re| re.captures(&query_lower))
     {
         return Some(("impact".to_string(), caps[1].to_string()));
     }
 
     // "who calls X" / "what calls X" → find callers of X
-    if let Some(caps) = regex::Regex::new(r"(?i)(who|what)\s+calls\s+([a-zA-Z_][a-zA-Z0-9_]*)")
-        .ok()
+    if let Some(caps) = structural_regex(r"(?i)(who|what)\s+calls\s+({SYMBOL_PATH})")
         .and_then(|re| re.captures(&query_lower))
     {
         return Some(("calls".to_string(), caps[2].to_string()));
     }
 
     // "what does X call" / "what X calls" → find callees of X
-    if let Some(caps) = regex::Regex::new(r"(?i)what\s+(?:does\s+)?([a-zA-Z_][a-zA-Z0-9_]*)\s+call")
-        .ok()
+    if let Some(caps) = structural_regex(r"(?i)what\s+(?:does\s+)?({SYMBOL_PATH})\s+call")
         .and_then(|re| re.captures(&query_lower))
     {
         return Some(("called_by".to_string(), caps[1].to_string()));
     }
 
     // "show implementations of X" / "who implements X" → find impl blocks
-    if let Some(caps) = regex::Regex::new(
-        r"(?i)(?:show\s+)?(?:implementations?\s+of|who\s+implements)\s+([a-zA-Z_][a-zA-Z0-9_]*)",
+    if let Some(caps) = structural_regex(
+        r"(?i)(?:show\s+)?(?:implementations?\s+of|who\s+implements)\s+({SYMBOL_PATH})",
     )
-    .ok()
     .and_then(|re| re.captures(&query_lower))
     {
         return Some(("implements".to_string(), caps[1].to_string()));
     }
 
     // "where is X defined" / "show definition of X" → find symbol definition
-    if let Some(caps) = regex::Regex::new(
-        r"(?i)(?:where\s+is|show\s+(?:the\s+)?definition\s+of)\s+([a-zA-Z_][a-zA-Z0-9_]*)",
-    )
-    .ok()
-    .and_then(|re| re.captures(&query_lower))
+    if let Some(caps) =
+        structural_regex(r"(?i)(?:where\s+is|show\s+(?:the\s+)?definition\s+of)\s+({SYMBOL_PATH})")
+            .and_then(|re| re.captures(&query_lower))
     {
         return Some(("defined_in".to_string(), caps[1].to_string()));
     }
 
     None
+}
+
+/// Compile one structural pattern with [`SYMBOL_PATH`] substituted into its
+/// single `{SYMBOL_PATH}` placeholder (#1091).
+///
+/// The placeholder keeps the four verbs on ONE character class: before this,
+/// each pattern carried its own copy of `[a-zA-Z_][a-zA-Z0-9_]*`, so widening
+/// the capture for qualified names meant editing four regexes and hoping none
+/// was missed. `None` on a bad pattern (unreachable — the templates are
+/// literal) matches the `.ok()?` shape the callers already had: a broken
+/// pattern must degrade to a conceptual search, never panic on a user query.
+#[cfg(feature = "code-graph")]
+fn structural_regex(template: &str) -> Option<regex::Regex> {
+    let pattern = template.replace("{SYMBOL_PATH}", SYMBOL_PATH);
+    regex::Regex::new(&pattern).ok()
+}
+
+/// The last segment of a (possibly path-qualified) symbol (#1091):
+/// `importlib.util.spec_from_loader` → `spec_from_loader`,
+/// `super::embedding::run_api_backfill` → `run_api_backfill`. A bare name is
+/// its own tail, so every caller that passes a bare query is unaffected.
+#[cfg(feature = "code-graph")]
+fn bare_tail(symbol: &str) -> &str {
+    symbol.rsplit(['.', ':']).next().unwrap_or(symbol)
+}
+
+/// True when the query names a path rather than one bare identifier — the
+/// case #1091 made reachable at all.
+#[cfg(feature = "code-graph")]
+fn is_qualified(symbol: &str) -> bool {
+    bare_tail(symbol) != symbol
 }
 
 /// Execute a structural query against the symbol graph.
@@ -127,14 +166,24 @@ pub(crate) fn search_symbol_graph(
             // switches to a per-file rollup on mega-sets (#89).
             //
             // #1071: call_edges stores callee_symbol EITHER bare (`clone`)
-            // or path-qualified (`super::embedding::run_api_backfill`), while
-            // the structural query extracts a bare identifier — the exact
-            // match below can never see the qualified 22% of edges. Exact
-            // first (unchanged behaviour for the 78%); when it comes back
-            // empty, fall back to the bare-name projection, which returns the
-            // stored form that matched so an ambiguous name (`new` →
-            // `Vec::new` / `Arc::new` / …) can be grouped per source instead
-            // of printing a flat multi-thousand-row list.
+            // or path-qualified (`super::embedding::run_api_backfill`), so a
+            // bare query needs the exact match AND the bare-name projection
+            // to see the qualified remainder. #1091 extends the same two-step
+            // to a QUALIFIED query, which the parser could not even produce
+            // before: the exact match resolves the stored qualified form, and
+            // the projection (keyed on the tail) resolves a graph that stored
+            // the bare name instead. Exact first (unchanged behaviour for the
+            // 78%); the projection returns the stored form that matched so an
+            // ambiguous name (`new` → `Vec::new` / `Arc::new` / …) can be
+            // grouped per source instead of printing a flat
+            // multi-thousand-row list.
+            //
+            // Known boundary, deliberate: when the exact match DOES hit, the
+            // bare-tail edges of the same function are not unioned in, so a
+            // qualified query reports the edges stored under the qualified
+            // spelling only. Unioning would silently widen every `Vec::new`
+            // answer with rows stored as plain `new`; the qualified form is
+            // the unambiguous handle, and that is what it answers for.
             let callers = store.query_callers_of(symbol)?;
             let total = callers.len();
             if total > MAX_CALLER_LINE_ROWS {
@@ -144,7 +193,28 @@ pub(crate) fn search_symbol_graph(
                 // Exact came back empty: the bare name lives on qualified
                 // edges only. Grouped fetch gives one (stored_form, rows)
                 // batch per distinct source, sorted deterministically.
-                let grouped = store.query_callers_of_qualified_grouped(symbol)?;
+                //
+                // #1091: the projection compares a stored edge's bare TAIL
+                // to the key, so the key must be a tail too. Keyed on the
+                // whole query (as before this fix), a qualified query
+                // (`importlib.util.spec_from_loader`) could never equal one
+                // and dead-ended exactly where #1071's fallback was meant to
+                // reach. Two stages, cheapest first:
+                //   1. the query itself — identical to #1071 for a bare query
+                //      (its tail IS the query), and it still catches a stored
+                //      form that only GAINS a prefix (`x.a.b.c` for `a.b.c`);
+                //   2. the query's tail — a qualified query against a graph
+                //      that stores the bare name (`store.insert_symbol` →
+                //      `insert_symbol`, which is how the Rust walk normalizes
+                //      a method call), or whose tail is ambiguous (`new` →
+                //      `Vec::new` / `Arc::new`), still answers, and the
+                //      grouped rendering names each stored source so the
+                //      ambiguity stays visible instead of collapsing into a
+                //      silent empty result.
+                let mut grouped = store.query_callers_of_qualified_grouped(symbol)?;
+                if grouped.is_empty() && is_qualified(symbol) {
+                    grouped = store.query_callers_of_qualified_grouped(bare_tail(symbol))?;
+                }
                 if grouped.is_empty() {
                     return Ok(vec![]);
                 }
@@ -227,8 +297,23 @@ pub(crate) fn search_symbol_graph(
             Ok(results)
         }
         "called_by" => {
-            // Find what this symbol calls
-            let callees = store.query_callees_of(symbol)?;
+            // Find what this symbol calls.
+            //
+            // #1091: `call_edges.caller_symbol` is BARE by construction —
+            // both extractors record the enclosing function's own name — so a
+            // qualified query (`Type::method`, `module.func`) can only resolve
+            // through its tail. Exact first (a bare query resolves here and
+            // behaves exactly as before), then the tail when the query is
+            // qualified. `resolved` is what the lines and the truncation
+            // marker name, so the answer says which symbol was actually
+            // walked rather than echoing a path that matched nothing.
+            let mut callees = store.query_callees_of(symbol)?;
+            let mut resolved = symbol;
+            if callees.is_empty() && is_qualified(symbol) {
+                let tail = bare_tail(symbol);
+                callees = store.query_callees_of(tail)?;
+                resolved = tail;
+            }
             let total = callees.len();
             let mut results: Vec<MemoryResult> = callees
                 .into_iter()
@@ -236,20 +321,32 @@ pub(crate) fn search_symbol_graph(
                 .take(n)
                 .map(|(callee, file_path, line)| MemoryResult {
                     path: file_path,
-                    snippet: format!("{} calls {} at line {}", symbol, callee, line),
+                    snippet: format!("{} calls {} at line {}", resolved, callee, line),
                     rank: 1.0,
                     corpus: COLLECTION_EXTERNAL,
                 })
                 .collect();
             if offset + results.len() < total {
                 let remaining = total - offset - results.len();
-                results.push(truncation_marker("callees", symbol, remaining));
+                results.push(truncation_marker("callees", resolved, remaining));
             }
             Ok(results)
         }
         "impact" => {
             // Transitive callers, indented by depth, breadth-capped (#89).
-            let rows = store.query_transitive_callers(symbol, IMPACT_MAX_DEPTH)?;
+            //
+            // #1091: the recursive seed already matches a stored callee by
+            // exact name OR by bare tail (#1071), so a qualified query lands
+            // on a dotted edge directly — but a graph that stores the bare
+            // form needs the tail, exactly as `called_by` does. `resolved`
+            // names what was actually walked.
+            let mut rows = store.query_transitive_callers(symbol, IMPACT_MAX_DEPTH)?;
+            let mut resolved = symbol;
+            if rows.is_empty() && is_qualified(symbol) {
+                let tail = bare_tail(symbol);
+                rows = store.query_transitive_callers(tail, IMPACT_MAX_DEPTH)?;
+                resolved = tail;
+            }
             let total = rows.len();
             let mut results: Vec<MemoryResult> = rows
                 .into_iter()
@@ -258,7 +355,7 @@ pub(crate) fn search_symbol_graph(
                 .map(|(caller, file_path, line, depth)| MemoryResult {
                     path: file_path,
                     snippet: format!(
-                        "{indent}{caller} calls {symbol} at line {line} (depth {depth})",
+                        "{indent}{caller} calls {resolved} at line {line} (depth {depth})",
                         indent = "  ".repeat(depth.saturating_sub(1))
                     ),
                     rank: 1.0,
@@ -267,13 +364,25 @@ pub(crate) fn search_symbol_graph(
                 .collect();
             if offset + results.len() < total {
                 let remaining = total - offset - results.len();
-                results.push(truncation_marker("transitive callers", symbol, remaining));
+                results.push(truncation_marker("transitive callers", resolved, remaining));
             }
             Ok(results)
         }
         "implements" | "defined_in" => {
-            // Find symbol definitions
-            let symbols = store.query_symbols_by_name(symbol)?;
+            // Find symbol definitions.
+            //
+            // #1091: `symbols.symbol_name` holds a bare function/method/type
+            // name (imports keep their full path), so — exactly as in
+            // `called_by` — a qualified query resolves through its tail. Exact
+            // first keeps bare queries byte-identical to before; `resolved` is
+            // what the lines name.
+            let mut symbols = store.query_symbols_by_name(symbol)?;
+            let mut resolved = symbol;
+            if symbols.is_empty() && is_qualified(symbol) {
+                let tail = bare_tail(symbol);
+                symbols = store.query_symbols_by_name(tail)?;
+                resolved = tail;
+            }
             let total = symbols.len();
             let mut results: Vec<MemoryResult> = symbols
                 .into_iter()
@@ -283,7 +392,7 @@ pub(crate) fn search_symbol_graph(
                     path: file_path,
                     snippet: format!(
                         "{} {} defined at lines {}-{}",
-                        kind, symbol, start_line, end_line
+                        kind, resolved, start_line, end_line
                     ),
                     rank: 1.0,
                     corpus: COLLECTION_EXTERNAL,
@@ -291,7 +400,7 @@ pub(crate) fn search_symbol_graph(
                 .collect();
             if offset + results.len() < total {
                 let remaining = total - offset - results.len();
-                results.push(truncation_marker("definitions", symbol, remaining));
+                results.push(truncation_marker("definitions", resolved, remaining));
             }
             Ok(results)
         }
@@ -432,6 +541,9 @@ pub(crate) async fn search_core(
     if fts_query.is_empty() {
         return Ok(vec![]);
     }
+    // #1129: when the AND of the content terms matches nothing (one term is
+    // absent from the corpus), retry once as OR over the same terms.
+    let or_fts_query = sanitize_fts_query_or(query);
 
     let query_owned = query.to_string();
 
@@ -466,9 +578,11 @@ pub(crate) async fn search_core(
             .map_err(|e| format!("Store lock poisoned: {e}"))?;
         let home = crate::config::opencrabs_home();
 
-        let fts_results = store
-            .search_fts(&fts_query, n, collection)
-            .map_err(|e| format!("FTS search failed: {e}"))?;
+        let fts_results = fts_with_or_fallback(&fts_query, or_fts_query.as_deref(), |q| {
+            store
+                .search_fts(q, n, collection)
+                .map_err(|e| format!("FTS search failed: {e}"))
+        })?;
 
         // Hybrid path: combine FTS + vector results via Reciprocal Rank Fusion
         if let Some(ref query_emb) = query_embedding {
@@ -543,6 +657,8 @@ pub async fn search_brain(
     if fts_query.is_empty() {
         return Ok(vec![]);
     }
+    // #1129: same AND-then-OR fallback as `search_core`.
+    let or_fts_query = sanitize_fts_query_or(query);
 
     tokio::task::spawn_blocking(move || {
         let store = store
@@ -550,9 +666,11 @@ pub async fn search_brain(
             .map_err(|e| format!("Store lock poisoned: {e}"))?;
         let home = crate::config::opencrabs_home();
 
-        let fts_results = store
-            .search_fts(&fts_query, n, Some(COLLECTION_BRAIN))
-            .map_err(|e| format!("FTS search failed: {e}"))?;
+        let fts_results = fts_with_or_fallback(&fts_query, or_fts_query.as_deref(), |q| {
+            store
+                .search_fts(q, n, Some(COLLECTION_BRAIN))
+                .map_err(|e| format!("FTS search failed: {e}"))
+        })?;
 
         Ok(fts_results
             .iter()
@@ -696,9 +814,64 @@ pub(crate) fn resolve_path(home: &Path, collection: &str, doc_path: &str) -> Str
     p.to_string_lossy().to_string()
 }
 
-/// Sanitize a search query for FTS5: wrap each word in double quotes
-/// to avoid syntax errors from special characters, then join with spaces (implicit AND).
-pub(crate) fn sanitize_fts_query(query: &str) -> String {
+/// English stopwords dropped before building an FTS5 expression (#1129).
+///
+/// A natural-language query is mostly function words. Quoted as
+/// `"where" "is" "the"` they carry full BM25 weight and drown the content
+/// terms, so the lexical leg ranks the wrong document first. Dropping them
+/// leaves the AND of the surviving content terms, which is what the query
+/// actually meant. One module-level table, so there is exactly one place to
+/// extend it.
+static FTS_STOPWORDS: &[&str] = &[
+    "a", "an", "and", "are", "as", "at", "be", "by", "did", "do", "does", "for", "from", "how",
+    "in", "is", "it", "its", "of", "on", "or", "that", "the", "their", "there", "this", "to",
+    "was", "were", "what", "when", "where", "which", "who", "why", "with",
+];
+
+/// Shortest token kept in an FTS expression (#1129).
+const FTS_MIN_TERM_LEN: usize = 2;
+
+/// True when a quote-stripped token is a stopword or shorter than
+/// [`FTS_MIN_TERM_LEN`]. Compared case-insensitively.
+fn is_fts_noise(token: &str) -> bool {
+    if token.chars().count() < FTS_MIN_TERM_LEN {
+        return true;
+    }
+    let lower = token.to_lowercase();
+    FTS_STOPWORDS.contains(&lower.as_str())
+}
+
+/// The content terms of a query: quote-stripped tokens that survive the
+/// stopword and minimum-length filter, in query order. The one place the
+/// filter is applied, so the AND and OR expressions can never disagree about
+/// which terms count.
+fn fts_content_terms(query: &str) -> Vec<String> {
+    query
+        .split_whitespace()
+        .map(|w| w.chars().filter(|c| *c != '"').collect::<String>())
+        .filter(|clean| !clean.is_empty() && !is_fts_noise(clean))
+        .collect()
+}
+
+/// Quote each term for FTS5 and join with `sep` (an implicit-AND separator is
+/// `" "`, the OR separator is `" OR "`). `None` when no content term survives.
+fn fts_expression(terms: &[String], sep: &str) -> Option<String> {
+    if terms.is_empty() {
+        return None;
+    }
+    Some(
+        terms
+            .iter()
+            .map(|t| format!("\"{t}\""))
+            .collect::<Vec<_>>()
+            .join(sep),
+    )
+}
+
+/// The pre-#1129 expression: every whitespace token quoted, joined by implicit
+/// AND. Kept as the fallback for an all-stopword query, so `what is it` keeps
+/// returning results instead of becoming a silent no-result.
+fn sanitize_fts_query_raw(query: &str) -> String {
     query
         .split_whitespace()
         .map(|w| {
@@ -709,15 +882,55 @@ pub(crate) fn sanitize_fts_query(query: &str) -> String {
         .join(" ")
 }
 
+/// Sanitize a search query for FTS5: strip stopwords, wrap each surviving
+/// content word in double quotes to avoid syntax errors from special
+/// characters, then join with spaces (implicit AND).
+///
+/// An all-stopword query falls back to the unfiltered expression (#1129):
+/// stripping to nothing would otherwise trip `search_core`'s empty-query
+/// early return and turn `what is it` into a silent no-result.
+pub(crate) fn sanitize_fts_query(query: &str) -> String {
+    fts_expression(&fts_content_terms(query), " ").unwrap_or_else(|| sanitize_fts_query_raw(query))
+}
+
+/// OR-joined variant over the content terms, or `None` when no content term
+/// survives. The second half of the #1129 AND-then-OR fallback: when one
+/// content term is absent from the corpus, AND returns nothing and the OR
+/// expression still surfaces the documents the present terms match.
+pub(crate) fn sanitize_fts_query_or(query: &str) -> Option<String> {
+    fts_expression(&fts_content_terms(query), " OR ")
+}
+
+/// Run an FTS query, retrying once as `or_query` when the AND expression
+/// returned no rows (#1129). `run` is the caller's own store access, so the
+/// store lock and collection filter stay with the caller.
+pub(crate) fn fts_with_or_fallback<T>(
+    and_query: &str,
+    or_query: Option<&str>,
+    run: impl Fn(&str) -> Result<Vec<T>, String>,
+) -> Result<Vec<T>, String> {
+    let hits = run(and_query)?;
+    if hits.is_empty()
+        && let Some(or_q) = or_query
+    {
+        return run(or_q);
+    }
+    Ok(hits)
+}
+
 /// Extract a snippet from body text around the first query term match.
 pub(crate) fn extract_snippet(body: &str, query: &str, max_len: usize) -> String {
     let query_lower = query.to_lowercase();
     let body_lower = body.to_lowercase();
 
     let mut best_pos = 0;
+    // Skip FTS operator words: `"in-flight" OR "guard"` would otherwise match
+    // the literal `or` that `sanitize_fts_query_or` joins terms with, and the
+    // snippet would centre on an arbitrary "or" in the body (#1129).
     for word in query_lower.split_whitespace() {
         let clean: String = word.chars().filter(|c| *c != '"').collect();
         if !clean.is_empty()
+            && clean != "or"
             && let Some(pos) = body_lower.find(&clean)
         {
             best_pos = pos;

@@ -2085,6 +2085,29 @@ pub struct AgentConfig {
     #[serde(default)]
     pub plan_worker_allow_write: bool,
 
+    /// Register the `run_code` tool (#1127): one Python program that chains our
+    /// READ-ONLY tools as ordinary functions, so a dependent chain
+    /// (`grep` → `read` → `grep`) costs one provider round-trip instead of N.
+    ///
+    /// Default FALSE, and when false the tool is **not registered at all** —
+    /// an advertised-but-dead tool is a phantom-call magnet, and the model
+    /// would burn a turn discovering it cannot run.
+    ///
+    /// Enabling it requires a `monty` sandbox worker: set `OPENCRABS_MONTY_BIN`
+    /// or put `monty` on `PATH`. Without one the tool reports itself disabled
+    /// with the exact remedy; it never falls back to an in-process interpreter,
+    /// because a sandbox crash must not take the daemon with it.
+    #[serde(default = "default_codemode_enabled")]
+    pub codemode_enabled: bool,
+
+    /// Wall-clock budget, in seconds, for one `run_code` program (#1127).
+    ///
+    /// Default 60, hard max 300 (`0` resolves to the default). The sandbox is
+    /// killed at the deadline and the daemon survives — a `while True: pass`
+    /// program costs this many seconds and nothing else.
+    #[serde(default = "default_codemode_timeout_secs")]
+    pub codemode_timeout_secs: u64,
+
     /// Auto-install new releases on startup without prompting (default: true).
     /// When false, the user is shown an update prompt dialog instead.
     #[serde(default = "default_auto_update")]
@@ -2651,6 +2674,18 @@ fn default_plan_require_approval() -> bool {
     true
 }
 
+fn default_codemode_enabled() -> bool {
+    // #1127: off by default. It ships behind a flag, is measured for a week,
+    // and only then is the default considered for a flip.
+    false
+}
+
+fn default_codemode_timeout_secs() -> u64 {
+    // Keep in step with `brain::tools::codemode::run::DEFAULT_CODEMODE_TIMEOUT_SECS`;
+    // the tool clamps to the hard max regardless of what lands here.
+    60
+}
+
 impl Default for AgentConfig {
     fn default() -> Self {
         Self {
@@ -2675,6 +2710,8 @@ impl Default for AgentConfig {
             plan_require_approval: default_plan_require_approval(),
             plan_worker_allow_nested: false,
             plan_worker_allow_write: false,
+            codemode_enabled: default_codemode_enabled(),
+            codemode_timeout_secs: default_codemode_timeout_secs(),
             auto_update: default_auto_update(),
             evolve_allow_root: default_evolve_allow_root(),
             legacy_subagent_session_ttl_days: None,

@@ -103,6 +103,9 @@ fn sessions_do_not_gate_each_other() {
 
 #[test]
 fn the_queue_is_drained_through_the_callback_the_tool_loop_uses() {
+    // The callback registers a process-global drain (#1134); serialize with the
+    // other suites that build one.
+    let _guard = crate::brain::agent::service::restart_recovery::test_guard();
     // Enqueuing is only useful if the rail the tool loop pulls from is the same
     // one. If these ever diverge the result would queue and never be delivered.
     let state = Arc::new(TelegramState::new());
