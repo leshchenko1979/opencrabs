@@ -1779,8 +1779,10 @@ fn retention_age(days: u32) -> Option<Duration> {
     }
 }
 
-/// Remove status files that have aged out: a finished file on the window its
-/// KIND gets, and a file with no finish (or no parse) on its mtime.
+/// Remove status files that have aged out: a live AGENT record never, a terminal
+/// one on the window its KIND gets, and a terminal record with no finish (or no
+/// parse) on its mtime. A `Running` COMMAND keeps the mtime bound — see
+/// [`is_stale`] for why the guard stops at agents.
 ///
 /// Scope is the STATUS directory (`tmp/detached`) only. Captured streams in
 /// `tmp/runs` belong to [`sweep_stale_runs`], whose single owner is
@@ -2019,12 +2021,23 @@ fn file_stale(path: &Path, cutoff: &SystemTime) -> bool {
 
 /// Is this status file old enough to sweep?
 ///
-/// Exactly three shapes, and they are not interchangeable (#858):
+/// Four shapes, and they are not interchangeable (#858):
 ///
-/// - **Parsed, with a finish** → judged on its `completed_at`. A run that ended
-///   days ago ages out even when its mtime is fresh.
-/// - **Parsed, without a finish** → judged on its mtime. Covers in-flight runs
-///   and states that never stamped an end.
+/// - **Parsed, a live AGENT** → never stale, whatever its age. A child parked
+///   (`AwaitingInput`, #1183) is ALIVE and waiting for follow-up input; while it
+///   waits it stops writing, so its mtime ages past any window while the child
+///   does not. Judging it on mtime made the sweep delete the record of a live
+///   child once the agent retention window elapsed. The same holds for a
+///   long-running `Running` agent whose mtime lags its work. An agent record is
+///   bounded instead by the boot reconcile, which stamps `Interrupted` on every
+///   non-terminal agent record nothing wrote during the pass.
+/// - **Parsed, terminal, with a finish** → judged on its `completed_at`. A run
+///   that ended days ago ages out even when its mtime is fresh.
+/// - **Parsed, terminal (or a live COMMAND), without a finish** → judged on its
+///   mtime against the LONG window. A terminal state that never stamped an end
+///   can only be dated by the file itself; and a `Running` command whose DB row
+///   never landed is unreachable by [`WorkStatus::reconcile_stale_commands`], so
+///   this sweep is its only bound.
 /// - **Not parsed** (`status == None`: unreadable or corrupt) → judged on its
 ///   mtime. A half-written file is not immortal.
 ///
@@ -2047,29 +2060,283 @@ fn file_stale(path: &Path, cutoff: &SystemTime) -> bool {
 /// it has already read — the one thing it could get wrong is which windows it
 /// resolved, and that is [`StaleWindows`]' own contract.
 ///
-/// The other two shapes ignore the split and take the LONG window: neither a
-/// record with no finish nor an unreadable one can be reasoned about, and the
-/// long window is the conservative answer for both.
+/// The two mtime-judged shapes ignore the split and take the LONG window:
+/// neither a terminal record with no finish nor an unreadable one can name a
+/// kind, and the long window is the conservative answer for both.
+///
+/// # Why a live agent's state is read before any age
+///
+/// mtime measures the last WRITE, not the life of the work. A child parked at a
+/// round boundary writes nothing until input arrives, so silence on disk is
+/// exactly what a healthy parked child looks like — the sweep must not read it
+/// as death. For an agent, the record itself says whether anything is still able
+/// to write it, and only a terminal state says no.
+///
+/// That reasoning stops at agents. A COMMAND's liveness is not visible in the
+/// file at all — a rowless `Running` command is indistinguishable on disk from a
+/// live one — so the sweep must keep the only bound it has, and commands never
+/// park.
 pub fn is_stale(status: Option<&WorkStatus>, path: &Path, windows: StaleWindows) -> bool {
     match status {
-        Some(status) => match status.finish.as_ref() {
-            Some(finish) => {
-                parse_completed_at(&windows.cutoff_for(&status.kind), &finish.completed_at)
+        Some(status) => {
+            // A live AGENT is never eviction-eligible, whatever its mtime says
+            // (#1183). A child parked at a round boundary writes nothing while
+            // it waits, so its age is evidence of idleness, not of death —
+            // before this guard the agent retention window deleted the record of
+            // a live child. This does not make an agent record immortal: the
+            // boot reconcile stamps `Interrupted` on every non-terminal agent
+            // record nothing wrote during its pass, so the next boot moves the
+            // record to a terminal state and this sweep takes it from there.
+            //
+            // Commands are deliberately NOT covered. A command whose status file
+            // landed but whose `background_tasks` row did not is unreachable by
+            // [`WorkStatus::reconcile_stale_commands`] — that leg walks the DB
+            // rows, not the directory — so this sweep is the ONLY bound on such
+            // a file, as that function's doc states. Covering commands here
+            // would make it immortal in the very directory #1081 spent 294 s
+            // walking. Commands also never enter [`WorkState::AwaitingInput`],
+            // so the parked-child case cannot arise for them.
+            if status.kind == WorkKind::Agent && !status.state.is_terminal() {
+                return false;
             }
-            // No finish: the state never stamped an end, so the KIND is not
-            // enough to shorten its life — a `Running` record of either kind is
-            // judged on mtime against the LONG window. Only a finished record
-            // has a reader profile we can reason about (#849).
-            None => file_stale(path, &windows.agent),
-        },
-        // Unparsed: a corrupt file cannot name a kind, and being unreadable is
-        // not evidence of being disposable. Long window, as before.
+            match status.finish.as_ref() {
+                Some(finish) => {
+                    parse_completed_at(&windows.cutoff_for(&status.kind), &finish.completed_at)
+                }
+                // Terminal, but never stamped an end: the file itself is the
+                // only date available, so it is judged on mtime against the
+                // LONG window (#849).
+                None => file_stale(path, &windows.agent),
+            }
+        }
+        // Unparsed: a corrupt file cannot name a kind or a state, and being
+        // unreadable is not evidence of being disposable. Long window, as
+        // before.
         None => file_stale(path, &windows.agent),
     }
 }
 
 fn now_rfc3339() -> String {
     chrono::Utc::now().to_rfc3339()
+}
+
+#[cfg(test)]
+mod stale_sweep_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A private status directory for one test, installed through the same
+    /// `test_override` seam the sweep itself resolves [`status_dir`] through, so
+    /// a test never reads or deletes a real record.
+    ///
+    /// The name is process-unique and counter-suffixed: the override is
+    /// thread-local and tests in one binary run concurrently on separate
+    /// threads, so two tests must never share a directory. `Drop` resets the
+    /// override even when an assertion panics, so a failing test cannot leave
+    /// the next one on the same runner thread pointed at a deleted directory.
+    struct Scratch {
+        dir: PathBuf,
+    }
+
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "opencrabs-work-status-{tag}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).expect("create the scratch status dir");
+            test_override::set(dir.clone());
+            Self { dir }
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            // Clear BEFORE removing: a later test on this runner thread must
+            // never resolve a path inside a directory that is being deleted.
+            test_override::clear();
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// Windows whose cutoffs sit one second AFTER `path`'s mtime, so a record
+    /// written by this fixture is stale on mtime alone. Deterministic: no clock
+    /// is sampled and nothing is backdated (this crate has no `filetime`).
+    fn windows_that_match_on_mtime(path: &Path) -> StaleWindows {
+        let mtime = path
+            .metadata()
+            .expect("the fixture record exists on disk")
+            .modified()
+            .expect("the fixture record is datable");
+        let cutoff = mtime
+            .checked_add(Duration::from_secs(1))
+            .expect("mtime plus one second");
+        StaleWindows {
+            command: cutoff,
+            agent: cutoff,
+        }
+    }
+
+    /// #1183 — a parked child is ALIVE. It writes nothing while it waits for
+    /// input, so its mtime goes stale exactly like a dead run's. The sweep must
+    /// read the recorded STATE, not the clock, and keep the record: deleting it
+    /// orphans a child that is still there to be resumed.
+    ///
+    /// Before the fix this record was judged on mtime, which is why the fixture
+    /// asserts the mtime answer (`file_stale`) is `true` first — the window
+    /// genuinely matched, so the `false` below can only come from the state.
+    #[test]
+    fn a_parked_child_is_never_eviction_eligible() {
+        let _scratch = Scratch::new("parked");
+        let mut parked =
+            WorkStatus::new_agent("s-parked", "parked", "parent", "prompt", None, None)
+                .expect("seed a pending agent record");
+        parked.mark_awaiting_input().expect("park the record");
+        assert_eq!(parked.state, WorkState::AwaitingInput);
+        assert!(
+            parked.finish.is_none(),
+            "parking is not a terminal transition and stamps no finish"
+        );
+
+        let path = status_path("s-parked");
+        let windows = windows_that_match_on_mtime(&path);
+        assert!(
+            file_stale(&path, &windows.agent),
+            "fixture must present a stale mtime for the guard to be doing any work"
+        );
+
+        assert!(
+            !is_stale(Some(&parked), &path, windows),
+            "a live parked child must never be eviction-eligible, however old its mtime"
+        );
+    }
+
+    /// The guard must not make records immortal. A terminal record whose
+    /// `completed_at` is past the cutoff still ages out — and terminality alone
+    /// is not an eviction: a record that finished INSIDE the window is kept, so
+    /// the sweep still removes what it is for.
+    #[test]
+    fn a_terminal_record_past_the_window_is_evicted() {
+        let _scratch = Scratch::new("terminal");
+        let mut done = WorkStatus::new_agent("s-done", "done", "parent", "prompt", None, None)
+            .expect("seed a pending agent record");
+        done.mark_completed("ok".into())
+            .expect("complete the record");
+        done.finish
+            .as_mut()
+            .expect("completing stamps a finish")
+            .completed_at = "2020-01-01T00:00:00Z".to_string();
+
+        // An hour, not a second: `parse_completed_at` truncates to whole
+        // seconds, so a one-second window would let a record stamped just
+        // before a second boundary compare as older than the cutoff.
+        let windows = StaleWindows::uniform(Duration::from_secs(3_600));
+        assert!(
+            is_stale(Some(&done), &status_path("s-done"), windows),
+            "a terminal record finished past the cutoff must be evicted"
+        );
+
+        let mut fresh = WorkStatus::new_agent("s-fresh", "fresh", "parent", "prompt", None, None)
+            .expect("seed a second pending agent record");
+        fresh
+            .mark_completed("ok".into())
+            .expect("complete the record");
+        assert!(
+            !is_stale(Some(&fresh), &status_path("s-fresh"), windows),
+            "a terminal record inside the window is kept — terminality alone does not evict"
+        );
+    }
+
+    /// The guard must stop at agents. A `Running` COMMAND whose
+    /// `background_tasks` row never landed is unreachable by
+    /// [`WorkStatus::reconcile_stale_commands`] (that leg walks the DB rows, not
+    /// the directory), so this sweep is the ONLY thing bounding it — the doc on
+    /// that function says so in as many words. A blanket non-terminal guard
+    /// would make such a file immortal in the directory #1081 spent 294 s
+    /// walking, so the command arm is pinned here: a future "simplify the guard"
+    /// edit that drops the `kind == Agent` test must fail this test.
+    #[test]
+    fn a_rowless_running_command_still_ages_out() {
+        let _scratch = Scratch::new("rowless-command");
+        let rowless = WorkStatus::new_command(
+            "cmd-rowless",
+            "sess-c",
+            "rowless",
+            "sleep 1",
+            CommandPaths::none(),
+        )
+        .expect("seed a running command record");
+        assert_eq!(rowless.state, WorkState::Running);
+        assert_eq!(rowless.kind, WorkKind::Command);
+        assert!(
+            rowless.finish.is_none(),
+            "a running command has not stamped a finish"
+        );
+
+        let path = status_path_for("sess-c", "cmd-rowless");
+        assert!(path.exists(), "the command record must be on disk");
+
+        // The SAME stale-mtime window that keeps the parked AGENT in the test
+        // above. The only difference between the two records is the kind.
+        let windows = windows_that_match_on_mtime(&path);
+        assert!(
+            is_stale(Some(&rowless), &path, windows),
+            "a rowless Running command has no other bound — the mtime sweep must \
+             still evict it"
+        );
+    }
+
+    /// End-to-end through the REAL removal path (#1183). The tests above pin the
+    /// predicate; this one pins the consequence, because `cleanup_stale` is what
+    /// a daemon actually runs and a predicate that is right but unused would
+    /// still delete a live child.
+    ///
+    /// Two records in one scratch directory, swept by one call: a parked child
+    /// (alive, silent, arbitrarily old on mtime) must still be on disk
+    /// afterwards, and a terminal record past the window must be gone. Same
+    /// directory, same windows, same call — so the difference in outcome can
+    /// only come from the guard.
+    #[test]
+    fn cleanup_keeps_a_live_child_and_removes_a_finished_one() {
+        let _scratch = Scratch::new("e2e");
+
+        let mut parked = WorkStatus::new_agent("s-live", "live", "parent", "prompt", None, None)
+            .expect("seed the live child");
+        parked.mark_awaiting_input().expect("park the live child");
+        let live_path = status_path("s-live");
+        assert!(live_path.exists(), "the live child's record is on disk");
+
+        let mut done = WorkStatus::new_agent("s-dead", "dead", "parent", "prompt", None, None)
+            .expect("seed the finished child");
+        done.mark_completed("ok".into())
+            .expect("complete the finished child");
+        done.finish
+            .as_mut()
+            .expect("completing stamps a finish")
+            .completed_at = "2020-01-01T00:00:00Z".to_string();
+        let dead_path = status_path("s-dead");
+        assert!(dead_path.exists(), "the finished child's record is on disk");
+
+        // An hour: the parked record's mtime is NOW, so it is only kept if the
+        // guard reads its state; the finished record's `completed_at` is 2020,
+        // so it is only kept if the sweep is broken.
+        let (scanned, removed) = cleanup_stale(StaleWindows::uniform(Duration::from_secs(3_600)))
+            .expect("the sweep runs against the scratch dir");
+
+        assert_eq!(scanned, 2, "the sweep saw both fixture records");
+        assert_eq!(removed, 1, "exactly one record was eviction-eligible");
+        assert!(
+            live_path.exists(),
+            "a live parked child SURVIVES the sweep — this is #1183"
+        );
+        assert!(
+            !dead_path.exists(),
+            "a finished record past the window is REMOVED — the sweep still works"
+        );
+    }
 }
 
 #[cfg(test)]

@@ -425,11 +425,17 @@ fn is_stale_keeps_the_three_way_decision() {
         "a finished-and-old file is stale whatever its mtime says"
     );
 
-    // (2) unfinished, fresh mtime → not stale. Anchor the agent cutoff to the
-    // file's on-disk mtime so coarse timestamp resolution cannot make a brand-new
-    // file look older than a cutoff captured before the write.
-    let pending = WorkStatus::new_agent("s-pending", "p", "sess", "p", None, None).unwrap();
-    let pending_path = work_status::status_path("s-pending");
+    // (2) A live COMMAND, fresh mtime → not stale. This arm is the one place the
+    // mtime bound is still reachable: since #1183 a live AGENT is answered by
+    // its STATE before any age is consulted, so an agent fixture here would pass
+    // vacuously and quietly stop testing the bound. A command has no state-based
+    // reprieve — its liveness is not visible in the file — so the mtime arm is
+    // its only rule and this fixture exercises it for real. Anchor the cutoff to
+    // the file's on-disk mtime so coarse timestamp resolution cannot make a
+    // brand-new file look older than a cutoff captured before the write.
+    let pending =
+        WorkStatus::new_command("cmd-pending", "sess", "p", "ls", CommandPaths::none()).unwrap();
+    let pending_path = work_status::status_path_for("sess", "cmd-pending");
     let pending_mtime = pending_path
         .metadata()
         .expect("pending status file exists")
@@ -444,7 +450,26 @@ fn is_stale_keeps_the_three_way_decision() {
     };
     assert!(
         !work_status::is_stale(Some(&pending), &pending_path, pending_windows),
-        "an unfinished file with a fresh mtime is not stale"
+        "a live command with a fresh mtime is not stale"
+    );
+
+    // (2b) The same live command, once its mtime IS past the cutoff → stale.
+    //     Without this the arm above would still pass if the mtime comparison
+    //     were inverted or removed, since "not stale" is also what a broken
+    //     predicate returns.
+    let past_cutoff = pending_mtime
+        .checked_add(std::time::Duration::from_secs(1))
+        .expect("mtime plus one second");
+    assert!(
+        work_status::is_stale(
+            Some(&pending),
+            &pending_path,
+            StaleWindows {
+                command: past_cutoff,
+                agent: past_cutoff,
+            }
+        ),
+        "a live command past the cutoff is stale — the mtime arm still decides"
     );
 
     // (3) unparseable (`None`), judged on mtime — and an unstatable path is
