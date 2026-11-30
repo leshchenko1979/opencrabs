@@ -412,8 +412,28 @@ fn cleanup_removes_old_files() {
 
     let cleanup_result =
         cleanup_stale(StaleWindows::uniform(Duration::from_secs(7 * 86400))).unwrap();
-    assert!(cleanup_result.1 >= 1, "should have removed at least 1 file");
-    assert!(WorkStatus::read("old-1").is_none());
+    assert!(
+        cleanup_result.1 >= 1,
+        "should have moved at least 1 file out of the live directory"
+    );
+    // Since #1142 the sweep MOVES an aged-out record into the archive instead of
+    // destroying it, so `read` still resolves the id — it now walks the archive
+    // after the live directory. Two assertions, because they answer different
+    // questions: the live file must be gone (the sweep's job), and the record
+    // must still resolve (that is what makes the move a move, not a delete).
+    assert!(
+        !status_dir().join("old-1.json").exists(),
+        "the aged-out record LEAVES the live directory"
+    );
+    assert!(
+        status_path("old-1").starts_with(archive_dir()),
+        "…and resolves under the archive, not the live directory"
+    );
+    assert!(
+        WorkStatus::read("old-1").is_some(),
+        "an archived record is still readable by id — otherwise `tell`/`status` \
+         would report a moved record as one that never existed"
+    );
 }
 
 /// Pre-#26 sub-agent files (old schema, `tmp/subagents/`) migrate into the
@@ -810,10 +830,21 @@ fn cleanup_stale_ages_a_finished_command_record_on_its_short_window() {
     let (_, removed) = cleanup_stale(split_windows()).unwrap();
 
     assert_eq!(removed, 1, "only the finished command's record ages out");
-    assert!(!status_path("cmd3").exists(), "the command record is gone");
+    // Since #1142 the aged-out record is MOVED to the archive, not destroyed, so
+    // "gone" means gone from the LIVE directory — not unresolvable. `status_path`
+    // walks the archive after the live dir, so its `.exists()` stays true by
+    // design; assert the live copy and the archive landing separately.
     assert!(
-        status_path("agent3").exists(),
-        "the agent record is inside its long window and stays"
+        !status_dir().join("cmd3.json").exists(),
+        "the finished command's record leaves the live directory"
+    );
+    assert!(
+        status_path("cmd3").starts_with(archive_dir()),
+        "…and lands under the archive, keyed by kind"
+    );
+    assert!(
+        status_path("agent3").exists() && !status_path("agent3").starts_with(archive_dir()),
+        "the agent record is inside its long window and stays LIVE"
     );
 }
 

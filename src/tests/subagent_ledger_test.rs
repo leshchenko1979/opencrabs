@@ -246,13 +246,19 @@ fn the_ledger_dies_with_its_status_record() {
     .unwrap();
 
     cleanup_stale(StaleWindows::uniform(Duration::from_secs(7 * 86400))).expect("sweep");
+    // Since #1142 the record is MOVED into the archive, not destroyed, so the
+    // live file is gone while the id still resolves through the archive. The
+    // ledger, however, is NOT resolved through the archive — `progress_path`
+    // is a plain live-dir join — so it must leave the live directory with the
+    // record it narrates. Asserting `!status_path(..).exists()` here would be
+    // false by design: `status_path` walks the archive after the live dir.
     assert!(
-        !status_path("gone-1").exists(),
-        "fixture precondition: the status record is swept"
+        !status_dir().join("gone-1.json").exists(),
+        "fixture precondition: the status record leaves the LIVE directory"
     );
     assert!(
         !progress_path("gone-1").exists(),
-        "the ledger must be removed with the record it narrates"
+        "the ledger must be moved/removed with the record it narrates"
     );
 }
 
