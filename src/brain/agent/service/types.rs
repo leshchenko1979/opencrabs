@@ -101,10 +101,18 @@ pub enum ProgressEvent {
     /// Tier-0 tool-output offloading finished (#1003, #1020) — no LLM call.
     ///
     /// Emitted when `enforce_context_budget` replaced stale tool results with
-    /// stubs and freed tokens. Channels render this as its own notice, distinct
-    /// from the 65% summariser card (`CompactionSummary`). May arrive alone when
-    /// offloading alone brought fill back under the trigger, or ahead of
-    /// `Compacting` when a summariser still has to run.
+    /// stubs and freed tokens. May arrive alone when offloading alone brought
+    /// fill back under the trigger, or ahead of `Compacting` when a summariser
+    /// still has to run.
+    ///
+    /// **No channel renders a card for it since #1125**: the Telegram
+    /// `📎 offloaded:` notice was removed on owner order, and the TUI returns
+    /// on the variant (`cli/ui.rs`). The variant is kept because the emit site
+    /// is the harness's own account of an offload and dropping it would
+    /// silently delete a measured fact; nothing reads the payload now, so the
+    /// allowance below keeps a future narrowing of visibility from turning
+    /// that into a `-D warnings` failure.
+    #[allow(dead_code)] // #1125: retained deliberately, no renderer reads it.
     ToolOutputOffloaded {
         blocks_offloaded: u32,
         tokens_freed: usize,

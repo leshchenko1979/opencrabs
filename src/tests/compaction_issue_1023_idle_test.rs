@@ -48,9 +48,7 @@ use crate::brain::agent::service::{ProgressCallback, ProgressEvent};
 use crate::brain::provider::{
     ContentBlock, LLMRequest, LLMResponse, Message, Provider, ProviderStream, Role,
 };
-use crate::channels::telegram::flow::{
-    ToolOffloadNotice, idle_compacted_flow_line, tool_offload_notice,
-};
+use crate::channels::telegram::flow::idle_compacted_flow_line;
 use crate::channels::telegram::intermediates::{is_compaction_card, should_promote_intermediate};
 use crate::db::models::Message as DbMessage;
 use crate::db::{Database, MessageRepository, Pool};
@@ -520,20 +518,7 @@ async fn held_idle_discarded_at_settle_when_the_boundary_moved() {
 }
 
 #[test]
-fn offload_and_idle_merge_notices_promote_as_compaction_receipts() {
-    let offload = tool_offload_notice(&ToolOffloadNotice {
-        blocks_offloaded: 2,
-        tokens_freed: 4_000,
-        before_pct: 70.0,
-        after_pct: 58.0,
-        before_tokens: 70_000,
-        after_tokens: 58_000,
-        ctx_max: 100_000,
-        cache_hint: None,
-    });
-    assert!(is_compaction_card(&offload));
-    assert!(should_promote_intermediate(&offload, 0));
-
+fn idle_merge_notice_promotes_as_a_compaction_receipt() {
     let idle = format!(
         "{}\n   **idle consolidation**",
         idle_compacted_flow_line(42.0, 38.0, 5, 3, std::time::Duration::from_secs(3))

@@ -845,34 +845,6 @@ pub(crate) async fn resume_session_inner(
                     }
                 }
             }
-            #[allow(clippy::collapsible_if)]
-            ProgressEvent::ToolOutputOffloaded {
-                blocks_offloaded,
-                tokens_freed,
-                before_pct,
-                after_pct,
-                before_tokens,
-                after_tokens,
-                cache_hint,
-            } => {
-                if let Ok(mut s) = st.lock() {
-                    if Config::current().agent.compaction_notice {
-                        s.display_queue
-                            .push(DisplayItem::Intermediate(tool_offload_notice(
-                                &ToolOffloadNotice {
-                                    blocks_offloaded,
-                                    tokens_freed,
-                                    before_pct,
-                                    after_pct,
-                                    before_tokens,
-                                    after_tokens,
-                                    ctx_max,
-                                    cache_hint: cache_hint.clone(),
-                                },
-                            )));
-                    }
-                }
-            }
             // Live ctx meter (#135): TokenCount fires after every API
             // response, tool execution and compaction merge. The running
             // card's footer already has a ctx slot — feed it, so the meter

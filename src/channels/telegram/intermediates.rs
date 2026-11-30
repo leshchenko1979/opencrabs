@@ -305,9 +305,7 @@ pub(crate) fn should_promote_intermediate(text: &str, fresh_images: usize) -> bo
 pub(crate) fn is_compaction_card(text: &str) -> bool {
     text.lines().any(|line| {
         let line = line.trim_start();
-        line.starts_with("🧹 compact:")
-            || line.starts_with("📎 offloaded:")
-            || line.starts_with("🧹 idle merge:")
+        line.starts_with("🧹 compact:") || line.starts_with("🧹 idle merge:")
     })
 }
 
