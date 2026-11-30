@@ -26,6 +26,31 @@ fn previously_drifted_core_tools_resolve_to_their_real_names() {
 }
 
 #[test]
+fn await_is_core_and_absent_from_the_extended_inventory() {
+    // #1148 (owner order 2026-11-30): `await` is the one wait verb over three
+    // substrates (#1139). Its park path ends the turn, so the model gets one
+    // chance to call it — a tool_search round-trip before that call is pure
+    // cost. Pinned here so a revert is visible rather than silent: dropping it
+    // from CORE_TOOLS withholds the schema again, and re-listing it in the
+    // inventory while it stays core is refused by
+    // `tool_inventory_names_are_extended_not_core`.
+    assert!(
+        CORE_TOOLS.contains(&"await"),
+        "`await` must be core (#1148): its park path ends the turn, so the one \
+         call that matters must not need a tool_search round-trip first"
+    );
+    assert!(is_core("await"), "is_core(\"await\") must be true");
+    let inventoried: Vec<&str> = EXTENDED_TOOL_INVENTORY
+        .iter()
+        .flat_map(|(_, names)| names.iter().copied())
+        .collect();
+    assert!(
+        !inventoried.contains(&"await"),
+        "`await` is core (#1148), so advertising it for tool_search is a lie"
+    );
+}
+
+#[test]
 fn extended_inventory_lists_brave_and_drops_stale_provider_vision() {
     // #670: the lazy-mode roster was missing brave_search and carried a stale
     // `provider_vision` (the real name is analyze_image, which is core).

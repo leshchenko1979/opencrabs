@@ -110,6 +110,14 @@ pub const CORE_TOOLS: &[&str] = &[
     "tell",
     "cancel",
     "status",
+    // #1148 (owner order 2026-11-30): the one wait verb over three substrates
+    // (#1139). Core for the same reason #861 promoted `spawn_agent`, plus one
+    // specific to this tool: its park path ENDS THE TURN, so the model gets
+    // exactly one chance to call it correctly. A `tool_search` round-trip
+    // before the single call that matters is pure cost, and a session that
+    // never learns the name reports waiting as a missing capability. ~1.1 KB
+    // per session, the same owner-approved trade as #861.
+    "await",
     // The discovery tool itself
     TOOL_SEARCH_NAME,
 ];
@@ -207,7 +215,11 @@ pub const EXTENDED_TOOL_INVENTORY: &[(&str, &[&str])] = &[
         &[
             "cron_manage",
             "goal_manage",
-            "await",
+            // `await` is deliberately ABSENT: #1148 promoted it to CORE_TOOLS
+            // (owner order 2026-11-30), so its schema always ships and listing
+            // it here would advertise a tool_search round-trip that does
+            // nothing. `tool_inventory_names_are_extended_not_core` refuses a
+            // core name in this list, so the two cannot drift apart.
             "session_search",
             "channel_search",
             "brave_search",
@@ -311,7 +323,6 @@ pub fn is_protected_builtin(name: &str) -> bool {
                 | "profile_list"
                 | "tasks_list"
                 | "task_output"
-                | "await"
                 | "tool_manage"
                 | "execute_code"
                 | "run_code"
@@ -380,8 +391,7 @@ pub fn tool_category(name: &str) -> &'static str {
             || n == "a2a_send"
             || n == "profile_list"
             || n == "tasks_list"
-            || n == "task_output"
-            || n == "await" =>
+            || n == "task_output" =>
         {
             "utility"
         }
