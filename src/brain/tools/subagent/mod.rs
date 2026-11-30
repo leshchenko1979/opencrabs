@@ -8,11 +8,12 @@
 //!
 //! # This module does not know what a tool is (#1111)
 //!
-//! The eight `Tool` impls that expose this runtime to a model — `spawn_agent`,
-//! `wait_agent`, `send_input`, `stop_agent`, `resume_agent`, `session_notify`
-//! and the #852 progress pair — live in
-//! [`subagent_host`](super::subagent_host), one level up. They are the
-//! adapters; this is the machinery. Nothing in this directory names the tool
+//! The seven `Tool` impls that expose this runtime to a model — `spawn_agent`,
+//! `wait_agent`, `send_input`, `stop_agent`, `resume_agent` and the #852
+//! progress pair — live in [`subagent_host`](super::subagent_host), one level
+//! up. (`session_notify` is NOT one of them: it pushes into any live session and
+//! belongs to the session layer, `brain::tools::session`, per Decision 4 of the
+//! 2026-11-28 redesign.) They are the adapters; this is the machinery. Nothing in this directory names the tool
 //! framework, which is what makes it extractable into its own crate. The
 //! child's engine crosses into the run loops behind the [`ChildRunner`] seam
 //! (#1118): the host half builds the engine and implements the trait, so the
@@ -92,13 +93,12 @@ pub(crate) const REVIEW_IMPL_LABEL: &str = "review-implementation";
 // The integration tests under `src/tests/` were written against this module's
 // pre-split surface, and the split must not churn seventeen test files for a
 // rename. These aliases keep the paths they already use (`subagent::SpawnAgentTool`,
-// `subagent::build_child_registry`, `subagent::notify::*`, …) resolving without
+// `subagent::build_child_registry`, …) resolving without
 // putting a `#[cfg(test)]`-invisible production arrow from the runtime up to
 // the adapters. Compiling without `cfg(test)` — the crate that ships, and the
 // future runtime crate — never sees them.
 #[cfg(test)]
 pub(crate) use super::subagent_host::{
-    AgentProgressTool, ReportProgressTool, ResumeAgentTool, SendInputTool, SessionNotifyTool,
-    SpawnAgentTool, StopAgentTool, WaitAgentTool, brain, build_child_registry,
-    build_child_registry_gated, notify,
+    AgentProgressTool, ReportProgressTool, ResumeAgentTool, SendInputTool, SpawnAgentTool,
+    StopAgentTool, WaitAgentTool, brain, build_child_registry, build_child_registry_gated,
 };

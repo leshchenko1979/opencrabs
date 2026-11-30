@@ -94,6 +94,7 @@ pub mod write_opencrabs_file;
 // tool-framework type. `subagent_host` holds the `Tool` adapters that expose
 // it to a model, and is the only one of the two that names this directory
 // (#1111). The arrow is one-way: host -> runtime.
+pub mod session;
 pub mod subagent;
 pub mod subagent_host;
 

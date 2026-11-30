@@ -199,12 +199,10 @@ pub(crate) fn register_core_agent_tools(
     // final-message relay, proven live-fire 2026-09-07). Gated with
     // suggest_options above; the context guard backstops both.
     if !headless {
-        tool_registry.register(Arc::new(
-            crate::brain::tools::subagent_host::SessionNotifyTool,
-        ));
+        tool_registry.register(Arc::new(crate::brain::tools::session::SessionNotifyTool));
     }
 
-    tracing::info!("Registered 6 sub-agent tools");
+    tracing::info!("Registered 5 sub-agent tools");
 
     // Recursive Self-Improvement tools
     tool_registry.register(Arc::new(

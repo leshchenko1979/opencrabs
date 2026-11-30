@@ -15,7 +15,7 @@ use crate::brain::tools::error::ToolError;
 use crate::brain::tools::registry::ToolRegistry;
 use crate::brain::tools::subagent::ALWAYS_EXCLUDED;
 use crate::brain::tools::r#trait::ToolExecutionContext;
-use crate::brain::tools::{subagent, suggest_options::SuggestOptionsTool};
+use crate::brain::tools::{session, subagent, suggest_options::SuggestOptionsTool};
 use crate::cli::tool_setup::{HEADLESS_PREAMBLE, register_core_agent_tools};
 use crate::config::Config;
 use crate::db::Database;
@@ -84,8 +84,8 @@ async fn interactive_only_tools_hard_error_on_headless_context() {
         "suggest_options headless error must be a loud ToolError, got: {suggest_err:?}"
     );
 
-    let notify_err = <subagent::SessionNotifyTool as Tool>::execute(
-        &subagent::SessionNotifyTool,
+    let notify_err = <session::SessionNotifyTool as Tool>::execute(
+        &session::SessionNotifyTool,
         json!({ "target_session": uuid::Uuid::new_v4().to_string(), "text": "hi" }),
         &ctx,
     )
@@ -153,7 +153,7 @@ fn child_registry_strips_interactive_only_tools() {
 
     // Simulate an interactive parent registry carrying both tools.
     let parent = ToolRegistry::new();
-    parent.register(Arc::new(subagent::SessionNotifyTool));
+    parent.register(Arc::new(session::SessionNotifyTool));
     parent.register(Arc::new(SuggestOptionsTool));
     let mgr = Arc::new(subagent::SubAgentManager::new());
     let child = subagent::build_child_registry(&parent, &mgr);

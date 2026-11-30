@@ -20,7 +20,7 @@ use crate::brain::agent::service::session_routes::{
     ChannelOwnership, Delivery, deliver_to_session, register_channel_owner_probe,
     register_session_route, register_turn_probe,
 };
-use crate::brain::tools::subagent::SessionNotifyTool;
+use crate::brain::tools::session::SessionNotifyTool;
 use crate::brain::tools::r#trait::{Tool, ToolExecutionContext};
 use crate::db::models::Session;
 use crate::db::{

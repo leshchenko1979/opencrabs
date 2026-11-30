@@ -15,6 +15,11 @@
 //! `catalog`, `plan_gate` and `tool_search`. Those names cannot cross into the
 //! runtime crate, so they live on this side of the boundary, above it.
 //!
+//! `session_notify` used to live here and does not any more (Decision 4 of the
+//! 2026-11-28 redesign): it pushes into ANY live session and carries no
+//! sub-agent coupling, so it now lives at
+//! [`brain::tools::session`](crate::brain::tools::session).
+//!
 //! The dependency arrow is one-way: **host → runtime**. Nothing under
 //! `brain::tools::subagent` may name anything here, and
 //! `grep -rn 'brain::tools' src/brain/tools/subagent/` returns nothing outside
@@ -39,7 +44,6 @@
 pub(crate) mod agent_type;
 pub(crate) mod brain;
 pub(crate) mod host_impl;
-pub(crate) mod notify;
 pub(crate) mod progress;
 pub(crate) mod resume;
 pub(crate) mod runner;
@@ -50,7 +54,6 @@ pub(crate) mod wait;
 
 pub use agent_type::{build_child_registry, build_child_registry_gated};
 pub use host_impl::install as install_host;
-pub use notify::SessionNotifyTool;
 pub use progress::{AgentProgressTool, ReportProgressTool};
 pub use resume::ResumeAgentTool;
 pub use send_input::SendInputTool;
