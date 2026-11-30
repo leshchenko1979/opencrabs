@@ -310,6 +310,29 @@ impl ToolResult {
         )
     }
 
+    /// Whether this result asks the loop to END THE TURN (#1139).
+    ///
+    /// `await`'s park path is the only producer. Like
+    /// [`Self::requests_compaction`], a tool handler runs mid-loop holding no
+    /// `&mut AgentContext`, so it cannot end the turn itself — it can only ASK,
+    /// and the loop reads this at the tool-result boundary.
+    ///
+    /// This is deliberately NOT [`Tool::halts_turn`], which is a static
+    /// whole-tool property: `await` must end the turn when it PARKS and keep
+    /// the turn alive when it BLOCKS, and only the result knows which path it
+    /// took. `halts_turn` also only stops the current batch and lets the model
+    /// sign off; a park has already persisted its own output, so a further
+    /// iteration would be a call spent saying nothing.
+    ///
+    /// Anything other than an explicit `"true"` means no request, so a
+    /// malformed or absent value can never end a turn unexpectedly.
+    pub fn requests_turn_end(&self) -> bool {
+        matches!(
+            self.metadata.get("end_turn").map(String::as_str),
+            Some("true")
+        )
+    }
+
     /// The process exit code this result carries, when the tool ran one (#763).
     ///
     /// `bash` — and any tool that spawns a process — records the code under the

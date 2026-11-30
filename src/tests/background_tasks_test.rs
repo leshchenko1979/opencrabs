@@ -343,7 +343,7 @@ fn wake_message_says_the_run_is_still_going() {
     // The verbs that continue watching, so the agent does not have to re-derive
     // them or (worse) re-run the command.
     assert!(msg.context_text.contains("task_output"));
-    assert!(msg.context_text.contains("task_wait"));
+    assert!(msg.context_text.contains("await"));
     assert!(
         msg.context_text.contains("Do not re-run"),
         "a wake must not invite a re-run of a command that is still running"

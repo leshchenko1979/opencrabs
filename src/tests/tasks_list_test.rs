@@ -74,7 +74,7 @@ fn render_lists_both_systems_with_states_and_pointers() {
         "was: {out}"
     );
     // A row must carry the run's ADDRESS, not just its label: the id is the
-    // handle `task_output`/`task_wait` take, the pgid is what stops it, and the
+    // handle `task_output`/`await` take, the pgid is what stops it, and the
     // paths are where the live streams are. A label-only row left the model
     // able to see that something ran and unable to look at or stop it (#692).
     //

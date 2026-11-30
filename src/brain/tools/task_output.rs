@@ -612,7 +612,7 @@ mod tests {
     /// The schema is the only thing an agent reads before choosing a value, so
     /// two spellings for one concept means the caller must remember which tool
     /// it is addressing. `task_output` used to declare `["stdout","stderr",
-    /// "both"]` while `task_wait` declared `["both","out","err"]`. The short
+    /// "both"]` while the blocking wait declared `["both","out","err"]`. The short
     /// aliases stay ACCEPTED — this is a declaration change, not a behaviour
     /// change, and no caller breaks.
     #[test]

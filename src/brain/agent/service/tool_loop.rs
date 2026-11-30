@@ -7695,6 +7695,15 @@ impl AgentService {
             let mut tool_results = Vec::new();
             let mut tool_descriptions: Vec<String> = Vec::new(); // For DB persistence
             let mut tool_outputs: Vec<(bool, String)> = Vec::new(); // (success, output) parallel to descriptions
+            // #1139: a tool RESULT may ask for the turn to end (`await`'s park
+            // path). Distinct from `halts_turn`, which is a static per-tool
+            // property that only stops the batch. Read at the boundary below,
+            // acted on after the assistant message and tool results are
+            // persisted, so the park's own output survives in the transcript.
+            let mut end_turn_requested = false;
+            // The park's own output, carried to the break site so the turn has
+            // something to say when the model emitted no prose of its own.
+            let mut end_turn_note: Option<String> = None;
 
             // ── Concurrent fast path (#361) ──
             // A multi-tool batch where nothing needs interactive approval
@@ -7886,6 +7895,11 @@ impl AgentService {
                                         // `images` is moved out, same reason as above.
                                         if result.requests_compaction() {
                                             compact_requested_this_turn = true;
+                                        }
+                                        // #1139: `await`'s park path asks for the turn to end.
+                                        if result.requests_turn_end() {
+                                            end_turn_requested = true;
+                                            end_turn_note = Some(result.output.clone());
                                         }
                                         // #787: a detached run's row is keyed by its run id, so the
                                         // completion can write the run's real outcome back onto it.
@@ -8261,6 +8275,16 @@ impl AgentService {
                         // `images` is moved out, same reason as above.
                         if result.requests_compaction() {
                             compact_requested_this_turn = true;
+                        }
+                        // #1139: `await`'s park path asks for the turn to end.
+                        // Read here, acted on after this batch's results are
+                        // persisted (see the post-batch check below).
+                        if result.requests_turn_end() {
+                            end_turn_requested = true;
+                            // `result_output_for_evidence` is declared below
+                            // (it must be read before `images` moves out), so
+                            // take the note from `result` directly here.
+                            end_turn_note = Some(result.output.clone());
                         }
                         // #787: a detached run's row is keyed by its run id, so the
                         // completion can write the run's real outcome back onto it.
@@ -8668,6 +8692,29 @@ impl AgentService {
                 content: tool_results,
             };
             context.add_message(tool_result_msg);
+
+            // #1139: a tool result asked for the turn to end (`await`'s park
+            // path). Break HERE, not at the batch boundary: the assistant
+            // `tool_use` message and its `tool_result` are now both in context,
+            // so the transcript is a complete pair and the next turn resumes
+            // from it. Breaking earlier would leave a `tool_use` with no
+            // result, which every provider rejects on the following turn.
+            if end_turn_requested {
+                tracing::info!(
+                    "🛑 Turn ended on a tool result's request (#1139) — the wait is recorded \
+                     and the next turn resumes from it"
+                );
+                // The park's own output becomes the turn's text. Without this
+                // the turn would end with empty accumulated text and fall into
+                // the `Tool loop ended without final response` error arm below,
+                // turning a clean park into a failure the user sees.
+                if accumulated_text.trim().is_empty()
+                    && let Some(note) = end_turn_note.take()
+                {
+                    accumulated_text = note;
+                }
+                break;
+            }
 
             // #438 S1: a committed tool result is the evidence that the last
             // compaction produced usable work — clear the streak so the loop
