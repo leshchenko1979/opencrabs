@@ -36,6 +36,11 @@ pub const MONTY_BIN_NAME: &str = "monty";
 pub struct WorkerNotFound {
     /// Human-readable account of every place that was searched, in order.
     pub searched: Vec<String>,
+    /// Set when the search stopped early because [`MONTY_BIN_ENV`] was set to
+    /// something unusable. The remedy differs: telling this operator to
+    /// "install `monty` on PATH" would send them after a fix that cannot work,
+    /// because a rejected override is fatal and PATH is never consulted.
+    pub override_rejected: bool,
 }
 
 impl WorkerNotFound {
@@ -45,11 +50,22 @@ impl WorkerNotFound {
     /// states the fail-closed contract so an operator reading a log does not
     /// wonder whether some other path quietly ran their program.
     pub fn message(&self) -> String {
+        let remedy = if self.override_rejected {
+            format!(
+                "{MONTY_BIN_ENV} is set but does not point at an executable file, so the search \
+                 stopped there: a set override is authoritative, and silently running a different \
+                 worker than the one you configured is the failure it exists to prevent. Fix the \
+                 path, or unset it to search beside the daemon and on PATH."
+            )
+        } else {
+            format!(
+                "Set {MONTY_BIN_ENV} to a worker binary, or install `{MONTY_BIN_NAME}` on PATH."
+            )
+        };
         format!(
-            "CodeMode is disabled: no `{MONTY_BIN_NAME}` sandbox worker found. Set {MONTY_BIN_ENV} \
-             to a worker binary, or install `{MONTY_BIN_NAME}` on PATH. Searched: {}. CodeMode \
-             never falls back to an in-process interpreter — a sandbox crash must not take the \
-             daemon with it.",
+            "CodeMode is disabled: no `{MONTY_BIN_NAME}` sandbox worker found. {remedy} Searched: \
+             {}. CodeMode never falls back to an in-process interpreter — a sandbox crash must not \
+             take the daemon with it.",
             self.searched.join("; ")
         )
     }
@@ -110,7 +126,16 @@ pub fn resolve_monty_worker(search: &WorkerSearch) -> Result<PathBuf, WorkerNotF
         if is_executable_file(&candidate) {
             return Ok(candidate);
         }
+        // RETURN the error here; do not fall through. Continuing the search
+        // would hand the operator a DIFFERENT worker than the one they
+        // configured, which is the exact failure this env var exists to
+        // prevent — and it would do it silently. A set-but-unusable override is
+        // a configuration error, so it is reported as one, naming the path.
         searched.push(format!("{MONTY_BIN_ENV}={raw} (not an executable file)"));
+        return Err(WorkerNotFound {
+            searched,
+            override_rejected: true,
+        });
     } else {
         searched.push(format!("{MONTY_BIN_ENV} (unset)"));
     }
@@ -142,7 +167,10 @@ pub fn resolve_monty_worker(search: &WorkerSearch) -> Result<PathBuf, WorkerNotF
         searched.push(format!("{} PATH director(ies)", search.path_dirs.len()));
     }
 
-    Err(WorkerNotFound { searched })
+    Err(WorkerNotFound {
+        searched,
+        override_rejected: false,
+    })
 }
 
 /// Resolves against the live process environment.
