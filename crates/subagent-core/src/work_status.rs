@@ -1921,10 +1921,9 @@ fn archive_day(status: Option<&WorkStatus>, path: &Path) -> String {
     if let Some(ts) = status
         .and_then(|s| s.finish.as_ref())
         .map(|f| f.completed_at.as_str())
+        && let Ok(dt) = chrono::DateTime::parse_from_rfc3339(ts)
     {
-        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(ts) {
-            return dt.format("%Y-%m-%d").to_string();
-        }
+        return dt.format("%Y-%m-%d").to_string();
     }
     let when = path
         .metadata()
