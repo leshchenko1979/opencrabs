@@ -315,6 +315,14 @@ impl Tool for SpawnAgentTool {
         // Create cancel token and input channel for the child
         let cancel_token = CancellationToken::new();
         let (input_tx, input_rx) = mpsc::unbounded_channel::<String>();
+        // #1121: the receiver is shared between the child's parked branch and
+        // the child engine's queue callback, which is what lets `send_input`
+        // reach a child that is still MID-ROUND rather than only one that has
+        // already parked. One receiver, one lock: neither side can consume a
+        // message the other was meant to see.
+        let input_rx = std::sync::Arc::new(tokio::sync::Mutex::new(input_rx));
+        let rx_for_callback = input_rx.clone();
+        let cb_session_id = child_session_id;
 
         // Per-call provider / model overrides, read from the tool
         // call's input. Precedence (issue #152): per-call > config >
@@ -460,6 +468,34 @@ impl Tool for SpawnAgentTool {
                     // #129: a sub-agent is a headless session (owner ruling C)
                     // — backstop flag so interactive-only tools hard-error.
                     .with_headless(true)
+                    // #1121: the child's tool loop drains the SAME steering
+                    // channel the parked branch reads, so `send_input` is
+                    // delivered between tool iterations instead of only after
+                    // the child parks. Without this the sender had exactly one
+                    // consumer, and it was unreachable mid-round.
+                    .with_message_queue_callback(Some(std::sync::Arc::new(
+                        move |session_id: uuid::Uuid| {
+                            let rx = rx_for_callback.clone();
+                            Box::pin(async move {
+                                if session_id != cb_session_id {
+                                    return None;
+                                }
+                                // try_lock, NEVER lock().await: this runs inside
+                                // the child's tool loop and must not block
+                                // (MessageQueueCallback contract). Losing the
+                                // race just defers delivery by one iteration.
+                                let mut guard = rx.try_lock().ok()?;
+                                let text = guard.try_recv().ok()?;
+                                Some(crate::brain::agent::QueuedUserMessage {
+                                    context_text: text.clone(),
+                                    display_text: text,
+                                    origin: crate::brain::agent::PushOrigin::Ingress,
+                                    bg_meta: None,
+                                    history_text: None,
+                                })
+                            })
+                        },
+                    )))
                     .with_plan_session_override(plan_session_override);
 
             if let Some(brain) = system_brain {

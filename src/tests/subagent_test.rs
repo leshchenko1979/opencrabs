@@ -1768,3 +1768,475 @@ mod register_before_spawn {
         );
     }
 }
+// ─── Mid-round steering (#1121) ───────────────────────────────────────────
+
+/// `send_input` used to reach only a PARKED child. The receiver it writes into
+/// was drained at exactly one place — the parked branch of the run loop — which
+/// a child still working through its tool loop never enters. The fix gives the
+/// child's `AgentService` a `message_queue_callback` that drains the SAME
+/// channel between tool iterations, and puts the parked branch behind the same
+/// lock so one receiver is never read from two places at once.
+mod mid_round_steering {
+    use crate::brain::agent::service::{
+        AgentService, MessageQueueCallback, PushOrigin, QueuedUserMessage,
+    };
+    use crate::brain::provider::{
+        ContentBlock, ContentDelta, LLMRequest, LLMResponse, MessageDelta, Provider,
+        ProviderStream, Role, StopReason, StreamEvent, StreamMessage, TokenUsage,
+    };
+    use crate::brain::tools::subagent::{SendInputTool, SubAgent, SubAgentManager};
+    use crate::brain::tools::{Tool, ToolExecutionContext, ToolRegistry};
+    use crate::db::Database;
+    use crate::services::{ServiceContext, SessionService};
+    use crate::tests::agent_service_mocks::MockTool;
+    use async_trait::async_trait;
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::mpsc;
+    use uuid::Uuid;
+
+    /// The child's steering channel, wrapped exactly as the host half wraps it
+    /// (`subagent_host::spawn` / `subagent_host::resume`): one receiver behind
+    /// one lock, shared by the parked branch and the queue callback.
+    #[allow(clippy::type_complexity)]
+    fn child_channel() -> (
+        mpsc::UnboundedSender<String>,
+        Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<String>>>,
+    ) {
+        let (tx, rx) = mpsc::unbounded_channel::<String>();
+        (tx, Arc::new(tokio::sync::Mutex::new(rx)))
+    }
+
+    /// The callback the child's `AgentService` is built with — the closure body
+    /// `subagent_host::spawn` and `subagent_host::resume` install (#1121).
+    /// `try_lock`, never `lock().await`: it runs inside the child's tool loop
+    /// and must not block.
+    fn queue_callback(
+        rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<String>>>,
+        child_session_id: Uuid,
+    ) -> MessageQueueCallback {
+        Arc::new(move |session_id: Uuid| {
+            let rx = rx.clone();
+            Box::pin(async move {
+                if session_id != child_session_id {
+                    return None;
+                }
+                let mut guard = rx.try_lock().ok()?;
+                let text = guard.try_recv().ok()?;
+                Some(QueuedUserMessage {
+                    context_text: text.clone(),
+                    display_text: text,
+                    origin: PushOrigin::Ingress,
+                    bg_meta: None,
+                    history_text: None,
+                })
+            })
+        })
+    }
+
+    #[derive(Default)]
+    struct SteeringState {
+        /// Whether the parent has already steered this child.
+        sent: bool,
+        /// Set once a later request carries the marker — the child saw it.
+        seen: Option<String>,
+        /// `ToolResult::success` of the `send_input` call.
+        send_ok: Option<bool>,
+        /// How many model completions the loop has made.
+        rounds: usize,
+    }
+
+    /// A provider that drives the child's tool loop through several iterations,
+    /// steers the child with the REAL `SendInputTool` at the first tool
+    /// boundary, and then checks whether the marker shows up in a later
+    /// request's messages. That is the child observing the steer, and it can
+    /// only have arrived through the queue callback — the marker is minted at
+    /// runtime and appears in no prompt.
+    struct SteeringProvider {
+        state: Mutex<SteeringState>,
+        manager: Arc<SubAgentManager>,
+        agent_id: String,
+        parent: Uuid,
+        marker: String,
+    }
+
+    impl SteeringProvider {
+        fn text_of(request: &LLMRequest) -> String {
+            let mut out = String::new();
+            for m in &request.messages {
+                for b in &m.content {
+                    if let ContentBlock::Text { text } = b {
+                        out.push_str(text);
+                        out.push('\n');
+                    }
+                }
+            }
+            out
+        }
+
+        fn has_tool_result(request: &LLMRequest) -> bool {
+            request.messages.iter().any(|m| {
+                m.content
+                    .iter()
+                    .any(|b| matches!(b, ContentBlock::ToolResult { .. }))
+            })
+        }
+
+        fn tool_use(id: &str) -> LLMResponse {
+            LLMResponse {
+                id: id.to_string(),
+                model: "mock-model".to_string(),
+                resolved_model: None,
+                content: vec![
+                    ContentBlock::Text {
+                        text: "Working on it.".to_string(),
+                    },
+                    ContentBlock::ToolUse {
+                        id: format!("{id}-tool"),
+                        name: "test_tool".to_string(),
+                        input: serde_json::json!({"message": "step"}),
+                    },
+                ],
+                stop_reason: Some(StopReason::ToolUse),
+                usage: TokenUsage {
+                    input_tokens: 10,
+                    output_tokens: 20,
+                    ..Default::default()
+                },
+                streaming_active_secs: None,
+                tool_text_leak: false,
+            }
+        }
+
+        fn final_text() -> LLMResponse {
+            LLMResponse {
+                id: "final".to_string(),
+                model: "mock-model".to_string(),
+                resolved_model: None,
+                content: vec![ContentBlock::Text {
+                    text: "Done.".to_string(),
+                }],
+                stop_reason: Some(StopReason::EndTurn),
+                usage: TokenUsage {
+                    input_tokens: 10,
+                    output_tokens: 20,
+                    ..Default::default()
+                },
+                streaming_active_secs: None,
+                tool_text_leak: false,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Provider for SteeringProvider {
+        async fn complete(
+            &self,
+            request: LLMRequest,
+        ) -> crate::brain::provider::Result<LLMResponse> {
+            // Steer at the FIRST tool boundary: the loop has already executed a
+            // tool and is between iterations, which is exactly the window that
+            // used to swallow the message. Keyed on the request CONTENT rather
+            // than a call counter, so any incidental completion (a title, a
+            // summary) cannot desynchronise it.
+            let steer_now = {
+                let st = self.state.lock().unwrap();
+                Self::has_tool_result(&request) && !st.sent
+            };
+            if steer_now {
+                self.state.lock().unwrap().sent = true;
+                let tool = SendInputTool::new(self.manager.clone());
+                let mut ctx = ToolExecutionContext::new(self.parent)
+                    .with_working_directory(std::path::PathBuf::from("/tmp"))
+                    .with_auto_approve(true);
+                ctx.timeout_secs = 30;
+                let result = tool
+                    .execute(
+                        serde_json::json!({"agent_id": self.agent_id, "text": self.marker}),
+                        &ctx,
+                    )
+                    .await
+                    .expect("send_input must not error against a live child");
+                self.state.lock().unwrap().send_ok = Some(result.success);
+            }
+
+            let text = Self::text_of(&request);
+            let mut st = self.state.lock().unwrap();
+            if st.sent && st.seen.is_none() && text.contains(&self.marker) {
+                st.seen = Some(self.marker.clone());
+            }
+            st.rounds += 1;
+            // THREE tool rounds, then a final answer: the steer is fired after
+            // the first of them, so the child has to survive at least two more
+            // iteration boundaries to show it received anything.
+            let done = st.rounds >= 4;
+            drop(st);
+
+            Ok(if done {
+                Self::final_text()
+            } else {
+                Self::tool_use(&format!("resp-{}", text.len()))
+            })
+        }
+
+        async fn stream(
+            &self,
+            request: LLMRequest,
+        ) -> crate::brain::provider::Result<ProviderStream> {
+            let response = self.complete(request).await?;
+            let mut events = vec![Ok(StreamEvent::MessageStart {
+                message: StreamMessage {
+                    id: response.id.clone(),
+                    model: response.model.clone(),
+                    role: Role::Assistant,
+                    usage: response.usage,
+                },
+            })];
+            for (i, block) in response.content.iter().enumerate() {
+                match block {
+                    ContentBlock::Text { text } => {
+                        events.push(Ok(StreamEvent::ContentBlockStart {
+                            index: i,
+                            content_block: ContentBlock::Text {
+                                text: String::new(),
+                            },
+                        }));
+                        events.push(Ok(StreamEvent::ContentBlockDelta {
+                            index: i,
+                            delta: ContentDelta::TextDelta { text: text.clone() },
+                        }));
+                    }
+                    ContentBlock::ToolUse { id, name, input } => {
+                        events.push(Ok(StreamEvent::ContentBlockStart {
+                            index: i,
+                            content_block: ContentBlock::ToolUse {
+                                id: id.clone(),
+                                name: name.clone(),
+                                input: serde_json::Value::Object(Default::default()),
+                            },
+                        }));
+                        events.push(Ok(StreamEvent::ContentBlockDelta {
+                            index: i,
+                            delta: ContentDelta::InputJsonDelta {
+                                partial_json: serde_json::to_string(input).unwrap_or_default(),
+                            },
+                        }));
+                    }
+                    other => {
+                        events.push(Ok(StreamEvent::ContentBlockStart {
+                            index: i,
+                            content_block: other.clone(),
+                        }));
+                    }
+                }
+                events.push(Ok(StreamEvent::ContentBlockStop { index: i }));
+            }
+            events.push(Ok(StreamEvent::MessageDelta {
+                delta: MessageDelta {
+                    stop_reason: response.stop_reason,
+                    stop_sequence: None,
+                },
+                usage: response.usage,
+            }));
+            events.push(Ok(StreamEvent::MessageStop));
+            Ok(Box::pin(futures::stream::iter(events)))
+        }
+
+        fn name(&self) -> &str {
+            "steering-mock"
+        }
+
+        fn default_model(&self) -> &str {
+            "mock-model"
+        }
+
+        fn supported_models(&self) -> Vec<String> {
+            vec!["mock-model".to_string()]
+        }
+
+        fn context_window(&self, _model: &str) -> Option<u32> {
+            Some(4096)
+        }
+
+        fn calculate_cost(&self, _model: &str, _input: u32, _output: u32) -> f64 {
+            0.001
+        }
+    }
+
+    /// THE regression (#1121): `send_input` must reach a child that is
+    /// MID-ROUND, not only one that has already parked.
+    ///
+    /// A real `AgentService` runs a real tool loop whose queue callback drains
+    /// the child's steering channel. The parent steers with the real
+    /// `SendInputTool` at the first tool boundary, and the child is asserted to
+    /// have seen the marker in a later request. The marker is minted at runtime,
+    /// so it exists in no prompt, fixture or assertion string — a match can only
+    /// come from the steer.
+    #[tokio::test]
+    async fn send_input_reaches_a_child_mid_round() {
+        let db = Database::connect_in_memory().await.unwrap();
+        db.run_migrations().await.unwrap();
+        let context = ServiceContext::new(db.pool().clone());
+
+        let session_service = SessionService::new(context.clone());
+        let session = session_service
+            .create_session(Some("Mid-round steering".to_string()))
+            .await
+            .unwrap();
+        let child_session_id = session.id;
+        // `send_input`'s ownership gate compares the caller against the child's
+        // parent, so the child is its own parent here.
+        let parent = child_session_id;
+
+        // The roster entry is what `send_input` writes into; the callback is
+        // what the child's engine drains between iterations. Both read the ONE
+        // receiver, exactly as production wires them.
+        let mgr = Arc::new(SubAgentManager::new());
+        let (input_tx, rx) = child_channel();
+        mgr.insert(SubAgent {
+            input_tx: Some(input_tx),
+            ..SubAgent::new(
+                "a1".to_string(),
+                "test".to_string(),
+                child_session_id,
+                parent,
+            )
+        });
+
+        let marker = format!("steer-{}", Uuid::new_v4());
+        let provider = Arc::new(SteeringProvider {
+            state: Mutex::new(SteeringState::default()),
+            manager: mgr,
+            agent_id: "a1".to_string(),
+            parent,
+            marker: marker.clone(),
+        });
+
+        let registry = ToolRegistry::new();
+        registry.register(Arc::new(MockTool));
+
+        let agent_service = AgentService::new_for_test(provider.clone(), context)
+            .await
+            .with_tool_registry(Arc::new(registry))
+            .with_auto_approve_tools(true)
+            .with_message_queue_callback(Some(queue_callback(rx, child_session_id)));
+
+        let response = agent_service
+            .send_message_with_tools(child_session_id, "Use the test tool".to_string(), None)
+            .await
+            .unwrap();
+        assert_eq!(response.content, "Done.");
+
+        let st = provider.state.lock().unwrap();
+        assert_eq!(
+            st.send_ok,
+            Some(true),
+            "send_input must accept a child that is mid-round"
+        );
+        assert!(
+            st.rounds >= 4,
+            "the child must have run at least three tool iterations plus the final answer, \
+             got {}",
+            st.rounds
+        );
+        assert_eq!(
+            st.seen.as_deref(),
+            Some(marker.as_str()),
+            "the child never saw the marker it was steered with — a mid-round send is \
+             being dropped (#1121)"
+        );
+    }
+
+    /// The callback's contract in isolation: it drains exactly once and returns
+    /// `None` on an empty channel; a foreign session id drains nothing; and it
+    /// never blocks, because it runs inside the child's tool loop while the
+    /// parked branch may hold the lock.
+    #[tokio::test]
+    async fn message_queue_callback_drains_the_input_channel() {
+        let (tx, rx) = child_channel();
+        let child_session_id = Uuid::new_v4();
+        let cb = queue_callback(rx.clone(), child_session_id);
+
+        tx.send("first".to_string()).unwrap();
+        let delivered = cb(child_session_id)
+            .await
+            .expect("a queued message must be drained (#1121)");
+        assert_eq!(delivered.display_text, "first");
+        assert_eq!(delivered.context_text, "first");
+        assert_eq!(delivered.origin, PushOrigin::Ingress);
+        assert!(
+            cb(child_session_id).await.is_none(),
+            "a second invocation on an empty channel must return None"
+        );
+
+        tx.send("second".to_string()).unwrap();
+        assert!(
+            cb(Uuid::new_v4()).await.is_none(),
+            "another session's drain must not touch this child's channel"
+        );
+
+        // Holding the lock (as the parked branch does across its `select`) must
+        // make the callback defer, never wait.
+        let held = rx.lock().await;
+        let raced =
+            tokio::time::timeout(std::time::Duration::from_millis(250), cb(child_session_id))
+                .await
+                .expect("the callback must not block on the parked branch's lock (#1121)");
+        assert!(raced.is_none(), "a lost lock race defers by one iteration");
+        drop(held);
+
+        let later = cb(child_session_id)
+            .await
+            .expect("deferred, not lost — delivered on the retry");
+        assert_eq!(later.display_text, "second");
+    }
+
+    /// Source-level, because the tests above build their own callback: they
+    /// would still pass if production handed it a SECOND receiver instead of
+    /// the shared one. The launch channel must be the locked `Arc`, the parked
+    /// branch must take that same lock, and both host halves must install the
+    /// callback.
+    #[test]
+    fn both_drains_share_one_locked_receiver() {
+        for (name, src) in [
+            (
+                "subagent/spawn.rs",
+                include_str!("../brain/tools/subagent/spawn.rs"),
+            ),
+            (
+                "subagent/resume.rs",
+                include_str!("../brain/tools/subagent/resume.rs"),
+            ),
+        ] {
+            assert!(
+                src.contains(
+                    "pub input_rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<String>>>,"
+                ),
+                "{name}: the launch channel must be shared behind a lock (#1121)"
+            );
+            assert!(
+                src.contains("let mut rx = input_rx.lock().await;"),
+                "{name}: the parked branch must take that same lock (#1121)"
+            );
+        }
+
+        for (name, src) in [
+            (
+                "subagent_host/spawn.rs",
+                include_str!("../brain/tools/subagent_host/spawn.rs"),
+            ),
+            (
+                "subagent_host/resume.rs",
+                include_str!("../brain/tools/subagent_host/resume.rs"),
+            ),
+        ] {
+            assert!(
+                src.contains(".with_message_queue_callback(Some("),
+                "{name}: the child engine must be built with the queue callback (#1121)"
+            );
+            assert!(
+                src.contains("rx.try_lock().ok()?"),
+                "{name}: the callback must never block inside the tool loop (#1121)"
+            );
+        }
+    }
+}
