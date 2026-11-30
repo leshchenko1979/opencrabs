@@ -388,10 +388,10 @@ async fn sweep_leg_builds_once_then_reports_no_work() {
     let db = setup().await;
     seed(&db, &["sweep probe one", "sweep probe two"]).await;
 
-    let first = on_conn(&db, |c| ensure_and_verify_messages_fts(c).unwrap()).await;
+    let first = on_conn(&db, |c| ensure_and_verify_messages_fts(c, true).unwrap()).await;
     assert!(first, "an unbuilt index must be built by the sweep leg");
 
-    let second = on_conn(&db, |c| ensure_and_verify_messages_fts(c).unwrap()).await;
+    let second = on_conn(&db, |c| ensure_and_verify_messages_fts(c, true).unwrap()).await;
     assert!(
         !second,
         "a healthy index must cost the sweep a verify, not a rebuild"
@@ -434,11 +434,72 @@ async fn sweep_leg_repairs_a_disagreeing_index() {
         "precondition: the index must now disagree with the content table"
     );
 
-    let repaired = on_conn(&db, |c| ensure_and_verify_messages_fts(c).unwrap()).await;
+    let repaired = on_conn(&db, |c| ensure_and_verify_messages_fts(c, true).unwrap()).await;
     assert!(repaired, "the sweep leg must rebuild a disagreeing index");
     assert!(
         on_conn(&db, |c| verify_messages_fts(c).unwrap()).await,
         "the index must agree with the content table after the repair"
+    );
+}
+
+/// #1120: the sweep's `integrity-check` is gated on a rowid-renumbering
+/// `VACUUM`, so a merely reclaiming sweep must not pay for it.
+///
+/// `PRAGMA incremental_vacuum` frees freelist pages WITHOUT relocating a row, so
+/// it cannot invalidate a `content_rowid`. Before this gate the leg treated "the
+/// sweep reclaimed anything" as "the sweep may have renumbered", and the
+/// O(all content) WRITE transaction that is `integrity-check` ran on every such
+/// sweep — 8m15s on `ops`, 5.4x the 91.75 s writer retry budget, and it lost a
+/// Telegram message to `database is locked`.
+///
+/// The disagreement is produced exactly as in `sweep_leg_repairs_a_disagreeing_index`
+/// (drop the delete trigger, delete the rows), so a `false` here is the real
+/// signal: the verify was SKIPPED, not that the index happened to be healthy.
+#[tokio::test]
+async fn sweep_leg_skips_verify_unless_renumbered() {
+    let db = setup().await;
+    seed(&db, &["genuine content here"]).await;
+    on_conn(&db, |c| {
+        ensure_messages_fts(c).unwrap();
+        rebuild_messages_fts(c).unwrap();
+    })
+    .await;
+
+    on_conn(&db, |c| {
+        c.execute_batch(
+            "DROP TRIGGER messages_fts_ad;
+             DELETE FROM messages;",
+        )
+        .unwrap();
+    })
+    .await;
+
+    assert!(
+        !on_conn(&db, |c| verify_messages_fts(c).unwrap()).await,
+        "precondition: the index must disagree with the content table"
+    );
+
+    // A reclaiming sweep (`verify = false`) must NOT check and must NOT repair:
+    // this is the whole point of the issue — it pays nothing.
+    let reclaimed = on_conn(&db, |c| ensure_and_verify_messages_fts(c, false).unwrap()).await;
+    assert!(
+        !reclaimed,
+        "a sweep that did not renumber must not rebuild, even with a stale index"
+    );
+    assert!(
+        !on_conn(&db, |c| verify_messages_fts(c).unwrap()).await,
+        "the skip must leave the disagreement in place — proving the verify never ran"
+    );
+
+    // A renumbering sweep (`verify = true`) checks and repairs.
+    let renumbered = on_conn(&db, |c| ensure_and_verify_messages_fts(c, true).unwrap()).await;
+    assert!(
+        renumbered,
+        "a renumbering sweep must rebuild the disagreeing index"
+    );
+    assert!(
+        on_conn(&db, |c| verify_messages_fts(c).unwrap()).await,
+        "the index must agree with the content table after the gated repair"
     );
 }
 

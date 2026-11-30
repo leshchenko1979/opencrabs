@@ -35,8 +35,18 @@
 //! contiguous range and a scattered 3-in-4 range, `VACUUM` preserved every
 //! rowid — but "may change" is not "will not change", so
 //! [`verify_messages_fts`] runs FTS5's own `integrity-check` after a sweep that
-//! vacuumed, and a failed check triggers a rebuild. That turns the documented
-//! risk into a self-repair instead of silent mis-pointing.
+//! performed a ROWID-RENUMBERING `VACUUM`, and a failed check triggers a
+//! rebuild. That turns the documented risk into a self-repair instead of silent
+//! mis-pointing.
+//!
+//! Only one operation in the sweep can renumber: the one-time conversion to
+//! incremental auto-vacuum (`PRAGMA auto_vacuum = INCREMENTAL; VACUUM;`), which
+//! early-returns once the file reads `auto_vacuum = 2`. The bounded reclaim that
+//! follows it is `PRAGMA incremental_vacuum`, which frees freelist pages
+//! WITHOUT relocating a single row, so it cannot renumber a rowid and must not
+//! pay for the check — the verify is a WRITE transaction whose hold was measured
+//! at 8m15s on `ops` (5.4x the 91.75 s writer retry budget) when it ran on every
+//! reclaiming sweep (#1120).
 //!
 //! # The `built` flag, and why the triggers are gated on it
 //!
@@ -261,14 +271,23 @@ pub(crate) fn verify_messages_fts(conn: &rusqlite::Connection) -> rusqlite::Resu
     }
 }
 
-/// Build when absent, and re-verify when present. Returns `true` when it
-/// rebuilt (i.e. when the sweep did real work).
+/// Build when absent, and (optionally) re-verify when present. Returns `true`
+/// when it rebuilt (i.e. when the sweep did real work).
 ///
-/// This is the maintenance leg's whole body: unbuilt → rebuild; built →
-/// `integrity-check` and rebuild on failure. Both branches are O(content) but
-/// the sweep is the one place in the process that is allowed to be.
+/// The leg's whole body: unbuilt → rebuild. Built → verify and rebuild on
+/// failure, but ONLY when `verify` is set — i.e. when the sweep performed a
+/// rowid-renumbering `VACUUM` (#1120). The bounded reclaim is
+/// `PRAGMA incremental_vacuum`, which never moves a row, so a reclaiming sweep
+/// passes `verify = false` and pays nothing for the check. That matters because
+/// the check is an O(all content) WRITE transaction: measured at 8m15s on `ops`,
+/// 5.4x the 91.75 s writer retry budget, and it cost a Telegram message to
+/// `database is locked` when it ran on every reclaiming sweep.
+///
+/// Both branches are O(content) but the sweep is the one place in the process
+/// that is allowed to be.
 pub(crate) fn ensure_and_verify_messages_fts(
     conn: &rusqlite::Connection,
+    verify: bool,
 ) -> rusqlite::Result<bool> {
     ensure_messages_fts(conn)?;
     if !super::migration_heal::has_table(conn, FTS_TABLE)? {
@@ -278,7 +297,7 @@ pub(crate) fn ensure_and_verify_messages_fts(
         rebuild_messages_fts(conn)?;
         return Ok(true);
     }
-    if !verify_messages_fts(conn)? {
+    if verify && !verify_messages_fts(conn)? {
         tracing::warn!(
             "messages_fts disagreed with the messages table (a VACUUM that renumbered rowids \
              would do this); rebuilding it"

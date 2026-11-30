@@ -323,14 +323,27 @@ pub struct MaintenanceReport {
     /// Whether the `messages.content` FTS index was built or repaired this
     /// sweep (#855).
     ///
-    /// Reported separately from `database_vacuumed` because the two interact:
+    /// Reported separately from `rowids_renumbered` because the two interact:
     /// a `VACUUM` is the one operation that can renumber the rowids an
     /// external-content FTS5 index points at, so the leg runs the FTS5
-    /// `integrity-check` after a vacuuming sweep and rebuilds on disagreement.
+    /// `integrity-check` after a sweep that renumbered and rebuilds on
+    /// disagreement.
     pub messages_fts_rebuilt: bool,
-    /// Whether `opencrabs.db` was vacuumed.
-    pub database_vacuumed: bool,
-    /// Whether `memory.db` was vacuumed.
+    /// Whether a rowid-renumbering `VACUUM` ran on `opencrabs.db` this sweep.
+    ///
+    /// `true` means exactly one thing: the one-time conversion to incremental
+    /// auto-vacuum performed a full `VACUUM`, so every rowid in the file may
+    /// have moved (#1120). It is `false` for a bounded reclaim — `PRAGMA
+    /// incremental_vacuum` frees freelist pages without relocating a row — and
+    /// `false` on every sweep after the conversion, which early-returns once
+    /// `auto_vacuum == 2`. Only this flag gates the FTS `integrity-check`.
+    pub rowids_renumbered: bool,
+    /// Whether a rowid-renumbering `VACUUM` ran on `memory.db` this sweep.
+    ///
+    /// Same meaning as [`Self::rowids_renumbered`], and for the same reason:
+    /// the two legs call the same `execute_safe_maintenance` (#1120). A bounded
+    /// reclaim on `memory.db` reads `false`. Nothing gates on this — `memory.db`
+    /// has no rowid-referencing index — so it is informational.
     pub memory_vacuumed: bool,
 }
 
@@ -421,15 +434,22 @@ impl MaintenanceService {
     /// `integrity-check` re-reads every document through `content_rowid`, so a
     /// rowid pointing at the wrong row fails it.
     ///
+    /// `verify` is the sweep's `rowids_renumbered` flag: the check runs only
+    /// when a full `VACUUM` actually ran (#1120). A bounded `incremental_vacuum`
+    /// reclaim cannot renumber a rowid, so a reclaiming sweep passes `false` and
+    /// pays nothing for an O(all content) write transaction.
+    ///
     /// Runs on the sweep's own thread at the configured housekeeping priority,
     /// which is the point: this is the only place in the process allowed to
     /// spend O(all message text) on maintenance.
-    async fn ensure_messages_fts(&self) -> Result<bool> {
+    async fn ensure_messages_fts(&self, verify: bool) -> Result<bool> {
         let pool = self.context.pool();
         pool.get()
             .await
             .context("Failed to get connection for the messages FTS leg")?
-            .interact(|conn| crate::db::message_fts::ensure_and_verify_messages_fts(conn))
+            .interact(move |conn| {
+                crate::db::message_fts::ensure_and_verify_messages_fts(conn, verify)
+            })
             .await
             .map_err(crate::db::interact_err)?
             .context("Failed to build or verify the messages FTS index")
@@ -699,9 +719,13 @@ impl MaintenanceService {
         }
 
         // 3. Database Vacuum
+        //
+        //    The bool is `rowids_renumbered`, NOT "did the sweep reclaim
+        //    anything": only the one-time auto-vacuum conversion runs a full
+        //    `VACUUM` that can move rowids (#1120).
         let db = crate::db::Database::new_with_pool(self.context.pool());
         match db.vacuum_database().await {
-            Ok(vacuumed) => report.database_vacuumed = vacuumed,
+            Ok(renumbered) => report.rowids_renumbered = renumbered,
             Err(e) => {
                 tracing::warn!("Maintenance: database vacuum failed: {e:#}");
                 report.failed_legs += 1;
@@ -719,7 +743,13 @@ impl MaintenanceService {
         // Runs AFTER the vacuum on purpose: if the vacuum renumbered rowids, the
         // `integrity-check` inside this leg is what notices, and it rebuilds in
         // the same sweep rather than leaving the index silently mis-pointed.
-        match self.ensure_messages_fts().await {
+        //
+        // The check is gated on a RENUMBERING `VACUUM` (#1120). A bounded
+        // `incremental_vacuum` reclaim frees freelist pages without relocating a
+        // row, so it cannot invalidate a rowid and a reclaiming sweep pays
+        // nothing: the check is an O(all content) WRITE transaction whose hold
+        // reached 8m15s on `ops`, 5.4x the 91.75 s writer retry budget.
+        match self.ensure_messages_fts(report.rowids_renumbered).await {
             Ok(rebuilt) => report.messages_fts_rebuilt = rebuilt,
             Err(e) => {
                 tracing::warn!("Maintenance: messages FTS leg failed: {e:#}");
@@ -735,7 +765,7 @@ impl MaintenanceService {
             feedback_ledger_success_pruned = report.feedback_ledger_success_pruned,
             usage_ledger_pruned = report.usage_ledger_pruned,
             status_files_removed = report.status_files_removed,
-            database_vacuumed = report.database_vacuumed,
+            rowids_renumbered = report.rowids_renumbered,
             memory_vacuumed = report.memory_vacuumed,
             memory_gc_skipped = report.memory_gc_skipped,
             failed_legs = report.failed_legs,

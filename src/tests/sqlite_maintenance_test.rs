@@ -11,6 +11,13 @@ use tempfile::tempdir;
 /// Returns the connection and the `-wal` path. Auto-checkpoint is disabled so
 /// the sidecar actually accumulates frames instead of being folded back into
 /// the main file at SQLite's default 1000-page watermark.
+///
+/// The fixture is converted to incremental auto-vacuum UP FRONT. A brand-new
+/// file reads `auto_vacuum = 0`, so the sweep's one-time conversion — the only
+/// rowid-renumbering `VACUUM` in it (#1120) — would otherwise run on the first
+/// `execute_safe_maintenance` call, and its `VACUUM` would fold the very WAL
+/// these tests measure. Converting here keeps each test's subject the WAL pass,
+/// and keeps the sweep's return value (`false`: no renumbering) meaningful.
 fn seed_wal_backlog(dir: &tempfile::TempDir, stem: &str) -> (Connection, std::path::PathBuf) {
     let db_path = dir.path().join(stem);
     let wal_path = dir.path().join(format!("{stem}-wal"));
@@ -20,6 +27,8 @@ fn seed_wal_backlog(dir: &tempfile::TempDir, stem: &str) -> (Connection, std::pa
         "PRAGMA page_size = 4096;
          PRAGMA journal_mode = WAL;
          PRAGMA wal_autocheckpoint = 0;
+         PRAGMA auto_vacuum = INCREMENTAL;
+         VACUUM;
          CREATE TABLE test (id INTEGER PRIMARY KEY, val TEXT);",
     )
     .expect("setup table");
@@ -52,34 +61,60 @@ fn wal_len(wal_path: &std::path::Path) -> u64 {
 static WAL_STREAK_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
     std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
 
+/// A low freelist skips the reclaim, and the sweep reports NO rowid renumbering
+/// (#1120): the return value means "a full `VACUUM` ran", not "the sweep did
+/// work".
 #[tokio::test]
 async fn test_execute_safe_maintenance_freelist_skip() {
     let dir = tempdir().expect("tempdir");
     let db_path = dir.path().join("test.db");
     let conn = Connection::open(&db_path).expect("open connection");
 
+    // Already INCREMENTAL, so the one-time conversion (the only
+    // rowid-renumbering `VACUUM`) has nothing to do and the return below speaks
+    // only about the reclaim.
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
+         PRAGMA auto_vacuum = INCREMENTAL;
+         VACUUM;
          CREATE TABLE test (id INTEGER PRIMARY KEY, val TEXT);
          INSERT INTO test (val) VALUES ('hello');",
     )
     .expect("setup table");
 
-    // With min_freelist_pages = 1024, an unfragmented DB skips VACUUM
-    let vacuumed = execute_safe_maintenance(&conn, "test.db", MaintenanceKnobs::default())
+    let freelist_before: i64 = conn
+        .query_row("PRAGMA freelist_count;", [], |row| row.get(0))
+        .expect("freelist before");
+
+    // With min_freelist_pages = 1024, an unfragmented DB skips the reclaim.
+    let renumbered = execute_safe_maintenance(&conn, "test.db", MaintenanceKnobs::default())
         .expect("maintenance");
-    assert!(!vacuumed, "Expected vacuum to skip on low freelist count");
+    assert!(!renumbered, "a skipped reclaim is not a rowid renumbering");
+
+    let freelist_after: i64 = conn
+        .query_row("PRAGMA freelist_count;", [], |row| row.get(0))
+        .expect("freelist after");
+    assert_eq!(
+        freelist_before, freelist_after,
+        "the reclaim must stay skipped on a low freelist"
+    );
 }
 
+/// A forced reclaim frees freelist pages but is NOT a rowid renumbering (#1120):
+/// `PRAGMA incremental_vacuum` never relocates a row, so the sweep must return
+/// `false` even though it did reclaim.
 #[tokio::test]
 async fn test_execute_safe_maintenance_freelist_trigger() {
     let dir = tempdir().expect("tempdir");
     let db_path = dir.path().join("test_trigger.db");
     let conn = Connection::open(&db_path).expect("open connection");
 
+    // Converted up front, so only the bounded reclaim runs in the sweep below.
     conn.execute_batch(
-        "PRAGMA journal_mode = WAL;
-         PRAGMA page_size = 4096;
+        "PRAGMA page_size = 4096;
+         PRAGMA journal_mode = WAL;
+         PRAGMA auto_vacuum = INCREMENTAL;
+         VACUUM;
          CREATE TABLE test (id INTEGER PRIMARY KEY, val TEXT);",
     )
     .expect("setup table");
@@ -95,8 +130,16 @@ async fn test_execute_safe_maintenance_freelist_trigger() {
     conn.execute("DELETE FROM test WHERE id > 10", [])
         .expect("delete");
 
-    // Setting min_freelist_pages = 0 forces vacuum attempt
-    let vacuumed = execute_safe_maintenance(
+    let freelist_before: i64 = conn
+        .query_row("PRAGMA freelist_count;", [], |row| row.get(0))
+        .expect("freelist before");
+    assert!(
+        freelist_before > 0,
+        "fixture must leave free pages for the reclaim to take"
+    );
+
+    // Setting min_freelist_pages = 0 forces a reclaim attempt.
+    let renumbered = execute_safe_maintenance(
         &conn,
         "test_trigger.db",
         MaintenanceKnobs {
@@ -105,21 +148,64 @@ async fn test_execute_safe_maintenance_freelist_trigger() {
         },
     )
     .expect("maintenance");
+
+    let freelist_after: i64 = conn
+        .query_row("PRAGMA freelist_count;", [], |row| row.get(0))
+        .expect("freelist after");
     assert!(
-        vacuumed,
-        "Expected vacuum to execute when freelist threshold is 0"
+        freelist_after < freelist_before,
+        "the reclaim must actually free pages: {freelist_before} -> {freelist_after}"
+    );
+    assert!(
+        !renumbered,
+        "a reclaim is not a renumbering: `incremental_vacuum` moves no row (#1120)"
     );
 }
 
+/// A freshly-created file is `auto_vacuum = 0`, so the sweep's one-time
+/// conversion runs a full `VACUUM` — the one operation that can renumber rowids
+/// (#1120) — and the return is `true` on that first sweep and `false` after.
 #[tokio::test]
 async fn test_database_vacuum_database_integration() {
     let dir = tempdir().expect("tempdir");
     let db_path = dir.path().join("opencrabs_test.db");
 
     let db = Database::connect(&db_path).await.expect("connect");
-    let vacuumed = db.vacuum_database().await.expect("vacuum_database");
-    // New database has no freelist pages, so vacuum is skipped
-    assert!(!vacuumed);
+
+    // Deterministic fixture: pin to NONE whatever the build's
+    // SQLITE_DEFAULT_AUTOVACUUM is, so the SWEEP is what converts. The
+    // connection is bound (not chained) and dropped before the sweep, so the
+    // pool cannot hand the sweep the very connection this pin just used.
+    let pin = db.pool().get().await.expect("pool connection");
+    pin.interact(|c| c.execute_batch("PRAGMA auto_vacuum = NONE; VACUUM;"))
+        .await
+        .expect("interact")
+        .expect("pin auto_vacuum=NONE");
+    drop(pin);
+
+    let pinned: i64 = {
+        let probe = db.pool().get().await.expect("probe connection");
+        let read = probe
+            .interact(|c| c.query_row("PRAGMA auto_vacuum;", [], |row| row.get::<_, i64>(0)))
+            .await
+            .expect("interact")
+            .expect("read auto_vacuum");
+        drop(probe);
+        read
+    };
+    assert_eq!(pinned, 0, "fixture must start at NONE");
+
+    let renumbered = db.vacuum_database().await.expect("vacuum_database");
+    assert!(
+        renumbered,
+        "the one-time auto-vacuum conversion IS the rowid-renumbering VACUUM (#1120)"
+    );
+
+    let again = db.vacuum_database().await.expect("second vacuum_database");
+    assert!(
+        !again,
+        "the conversion early-returns once auto_vacuum == 2, so nothing renumbers"
+    );
 }
 
 /// Regression (#298): a `-wal` sidecar past the threshold must be truncated by
@@ -208,17 +294,28 @@ async fn test_maintenance_converts_to_incremental_autovacuum() {
         .expect("read auto_vacuum before");
     assert_eq!(before, 0, "fixture must start at NONE");
 
-    execute_safe_maintenance(&conn, "test_autovacuum.db", MaintenanceKnobs::default())
-        .expect("first sweep");
+    let renumbered =
+        execute_safe_maintenance(&conn, "test_autovacuum.db", MaintenanceKnobs::default())
+            .expect("first sweep");
+    assert!(
+        renumbered,
+        "the conversion's `VACUUM` is the rowid-renumbering VACUUM (#1120)"
+    );
 
     let after: i64 = conn
         .query_row("PRAGMA auto_vacuum;", [], |row| row.get(0))
         .expect("read auto_vacuum after");
     assert_eq!(after, 2, "expected INCREMENTAL auto-vacuum after one sweep");
 
-    // The conversion is one-time: a second sweep leaves it converted.
-    execute_safe_maintenance(&conn, "test_autovacuum.db", MaintenanceKnobs::default())
-        .expect("second sweep");
+    // The conversion is one-time: a second sweep leaves it converted, and
+    // therefore reports no renumbering at all (#1120).
+    let renumbered_again =
+        execute_safe_maintenance(&conn, "test_autovacuum.db", MaintenanceKnobs::default())
+            .expect("second sweep");
+    assert!(
+        !renumbered_again,
+        "a sweep after the conversion must not claim a rowid renumbering"
+    );
 
     let after_second: i64 = conn
         .query_row("PRAGMA auto_vacuum;", [], |row| row.get(0))
@@ -421,8 +518,11 @@ async fn test_truncate_uses_short_busy_timeout_and_counts_blocked_streak() {
 
     // Baseline: a sweep with no straggler completes its checkpoint, so the
     // process-wide counter starts from zero.
-    let vacuumed = execute_safe_maintenance(&conn, "test_wal_busy.db", knobs).expect("sweep");
-    assert!(!vacuumed, "the reclaim must stay skipped (no VACUUM)");
+    let renumbered = execute_safe_maintenance(&conn, "test_wal_busy.db", knobs).expect("sweep");
+    assert!(
+        !renumbered,
+        "the fixture is already INCREMENTAL, so nothing renumbers (#1120)"
+    );
     assert_eq!(
         blocked_streak(),
         0,
@@ -440,11 +540,14 @@ async fn test_truncate_uses_short_busy_timeout_and_counts_blocked_streak() {
 
     for attempt in 1u32..=3 {
         let started = Instant::now();
-        let vacuumed =
+        let renumbered =
             execute_safe_maintenance(&conn, "test_wal_busy.db", knobs).expect("blocked sweep");
         let elapsed = started.elapsed();
 
-        assert!(!vacuumed, "the reclaim must stay skipped (no VACUUM)");
+        assert!(
+            !renumbered,
+            "attempt {attempt}: a reclaim is not a rowid renumbering (#1120)"
+        );
         assert!(
             elapsed < Duration::from_secs(10),
             "attempt {attempt}: a doomed TRUNCATE must not pay the 30 s default, took {elapsed:?}"
@@ -466,8 +569,11 @@ async fn test_truncate_uses_short_busy_timeout_and_counts_blocked_streak() {
     straggler.execute_batch("COMMIT").expect("release the pin");
     drop(straggler);
 
-    let vacuumed = execute_safe_maintenance(&conn, "test_wal_busy.db", knobs).expect("sweep");
-    assert!(!vacuumed, "the reclaim must stay skipped (no VACUUM)");
+    let renumbered = execute_safe_maintenance(&conn, "test_wal_busy.db", knobs).expect("sweep");
+    assert!(
+        !renumbered,
+        "an unblocked sweep still performs no renumbering (#1120)"
+    );
     assert_eq!(
         blocked_streak(),
         0,
