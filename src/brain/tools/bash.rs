@@ -487,6 +487,13 @@ impl Tool for BashTool {
          element, so a failure in an earlier element is not hidden by a `| tail` \
          — except SIGPIPE (141), which `… | head` produces on purpose and which is \
          not reported as a failure. `pipefail` is not enabled. \
+         \n\nTIMEOUT WRAPPER: `timeout N cmd` is understood, not just executed. A \
+         wrapper whose cap is at least this call's own deadline is classified like \
+         the command it wraps, so `timeout 1800 cargo test` detaches up front \
+         instead of churning the turn; a shorter cap (`timeout 5 cargo test`) runs \
+         inline, because it finishes on its own. A `timeout` kill reports \
+         `exit=124` and the body says the wrapper's cap fired, so that status is \
+         not read as the command failing. \
          \n\nGITHUB OPERATIONS: use the `gh` CLI via this tool for \
          everything GitHub — issues, PRs, releases, comments, file \
          fetches, repo / code search, workflow runs, checks. When \
@@ -703,8 +710,8 @@ impl Tool for BashTool {
             && !is_sudo
             && nesting_ok
         {
-            match crate::utils::long_command::classify(&input.command) {
-                Detach::Yes { marker } => {
+            match crate::utils::long_command::classify(&input.command, effective_timeout) {
+                Detach::Yes { marker } | Detach::Wrapped { marker } => {
                     let label =
                         crate::brain::agent::service::background_tasks::short_label(&input.command);
                     tracing::info!(
@@ -740,6 +747,15 @@ impl Tool for BashTool {
                     target: "background_task",
                     "Running inline: '{marker}' appears only as data (heredoc body or quoted \
                      argument), not as a command"
+                ),
+                // #1149: a `timeout` cap below the deadline finishes inside the
+                // window on its own, so detaching it would spend a turn to save
+                // nothing. Worth a line, because "why did this long-looking
+                // command run inline" is otherwise invisible.
+                Detach::WrappedShort { marker, cap } => tracing::debug!(
+                    target: "background_task",
+                    "Running inline: '{marker}' is wrapped in a {cap}s timeout, inside the \
+                     {effective_timeout}s deadline"
                 ),
                 Detach::No => {}
             }
@@ -1232,6 +1248,20 @@ impl Tool for BashTool {
             result_text.push_str(&trailer);
         }
 
+        // #1149: `timeout` exits 124 when its OWN cap fired, so a 124 on a
+        // command that runs `timeout` is almost always the wrapper killing the
+        // run — not the command failing. Say which, because otherwise the two
+        // are indistinguishable and a wrapper kill reads as a failed command.
+        let timeout_kill = exit_code == TIMEOUT_WRAPPER_STATUS
+            && crate::utils::long_command::has_timeout_wrapper(&input.command);
+        if timeout_kill {
+            result_text.push_str(
+                "\n\n(`timeout` reached its cap and killed the command: 124 is the wrapper's \
+                 status, not the command's own verdict. `timeout -k 5 N` escalates to SIGKILL \
+                 for a child that traps SIGTERM.)",
+            );
+        }
+
         // Record the outcome so a follow-up call with the exact same
         // command can be short-circuited by Layer 3 instead of re-running.
         let error_snippet = if !success {
@@ -1258,9 +1288,14 @@ impl Tool for BashTool {
             }
         };
 
-        Ok(result
+        let result = result
             .with_metadata("exit_code".to_string(), exit_code.to_string())
-            .with_metadata("working_dir".to_string(), working_dir.display().to_string()))
+            .with_metadata("working_dir".to_string(), working_dir.display().to_string());
+        Ok(if timeout_kill {
+            result.with_metadata("timeout_kill".to_string(), "true".to_string())
+        } else {
+            result
+        })
     }
 }
 
@@ -1279,6 +1314,11 @@ pub(crate) const PIPESTATUS_ENV: &str = "OPENCRABS_PIPESTATUS_FILE";
 /// `128 + SIGPIPE`: the status a producer reports when its consumer stopped
 /// reading (`yes | head -1`). Not a failure — see [`PIPESTATUS_SUFFIX`].
 const SIGPIPE_STATUS: i32 = 141;
+
+/// The status GNU `timeout(1)` returns when its own cap fired (#1149). With no
+/// wrapper in the command it means nothing in particular; with one it is the
+/// wrapper saying it killed the run.
+const TIMEOUT_WRAPPER_STATUS: i32 = 124;
 
 /// What the harness appends to a command so a failed pipeline ELEMENT is not
 /// lost (#910).
