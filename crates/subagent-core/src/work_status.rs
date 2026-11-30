@@ -383,24 +383,6 @@ pub fn progress_path(id: &str) -> PathBuf {
     status_dir().join(format!("{}.progress.jsonl", id))
 }
 
-/// Remove a status file together with the progress ledger that belongs to it.
-///
-/// Kept for the callers that really do destroy a record: an operator-requested
-/// purge, and a test fixture clearing its scratch directory. The RETENTION path
-/// no longer comes through here — [`cleanup_stale`] moves a record into
-/// [`archive_dir`] and leaves destruction to [`evict_archive`], so the pairing
-/// this function exists for had to move with it (see [`archive_record`]).
-pub fn sweep_status_file(path: &Path) -> std::io::Result<()> {
-    fs::remove_file(path)?;
-    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-        // A command record's stem is `<session>__<id>` since #991 and no ledger
-        // is ever written for a command, so this lookup is a no-op there; for a
-        // sub-agent the stem IS the id and the pairing is unchanged.
-        let _ = fs::remove_file(progress_path(stem));
-    }
-    Ok(())
-}
-
 /// Path to a run's captured stream (#692).
 ///
 /// A sibling stem of the status file — same `id` — so every surface prints one
@@ -1964,9 +1946,8 @@ fn bucket_start(day: &str) -> Option<SystemTime> {
 /// stop walking history while keeping the bytes available. Destruction is a
 /// separate, later decision: [`evict_archive`].
 ///
-/// The ledger travels with the record for the reason [`sweep_status_file`] gave
-/// when it deleted them together: a `.jsonl` is invisible to every sweep in this
-/// module (`extension() == "json"`), so one left behind would accumulate
+/// The ledger travels with the record: a `.jsonl` is invisible to every sweep in
+/// this module (`extension() == "json"`), so one left behind would accumulate
 /// forever. A rename that fails is not fatal — the record has already moved, and
 /// a stranded ledger is a smaller fault than a record that never left the live
 /// set and is re-examined on every pass.
