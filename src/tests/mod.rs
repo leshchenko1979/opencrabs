@@ -628,6 +628,7 @@ pub mod telegram_video_tool_arm_test;
 pub mod telegram_voice_thread_test;
 pub mod thinking_drop_on_receipt_test;
 pub mod timeout_resolution_test;
+pub mod tool_parity_1131_test;
 pub mod tool_search_child_registry_test;
 pub mod tool_spill_preview_cap_test;
 pub mod tools_md_regression_test;
