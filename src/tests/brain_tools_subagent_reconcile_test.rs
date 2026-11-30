@@ -353,13 +353,13 @@ fn reconcile_interrupts_and_retention_sweeps_a_mixed_directory() {
     );
 
     assert!(
-        !work_status::status_path("done-old").exists(),
-        "finished-and-old is swept"
+        !work_status::status_dir().join("done-old.json").exists(),
+        "finished-and-old LEAVES the live directory"
     );
     assert!(
-        !work_status::status_path("cmd-done-4d").exists(),
-        "#849: a finished COMMAND past its 2-day window is swept, though 4 days \
-         is inside the 7-day window the boot pass used for every kind"
+        !work_status::status_dir().join("cmd-done-4d.json").exists(),
+        "#849: a finished COMMAND past its 2-day window leaves the live directory, \
+         though 4 days is inside the 7-day window the boot pass used for every kind"
     );
     assert!(
         work_status::status_path("agent-done-4d").exists(),
@@ -367,10 +367,10 @@ fn reconcile_interrupts_and_retention_sweeps_a_mixed_directory() {
          if this is swept the sweep is deciding on age, not on kind"
     );
     assert!(
-        !work_status::status_path("cmd-old").exists(),
-        "unfinished-and-old is swept by its mtime"
+        !work_status::status_dir().join("cmd-old.json").exists(),
+        "unfinished-and-old leaves the live directory by its mtime"
     );
-    assert!(!corrupt.exists(), "corrupt-and-old is swept, not skipped");
+    assert!(!corrupt.exists(), "corrupt-and-old is moved, not skipped");
     assert!(
         work_status::status_path("cmd-fresh").exists(),
         "a fresh file is left alone"
@@ -379,6 +379,28 @@ fn reconcile_interrupts_and_retention_sweeps_a_mixed_directory() {
         work_status::status_path("orphan-1").exists(),
         "the just-interrupted agent's fresh finish stamp keeps it for another pass"
     );
+
+    // The move, not a delete: every record that left the live directory must be
+    // findable in the archive, or retention has silently become destruction.
+    for id in ["done-old", "cmd-done-4d", "cmd-old"] {
+        assert!(
+            work_status::status_path(id).exists(),
+            "{id} left the live directory but must still resolve — an archived \
+             record that cannot be found is indistinguishable from a deleted one"
+        );
+        assert!(
+            work_status::status_dir()
+                .join("archive")
+                .join(if id.starts_with("cmd-") {
+                    "command"
+                } else {
+                    "agent"
+                })
+                .exists(),
+            "{id} must land under archive/<kind>/, the split that lets one \
+             horizon decide per kind"
+        );
+    }
 }
 
 #[test]

@@ -664,6 +664,30 @@ impl MaintenanceService {
         report.status_files_removed = removed;
         report.failed_legs += usize::from(!ok);
 
+        // 1b. Evict whole archive buckets past their horizon.
+        //
+        // Two stages, two clocks: the leg above MOVES aged-out records into
+        // `tmp/detached/archive/<kind>/<YYYY-MM-DD>/`, and this one destroys a
+        // bucket whose day began before that kind's horizon. One `remove_dir_all`
+        // per bucket replaces one parse per record — on the host that motivated
+        // this (18,213 live records, **752 s** to parse end to end) the live leg
+        // now walks a few hundred files and this leg walks a few dozen
+        // directories.
+        //
+        // It runs on the same housekeeping thread and the same resolved config as
+        // the live leg, so the two cannot disagree about which kind ages out on
+        // which window.
+        let (evicted_files, evict_ok) = prune_leg("archived status buckets", async {
+            crate::brain::agent::service::work_status::evict_archive(
+                crate::brain::agent::service::work_status::archive_horizons_from_config(),
+            )
+            .map(|(_buckets, files)| files)
+            .map_err(anyhow::Error::from)
+        })
+        .await;
+        report.status_files_removed += evicted_files;
+        report.failed_legs += usize::from(!evict_ok);
+
         // 2. Memory Store GC & Vacuum
         //
         // Two separate lock acquisitions on purpose: merging them would hold the

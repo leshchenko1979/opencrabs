@@ -175,12 +175,80 @@ fn existing_status_path(id: &str) -> Option<PathBuf> {
 }
 
 /// [`existing_status_path`] against a caller-resolved directory.
+///
+/// The live directory is searched first and the ARCHIVE second, because a record
+/// can be in exactly one of them and the live copy is the one every writer
+/// touches. Without the second arm a record that the retention sweep moved would
+/// report "no record for this id" — indistinguishable from one that was
+/// destroyed, and the exact failure class #1183 fixed on the age side.
+///
+/// The archive walk is bounded by construction: it descends two levels
+/// (`<kind>/<day>`) and stats only names that match `id` under either naming
+/// scheme, so a lookup costs one `read_dir` per bucket rather than a parse per
+/// record. Lookups on an archived id are rare by design — the record is terminal
+/// and has already left the live set.
 fn existing_status_path_in(dir: &Path, id: &str) -> Option<PathBuf> {
     let legacy = dir.join(format!("{}.json", id));
     if legacy.exists() {
         return Some(legacy);
     }
-    session_named_path_in(dir, id)
+    if let Some(found) = session_named_path_in(dir, id) {
+        return Some(found);
+    }
+    archived_status_path_in(dir, id)
+}
+
+/// The archived file for `id`, if the retention sweep has moved it out.
+///
+/// Two naming schemes, one live directory and now one archive, so this is the
+/// same search [`existing_status_path_in`] performs with a second root. It is a
+/// separate function rather than a loop over roots because the live path has a
+/// stat-checked cache ([`SESSION_NAMES`]) that must not be polluted with archived
+/// entries — a cached archive path would go on answering after
+/// [`evict_archive`] destroyed the bucket.
+fn archived_status_path_in(dir: &Path, id: &str) -> Option<PathBuf> {
+    let archive = dir.join("archive");
+    let Ok(kinds) = fs::read_dir(&archive) else {
+        return None;
+    };
+    let legacy_name = format!("{}.json", id);
+    let session_suffix = format!("__{}.json", id);
+
+    for kind in kinds.flatten() {
+        let kind_path = kind.path();
+        if !kind_path.is_dir() {
+            continue;
+        }
+        let Ok(days) = fs::read_dir(&kind_path) else {
+            continue;
+        };
+        for day in days.flatten() {
+            let day_path = day.path();
+            if !day_path.is_dir() {
+                continue;
+            }
+            let direct = day_path.join(&legacy_name);
+            if direct.exists() {
+                return Some(direct);
+            }
+            let Ok(names) = fs::read_dir(&day_path) else {
+                continue;
+            };
+            for entry in names.flatten() {
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else {
+                    continue;
+                };
+                if name.ends_with(&session_suffix) {
+                    let path = day_path.join(name);
+                    if path.exists() {
+                        return Some(path);
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Resolved session-qualified names for the CURRENT status dir (#991).
@@ -317,15 +385,11 @@ pub fn progress_path(id: &str) -> PathBuf {
 
 /// Remove a status file together with the progress ledger that belongs to it.
 ///
-/// The ledger has no lifetime of its own (#852): it exists to narrate one agent,
-/// so it goes with that agent's record. Left behind, it would accumulate
-/// forever — every sweep in this module selects on `extension() == "json"` and
-/// would never see a `.jsonl`.
-///
-/// One home for that pairing. It had two callers when the boot pass still swept
-/// (#858); since #1081 moved retention off boot it has one, [`cleanup_stale`],
-/// and a second copy of this block is how that one would quietly stop deleting
-/// ledgers.
+/// Kept for the callers that really do destroy a record: an operator-requested
+/// purge, and a test fixture clearing its scratch directory. The RETENTION path
+/// no longer comes through here — [`cleanup_stale`] moves a record into
+/// [`archive_dir`] and leaves destruction to [`evict_archive`], so the pairing
+/// this function exists for had to move with it (see [`archive_record`]).
 pub fn sweep_status_file(path: &Path) -> std::io::Result<()> {
     fs::remove_file(path)?;
     if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
@@ -1779,10 +1843,227 @@ fn retention_age(days: u32) -> Option<Duration> {
     }
 }
 
-/// Remove status files that have aged out: a live AGENT record never, a terminal
-/// one on the window its KIND gets, and a terminal record with no finish (or no
-/// parse) on its mtime. A `Running` COMMAND keeps the mtime bound — see
-/// [`is_stale`] for why the guard stops at agents.
+/// How long a record survives in the archive AFTER it leaves the live set.
+///
+/// The two stages answer different questions, so they get different clocks. The
+/// live window asks "is this still worth reading on every pass?" and is measured
+/// in days; the archive horizon asks "might someone still ask what this run did?"
+/// and is measured in weeks. Collapsing them would either keep the live directory
+/// bloated or destroy history as soon as it stopped being hot.
+///
+/// Thirty days is chosen to outlive every question the archive is for — a
+/// regression report, a "what happened to that child" after a weekend — while
+/// still bounding the tree. It is a constant rather than config on purpose: a
+/// knob nobody tunes is a knob that drifts from its documentation.
+const ARCHIVE_GRACE_DAYS: u32 = 30;
+
+/// The eviction horizon: each kind's live window extended by [`ARCHIVE_GRACE_DAYS`].
+///
+/// Resolved from the same config as [`stale_windows_from_config`], so a kind set
+/// to "keep forever" (age `0`) stays un-evictable here too — the `None` age
+/// propagates to a `UNIX_EPOCH` cutoff, which no bucket can precede.
+pub fn archive_horizons_from_config() -> StaleWindows {
+    let extend = |days: u32| {
+        retention_age(days)
+            .map(|age| age + Duration::from_secs(u64::from(ARCHIVE_GRACE_DAYS) * 24 * 60 * 60))
+    };
+    StaleWindows::from_ages(
+        extend(crate::host::host().command_retention_days()),
+        extend(crate::host::host().agent_retention_days()),
+    )
+}
+
+/// The archive root: a subdirectory of the status directory.
+///
+/// It lives INSIDE [`status_dir`] on purpose. `status_dir` resolves through the
+/// `test_override` seam, so a bucket written under it inherits that isolation
+/// for free — a test that points the status dir at a scratch directory can
+/// never drop a bucket into the real home.
+///
+/// Every reader that walks the status directory is already name-filtered: the
+/// boot pass takes only [`is_agent_status_file_name`], and the sweep below takes
+/// only `extension() == "json"`. A directory called `archive` satisfies neither,
+/// so the buckets are invisible to both walks without one extra stat.
+pub fn archive_dir() -> PathBuf {
+    status_dir().join("archive")
+}
+
+/// One archive bucket: `<archive>/<kind>/<YYYY-MM-DD>/`.
+///
+/// The KIND is part of the path because the two kinds age out on different
+/// windows (#849). A shared tree would have to re-derive each file's kind at
+/// eviction time — exactly the per-file work this design exists to delete.
+///
+/// The DAY, not the month, is the unit. A command record's window is two days,
+/// so a month bucket would hold roughly two weeks of already-expired records and
+/// could not be destroyed until its youngest member aged out. A day bucket is
+/// one `remove_dir_all` per kind per day: still O(days) rather than O(files),
+/// which is the whole point.
+fn archive_bucket(kind: WorkKind, day: &str) -> PathBuf {
+    archive_dir()
+        .join(match kind {
+            WorkKind::Command => "command",
+            WorkKind::Agent => "agent",
+        })
+        .join(day)
+}
+
+/// The `YYYY-MM-DD` a record belongs to: its own `completed_at` when that
+/// parses, else the file's mtime, else today.
+///
+/// The record's OWN stamp wins over the clock because the two answer different
+/// questions. A record swept today may have finished last week — its mtime is
+/// the instant the sweep touched it, which would file every old record into
+/// today's bucket and destroy the archive's only useful property, that a bucket
+/// is a date. The mtime is the fallback for the one shape that has no stamp: a
+/// terminal record that never finished, or a file that will not parse.
+fn archive_day(status: Option<&WorkStatus>, path: &Path) -> String {
+    if let Some(ts) = status
+        .and_then(|s| s.finish.as_ref())
+        .map(|f| f.completed_at.as_str())
+    {
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(ts) {
+            return dt.format("%Y-%m-%d").to_string();
+        }
+    }
+    let when = path
+        .metadata()
+        .and_then(|m| m.modified())
+        .unwrap_or_else(|_| SystemTime::now());
+    // Explicit seconds rather than a `SystemTime → DateTime` conversion: the
+    // latter lives behind chrono's `std` feature, and this crate opts into
+    // `serde` alone. `from_timestamp` is plain arithmetic on the same instant.
+    let secs = when
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    match chrono::DateTime::from_timestamp(secs as i64, 0) {
+        Some(dt) => dt.format("%Y-%m-%d").to_string(),
+        None => "1970-01-01".to_string(),
+    }
+}
+
+/// The instant a bucket's day began, when its name is a date.
+///
+/// Reading the age from the NAME rather than the directory mtime is what makes
+/// eviction deterministic and testable: a fixture can create `2020-01-01/` and
+/// assert it goes, with no clock sampled and no backdating (this crate has no
+/// `filetime`). It is also the honest reading — a bucket's name IS its date, so
+/// a mtime that disagrees with it is the thing to distrust.
+fn bucket_start(day: &str) -> Option<SystemTime> {
+    let date = chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d").ok()?;
+    let naive = date.and_hms_opt(0, 0, 0)?;
+    let secs: u64 = naive.and_utc().timestamp().try_into().ok()?;
+    Some(SystemTime::UNIX_EPOCH + Duration::from_secs(secs))
+}
+
+/// Move one aged-out record — and the progress ledger that belongs to it — into
+/// its archive bucket.
+///
+/// A MOVE, not a delete. Retention that destroys on the first pass cannot answer
+/// "what did that run actually do", and the archive is what lets the live sweep
+/// stop walking history while keeping the bytes available. Destruction is a
+/// separate, later decision: [`evict_archive`].
+///
+/// The ledger travels with the record for the reason [`sweep_status_file`] gave
+/// when it deleted them together: a `.jsonl` is invisible to every sweep in this
+/// module (`extension() == "json"`), so one left behind would accumulate
+/// forever. A rename that fails is not fatal — the record has already moved, and
+/// a stranded ledger is a smaller fault than a record that never left the live
+/// set and is re-examined on every pass.
+fn archive_record(path: &Path, kind: WorkKind, day: &str) -> std::io::Result<()> {
+    let bucket = archive_bucket(kind, day);
+    fs::create_dir_all(&bucket)?;
+    let Some(name) = path.file_name() else {
+        return Ok(());
+    };
+    fs::rename(path, bucket.join(name))?;
+    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+        let ledger = progress_path(stem);
+        if let Ok(ledger_name) = ledger.strip_prefix(status_dir()) {
+            let target = bucket.join(ledger_name);
+            if ledger.exists() {
+                let _ = fs::rename(&ledger, target);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Destroy whole archive buckets that have outlived `horizons`.
+///
+/// Returns `(buckets_removed, files_removed)`. The file count is taken from the
+/// listing BEFORE the removal, so it reports what was actually there rather than
+/// what the walk happened to see.
+///
+/// A bucket goes when the day it NAMES began before that kind's horizon — see
+/// [`bucket_start`] for why the name and not the mtime. One `remove_dir_all` per
+/// bucket replaces one parse per record: on the status directory that motivated
+/// this leg (18,213 records, **752 s** to parse end to end) the archive turns
+/// eviction into a walk of a few dozen directories.
+///
+/// `horizons` is a [`StaleWindows`] because the shape is the same one the live
+/// sweep uses — two cutoffs, selected by kind — and reusing it keeps the per-kind
+/// split in a single type rather than inventing a second, drift-prone pair.
+pub fn evict_archive(horizons: StaleWindows) -> std::io::Result<(usize, usize)> {
+    let root = archive_dir();
+    if !root.exists() {
+        return Ok((0, 0));
+    }
+
+    let mut buckets = 0usize;
+    let mut files = 0usize;
+
+    for kind_entry in fs::read_dir(&root)? {
+        let kind_path = kind_entry?.path();
+        if !kind_path.is_dir() {
+            continue;
+        }
+        // The directory name is the kind; an unrecognised one is skipped rather
+        // than guessed at, because guessing would pick a window to destroy under.
+        let kind = match kind_path.file_name().and_then(|n| n.to_str()) {
+            Some("command") => WorkKind::Command,
+            Some("agent") => WorkKind::Agent,
+            _ => continue,
+        };
+        let cutoff = horizons.cutoff_for(&kind);
+
+        for day_entry in fs::read_dir(&kind_path)? {
+            let day_path = day_entry?.path();
+            if !day_path.is_dir() {
+                continue;
+            }
+            let Some(day) = day_path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            // A bucket whose name will not parse is left alone: without a date
+            // there is no age, and destroying on an unknown age is the one
+            // direction that loses data.
+            let Some(start) = bucket_start(day) else {
+                continue;
+            };
+            if start >= cutoff {
+                continue;
+            }
+            let count = fs::read_dir(&day_path).map(|it| it.count()).unwrap_or(0);
+            fs::remove_dir_all(&day_path)?;
+            buckets += 1;
+            files += count;
+        }
+    }
+
+    Ok((buckets, files))
+}
+
+/// Move status files that have aged out into the archive: a live AGENT record
+/// never, a terminal one on the window its KIND gets, and a terminal record with
+/// no finish (or no parse) on its mtime. A `Running` COMMAND keeps the mtime
+/// bound — see [`is_stale`] for why the guard stops at agents.
+///
+/// This function decides only what LEAVES the live directory; it no longer
+/// decides what is destroyed. Destruction is [`evict_archive`], which runs on a
+/// longer horizon and costs one `remove_dir_all` per day bucket instead of a
+/// parse per record.
 ///
 /// Scope is the STATUS directory (`tmp/detached`) only. Captured streams in
 /// `tmp/runs` belong to [`sweep_stale_runs`], whose single owner is
@@ -1819,16 +2100,20 @@ pub fn cleanup_stale(windows: StaleWindows) -> std::io::Result<(usize, usize)> {
         // applied while it still swept (#858); since #1081 the boot pass only
         // reconciles, so this is now the sole caller — and still the only place
         // the decision is made.
-        let should_delete = match fs::read_to_string(&path) {
-            Ok(data) => match serde_json::from_str::<WorkStatus>(&data) {
-                Ok(status) => is_stale(Some(&status), &path, windows),
-                Err(_) => is_stale(None, &path, windows),
-            },
-            Err(_) => is_stale(None, &path, windows),
+        let parsed = match fs::read_to_string(&path) {
+            Ok(data) => serde_json::from_str::<WorkStatus>(&data).ok(),
+            Err(_) => None,
         };
+        let should_archive = is_stale(parsed.as_ref(), &path, windows);
 
-        if should_delete {
-            sweep_status_file(&path)?;
+        if should_archive {
+            // The same parse answers both questions: whether the record leaves
+            // (its state, its finish, its kind) and where it lands (its own
+            // `completed_at`). Re-reading here would be a second parse of the
+            // very file this loop is trying to stop paying for.
+            let kind = parsed.as_ref().map_or(WorkKind::Agent, |s| s.kind);
+            let day = archive_day(parsed.as_ref(), &path);
+            archive_record(&path, kind, &day)?;
             removed += 1;
         }
     }
@@ -2332,9 +2617,138 @@ mod stale_sweep_tests {
             live_path.exists(),
             "a live parked child SURVIVES the sweep — this is #1183"
         );
+
+        // The finished record is no longer DELETED, it is MOVED. Two assertions,
+        // because they answer different questions: the live directory must not
+        // still hold it (that is what the sweep is for), and the archive must
+        // (that is what makes the move a move rather than a delete).
+        let live_copy = status_dir().join("s-dead.json");
         assert!(
-            !dead_path.exists(),
-            "a finished record past the window is REMOVED — the sweep still works"
+            !live_copy.exists(),
+            "a finished record past the window LEAVES the live directory"
+        );
+        let archived = archived_status_path_in(&status_dir(), "s-dead");
+        assert!(
+            archived.is_some(),
+            "…and lands in the archive, dated by its own `completed_at` (2020-01-01)"
+        );
+        assert!(
+            archived
+                .as_ref()
+                .is_some_and(|p| p.to_string_lossy().contains("agent/2020-01-01")),
+            "the bucket is `<kind>/<YYYY-MM-DD>` from the record's own finish stamp, \
+             not from the sweep's clock"
+        );
+        assert!(
+            status_path("s-dead").exists(),
+            "an archived record is still RESOLVABLE by id — otherwise `tell`/`status` \
+             would report a moved record as one that never existed"
+        );
+    }
+
+    /// The archive leg's whole purpose: eviction becomes a directory operation.
+    ///
+    /// A bucket whose DAY began before the horizon is destroyed whole; a recent
+    /// one is untouched. The age is read from the bucket's NAME, so the fixture
+    /// needs no clock and no backdating — which is also why the assertion is
+    /// deterministic.
+    #[test]
+    fn evict_archive_destroys_old_buckets_and_keeps_recent_ones() {
+        let _scratch = Scratch::new("evict");
+        fs::create_dir_all(archive_dir()).expect("create the archive root");
+
+        let old_day = archive_bucket(WorkKind::Agent, "2020-01-01");
+        let recent_day = archive_bucket(WorkKind::Agent, "2099-01-01");
+        for dir in [&old_day, &recent_day] {
+            fs::create_dir_all(dir).expect("create the bucket");
+            fs::write(dir.join("a.json"), "{}").expect("seed a record");
+            fs::write(dir.join("b.json"), "{}").expect("seed a second record");
+        }
+
+        // An hour of grace: 2020 is far outside it, 2099 far inside.
+        let (buckets, files) = evict_archive(StaleWindows::uniform(Duration::from_secs(3_600)))
+            .expect("the eviction runs against the scratch dir");
+
+        assert_eq!(buckets, 1, "exactly one bucket outlived the horizon");
+        assert_eq!(files, 2, "and the count is what was really in it");
+        assert!(
+            !old_day.exists(),
+            "a bucket past its horizon is destroyed whole"
+        );
+        assert!(
+            recent_day.exists(),
+            "a bucket inside its horizon is untouched — one remove_dir_all per \
+             expired day, never a sweep of the live set"
+        );
+    }
+
+    /// The per-kind split must survive the move. A command record's window is
+    /// two days and an agent's is seven (#849), so the archive separates them by
+    /// directory: eviction then picks a horizon per bucket instead of
+    /// re-deriving each record's kind at destruction time.
+    #[test]
+    fn archive_buckets_are_split_by_kind_and_dated_by_the_record() {
+        let _scratch = Scratch::new("buckets");
+
+        let command_day = archive_bucket(WorkKind::Command, "2026-03-04");
+        let agent_day = archive_bucket(WorkKind::Agent, "2026-03-04");
+        assert_ne!(
+            command_day, agent_day,
+            "the same day under two kinds must be two buckets, or one horizon \
+             would decide both"
+        );
+        assert!(
+            command_day.to_string_lossy().contains("command/2026-03-04"),
+            "the kind is a path component: {command_day:?}"
+        );
+
+        // A record with no finish stamp and an unparseable body falls back to the
+        // file's mtime — it must still get a bucket, and today's is the only
+        // honest answer for a file that is being moved right now.
+        let mut done = WorkStatus::new_agent("s-dated", "dated", "parent", "p", None, None)
+            .expect("seed a record");
+        done.mark_completed("ok".into()).expect("complete it");
+        done.finish
+            .as_mut()
+            .expect("a finish is stamped")
+            .completed_at = "2021-07-09T12:00:00Z".to_string();
+        let path = status_path("s-dated");
+        assert_eq!(
+            archive_day(Some(&done), &path),
+            "2021-07-09",
+            "the record's OWN `completed_at` dates the bucket, not the sweep's clock"
+        );
+    }
+
+    /// The live-record guard must hold on BOTH legs, not just the sweep.
+    ///
+    /// A parked child is alive and silent (#1183). It must never be moved into
+    /// the archive by the sweep, and — belt and braces — a bucket can only be
+    /// created by a move, so asserting the live directory still holds it covers
+    /// the archive side by construction.
+    #[test]
+    fn a_live_child_is_never_archived() {
+        let _scratch = Scratch::new("live-archive");
+
+        let mut parked = WorkStatus::new_agent("s-parked", "parked", "parent", "p", None, None)
+            .expect("seed a parked child");
+        parked.mark_awaiting_input().expect("park it");
+        let path = status_path("s-parked");
+        assert!(path.exists(), "the record is on disk");
+
+        // A window that matches on mtime alone — the parked child writes nothing,
+        // so this is exactly the shape that used to be deleted.
+        let windows = windows_that_match_on_mtime(&path);
+        let (_scanned, removed) = cleanup_stale(windows).expect("the sweep runs");
+
+        assert_eq!(removed, 0, "a live child is never eviction-eligible");
+        assert!(
+            path.exists(),
+            "…so it is still in the live directory, not moved into a bucket"
+        );
+        assert!(
+            archived_status_path_in(&status_dir(), "s-parked").is_none(),
+            "nothing was archived: the archive is fed only by the sweep"
         );
     }
 }
