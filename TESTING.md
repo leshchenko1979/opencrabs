@@ -356,6 +356,7 @@ Born from two real incidents (#646, #1178): hard-coded fixture constants broke o
 | Tests — Memory Chunker | 8 | `src/tests/memory_chunker_test.rs` |
 | Tests — Memory Collection Routing | 4 | `src/tests/memory_collection_routing_test.rs` |
 | Tests — Memory Db | 7 | `src/tests/memory_db_test.rs` |
+| Tests — Memory Dotted Callee Query | 8 | `src/tests/memory_dotted_callee_query_test.rs` |
 | Tests — Memory Embedding Gate | 5 | `src/tests/memory_embedding_gate_test.rs` |
 | Tests — Memory Embedding Key | 7 | `src/tests/memory_embedding_key_test.rs` |
 | Tests — Memory External Sweep | 4 | `src/tests/memory_external_sweep_test.rs` |

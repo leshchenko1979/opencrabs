@@ -427,6 +427,8 @@ pub mod memory_chunker_test;
 pub mod memory_code_graph_line_contract_test;
 pub mod memory_collection_routing_test;
 pub mod memory_db_test;
+#[cfg(feature = "code-graph")]
+pub mod memory_dotted_callee_query_test;
 pub mod memory_embedding_key_test;
 pub mod memory_external_sweep_test;
 pub mod memory_external_test;
