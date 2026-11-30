@@ -2219,9 +2219,7 @@ impl ToolClass {
                 ToolClass::Config
             }
             "cron_manage" => ToolClass::Cron,
-            "spawn_agent" | "wait_agent" | "send_input" | "stop_agent" | "resume_agent" => {
-                ToolClass::Agent
-            }
+            "spawn_agent" | "tell" | "cancel" | "status" => ToolClass::Agent,
             "suggest_options" => ToolClass::Suggest,
             _ => ToolClass::Other,
         }

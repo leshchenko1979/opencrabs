@@ -97,9 +97,7 @@ impl SubAgentState {
             Self::Completed => "completed",
             Self::Failed(_) => "failed",
             Self::Cancelled => "cancelled",
-            Self::Interrupted => {
-                "interrupted by a restart; context preserved — resume_agent continues it"
-            }
+            Self::Interrupted => "interrupted by a restart; context preserved — tell continues it",
         }
     }
 
@@ -112,7 +110,7 @@ impl SubAgentState {
     pub fn advice(&self) -> Option<&'static str> {
         match self {
             Self::Interrupted => {
-                Some("interrupted by a restart; context preserved — resume_agent continues it")
+                Some("interrupted by a restart; context preserved — tell continues it")
             }
             _ => None,
         }
@@ -887,7 +885,13 @@ impl SubAgentManager {
         }
     }
 
-    /// Register a `wait_agent` call as blocked on `id`.
+    /// Register a blocking wait on `id`.
+    ///
+    /// **No production caller today.** The `status` read deliberately does not
+    /// register a waiter: it must not suppress the child's own completion push,
+    /// so a completion caught inline is also delivered (one duplicate, never a
+    /// leaked-waiter coma). These survive for `await`'s block mode, which does
+    /// own the in-turn wait. Do not read their existence as "a tool uses this".
     ///
     /// Paired with [`Self::leave_wait`]. Taken before the first state check so
     /// an agent finishing during the wait still sees the waiter and skips the
@@ -1230,7 +1234,8 @@ impl SubAgentManager {
             "## Running Sub-Agents\n\n\
              The following sub-agents were alive when compaction fired. \
              They are still running in the background. Use the IDs below with \
-             `wait_agent`, `send_input`, `resume_agent`, or `stop_agent`. \
+             `tell` (reach a child in any state), `cancel` (end its work) or \
+             `status` (read its record). \
              Do NOT spawn duplicates.\n\n\
              | Agent ID | Label | State | Session ID |\n\
              |----------|-------|-------|------------|\n",

@@ -2,11 +2,11 @@
 //!
 //! Before this, `SubAgentManager.agents` was the ONLY record of an agent, and
 //! it is an in-memory map. A restart therefore made every agent unreachable
-//! even though its status file was on disk the whole time: `resume_agent`
+//! even though its status file was on disk the whole time: `tell`
 //! answered "No sub-agent found" for an agent whose session, transcript and
 //! grant were all still there.
 //!
-//! The dangerous half is the GRANT. `resume_agent` rebuilds the child registry
+//! The dangerous half is the GRANT. `tell` rebuilds the child registry
 //! from `read_only` (#1173), so a rehydration that restored a read-only child
 //! as writable would be a silent privilege escalation — the exact bug class
 //! #1173 fixed for the in-process case. These tests pin the grant to disk.
@@ -130,7 +130,7 @@ fn a_read_only_agent_is_rehydrated_read_only() {
     let manager = SubAgentManager::new();
     manager.resolve("ro-1", parent).expect("resolve");
 
-    // These three are what `resume_agent` reads to rebuild the child registry.
+    // These three are what `tell` reads to rebuild the child registry.
     // If any is lost, the resumed child gets permissions its spawn never had.
     assert_eq!(
         manager.get_read_only("ro-1"),
@@ -269,7 +269,7 @@ fn an_interrupted_agent_rehydrates_as_resumable_not_running() {
     assert!(
         view.state.is_resumable(),
         "Interrupted must stay resumable — the transcript survived, so \
-         `resume_agent` continues it"
+         `tell` continues it"
     );
     assert!(
         !matches!(view.state, SubAgentState::Running),
@@ -300,8 +300,8 @@ fn a_completed_agent_rehydrates_completed() {
 /// The record nobody cleaned up: the process died with the agent still marked
 /// `Running` (or `Pending`), and `reconcile_orphaned_agents` never ran.
 ///
-/// Rehydrating that as `Running` would be the worst of both worlds — `resume`
-/// refuses a running agent ("use wait_agent first") and nothing is running it,
+/// Rehydrating that as `Running` would be the worst of both worlds — `tell`
+/// delivers into a live child and nothing is running it,
 /// so the agent becomes permanently unreachable with a message that tells the
 /// parent to wait for work that will never finish. It rehydrates as `Failed`,
 /// which the resume gate accepts.
@@ -427,7 +427,8 @@ fn roster_entry_carries_the_clock_and_the_parent() {
 
 /// `waiters` is not on `ResolvedAgent` (which is also built from a rehydrated
 /// file record that has no waiters), so the predicate reads it through its own
-/// accessor. A child somebody is blocked in `wait_agent` on must be skippable.
+/// accessor. A child somebody is blocked reading with `status` on must be
+/// skippable.
 #[test]
 fn waiter_count_tracks_enter_and_leave() {
     let manager = SubAgentManager::new();

@@ -1,20 +1,23 @@
-//! Leg 2 of #852 — the two progress tools, and the scope that separates them.
+//! Leg 2 of #852 — the progress ledger, the two halves that write and read it,
+//! and the scope that separates them.
 //!
 //! The pair is asymmetric on purpose, and these tests pin the asymmetry:
 //!
 //! * `report_progress` is a CHILD's tool. A root session has no agent id, so
 //!   the call is REFUSED rather than silently writing a ledger nothing reads.
-//! * `agent_progress` is a PARENT's tool. It is scoped to the caller's own
-//!   children, so one chat can never read another chat's agent (#191).
+//! * `status` is a PARENT's tool, and the ledger render is PART of the child's
+//!   record it reports. It is scoped to the caller's own children, so one chat
+//!   can never read another chat's agent (#191). The separate parent-side
+//!   reader this file used to drive (`agent_progress`) was folded into `status`
+//!   in the 2026-11-30 surface collapse: both were reads of the same record,
+//!   and one of them was named like a verb.
 //!
 //! Both are asserted against the real ledger on disk, because the whole point
 //! of the feature is that the line survives the turn that wrote it.
 
 use crate::brain::agent::service::work_status::test_override;
 use crate::brain::tools::subagent::ledger::{self, LedgerKind};
-use crate::brain::tools::subagent::{
-    AgentProgressTool, ReportProgressTool, SubAgent, SubAgentManager,
-};
+use crate::brain::tools::subagent::{ReportProgressTool, StatusTool, SubAgent, SubAgentManager};
 use crate::brain::tools::r#trait::{Tool, ToolExecutionContext};
 use serde_json::json;
 use std::fs;
@@ -119,7 +122,7 @@ async fn an_unknown_kind_is_rejected_with_the_vocabulary() {
 }
 
 // ---------------------------------------------------------------------------
-// agent_progress — the parent's half
+// status — the parent's half (the ledger render lives inside it)
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -140,7 +143,7 @@ async fn a_parent_reads_its_childs_history_while_the_child_is_live() {
             .expect("append");
     }
 
-    let reader = AgentProgressTool::new(manager);
+    let reader = StatusTool::new(manager);
     let parent_ctx = ToolExecutionContext::new(parent_session);
     let result = reader
         .execute(json!({"agent_id": "child-read"}), &parent_ctx)
@@ -178,7 +181,7 @@ async fn a_parent_cannot_read_another_sessions_agent() {
         other_parent,
     ));
 
-    let reader = AgentProgressTool::new(manager);
+    let reader = StatusTool::new(manager);
     // A DIFFERENT parent, asking for an id it does not own. The manager is
     // process-global, so an unscoped read would hand one chat's agent ids to
     // another chat's model (#191).
@@ -197,8 +200,8 @@ async fn a_parent_cannot_read_another_sessions_agent() {
             .error
             .as_deref()
             .unwrap_or_default()
-            .contains("belongs to this session"),
-        "the refusal must say whose scope was violated, got: {:?}",
+            .contains("No sub-agent found with id or label"),
+        "the refusal must say the id did not resolve IN THIS SCOPE, got: {:?}",
         result.error
     );
 }
@@ -207,7 +210,7 @@ async fn a_parent_cannot_read_another_sessions_agent() {
 async fn an_agent_with_no_entries_says_so_instead_of_returning_nothing() {
     isolate("empty_ledger");
     let (manager, _child_session, parent_session) = one_child("quiet-child");
-    let reader = AgentProgressTool::new(manager);
+    let reader = StatusTool::new(manager);
     let ctx = ToolExecutionContext::new(parent_session);
 
     let result = reader
@@ -223,90 +226,14 @@ async fn an_agent_with_no_entries_says_so_instead_of_returning_nothing() {
     );
 }
 
-#[tokio::test]
-async fn the_limit_returns_the_most_recent_entries_not_the_first_ones() {
-    isolate("limit_tail");
-    let (manager, child_session, parent_session) = one_child("chatty-child");
-    let reporter = ReportProgressTool::new(manager.clone());
-    let child_ctx = ToolExecutionContext::new(child_session);
-    for i in 0..5 {
-        reporter
-            .execute(
-                json!({"kind": "note", "text": format!("step {i}")}),
-                &child_ctx,
-            )
-            .await
-            .expect("append");
-    }
-
-    let reader = AgentProgressTool::new(manager);
-    let ctx = ToolExecutionContext::new(parent_session);
-    let result = reader
-        .execute(json!({"agent_id": "chatty-child", "limit": 2}), &ctx)
-        .await
-        .expect("read");
-    assert!(result.success);
-    assert!(
-        !result.output.contains("step 2"),
-        "a limited read is a TAIL — a parent asking for the last 2 entries \
-         wants the newest, got:\n{}",
-        result.output
-    );
-    assert!(
-        result.output.contains("step 3") && result.output.contains("step 4"),
-        "the last two entries must both be present, got:\n{}",
-        result.output
-    );
-}
-
-/// `limit` arrives from a model, so it can be 0 or a million. Both ends are
-/// clamped rather than rejected: a caller asking for 0 entries wanted "just the
-/// latest" and a caller asking for a million wanted "all of them", and neither
-/// deserves an error for saying so.
-#[tokio::test]
-async fn the_limit_is_clamped_at_both_ends() {
-    isolate("limit_clamp");
-    let (manager, child_session, parent_session) = one_child("clamp-child");
-    let reporter = ReportProgressTool::new(manager.clone());
-    let child_ctx = ToolExecutionContext::new(child_session);
-    for i in 0..5 {
-        reporter
-            .execute(
-                json!({"kind": "note", "text": format!("step {i}")}),
-                &child_ctx,
-            )
-            .await
-            .expect("append");
-    }
-
-    let reader = AgentProgressTool::new(manager);
-    let ctx = ToolExecutionContext::new(parent_session);
-
-    // 0 clamps UP to 1. Without the clamp a `take(0)` would render an empty
-    // body, which the header alone cannot be told apart from a broken ledger.
-    let zero = reader
-        .execute(json!({"agent_id": "clamp-child", "limit": 0}), &ctx)
-        .await
-        .expect("read");
-    assert!(zero.success);
-    assert!(
-        zero.output.contains("step 4") && !zero.output.contains("step 3"),
-        "limit 0 must clamp to the single newest entry, got:\n{}",
-        zero.output
-    );
-
-    // A huge limit clamps DOWN to 200 and simply returns everything there is.
-    let huge = reader
-        .execute(json!({"agent_id": "clamp-child", "limit": 99999}), &ctx)
-        .await
-        .expect("read");
-    assert!(huge.success);
-    assert!(
-        huge.output.contains("step 0") && huge.output.contains("step 4"),
-        "a limit past the cap must still return the whole ledger, got:\n{}",
-        huge.output
-    );
-}
+// `the_limit_returns_the_most_recent_entries_not_the_first_ones` and
+// `the_limit_is_clamped_at_both_ends` were DELETED here (2026-11-30 surface
+// collapse), not rewritten. `limit` was a parameter of the retired parent-side
+// reader `agent_progress`; `status` does not take one — it always renders
+// `progress::DEFAULT_LIMIT` entries — so a test that passes `limit` would be
+// asserting on a key the tool ignores. Note for the reviewer: `render`'s
+// `limit.clamp(1, MAX_LIMIT)` now only ever receives `DEFAULT_LIMIT`, which is
+// inside the range, so the clamp is unreachable from production.
 
 // ---------------------------------------------------------------------------
 // Registry placement — the asymmetry, enforced
@@ -330,9 +257,10 @@ fn a_child_registry_carries_report_progress_but_not_the_parent_reader() {
          tools at all — it is registered explicitly, not copied"
     );
     assert!(
-        !child.has_tool("agent_progress"),
-        "a child must not read progress: it would only ever see its own \
-         ledger, and a tool that can only fail is schema noise on every request"
+        !child.has_tool("status") && !child.has_tool("tell") && !child.has_tool("cancel"),
+        "a child must not hold any of the three parent-side verbs: it has no \
+         children, so each could only ever fail — and a tool that can only fail \
+         is schema noise on every child request"
     );
 }
 
@@ -388,7 +316,7 @@ async fn an_empty_ledger_reads_the_progress_snapshot_instead_of_going_blank() {
         .update_progress_tool_count(7, 23, Some("bash".to_string()), Some("running".to_string()))
         .expect("snapshot");
 
-    let reader = AgentProgressTool::new(manager);
+    let reader = StatusTool::new(manager);
     let ctx = ToolExecutionContext::new(parent_session);
     let out = reader
         .execute(json!({"agent_id": "child-snapshot"}), &ctx)
@@ -422,7 +350,7 @@ async fn a_child_with_no_ledger_and_no_snapshot_still_says_so() {
     WorkStatus::new_agent("child-bare", "worker", "sess", "do the thing", None, None)
         .expect("status");
 
-    let reader = AgentProgressTool::new(manager);
+    let reader = StatusTool::new(manager);
     let ctx = ToolExecutionContext::new(parent_session);
     let out = reader
         .execute(json!({"agent_id": "child-bare"}), &ctx)
@@ -447,8 +375,8 @@ async fn a_child_with_no_ledger_and_no_snapshot_still_says_so() {
 ///
 /// The snapshot is not a fallback for a MISSING ledger; it is the other half of
 /// the answer. The entries say what the child HAS done, the snapshot says
-/// whether it is still doing anything, and a parent choosing between
-/// `send_input` and `resume_agent` needs both.
+/// whether it is still doing anything, and a parent deciding between steering
+/// it with `tell` and continuing it with `tell` needs both.
 ///
 /// Against the pre-#1066 code this fails on `iteration 7` being absent from the
 /// output — the entry renders, the liveness line never does. It is not a
@@ -477,7 +405,7 @@ async fn a_child_with_a_ledger_entry_and_a_snapshot_shows_both() {
         .update_progress_tool_count(7, 23, Some("bash".to_string()), Some("running".to_string()))
         .expect("snapshot");
 
-    let reader = AgentProgressTool::new(manager);
+    let reader = StatusTool::new(manager);
     let ctx = ToolExecutionContext::new(parent_session);
     let out = reader
         .execute(json!({"agent_id": "child-both"}), &ctx)
@@ -518,9 +446,17 @@ async fn a_child_with_a_ledger_entry_and_a_snapshot_shows_both() {
         liveness.starts_with("last activity "),
         "the snapshot is its own line, not an entry suffix, got: {liveness:?}"
     );
+    // It is the last line of the LEDGER RENDER, but no longer the last line of
+    // the tool result: `status` appends its own record tail (`spawned:`, then
+    // `Output so far:`) after the ledger. Pin the order rather than the
+    // position, so the render can stay a pure function of the record.
+    let spawned = out
+        .find("spawned: ")
+        .expect("status must report when the child was spawned");
     assert!(
-        out.lines().last() == Some(liveness),
-        "the snapshot is the TRAILING line, got:\n{out}"
+        out.find(liveness).unwrap() < spawned,
+        "the liveness line belongs to the ledger render, ABOVE status's own \
+         tail, got:\n{out}"
     );
 }
 
@@ -587,7 +523,7 @@ async fn the_brief_is_visible_to_the_parent() {
         ..SubAgent::new("child-task", "worker", child_session, parent_session)
     });
 
-    let reader = AgentProgressTool::new(manager);
+    let reader = StatusTool::new(manager);
     let ctx = ToolExecutionContext::new(parent_session);
     let out = reader
         .execute(json!({"agent_id": "child-task"}), &ctx)
@@ -615,7 +551,7 @@ async fn a_long_brief_is_flattened_and_bounded() {
         ..SubAgent::new("child-long", "worker", child_session, parent_session)
     });
 
-    let reader = AgentProgressTool::new(manager);
+    let reader = StatusTool::new(manager);
     let ctx = ToolExecutionContext::new(parent_session);
     let out = reader
         .execute(json!({"agent_id": "child-long"}), &ctx)
@@ -652,7 +588,7 @@ async fn the_worktree_is_visible_to_the_parent() {
         ..SubAgent::new("child-tree", "worker", child_session, parent_session)
     });
 
-    let reader = AgentProgressTool::new(manager);
+    let reader = StatusTool::new(manager);
     let ctx = ToolExecutionContext::new(parent_session);
     let out = reader
         .execute(json!({"agent_id": "child-tree"}), &ctx)

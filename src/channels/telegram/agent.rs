@@ -2617,7 +2617,7 @@ async fn refire_pick_edit(
 /// `try_approve` / `discard`. It only re-renders the card so the owner sees
 /// what changed.
 ///
-/// Completion is collected with `wait_agent`, not by letting the child report
+/// Completion is collected inline via `wait_until_settled`, not by letting the child report
 /// itself. A child nobody waits on has its result pushed into the PARENT
 /// SESSION's queue with `interrupt=true` (`push_result`), which would start an
 /// unrequested turn — and an unrequested turn in a plan-editing session is a
@@ -2813,22 +2813,20 @@ async fn execute_plan_review_subagent(
         })
     };
 
-    // Collect through `wait_agent` (which registers a waiter, suppressing the
-    // child's own push into this session — see the fn doc). The manager stays
-    // the authority on the OUTCOME: `wait_agent` returns early on a round
-    // boundary and reports a timeout as ordinary prose, so the terminal state
-    // is read back rather than parsed out of its message.
+    // Collect inline, registering a waiter for the duration so the child's own
+    // completion push into this session is suppressed — otherwise the findings
+    // arrive twice, once here and once as an injected message (#1036). The
+    // manager stays the authority on the OUTCOME: the wait returns early on a
+    // round boundary, so the terminal state is read back rather than parsed out
+    // of a message. `wait_until_settled` is the production-side blocking
+    // collect; the model-facing `status` deliberately does NOT take a waiter.
     const REVIEW_WAIT_SECS: u64 = 900;
-    let wait_tool = crate::brain::tools::subagent_host::WaitAgentTool::new(manager.clone());
-    let waited = wait_tool
-        .execute(
-            serde_json::json!({
-                "agent_id": child_id,
-                "timeout_secs": REVIEW_WAIT_SECS,
-            }),
-            &ctx,
-        )
+    crate::brain::tools::subagent_host::wait_until_settled(&manager, &child_id, REVIEW_WAIT_SECS)
         .await;
+    // The collect is infallible — `child_id` is exact, not resolved from model
+    // input — so the `Err` arm below is unreachable in practice. It stays so
+    // the reporting shape is unchanged.
+    let waited: std::result::Result<(), String> = Ok(());
 
     // Stop progress monitor now that wait returned
     progress_stop.notify_one();
@@ -2873,7 +2871,7 @@ async fn execute_plan_review_subagent(
             Some(crate::brain::tools::subagent::SubAgentState::Interrupted) => {
                 crate::channels::telegram::plan_card::PlanReviewReport::simple(
                     "⚠️ Review was interrupted by a restart; it did not fail, and its context \
-                     is preserved — resume_agent continues it. The plan was left as it was.",
+                     is preserved — `tell` continues it. The plan was left as it was.",
                 )
             }
             Some(crate::brain::tools::subagent::SubAgentState::Running) => {
@@ -3061,16 +3059,10 @@ async fn execute_review_impl_subagent(
     };
 
     const REVIEW_WAIT_SECS: u64 = 900;
-    let wait_tool = crate::brain::tools::subagent_host::WaitAgentTool::new(manager.clone());
-    let waited = wait_tool
-        .execute(
-            serde_json::json!({
-                "agent_id": child_id,
-                "timeout_secs": REVIEW_WAIT_SECS,
-            }),
-            &ctx,
-        )
+    crate::brain::tools::subagent_host::wait_until_settled(&manager, &child_id, REVIEW_WAIT_SECS)
         .await;
+    // Infallible: `child_id` is exact. See the twin site above.
+    let waited: std::result::Result<(), String> = Ok(());
 
     let child_state = manager.get_state(&child_id);
     let output = match waited {
@@ -3093,7 +3085,7 @@ async fn execute_review_impl_subagent(
             // that continues it.
             Some(crate::brain::tools::subagent::SubAgentState::Interrupted) => {
                 "⚠️ Review implementation was interrupted by a restart; it did not fail, and \
-                 its context is preserved — resume_agent continues it."
+                 its context is preserved — `tell` continues it."
                     .to_string()
             }
             Some(crate::brain::tools::subagent::SubAgentState::Running) => {

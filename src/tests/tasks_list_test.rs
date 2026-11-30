@@ -328,9 +328,7 @@ fn an_interrupted_row_carries_its_resume_advice_as_a_note() {
         id: "agt-2".into(),
         label: "research".into(),
         state: "interrupted".into(),
-        note: Some(
-            "interrupted by a restart; context preserved — resume_agent continues it".into(),
-        ),
+        note: Some("interrupted by a restart; context preserved — tell continues it".into()),
         status_file: None,
         output_out: None,
     }];
@@ -340,7 +338,7 @@ fn an_interrupted_row_carries_its_resume_advice_as_a_note() {
         "the row must carry the advice on its own line, was: {out}"
     );
     assert!(
-        out.contains("resume_agent"),
+        out.contains("tell continues it"),
         "the note must name the verb that continues the child, was: {out}"
     );
 

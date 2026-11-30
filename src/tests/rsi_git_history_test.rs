@@ -186,11 +186,8 @@ fn empty_when_no_commit_matches_term() {
         "2026-04-23T10:00:00Z",
     );
 
-    let hits = commits_matching_since(repo, "2026-04-20T00:00:00Z", "wait_agent");
-    assert!(
-        hits.is_empty(),
-        "no commit mentions wait_agent → empty: {hits:?}"
-    );
+    let hits = commits_matching_since(repo, "2026-04-20T00:00:00Z", "tell");
+    assert!(hits.is_empty(), "no commit mentions tell → empty: {hits:?}");
 }
 
 #[test]

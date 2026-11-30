@@ -43,17 +43,17 @@ fn spawn_agent_description_mentions_subagent_provider_config() {
 }
 
 #[test]
-fn resume_agent_description_mentions_subagent_provider_config() {
-    use crate::brain::tools::subagent::ResumeAgentTool;
-    let tool = ResumeAgentTool::new(
+fn tell_description_mentions_subagent_provider_config() {
+    use crate::brain::tools::subagent::TellTool;
+    let tool = TellTool::new(
         std::sync::Arc::new(crate::brain::tools::subagent::SubAgentManager::new()),
         std::sync::Arc::new(crate::brain::tools::ToolRegistry::new()),
     );
     let desc = tool.description();
     assert!(
         desc.contains("subagent_provider") && desc.contains("subagent_model"),
-        "resume_agent description must name both config keys so the LLM knows \
-         resume follows the same routing rule as spawn. \nCurrent description: {desc}"
+        "tell description must name both config keys so the LLM knows \
+         a restarted child follows the same routing rule as spawn. \nCurrent description: {desc}"
     );
 }
 
@@ -102,9 +102,9 @@ fn spawn_agent_schema_exposes_per_call_provider_and_model() {
 }
 
 #[test]
-fn resume_agent_schema_exposes_per_call_provider_and_model() {
-    use crate::brain::tools::subagent::ResumeAgentTool;
-    let tool = ResumeAgentTool::new(
+fn tell_schema_exposes_per_call_provider_and_model() {
+    use crate::brain::tools::subagent::TellTool;
+    let tool = TellTool::new(
         std::sync::Arc::new(crate::brain::tools::subagent::SubAgentManager::new()),
         std::sync::Arc::new(crate::brain::tools::ToolRegistry::new()),
     );
@@ -115,9 +115,9 @@ fn resume_agent_schema_exposes_per_call_provider_and_model() {
         .expect("schema must have properties");
     assert!(
         props.contains_key("provider") && props.contains_key("model"),
-        "resume_agent must expose `provider` and `model` overrides — \
-         a resume might want to escalate to a stronger model than the \
-         original spawn (issue #152)"
+        "tell must expose `provider` and `model` overrides — \
+         continuing a finished child might want to escalate to a stronger \
+         model than the original spawn (issue #152)"
     );
 }
 

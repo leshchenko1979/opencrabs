@@ -55,10 +55,15 @@ fn the_key_parses_from_the_agent_table() {
 // ─── The refusal message ───────────────────────────────────────────────────
 
 /// The three things the caller needs to act: the cap, the count that hit it,
-/// and the verbs that free a slot. A refusal that omits the count reads as a
+/// and the verb that frees a slot. A refusal that omits the count reads as a
 /// bug to the model, which then retries the same call.
+///
+/// One remedy, not two: the 2026-11-30 surface collapse retired `wait_agent`
+/// (there is nothing to collect — a finished child wakes its parent) and
+/// renamed `stop_agent` to `cancel`, so `cancel` is the only call that frees a
+/// slot now.
 #[test]
-fn the_refusal_names_the_cap_the_count_and_both_remedies() {
+fn the_refusal_names_the_cap_the_count_and_the_remedy() {
     let message = live_cap_refusal(8, 8);
 
     assert!(
@@ -70,12 +75,8 @@ fn the_refusal_names_the_cap_the_count_and_both_remedies() {
         "the CURRENT live count must be named:\n{message}"
     );
     assert!(
-        message.contains("wait_agent"),
-        "the first remedy must be named:\n{message}"
-    );
-    assert!(
-        message.contains("stop_agent"),
-        "the second remedy must be named:\n{message}"
+        message.contains("cancel"),
+        "the remedy must be named:\n{message}"
     );
     assert!(
         message.contains("No child was created"),
@@ -181,8 +182,8 @@ fn a_child_completing_frees_its_slot() {
 // ─── Scoping ───────────────────────────────────────────────────────────────
 
 /// The manager is process-global, so another session's children must not
-/// consume this parent's slots — those are children this parent cannot collect
-/// (`wait_agent` / `stop_agent` refuse an id whose parent differs).
+/// consume this parent's slots — those are children this parent cannot reach
+/// (`status` / `cancel` refuse an id whose parent differs).
 #[test]
 fn another_sessions_children_do_not_consume_this_cap() {
     let mine = Uuid::new_v4();
@@ -303,9 +304,9 @@ fn the_readme_documents_the_cap_key() {
          a key the user cannot look up"
     );
     assert!(
-        README.contains("wait_agent") && README.contains("stop_agent"),
-        "the README entry must name both remedies, since that is what the \
-         refusal tells the caller to do"
+        README.contains("cancel"),
+        "the README entry must name the remedy the refusal gives the caller \
+         (`cancel <id>`), or the message points at a tool the user cannot find"
     );
 }
 

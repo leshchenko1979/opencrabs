@@ -18,13 +18,17 @@
 //! force the core filter's removal, which would break the lazy-tools model that
 //! keeps a "reply yes" turn from shipping ~95 schemas. The discovery win is
 //! structural, not a better score.
+//!
+//! 2026-11-30 surface collapse: the extended sibling used to be `wait_agent`;
+//! it is now `status` (the read, with an optional bounded wait). The asymmetry
+//! is unchanged — `spawn_agent` is core, the read is extended.
 
 use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::brain::tools::Tool;
 use crate::brain::tools::ToolRegistry;
-use crate::brain::tools::subagent::{SpawnAgentTool, SubAgentManager, WaitAgentTool};
+use crate::brain::tools::subagent::{SpawnAgentTool, StatusTool, SubAgentManager};
 
 /// A registry holding the two sub-agent tools whose visibility differs: one
 /// promoted to core, one still extended.
@@ -35,12 +39,12 @@ fn registry_with_subagent_tools() -> ToolRegistry {
         manager.clone(),
         Arc::new(ToolRegistry::new()),
     )));
-    reg.register(Arc::new(WaitAgentTool::new(manager)));
+    reg.register(Arc::new(StatusTool::new(manager)));
     reg
 }
 
 /// The point of #861: a session sees `spawn_agent` WITHOUT having discovered
-/// it, while `wait_agent` still costs a `tool_search`. If this flips back, the
+/// it, while `status` still costs a `tool_search`. If this flips back, the
 /// 0.18% adoption rate comes back with it.
 #[test]
 fn spawn_agent_ships_without_activation_while_extended_tools_do_not() {
@@ -57,8 +61,8 @@ fn spawn_agent_ships_without_activation_while_extended_tools_do_not() {
          that is the whole fix for #861. Shipped set: {shipped:?}"
     );
     assert!(
-        !shipped.iter().any(|n| n == "wait_agent"),
-        "wait_agent must stay EXTENDED: it is only useful after a spawn, so shipping \
+        !shipped.iter().any(|n| n == "status"),
+        "status must stay EXTENDED: it is only useful after a spawn, so shipping \
          its schema to every session is pure cost. Shipped set: {shipped:?}"
     );
 }
@@ -89,7 +93,7 @@ fn search_tools_still_reaches_extended_agent_tools_but_not_core_ones() {
         .map(|(name, ..)| name)
         .collect();
     assert!(
-        control.iter().any(|n| n == "wait_agent"),
+        control.iter().any(|n| n == "status"),
         "CONTROL: search_tools must still find an extended agent tool, otherwise the \
          assertion above passes for the wrong reason (a dead search path). \
          Found: {control:?}"
@@ -129,50 +133,148 @@ fn spawn_agent_description_names_trigger_counter_trigger_and_read_back_order() {
     );
 
     // Hard rule 26 in one assertion: the completion wake is the normal read-back,
-    // and `wait_agent` is the exception named last.
+    // and `status` is the exception named last.
     let wake = desc
         .find("wake")
         .expect("description must name the completion wake");
-    let wait = desc
-        .find("wait_agent")
-        .expect("description must name wait_agent so the exception is explicit");
+    let status = desc
+        .find("status")
+        .expect("description must name status so the exception is explicit");
     assert!(
-        wake < wait,
-        "the completion wake must be described BEFORE wait_agent: a child pushes its \
-         result back and wakes the parent, so leading with wait_agent teaches sessions \
-         to block a turn they did not need to block. \nCurrent description: {desc}"
+        wake < status,
+        "the completion wake must be described BEFORE status: a child pushes its \
+         result back and wakes the parent, so leading with status teaches sessions \
+         to poll a turn they did not need to poll. \nCurrent description: {desc}"
     );
-    for earlier in ["report_progress", "agent_progress", "send_input"] {
-        let at = desc
-            .find(earlier)
-            .unwrap_or_else(|| panic!("description must name `{earlier}`"));
+    // `report_progress` is the mid-run path the child writes to, and `status` is
+    // the read of it, so the write is named first. `tell` is deliberately NOT in
+    // this list: it is the steering verb, and the description introduces it as
+    // the thing you reach for INSTEAD of re-reading the record.
+    let progress = desc
+        .find("report_progress")
+        .expect("description must name `report_progress` — the child's mid-run path");
+    assert!(
+        progress < status,
+        "`report_progress` must be listed before `status`: it is the mid-run path \
+         and status is the read of it. \nCurrent description: {desc}"
+    );
+    // The retired verbs must not creep back into the text the model reads.
+    for retired in [
+        "wait_agent",
+        "send_input",
+        "resume_agent",
+        "stop_agent",
+        "agent_progress",
+    ] {
         assert!(
-            at < wait,
-            "`{earlier}` must be listed before `wait_agent` — it is the mid-run path, \
-             and wait_agent is the last resort. \nCurrent description: {desc}"
+            !desc.contains(retired),
+            "`{retired}` is retired (2026-11-30 surface collapse) and must not appear \
+             in spawn_agent's description: the model would try to call a tool that no \
+             longer exists. \nCurrent description: {desc}"
         );
     }
 }
 
-/// `wait_agent`'s own description has to say what it is NOT for, because the
-/// tool's name is an instruction in itself: "wait for the agent" reads as the
-/// obvious way to collect a result.
+/// `status` replaced `wait_agent` and the parent-side progress reader, and its
+/// own description has to say what it is NOT, because the old name was an
+/// instruction in itself: "wait for the agent" read as the obvious way to
+/// collect a result, and sessions blocked turns they never needed to block.
 #[test]
-fn wait_agent_description_carries_the_do_not_block_caveat() {
-    let tool = WaitAgentTool::new(Arc::new(SubAgentManager::new()));
+fn status_description_is_a_read_not_a_watcher() {
+    let tool = StatusTool::new(Arc::new(SubAgentManager::new()));
     let desc = tool.description();
 
     assert!(
-        desc.contains("Do NOT use this to wait for work you will be woken for"),
-        "wait_agent must state the caveat in those words: children wake the parent on \
-         completion, so blocking here only keeps the session out of the conversation. \
-         \nCurrent description: {desc}"
+        desc.contains("This is a READ, not a watcher"),
+        "status must state that it is a read, not a watcher: children wake the \
+         parent on completion, so polling here only keeps the session out of the \
+         conversation. \nCurrent description: {desc}"
     );
     assert!(
-        desc.contains("resume_agent"),
-        "the caveat is only actionable if it names the legitimate use — a genuine \
-         precondition such as needing a child finished before resume_agent. \
+        desc.contains("without blocking"),
+        "status must lead with the non-blocking read; the bounded wait is the \
+         optional tail, not the headline. \nCurrent description: {desc}"
+    );
+    assert!(
+        desc.contains("fresh turn"),
+        "the description must name the completion path (a fresh turn) — that is \
+         what makes the polling loop unnecessary rather than merely discouraged. \
          \nCurrent description: {desc}"
+    );
+
+    // The bounded wait still exists for a genuine precondition, and the schema
+    // must advertise the same ceiling the implementation clamps to.
+    let schema = tool.input_schema();
+    let props = schema
+        .get("properties")
+        .and_then(|v| v.as_object())
+        .expect("status schema must have properties");
+    let wait = props
+        .get("wait_secs")
+        .and_then(|v| v.as_object())
+        .expect("status must expose an optional `wait_secs` for a genuine precondition");
+    assert_eq!(
+        wait.get("maximum").and_then(|v| v.as_u64()),
+        Some(600),
+        "wait_secs must advertise the 600s ceiling that `MAX_WAIT_SECS` clamps to: \
+         a schema maximum is advisory to a model, never a guarantee."
+    );
+    assert!(
+        props.contains_key("agent_id"),
+        "status must take an `agent_id` (id, unique id prefix, or label)"
+    );
+}
+
+/// The parent registry's orchestration surface, pinned as a whole: four verbs,
+/// not five. `spawn_agent` starts a child, `tell` reaches one in any state,
+/// `cancel` ends it, `status` reads it. `report_progress` is CHILD-side only —
+/// it is registered by `build_child_registry`, never on the parent, because a
+/// parent writing progress reports to itself is a no-op that only spends
+/// context. Anyone re-adding a fifth verb here has to say why in this test.
+#[tokio::test]
+async fn parent_registry_has_exactly_four_agent_tools() {
+    use crate::cli::tool_setup::register_core_agent_tools;
+    use crate::config::Config;
+    use crate::db::Database;
+
+    let db = Database::connect_in_memory().await.expect("in-memory db");
+    db.run_migrations().await.expect("migrations");
+    let config = Config::default();
+    let reg = Arc::new(ToolRegistry::new());
+    let _manager = register_core_agent_tools(&reg, &db, &config, false);
+
+    // Every name that has ever been a sub-agent verb, retired ones included, so
+    // the assertion fails loudly if one comes back rather than quietly ignoring
+    // a name it does not know about.
+    let mut present: Vec<&str> = [
+        "spawn_agent",
+        "tell",
+        "cancel",
+        "status",
+        "report_progress",
+        "send_input",
+        "resume_agent",
+        "wait_agent",
+        "stop_agent",
+        "agent_progress",
+    ]
+    .into_iter()
+    .filter(|n| reg.has_tool(n))
+    .collect();
+    present.sort_unstable();
+    assert_eq!(
+        present,
+        vec!["cancel", "spawn_agent", "status", "tell"],
+        "the parent registry must hold exactly the four post-collapse verbs. \
+         `report_progress` is CHILD-side only; `send_input`/`resume_agent` \
+         collapsed into `tell`; `wait_agent`/`agent_progress` collapsed into \
+         `status`; `stop_agent` is `cancel`."
+    );
+    assert!(
+        !reg.has_tool("report_progress"),
+        "report_progress must NOT be on the parent registry: it is the child's \
+         channel back to its parent, registered by `build_child_registry`. A \
+         parent holding it could only report progress to itself."
     );
 }
 

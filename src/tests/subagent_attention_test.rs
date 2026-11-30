@@ -29,7 +29,7 @@ fn repo_path(rel: &str) -> String {
 #[test]
 fn a_blocker_reads_as_a_park_and_never_as_a_result() {
     // A child parked at a round boundary: still Running/AwaitingInput, so
-    // `send_input` is the verb that reaches it.
+    // `tell` is the verb that reaches it.
     let msg = attention_message(
         "pdf-worker",
         "abc12345",
@@ -60,12 +60,12 @@ fn a_blocker_reads_as_a_park_and_never_as_a_result() {
     );
     // The two ways out, both named: answering it and reading it.
     assert!(
-        msg.context_text.contains("send_input abc12345"),
+        msg.context_text.contains("tell abc12345"),
         "the answer path must carry the real id: {}",
         msg.context_text
     );
     assert!(
-        msg.context_text.contains("agent_progress abc12345"),
+        msg.context_text.contains("status abc12345"),
         "the read path must carry the real id: {}",
         msg.context_text
     );
@@ -78,28 +78,28 @@ fn a_blocker_reads_as_a_park_and_never_as_a_result() {
     );
 }
 
-/// The other half of #984, and the bug the old wording carried: a child that
-/// reports a blocker and ENDS ITS TURN has completed, and `send_input` refuses
-/// a completed agent outright. Naming it there sent the parent at the one verb
-/// that cannot work, so the two arms must not share a sentence.
+/// The other half of #984: a child that reports a blocker and ENDS ITS TURN
+/// has completed, and the notice must say so rather than borrowing the parked
+/// wording. The verb is the same either way — `tell` reaches both a parked
+/// child and a finished one — so what this pins is the DESCRIPTION of the
+/// state, which is the half that can still be wrong.
 #[test]
-fn a_child_that_ended_its_turn_is_continued_with_resume_not_send_input() {
+fn a_child_that_ended_its_turn_is_told_it_finished_rather_than_parked() {
     let msg = attention_message("pdf-worker", "abc12345", "question", "which bucket?", false);
 
     assert!(
-        msg.context_text.contains("resume_agent abc12345"),
-        "a finished turn must be continued with resume_agent, got: {}",
-        msg.context_text
-    );
-    assert!(
-        !msg.context_text.contains("send_input abc12345"),
-        "send_input refuses a COMPLETED agent, so naming it here is a dead \
-         end for the parent: {}",
+        msg.context_text.contains("tell abc12345"),
+        "a finished turn must still be reachable, got: {}",
         msg.context_text
     );
     assert!(
         !msg.context_text.contains("parked, not finished"),
         "it is not parked - it finished its turn: {}",
+        msg.context_text
+    );
+    assert!(
+        msg.context_text.contains("no longer running"),
+        "the parent must be told the turn ended, got: {}",
         msg.context_text
     );
     // Still not a result: the work is unfinished either way.
@@ -109,7 +109,7 @@ fn a_child_that_ended_its_turn_is_continued_with_resume_not_send_input() {
         msg.context_text
     );
     assert!(
-        msg.context_text.contains("agent_progress abc12345"),
+        msg.context_text.contains("status abc12345"),
         "the read path still carries the real id: {}",
         msg.context_text
     );

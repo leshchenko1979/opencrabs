@@ -413,7 +413,7 @@ fn agent_status(id: &str, label: &str, task: &str) -> WorkStatus {
 /// #963, the sibling #936 missed. The sub-agent report used to say it *"was
 /// killed and produced no result"* — two claims the boot-time reconciliation
 /// never observed, on a surface where the work very often DOES survive (the
-/// status file persists, `resume_agent` continues it, and any code it wrote is
+/// status file persists, `tell` continues it, and any code it wrote is
 /// still in its worktree and branch). A parent that believes "produced no
 /// result" re-spawns work that is already done.
 #[test]
@@ -436,7 +436,7 @@ fn an_interrupted_subagent_does_not_claim_a_kill_or_an_empty_result() {
         msg.context_text
     );
     // It states what IS known, and what the reader can do about it.
-    for needle in ["boot-time reconciliation", "NOT KNOWN", "resume_agent"] {
+    for needle in ["boot-time reconciliation", "NOT KNOWN", "tell"] {
         assert!(
             msg.context_text.contains(needle),
             "the interrupted report must name {needle:?}; got: {}",

@@ -1,16 +1,20 @@
-//! Sub-agent progress tools (#852) — the HOST half.
+//! Sub-agent progress — the HOST half (#852).
 //!
-//! Two halves of one channel. [`ReportProgressTool`] is what the CHILD calls to
-//! append a line to its own ledger; [`AgentProgressTool`] is what the PARENT
-//! calls to read it back while the child is still running.
+//! [`ReportProgressTool`] is what the CHILD calls to append a line to its own
+//! ledger, visible to the parent while the work is still running. The parent's
+//! read-back is [`render`], which the `status` tool
+//! ([`super::status`](crate::brain::tools::subagent_host::status)) calls: the
+//! separate parent-side reader was a verb of its own until the 2026-11-30
+//! surface collapse, and `status` now reports the same ledger as part of the
+//! child's record.
 //!
-//! Neither tool is a state source (D3): `WorkStatus.state` still decides
+//! Neither half is a state source (D3): `WorkStatus.state` still decides
 //! liveness, and nothing here is read to answer "is this agent alive?".
 //!
-//! The liveness snapshot both tools render alongside the ledger is RUNTIME data
-//! (`subagent::progress::snapshot_body` / `render_snapshot`), and it stays in the
-//! runtime module so `child_watchdog` can use it without naming a tool (#1111).
-//! What lives here is the model-facing render and the two `Tool` impls.
+//! The liveness snapshot the render carries alongside the ledger is RUNTIME
+//! data (`subagent::progress::snapshot_body` / `render_snapshot`), and it stays
+//! in the runtime module so `child_watchdog` can use it without naming a tool
+//! (#1111).
 
 use crate::brain::tools::error::{Result, ToolError};
 use crate::brain::tools::subagent::ledger::{self, LedgerEntry, LedgerKind};
@@ -24,11 +28,11 @@ use async_trait::async_trait;
 use serde_json::Value;
 use std::sync::Arc;
 
-/// How many entries `agent_progress` returns when the caller names no limit.
-const DEFAULT_LIMIT: usize = 20;
+/// How many ledger entries one `status` report carries.
+pub(crate) const DEFAULT_LIMIT: usize = 20;
 /// Upper bound on one read. A parent that wants the whole history of a
 /// long-lived agent is asking for a transcript, not a status check.
-const MAX_LIMIT: usize = 200;
+pub(crate) const MAX_LIMIT: usize = 200;
 
 /// Human label for a ledger kind, padded so the text column lines up.
 fn kind_label(kind: LedgerKind) -> &'static str {
@@ -47,7 +51,7 @@ fn kind_label(kind: LedgerKind) -> &'static str {
 /// so a state added to the enum was silently rendered as something else by
 /// every copy nobody updated. `Interrupted` is exactly that case: rendered
 /// "failed" it tells a parent its work was destroyed, when the transcript is
-/// usually intact and one `resume_agent` away.
+/// usually intact and one `tell` away.
 ///
 /// The failure REASON is appended here and not on the enum, because `label()`
 /// is a `&'static str` shared with the tabular renderers where a per-agent
@@ -68,12 +72,12 @@ fn clock(ts: &str) -> String {
         .unwrap_or_else(|_| ts.to_string())
 }
 
-/// How much of the brief `agent_progress` prints (#960).
+/// How much of the brief a `status` report prints (#960).
 ///
 /// A brief is an arbitrary block of user text — one measured on this box ran to
 /// several thousand words. The parent reading it back already wrote it, so the
 /// header needs enough to recognise WHICH ask this child is on, not a full
-/// re-read: printing it whole would balloon `agent_progress` and burn the
+/// re-read: printing it whole would balloon the report and burn the
 /// parent's context re-ingesting a prompt it supplied.
 const TASK_PREVIEW_CHARS: usize = 400;
 
@@ -97,7 +101,11 @@ fn task_preview(task: &str) -> Option<String> {
 }
 
 /// Render a resolved agent's header + its last `limit` entries.
-fn render(view: &ResolvedAgent, limit: usize) -> String {
+///
+/// `pub(crate)` because the parent's `status` tool renders the same record;
+/// this used to be the body of a reader tool of its own.
+pub(crate) fn render(view: &ResolvedAgent, limit: usize) -> String {
+    let limit = limit.clamp(1, MAX_LIMIT);
     let mut out = format!(
         "{} · {} · {} · {}\n",
         view.id,
@@ -108,7 +116,7 @@ fn render(view: &ResolvedAgent, limit: usize) -> String {
     // #1080: a state whose label is not the whole truth gets its sentence on
     // its own line, ABOVE the ledger. A parent reading `interrupted` alone
     // concludes the work was destroyed and re-spawns it; the sentence is what
-    // makes `resume_agent` the obvious next move instead.
+    // makes `tell` the obvious next move instead.
     if let Some(advice) = view.state.advice() {
         out.push_str(&format!("note: {advice}\n"));
     }
@@ -196,8 +204,8 @@ impl Tool for ReportProgressTool {
          most needs and can least see. Keep each entry to one or two \
          sentences; this is a status line, not a report. A `blocker` or \
          `question` ALSO notifies the parent that you are stuck: record it, \
-         then end your turn. The parent continues you with `resume_agent`, \
-         which picks up in this same context."
+         then end your turn. The parent continues you with `tell`, which \
+         picks up in this same context."
     }
 
     fn input_schema(&self) -> Value {
@@ -297,8 +305,8 @@ impl Tool for ReportProgressTool {
             let label = self.manager.get_label(&id).unwrap_or_else(|| id.clone());
             // `false`: this child is about to END its turn, so it completes
             // rather than parking — the parent must be pointed at
-            // `resume_agent`, which is the only verb that accepts a completed
-            // agent (#984).
+            // `tell`, which is the only verb that starts a completed agent
+            // again (#984).
             push_attention(parent, &label, &id, kind.as_str(), text, false);
             // #962: the notify is the half that reaches the parent, and it can
             // be suppressed by the per-agent rate limit above. Naming whether
@@ -316,95 +324,5 @@ impl Tool for ReportProgressTool {
             "recorded ({}) on agent {id}",
             kind.as_str()
         )))
-    }
-}
-
-/// Parent-side tool: read a child's progress ledger without blocking.
-pub struct AgentProgressTool {
-    manager: Arc<SubAgentManager>,
-}
-
-impl AgentProgressTool {
-    pub fn new(manager: Arc<SubAgentManager>) -> Self {
-        Self { manager }
-    }
-}
-
-#[async_trait]
-impl Tool for AgentProgressTool {
-    fn name(&self) -> &str {
-        "agent_progress"
-    }
-
-    fn description(&self) -> &str {
-        "Read a sub-agent's progress history without waiting for it to finish. \
-         Returns the agent's state and its most recent recorded entries, oldest \
-         first. Use it to check on a long-running agent, or to see the blockers \
-         and questions it recorded. This is the normal read-back while it works: \
-         its completion reaches you as a fresh turn, so do not wait_agent for it. \
-         To answer a question it recorded: `send_input <id>` while it is still \
-         running or parked mid-round, `resume_agent <id>` when it ended its turn \
-         to ask — a finished turn is COMPLETED, and send_input refuses those."
-    }
-
-    fn input_schema(&self) -> Value {
-        serde_json::json!({
-            "type": "object",
-            "properties": {
-                "agent_id": {
-                    "type": "string",
-                    "description": "The ID returned by spawn_agent"
-                },
-                "limit": {
-                    "type": "integer",
-                    "description": "How many of the most recent entries to return (default 20, max 200)",
-                    "default": DEFAULT_LIMIT
-                }
-            },
-            "required": ["agent_id"]
-        })
-    }
-
-    fn capabilities(&self) -> Vec<ToolCapability> {
-        vec![ToolCapability::ReadFiles]
-    }
-
-    fn hints(&self) -> ToolHints {
-        ToolHints {
-            read_only: true,
-            destructive: false,
-            idempotent: true,
-            open_world: false,
-        }
-    }
-
-    fn requires_approval(&self) -> bool {
-        false
-    }
-
-    async fn execute(&self, input: Value, context: &ToolExecutionContext) -> Result<ToolResult> {
-        let agent_id = input
-            .get("agent_id")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| ToolError::InvalidInput("'agent_id' is required".into()))?;
-
-        let limit = input
-            .get("limit")
-            .and_then(|v| v.as_u64())
-            .map(|n| (n as usize).clamp(1, MAX_LIMIT))
-            .unwrap_or(DEFAULT_LIMIT);
-
-        // Scoped to the caller's own children, and the scope is the point: the
-        // manager is process-global, so an unscoped read would hand one chat's
-        // agent ids to another's model (#191).
-        let Some(view) = self.manager.resolve(agent_id, context.session_id) else {
-            return Ok(ToolResult::error(format!(
-                "no agent '{agent_id}' belongs to this session — check the id with tasks_list"
-            )));
-        };
-
-        Ok(ToolResult::success(render(&view, limit)))
     }
 }

@@ -8,12 +8,15 @@
 //!
 //! # This module does not know what a tool is (#1111)
 //!
-//! The seven `Tool` impls that expose this runtime to a model — `spawn_agent`,
-//! `wait_agent`, `send_input`, `stop_agent`, `resume_agent` and the #852
-//! progress pair — live in [`subagent_host`](super::subagent_host), one level
-//! up. (`session_notify` is NOT one of them: it pushes into any live session and
-//! belongs to the session layer, `brain::tools::session`, per Decision 4 of the
-//! 2026-11-28 redesign.) They are the adapters; this is the machinery. Nothing in this directory names the tool
+//! The `Tool` impls that expose this runtime to a model — `spawn_agent`,
+//! `tell`, `cancel`, `status` and `report_progress` — live in
+//! [`subagent_host`](super::subagent_host), one level up. (Five verbs, not the
+//! seven this module used to name: the 2026-11-30 surface collapse retired the
+//! separate send/resume/stop/wait/progress-reader verbs, and `tell` covers
+//! both the live and the finished child.) (`session_notify` is NOT one of them:
+//! it pushes into any live session and belongs to the session layer,
+//! `brain::tools::session`, per Decision 4 of the 2026-11-28 redesign.) They
+//! are the adapters; this is the machinery. Nothing in this directory names the tool
 //! framework, which is what makes it extractable into its own crate. The
 //! child's engine crosses into the run loops behind the [`ChildRunner`] seam
 //! (#1118): the host half builds the engine and implements the trait, so the
@@ -99,6 +102,6 @@ pub(crate) const REVIEW_IMPL_LABEL: &str = "review-implementation";
 // future runtime crate — never sees them.
 #[cfg(test)]
 pub(crate) use super::subagent_host::{
-    AgentProgressTool, ReportProgressTool, ResumeAgentTool, SendInputTool, SpawnAgentTool,
-    StopAgentTool, WaitAgentTool, brain, build_child_registry, build_child_registry_gated,
+    CancelTool, ReportProgressTool, SpawnAgentTool, StatusTool, TellTool, brain,
+    build_child_registry, build_child_registry_gated,
 };

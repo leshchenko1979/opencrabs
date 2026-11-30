@@ -43,20 +43,22 @@
 
 pub(crate) mod agent_type;
 pub(crate) mod brain;
+pub(crate) mod cancel;
+pub(crate) mod deliver;
 pub(crate) mod host_impl;
 pub(crate) mod progress;
-pub(crate) mod resume;
+pub(crate) mod resolve;
+pub(crate) mod resume_run;
 pub(crate) mod runner;
-pub(crate) mod send_input;
 pub(crate) mod spawn;
-pub(crate) mod stop;
-pub(crate) mod wait;
+pub(crate) mod status;
+pub(crate) mod tell;
 
 pub use agent_type::{build_child_registry, build_child_registry_gated};
+pub use cancel::CancelTool;
 pub use host_impl::install as install_host;
-pub use progress::{AgentProgressTool, ReportProgressTool};
-pub use resume::ResumeAgentTool;
-pub use send_input::SendInputTool;
+pub use progress::ReportProgressTool;
 pub use spawn::SpawnAgentTool;
-pub use stop::StopAgentTool;
-pub use wait::WaitAgentTool;
+pub use status::StatusTool;
+pub(crate) use status::wait_until_settled;
+pub use tell::TellTool;

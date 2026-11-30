@@ -30,18 +30,17 @@
 /// without this strip.
 pub const ALWAYS_EXCLUDED: &[&str] = &[
     "spawn_agent",
-    "resume_agent",
-    "wait_agent",
-    "send_input",
-    "stop_agent",
+    // The three parent-side verbs. A child has no children of its own, so
+    // `tell`, `cancel` and `status` could only ever fail — and a tool that can
+    // only fail is schema noise on every child request. (`status` also renders
+    // the ledger, which a child must not read for a SIBLING; it is scoped by
+    // parent session, so a child holding it would see nothing new anyway.)
+    "tell",
+    "cancel",
+    "status",
     "evolve",
     "session_notify",
     "suggest_options",
-    // #852: the parent-side ledger reader. Stripped here so a child cannot read
-    // a SIBLING's progress — the tool is scoped by parent session, so a child
-    // holding it would see nothing new anyway, but a tool that can only fail is
-    // schema noise on every child request.
-    "agent_progress",
     // `report_progress` is excluded for a different reason: it is never
     // inherited, only built. Every level of the child-registry build registers a
     // fresh instance, so excluding the name here means the instance a child

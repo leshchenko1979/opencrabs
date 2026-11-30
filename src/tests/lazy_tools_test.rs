@@ -65,16 +65,16 @@ fn catalog_splits_core_from_extended() {
     // #861: `tool_category` short-circuits on `is_core`, so a promoted tool
     // reports "core" and its old group is no longer where it lives.
     assert_eq!(catalog::tool_category("spawn_agent"), "core");
-    assert_eq!(catalog::tool_category("wait_agent"), "agents");
-    // #924: `stop_agent` is the only tool whose category comes from the
+    assert_eq!(catalog::tool_category("status"), "agents");
+    // #924: `cancel` is the only tool whose category comes from the
     // `n.starts_with(…)` arm alone — no other test pins it, so missing that
     // arm would silently drop it out of `tool_search`'s `agents` group with
     // no error and no failing test.
-    assert_eq!(catalog::tool_category("stop_agent"), "agents");
-    // #924: `stop_agent` is extended, never core. Promoting it would ship its
+    assert_eq!(catalog::tool_category("cancel"), "agents");
+    // #924: `cancel` is extended, never core. Promoting it would ship its
     // schema to every session (it is a parent-only brake) AND break the
     // inventory guard below, which refuses a core name in the extended list.
-    assert!(!catalog::is_core("stop_agent"));
+    assert!(!catalog::is_core("cancel"));
     assert_eq!(catalog::tool_category("generate_image"), "media");
     assert_eq!(catalog::tool_category("self_improve"), "system");
 }
@@ -101,7 +101,7 @@ fn tool_inventory_names_are_extended_not_core() {
     }
 }
 
-/// `stop_agent` is registered in exactly the two places a tool needs to be
+/// `cancel` is registered in exactly the two places a tool needs to be
 /// discoverable, and stripped from exactly one place it must never reach.
 ///
 /// The mutant this kills: the rename landing in the catalog but not in
@@ -112,19 +112,19 @@ fn tool_inventory_names_are_extended_not_core() {
 /// never surface it, so the parent's own brake becomes undiscoverable and the
 /// model reports that it cannot stop an agent.
 #[test]
-fn stop_agent_is_inventoried_and_withheld_from_children() {
+fn cancel_is_inventoried_and_withheld_from_children() {
     let agents = catalog::EXTENDED_TOOL_INVENTORY
         .iter()
         .find(|(category, _)| *category == "agents")
         .map(|(_, names)| *names)
         .expect("the 'agents' inventory group exists");
     assert!(
-        agents.contains(&"stop_agent"),
-        "stop_agent must be advertised under 'agents', or tool_search never surfaces it"
+        agents.contains(&"cancel"),
+        "cancel must be advertised under 'agents', or tool_search never surfaces it"
     );
     assert!(
-        crate::brain::tools::subagent::ALWAYS_EXCLUDED.contains(&"stop_agent"),
-        "stop_agent must be stripped from a child's registry — a child has no children of its own to stop"
+        crate::brain::tools::subagent::ALWAYS_EXCLUDED.contains(&"cancel"),
+        "cancel must be stripped from a child's registry — a child has no children of its own to cancel"
     );
 }
 
@@ -147,7 +147,7 @@ fn tool_access_prompt_pairs_directive_with_roster() {
     for name in [
         "telegram_send",
         "browser_navigate",
-        "wait_agent",
+        "status",
         "generate_document",
         "cron_manage",
         "self_improve",

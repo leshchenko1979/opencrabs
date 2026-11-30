@@ -189,7 +189,7 @@ async fn post_init_gates_mutators_to_md_only() {
             ("execute_code", &mut_tool()),
             ("slack_send", &mut_tool()),
             ("browser_eval", &mut_tool()),
-            ("resume_agent", &mut_tool()),
+            ("tell", &mut_tool()),
             ("cron_manage", &mut_tool()),
         ] {
             assert!(
@@ -526,12 +526,12 @@ fn read_only_filter_strips_mutators_keeps_reads() {
 // - #1075: a registry-build site that never asked the parent's plan state, so
 //   a child of an Editing parent kept write+bash while a spawned child of the
 //   same parent was stripped.
-// - #1079: `resume_agent` rebuilt from a grant that recorded only the caller's
+// - #1079: the resume path rebuilt from a grant that recorded only the caller's
 //   `read_only`, so a spawn-time strip vanished on resume.
 //
 // The tests below drive the constructor directly: that is where the rule now
-// lives, and a test through `spawn_agent`/`resume_agent` would need a provider
-// and a live spawn. The call sites are pinned separately, below.
+// lives, and a test through `spawn_agent`/`tell` would need a provider and a
+// live spawn. The call sites are pinned separately, below.
 
 /// A parent registry with one read tool and two mutators, which is the smallest
 /// surface that can tell "stripped" from "full".

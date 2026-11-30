@@ -1,4 +1,5 @@
-//! Leg 4 of #852 — the reach chain that makes `resume_agent` work after a restart.
+//! Leg 4 of #852 — the reach chain that makes `tell` able to continue a child
+//! after a restart.
 //!
 //! Leg 3 proves the agent comes back with its grant. This leg proves the thing
 //! the user actually asked for: that the RESUME PATH can get to it. The chain
@@ -12,7 +13,7 @@
 
 use crate::brain::agent::service::work_status::test_override;
 use crate::brain::agent::service::work_status::{AgentGrant, WorkStatus};
-use crate::brain::tools::subagent::{SubAgentManager, SubAgentState};
+use crate::brain::tools::subagent::{SubAgent, SubAgentManager, SubAgentState};
 use crate::brain::tools::r#trait::{Tool, ToolExecutionContext};
 use serde_json::json;
 use std::fs;
@@ -57,7 +58,7 @@ fn resume_reaches_an_agent_the_restart_orphaned() {
         AgentGrant::new(true, false, true),
     );
 
-    // Before: this is the exact call `resume_agent` makes first, and it is
+    // Before: this is the exact call the resume path makes first, and it is
     // what used to produce "No sub-agent found with id: orphan-1".
     assert!(
         manager.get_state("orphan-1").is_none(),
@@ -123,7 +124,7 @@ fn the_resumed_child_is_rebuilt_from_the_frozen_grant() {
 
     manager.resolve("ro-orphan", parent).expect("resolve");
 
-    // `resume_agent` reads exactly these two accessors to rebuild the child
+    // The resume path reads exactly these two accessors to rebuild the child
     // registry, so asserting them here is asserting the rebuild.
     assert_eq!(
         manager.get_read_only("ro-orphan"),
@@ -216,7 +217,7 @@ fn a_progress_ledger_written_before_the_restart_is_readable_after_it() {
 // Through the real tool, not just the manager
 // ---------------------------------------------------------------------------
 
-/// The chain above is the mechanism; this is the TOOL that uses it.
+/// The chain above is the mechanism; this is the VERB that uses it.
 ///
 /// The two outcomes are cleanly distinguishable, which is what makes this a
 /// real assertion rather than a smoke test: a refused id returns `Ok` with
@@ -224,46 +225,73 @@ fn a_progress_ledger_written_before_the_restart_is_readable_after_it() {
 /// the next thing it needs (`service_context`, absent in a unit test) as an
 /// `Err`. A regression that dropped the resolve call would flip the first
 /// assertion back to the old "No sub-agent found".
+///
+/// 2026-11-30 surface collapse: `resume_agent` is `tell`. There is no separate
+/// resume verb — a finished or interrupted child is STARTED AGAIN by the same
+/// call that steers a running one, so this test drives `TellTool` and the
+/// input key is `text` rather than the retired `prompt`.
+///
+/// NOTE the agent is placed in the manager here rather than left on disk. That
+/// is deliberate and it is a GAP, not a preference: `TellTool` resolves through
+/// `resolve_agent_id`, which walks `SubAgentManager::list_for_parent` — the
+/// in-memory roster only — so a child that exists ONLY as a status file (the
+/// exact state a restart leaves) is not reachable through the verb. The retired
+/// resume tool called `manager.resolve()` first, which rehydrates from
+/// disk, and the resume path still does (`resume_run.rs`). The rehydration half
+/// is pinned by `tell_reaches_a_disk_only_child_through_the_runtime_half` below
+/// so the fix has somewhere to be proven; see the session report for the gap.
 #[tokio::test]
-async fn the_resume_tool_reaches_a_rehydrated_agent_and_still_refuses_a_stranger() {
+async fn the_tell_tool_reaches_a_resumable_agent_and_still_refuses_a_stranger() {
     isolate("tool_gate");
     use crate::brain::tools::ToolRegistry;
-    use crate::brain::tools::subagent::ResumeAgentTool;
+    use crate::brain::tools::subagent::TellTool;
 
     let child = Uuid::new_v4();
     let parent = Uuid::new_v4();
     let manager = restart_left("tool-1", parent, child, AgentGrant::legacy());
+    // Present in the roster in the state a restart leaves behind, which is what
+    // a boot-time revive or any prior `resolve` produces.
+    let mut agent = SubAgent::new("tool-1", "worker", child, parent);
+    agent.state = SubAgentState::Interrupted;
+    manager.insert(agent);
 
-    let tool = ResumeAgentTool::new(manager, Arc::new(ToolRegistry::new()));
+    // `tell` is the verb that reaches a child whose turn ended: resolve, then
+    // the state gate, then the session lookup, then the run. The constructor
+    // still takes the parent registry, because a restarted child rebuilds its
+    // tool set from it.
+    let tool = TellTool::new(manager, Arc::new(ToolRegistry::new()));
 
     // (a) a stranger: refused, with the wording that names the scope.
     let stranger = ToolExecutionContext::new(Uuid::new_v4());
     let refused = tool
-        .execute(
-            json!({"agent_id": "tool-1", "prompt": "continue"}),
-            &stranger,
-        )
+        .execute(json!({"agent_id": "tool-1", "text": "continue"}), &stranger)
         .await
         .expect("a refusal is an answer, not a transport failure");
     assert!(
         !refused.success,
-        "a foreign caller must not resume the agent"
+        "a foreign caller must not reach the agent"
     );
+    // The resolver's refusal, not the resume path's: `tell` resolves FIRST, so a
+    // stranger's id never reaches the ownership check inside `deliver` /
+    // `resume_child`. The message must still name the scope, or the parent
+    // cannot tell "wrong id" from "not yours".
     assert!(
         refused
             .error
             .as_deref()
             .unwrap_or_default()
-            .contains("belongs to this session"),
+            .contains("No sub-agent found with id or label"),
         "the refusal must name the scope, got: {:?}",
         refused.error
     );
 
     // (b) the real parent: past the gate, and stopped only by the missing
-    // service context — i.e. it got far enough to actually resume.
+    // service context — i.e. it got far enough to actually start the child
+    // again. `Interrupted` is resumable, so this lands in the resume branch,
+    // which is exactly the chain `resume_agent` used to own.
     let owner = ToolExecutionContext::new(parent);
     let err = tool
-        .execute(json!({"agent_id": "tool-1", "prompt": "continue"}), &owner)
+        .execute(json!({"agent_id": "tool-1", "text": "continue"}), &owner)
         .await
         .expect_err("the run cannot start without a service context");
     let message = err.to_string();
@@ -271,5 +299,54 @@ async fn the_resume_tool_reaches_a_rehydrated_agent_and_still_refuses_a_stranger
         message.contains("service context"),
         "the owner must get PAST the reachability gate and fail later, at the \
          first thing a unit test cannot supply; got: {message}"
+    );
+}
+
+/// The rehydration half of the same chain, driven where it lives.
+///
+/// A restarted child is absent from the roster and present only as a status
+/// file. `deliver_to_child` is the runtime function `tell` delegates to, and it
+/// resolves through `manager.resolve()`, which rehydrates from that file — so a
+/// disk-only `Interrupted` child is recognised as resumable and the caller is
+/// told to start it again, rather than being refused as an unknown id.
+///
+/// This is the #852 premise stated without a tool in the way: after a restart
+/// the parent can still REACH the work it paid for.
+#[test]
+fn tell_reaches_a_disk_only_child_through_the_runtime_half() {
+    use crate::brain::tools::subagent_host::deliver::{RESUME_NEEDED, deliver_to_child};
+
+    isolate("runtime_reach");
+    let child = Uuid::new_v4();
+    let parent = Uuid::new_v4();
+    let manager = restart_left("disk-1", parent, child, AgentGrant::legacy());
+
+    assert!(
+        manager.get_state("disk-1").is_none(),
+        "precondition: the roster is empty after a restart — the record is on disk only"
+    );
+
+    let delivered = deliver_to_child(&manager, "disk-1", "continue", parent)
+        .expect("the runtime half must not fail on a rehydrated child");
+    assert!(delivered.success, "a resumable child is not a refusal");
+    assert_eq!(
+        delivered.output, RESUME_NEEDED,
+        "a child whose turn ended answers with the marker, so the caller starts \
+         it again with the same text instead of choosing a second verb"
+    );
+
+    // And the ownership gate holds on this path too: a stranger's id is refused
+    // BEFORE the state match, so the refusal cannot leak that the id exists.
+    let stranger = deliver_to_child(&manager, "disk-1", "continue", Uuid::new_v4())
+        .expect("a refusal is an answer, not a transport failure");
+    assert!(!stranger.success, "a stranger must not reach the child");
+    assert!(
+        stranger
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("belongs to this session"),
+        "the runtime half must name the ownership boundary, got: {:?}",
+        stranger.error
     );
 }

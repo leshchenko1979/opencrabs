@@ -59,17 +59,17 @@ impl Tool for SpawnAgentTool {
          read, or a one-line edit — delegating costs more than doing. Independent items can \
          run in parallel. Returns an agent_id. Reading it back: the completion \
          wake is the normal path — you are woken with its result. Mid-run, the child reports \
-         via report_progress and you read agent_progress <id>; steer a running child \
-         with send_input <id>, and continue one that ended its turn with resume_agent <id>. \
-         wait_agent is the EXCEPTION, for a genuine precondition such as before resume_agent \
-         — never to wait for work you will be woken for. A child that goes QUIET is \
-         watched too: when it has produced no new output for ten minutes the daemon tells \
-         you in your own context, unprompted — you will be told, so do not poll it and do \
-         not spawn a replacement for work that is still running. \
+         via report_progress and you read it with status <id>; steer a running child \
+         with tell <id>, and continue one that ended its turn with the same tell <id> — it \
+         starts the child again with your text. status with a wait_secs is the EXCEPTION, for \
+         a genuine precondition, never to wait for work you will be woken for. A child that \
+         goes QUIET is watched too: when it has produced no new output for ten minutes the \
+         daemon tells you in your own context, unprompted — you will be told, so do not \
+         poll it and do not spawn a replacement for work that is still running. \
          There is also a hard cap on how many children this session may have ALIVE at once \
          (`[agent] max_live_subagents`, default 8): a spawn past it is refused with the \
-         current count, so collect with wait_agent or free one with stop_agent before \
-         spawning more. Finished children (completed / failed / stopped) hold no slot. \
+         current count, so cancel one you no longer need before spawning more. Finished \
+         children (completed / failed / cancelled) hold no slot. \
          \n\nProvider and model resolution (highest priority first): \
          (1) the optional `provider` / `model` parameters on THIS call, \
          (2) the user's config.toml `[agent]` keys `subagent_provider` / `subagent_model`, \
@@ -258,9 +258,9 @@ impl Tool for SpawnAgentTool {
         // Counted on `self.manager` — the SAME roster the child is inserted
         // into at the bottom of this function — and scoped to this session's
         // own children, because the remedies named in the refusal
-        // (`wait_agent`, `stop_agent`) resolve ids through `resolve`, which
-        // refuses a child whose parent is another session. A process-wide
-        // count would refuse a parent for slots it cannot free.
+        // (`status`, `cancel`) resolve ids through `resolve`, which refuses a
+        // child whose parent is another session. A process-wide count would
+        // refuse a parent for slots it cannot free.
         //
         // `try_admit_child` also RESERVES the slot, because a parallel tool
         // batch can run several spawns at once and each would otherwise read
@@ -316,9 +316,9 @@ impl Tool for SpawnAgentTool {
         let cancel_token = CancellationToken::new();
         let (input_tx, input_rx) = mpsc::unbounded_channel::<String>();
         // #1121: the receiver is shared between the child's parked branch and
-        // the child engine's queue callback, which is what lets `send_input`
-        // reach a child that is still MID-ROUND rather than only one that has
-        // already parked. One receiver, one lock: neither side can consume a
+        // the child engine's queue callback, which is what lets a `tell` reach
+        // a child that is still MID-ROUND rather than only one that has already
+        // parked. One receiver, one lock: neither side can consume a
         // message the other was meant to see.
         let input_rx = std::sync::Arc::new(tokio::sync::Mutex::new(input_rx));
         let rx_for_callback = input_rx.clone();
@@ -358,8 +358,8 @@ impl Tool for SpawnAgentTool {
         // (#1075, #1079). The registry and the persisted status file must
         // describe the SAME child: recording a grant derived from the caller's
         // `read_only` alone, while the registry had additionally been stripped
-        // for an Editing parent, is precisely the drift that let `resume_agent`
-        // hand a stripped child its write tools back.
+        // for an Editing parent, is precisely the drift that let the resume
+        // path hand a stripped child its write tools back.
         let grant = if plan_review {
             AgentGrant::plan_review_worker(read_only, include_brain, allow_nested)
         } else {
@@ -469,9 +469,9 @@ impl Tool for SpawnAgentTool {
                     // — backstop flag so interactive-only tools hard-error.
                     .with_headless(true)
                     // #1121: the child's tool loop drains the SAME steering
-                    // channel the parked branch reads, so `send_input` is
-                    // delivered between tool iterations instead of only after
-                    // the child parks. Without this the sender had exactly one
+                    // channel the parked branch reads, so a `tell` is delivered
+                    // between tool iterations instead of only after the child
+                    // parks. Without this the sender had exactly one
                     // consumer, and it was unreachable mid-round.
                     .with_message_queue_callback(Some(std::sync::Arc::new(
                         move |session_id: uuid::Uuid| {
@@ -560,10 +560,10 @@ impl Tool for SpawnAgentTool {
 
         Ok(ToolResult::success(format!(
             "Spawned sub-agent '{}' with id: {}\nSession: {}\nAccess: {}\nBrain: {}\n\
-             Talk to it: `send_input {}` steers a running child or answers one parked \
-             mid-round; `resume_agent {}` continues one that ended its turn to ask; \
-             `agent_progress {}` reads its progress without waiting; it wakes you with its \
-             result when it finishes, so do not `wait_agent` for it.\nPrompt: {}{}",
+             Talk to it: `tell {}` steers a running child, answers one parked mid-round, \
+             or starts a finished one again with your text; `status {}` reads its record \
+             without waiting; it wakes you with its result when it finishes, so there is \
+             nothing to wait for.\nPrompt: {}{}",
             label,
             agent_id,
             child_session_id,
@@ -573,7 +573,6 @@ impl Tool for SpawnAgentTool {
                 "full (minus recursive/dangerous tools)"
             },
             brain::brain_status_label(include_brain),
-            agent_id,
             agent_id,
             agent_id,
             prompt,

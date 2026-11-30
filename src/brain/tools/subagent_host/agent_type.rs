@@ -24,14 +24,14 @@ use uuid::Uuid;
 
 /// Build the child registry a sub-agent actually runs with (#1075, #1079).
 ///
-/// ONE constructor for both registry-build sites — `spawn_agent` and
-/// `resume_agent`. Both defects this closes were the same shape: a site that
-/// re-derived one of the two restrictions and forgot the other.
+/// ONE constructor for both registry-build sites — a fresh spawn and a child
+/// started again by `tell`. Both defects this closes were the same shape: a
+/// site that re-derived one of the two restrictions and forgot the other.
 ///
-/// - `spawn_agent` applied the #649 Editing-parent strip but recorded a grant
+/// - The spawn path applied the #649 Editing-parent strip but recorded a grant
 ///   built from the caller's `read_only` alone, so the strip was invisible to
-///   `resume_agent` (#1079).
-/// - `resume_agent` then rebuilt from that grant alone, so a spawn-time strip
+///   the resume path (#1079).
+/// - The resume path then rebuilt from that grant alone, so a spawn-time strip
 ///   vanished on resume (#1079).
 ///
 /// Order is load-bearing and matches the documented precedence: the base

@@ -163,7 +163,10 @@ pub(crate) fn register_core_agent_tools(
     // to keys.toml is picked up at runtime with no restart, in the daemon too.
     super::ui::register_config_dependent_tools(tool_registry, config);
 
-    // Phase 5: Multi-agent orchestration
+    // Phase 5: Multi-agent orchestration. Three verbs, not five: `tell`
+    // reaches a child in any state (a finished one is started again), so there
+    // is no separate send/resume pair and no state for a parent to inspect
+    // before choosing. `status` is the read, `cancel` the stop.
     let subagent_manager = Arc::new(crate::brain::tools::subagent::SubAgentManager::new());
     tool_registry.register(Arc::new(
         crate::brain::tools::subagent_host::SpawnAgentTool::new(
@@ -171,26 +174,15 @@ pub(crate) fn register_core_agent_tools(
             tool_registry.clone(),
         ),
     ));
+    tool_registry.register(Arc::new(crate::brain::tools::subagent_host::TellTool::new(
+        subagent_manager.clone(),
+        tool_registry.clone(),
+    )));
     tool_registry.register(Arc::new(
-        crate::brain::tools::subagent_host::WaitAgentTool::new(subagent_manager.clone()),
+        crate::brain::tools::subagent_host::CancelTool::new(subagent_manager.clone()),
     ));
     tool_registry.register(Arc::new(
-        crate::brain::tools::subagent_host::SendInputTool::new(subagent_manager.clone()),
-    ));
-    tool_registry.register(Arc::new(
-        crate::brain::tools::subagent_host::StopAgentTool::new(subagent_manager.clone()),
-    ));
-    tool_registry.register(Arc::new(
-        crate::brain::tools::subagent_host::ResumeAgentTool::new(
-            subagent_manager.clone(),
-            tool_registry.clone(),
-        ),
-    ));
-    // Parent-side ledger reader (#852). Registered only here: `report_progress`
-    // is the child's half and is added by `build_child_registry`, so a root
-    // session can read its children's progress but has nothing to report into.
-    tool_registry.register(Arc::new(
-        crate::brain::tools::subagent_host::AgentProgressTool::new(subagent_manager.clone()),
+        crate::brain::tools::subagent_host::StatusTool::new(subagent_manager.clone()),
     ));
     // Cross-session push (issue #1203): needs no manager — deliver_to_session
     // is a free function on the in-process session-route registry.
@@ -202,7 +194,7 @@ pub(crate) fn register_core_agent_tools(
         tool_registry.register(Arc::new(crate::brain::tools::session::SessionNotifyTool));
     }
 
-    tracing::info!("Registered 5 sub-agent tools");
+    tracing::info!("Registered 4 sub-agent tools");
 
     // Recursive Self-Improvement tools
     tool_registry.register(Arc::new(
@@ -335,9 +327,9 @@ pub const HEADLESS_PREAMBLE: &str = "\n\n## Headless session\n\nYou are running 
 /// The preamble above says a headless run cannot ask anyone anything, which is
 /// true of a plain headless CLI run and false of a sub-agent: a child has a
 /// ledger its parent reads, and a child that reports a blocker and ends its
-/// turn is continued with `resume_agent` (one that parks mid-round takes
-/// `send_input`). Kept out of the preamble itself because that
-/// constant also rides `cli::commands` and `cli::ui`, which have no parent at
-/// all — pointing those at `report_progress` would hand them a tool that
-/// refuses them.
-pub const SUBAGENT_ANSWER_CHANNEL: &str = "\n\n## Talking to the parent that spawned you\n\nYou DO have a channel back to the parent, and it is not your final message. Two uses, one rule each.\n\n**Routine progress — `report_progress`, kind `note`.** Record a line when a stage lands, when you change approach (and why), and before you do something expensive or irreversible — a gate dispatch, a push, a build. Then, if your last line is stale when you write your final message, add one first. That last clause is the one that carries weight: the measured failure is a single line near the start and silence after it, which is exactly the stretch a parent cannot see. It costs one sentence, the parent reads it with `agent_progress` without interrupting you, and it is how a long run stays legible instead of arriving as one opaque result at the end. Do not narrate every tool call.\n\n**A real block — `report_progress` with kind `question` or `blocker`, then END YOUR TURN.** When an answer genuinely decides the work — not a preference you could pick yourself — say so and stop. Ending the turn is what delivers you: the call notifies the parent that you are stuck, and a finished turn is what it can act on. It continues you with `resume_agent`, which picks up in this same context without re-briefing. Guessing wrong costs it the whole run, so ask; but do not report a blocker you can work around, and do not ask twice. One exception on the verb, and it is the parent's choice rather than yours: if your round is gated — a pending approval, or the iteration cap — you are parked mid-round rather than finished, and the parent reaches you with `send_input` instead. `resume_agent` is for a turn that has ended.\n\nYour final message is still the deliverable: it must stand alone with the concrete specifics. The ledger is for steering, never a substitute for the result.\n";
+/// turn is continued with `tell` — the same verb that reaches one parked
+/// mid-round, so the child has no state to reason about. Kept out of the
+/// preamble itself because that constant also rides `cli::commands` and
+/// `cli::ui`, which have no parent at all — pointing those at
+/// `report_progress` would hand them a tool that refuses them.
+pub const SUBAGENT_ANSWER_CHANNEL: &str = "\n\n## Talking to the parent that spawned you\n\nYou DO have a channel back to the parent, and it is not your final message. Two uses, one rule each.\n\n**Routine progress — `report_progress`, kind `note`.** Record a line when a stage lands, when you change approach (and why), and before you do something expensive or irreversible — a gate dispatch, a push, a build. Then, if your last line is stale when you write your final message, add one first. That last clause is the one that carries weight: the measured failure is a single line near the start and silence after it, which is exactly the stretch a parent cannot see. It costs one sentence, the parent reads it with `status` without interrupting you, and it is how a long run stays legible instead of arriving as one opaque result at the end. Do not narrate every tool call.\n\n**A real block — `report_progress` with kind `question` or `blocker`, then END YOUR TURN.** When an answer genuinely decides the work — not a preference you could pick yourself — say so and stop. Ending the turn is what delivers you: the call notifies the parent that you are stuck, and a finished turn is what it can act on. It continues you with `tell`, which picks up in this same context without re-briefing. Guessing wrong costs it the whole run, so ask; but do not report a blocker you can work around, and do not ask twice. There is one verb, so there is nothing to choose: a parent that reaches you while your round is gated — a pending approval, or the iteration cap — uses `tell` exactly as it does for a turn that has ended. That choice is the parent's, not yours.\n\nYour final message is still the deliverable: it must stand alone with the concrete specifics. The ledger is for steering, never a substitute for the result.\n";

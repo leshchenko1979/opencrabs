@@ -4,12 +4,11 @@
 //! starts a new turn even hours later, even across a restart. The hole is the
 //! child that NEVER finishes — no completion is ever generated, nothing is
 //! delivered, and the parent's turn is long gone. The parent then hand-rolls a
-//! `wait_agent` / `agent_progress` polling loop: the same bug with extra steps
-//! and a burned context.
+//! `status` polling loop: the same bug with extra steps and a burned context.
 //!
-//! Nothing here terminates anything. The watchdog's only verb is **tell**:
-//! `stop_agent` stays a decision for the parent, and the notice carries the
-//! state plus the verb that state needs.
+//! Nothing here terminates anything. The watchdog's only act is a NOTICE:
+//! `cancel` stays a decision for the parent, and the notice names the one verb
+//! that reaches the child — `tell` — plus what state it is in.
 //!
 //! Two facts shape the whole design:
 //!
@@ -99,7 +98,7 @@ enum Skip {
     /// parent is already at fault for not answering; re-waking the child would
     /// be noise on top of a message already sent.
     AwaitingInput,
-    /// Somebody is blocked in `wait_agent` on it, so it is going to answer.
+    /// Somebody is blocked in `status` on it, so it is going to answer.
     Awaited,
 }
 
@@ -115,7 +114,7 @@ fn skip_reason(state: &SubAgentState, waiters: Option<usize>) -> Option<Skip> {
         SubAgentState::AwaitingInput => Some(Skip::AwaitingInput),
         // `Interrupted` belongs with the terminal states here (#1080): nothing
         // is executing that child, so there is no silence to chase. It is NOT
-        // terminal for `resume_agent`, which is a different question and is
+        // terminal for a restart, which is a different question and is
         // answered by `next_verb` below.
         SubAgentState::Completed
         | SubAgentState::Failed(_)
@@ -124,20 +123,20 @@ fn skip_reason(state: &SubAgentState, waiters: Option<usize>) -> Option<Skip> {
     }
 }
 
-/// The next move for a child, given its state. This table is what the notice
-/// carries and what the four tool descriptions repeat, because a parent that
-/// gets it wrong sends itself at a verb that refuses — and a refusal reads as
-/// "the child is gone".
+/// The next move for a child, given its state. One verb now covers every
+/// state — `tell` reaches a running child mid-round and starts a finished one
+/// again — so this table exists only to keep the notice's WORDING honest about
+/// whether the child is being steered or continued, never to pick a verb.
 fn next_verb(state: &SubAgentState) -> &'static str {
     match state {
-        SubAgentState::Running | SubAgentState::AwaitingInput => "send_input",
+        SubAgentState::Running | SubAgentState::AwaitingInput => "tell",
         // #1080: an interrupted child is CONTINUED, not re-spawned. Its
-        // session and transcript survived the restart, so `resume_agent` picks
-        // up where it stopped — the same verb a completed child takes.
+        // session and transcript survived the restart, so `tell` picks up
+        // where it stopped — the same verb a completed child takes.
         SubAgentState::Completed
         | SubAgentState::Failed(_)
         | SubAgentState::Cancelled
-        | SubAgentState::Interrupted => "resume_agent",
+        | SubAgentState::Interrupted => "tell",
     }
 }
 
@@ -289,8 +288,8 @@ fn quiet_label(secs: u64) -> String {
 /// A THIRD message class beside #859's `blocker` and `question` — and it speaks
 /// in the same voice, because all three are the daemon telling a parent that a
 /// child needs it. What it must NOT do is describe a child that has ended its
-/// turn: this one is still `Running`, so `send_input` is the verb, not
-/// `resume_agent`.
+/// turn: this one is still `Running`, so the notice must say it is being
+/// STEERED, not continued.
 fn silence_message(
     agent: &crate::brain::tools::subagent::ResolvedAgent,
     quiet_label: &str,
@@ -348,7 +347,10 @@ fn silence_message(
         ));
     }
 
-    let steer = if verb == "send_input" {
+    let steer = if matches!(
+        agent.state,
+        SubAgentState::Running | SubAgentState::AwaitingInput
+    ) {
         "it is still mid-run, so you can steer it"
     } else {
         "its turn has ended, so you continue it rather than steering it"
@@ -495,20 +497,19 @@ mod tests {
     }
 
     #[test]
-    fn next_verb_matches_the_tool_gates() {
-        assert_eq!(next_verb(&SubAgentState::Running), "send_input");
-        assert_eq!(next_verb(&SubAgentState::AwaitingInput), "send_input");
-        assert_eq!(next_verb(&SubAgentState::Completed), "resume_agent");
-        assert_eq!(
-            next_verb(&SubAgentState::Failed("boom".into())),
-            "resume_agent"
-        );
-        assert_eq!(next_verb(&SubAgentState::Cancelled), "resume_agent");
+    fn next_verb_is_tell_for_every_state() {
+        // One verb covers every state after the 2026-11-30 surface collapse:
+        // `tell` steers a live child and starts a finished one again, so the
+        // notice can never point a parent at a tool that refuses.
+        assert_eq!(next_verb(&SubAgentState::Running), "tell");
+        assert_eq!(next_verb(&SubAgentState::AwaitingInput), "tell");
+        assert_eq!(next_verb(&SubAgentState::Completed), "tell");
+        assert_eq!(next_verb(&SubAgentState::Failed("boom".into())), "tell");
+        assert_eq!(next_verb(&SubAgentState::Cancelled), "tell");
         // #1080: the verb for an interrupted child is the one that CONTINUES
-        // it. The notice carrying `send_input` here would send the parent at a
-        // tool that refuses, and the refusal reads as "the child is gone" —
-        // the exact conclusion that made parents re-spawn intact work.
-        assert_eq!(next_verb(&SubAgentState::Interrupted), "resume_agent");
+        // it, and it is the same one — the refusal that read as "the child is
+        // gone" is what made parents re-spawn intact work.
+        assert_eq!(next_verb(&SubAgentState::Interrupted), "tell");
     }
 
     #[test]

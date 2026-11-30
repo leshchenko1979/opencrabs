@@ -1,8 +1,8 @@
 //! Sub-Agent / Swarm System Tests
 //!
 //! Covers SubAgentManager state machine, the tool operations
-//! (spawn, wait, send_input, close, resume), lifecycle transitions, input
-//! channel wiring, cancellation, and concurrent access.
+//! (spawn, tell, cancel, status), lifecycle transitions, input channel
+//! wiring, cancellation, and concurrent access.
 
 // ─── SubAgentManager Unit Tests ────────────────────────────────────────────
 
@@ -265,17 +265,17 @@ mod manager {
         assert_eq!(mgr.get_state("a1"), Some(SubAgentState::Running));
     }
 
-    /// A stopped agent IS resumable — #924 narrowed `stop_agent` to "end the
-    /// work, keep the identity", so the record survives the stop and the
-    /// parent can pick the child back up.
+    /// A stopped agent IS resumable — #924 narrowed the stop verb (now
+    /// `cancel`) to "end the work, keep the identity", so the record survives
+    /// the stop and the parent can pick the child back up.
     ///
     /// The mutant this kills: the pre-#924 arm
     /// `Completed | Failed(_)` with `Cancelled` omitted. That is the shape this
     /// test asserted before the contract changed, and it reads as correct
     /// until someone tries to resume a child they deliberately stopped — which
-    /// is exactly the flow `stop_agent` exists for. The failure it produces is
-    /// silent: `resume_agent` returns "cannot be resumed" for an agent whose
-    /// session and transcript are both still on disk.
+    /// is exactly the flow `cancel` exists for. The failure it produces is
+    /// silent: `tell` returns "cannot be resumed" for an agent whose session
+    /// and transcript are both still on disk.
     #[test]
     fn prepare_resume_from_stopped_succeeds() {
         // Kills the mutant that refuses to resume a Cancelled agent, which would make every stop a permanent loss of the child's context.
@@ -475,23 +475,29 @@ mod manager {
     }
 }
 
-// ─── SendInputTool Tests ───────────────────────────────────────────────────
+// ─── TellTool Tests ───────────────────────────────────────────────────────
 
-mod send_input_tool {
-    use crate::brain::tools::subagent::SendInputTool;
-    use crate::brain::tools::subagent::{SubAgent, SubAgentManager};
-    use crate::brain::tools::{Tool, ToolExecutionContext};
+mod tell_tool {
+    use crate::brain::tools::subagent::{SubAgent, SubAgentManager, TellTool};
+    use crate::brain::tools::{Tool, ToolExecutionContext, ToolRegistry};
     use serde_json::json;
     use std::sync::Arc;
     use tokio::sync::mpsc;
     use uuid::Uuid;
 
     /// #1107: the caller session and the child's parent must be the SAME
-    /// session, because `send_input` now refuses a child that does not belong
-    /// to the calling session. Before the gate these two were independent
+    /// session, because `tell` refuses a child that does not belong to the
+    /// calling session. Before the gate these two were independent
     /// `Uuid::new_v4()` calls, which made every one of these tests exercise a
     /// cross-session send without meaning to — exactly the case the gate
     /// refuses.
+
+    /// `tell` needs the parent registry only for the branch that STARTS a
+    /// finished child again; every delivery into a live child short-circuits
+    /// before it, so an empty registry is the honest fixture here.
+    fn tool(manager: Arc<SubAgentManager>) -> TellTool {
+        TellTool::new(manager, Arc::new(ToolRegistry::new()))
+    }
     fn caller() -> Uuid {
         Uuid::new_v4()
     }
@@ -519,7 +525,7 @@ mod send_input_tool {
     #[tokio::test]
     async fn missing_agent_id_returns_error() {
         let mgr = Arc::new(SubAgentManager::new());
-        let tool = SendInputTool::new(mgr);
+        let tool = tool(mgr);
         let ctx = test_context_for(caller());
 
         let result = tool.execute(json!({"text": "hi"}), &ctx).await;
@@ -529,7 +535,7 @@ mod send_input_tool {
     #[tokio::test]
     async fn missing_text_returns_error() {
         let mgr = Arc::new(SubAgentManager::new());
-        let tool = SendInputTool::new(mgr);
+        let tool = tool(mgr);
         let ctx = test_context_for(caller());
 
         let result = tool.execute(json!({"agent_id": "a1"}), &ctx).await;
@@ -539,7 +545,7 @@ mod send_input_tool {
     #[tokio::test]
     async fn nonexistent_agent_returns_tool_error() {
         let mgr = Arc::new(SubAgentManager::new());
-        let tool = SendInputTool::new(mgr);
+        let tool = tool(mgr);
         let ctx = test_context_for(caller());
 
         let result = tool
@@ -547,42 +553,17 @@ mod send_input_tool {
             .await
             .unwrap();
         assert!(!result.success);
-        // #1107: the ownership gate runs first, so an id that does not exist
-        // and an id that is not yours give the SAME answer — distinguishing
-        // them would tell a stranger which ids are real.
+        // #1107: the resolver is scoped to the caller, so an id that does not
+        // exist and an id that is not yours give the SAME answer — both land in
+        // the not-found listing, which only ever names the caller's own
+        // children. Distinguishing them would tell a stranger which ids are
+        // real.
         assert!(
             result
                 .error
                 .as_ref()
                 .unwrap()
-                .contains("belongs to this session")
-        );
-    }
-
-    #[tokio::test]
-    async fn send_to_completed_agent_returns_error() {
-        let mgr = Arc::new(SubAgentManager::new());
-        let parent = caller();
-        let (agent, _rx) = make_running_agent_for("a1", parent);
-        mgr.insert(agent);
-        mgr.mark_completed("a1", "done".to_string());
-
-        let tool = SendInputTool::new(mgr);
-        let ctx = test_context_for(parent);
-
-        let result = tool
-            .execute(json!({"agent_id": "a1", "text": "hi"}), &ctx)
-            .await
-            .unwrap();
-        assert!(!result.success);
-        // #1184 ripple: completed agents are pointed at resume_agent instead of
-        // the old generic "not running" rejection.
-        assert!(
-            result
-                .error
-                .as_ref()
-                .unwrap()
-                .contains("use resume_agent to continue")
+                .contains("No sub-agent found")
         );
     }
 
@@ -593,7 +574,7 @@ mod send_input_tool {
         let (agent, mut rx) = make_running_agent_for("a1", parent);
         mgr.insert(agent);
 
-        let tool = SendInputTool::new(mgr);
+        let tool = tool(mgr);
         let ctx = test_context_for(parent);
 
         let result = tool
@@ -621,7 +602,7 @@ mod send_input_tool {
         // Drop receiver to close channel
         drop(rx);
 
-        let tool = SendInputTool::new(mgr);
+        let tool = tool(mgr);
         let ctx = test_context_for(parent);
 
         let result = tool
@@ -633,18 +614,20 @@ mod send_input_tool {
 
     /// #1107 — the defect. Before the ownership gate this test FAILED: a
     /// stranger's id was accepted and the text was delivered, because the only
-    /// thing `send_input` checked was the child's state. The id is not a
-    /// secret (it is echoed into the parent's spawn receipt and plan cards),
-    /// so "knows the id" was silently equivalent to "is the parent".
+    /// thing the verb checked was the child's state. The id is not a secret
+    /// (it is echoed into the parent's spawn receipt and plan cards), so
+    /// "knows the id" was silently equivalent to "is the parent". The gate now
+    /// lives in the shared resolver, which is why the refusal is the not-found
+    /// listing rather than a state hint.
     #[tokio::test]
-    async fn a_stranger_session_cannot_send_input_to_a_running_child() {
+    async fn a_stranger_session_cannot_tell_a_running_child() {
         let mgr = Arc::new(SubAgentManager::new());
         let owner = caller();
         let stranger = caller();
         let (agent, mut rx) = make_running_agent_for("a1", owner);
         mgr.insert(agent);
 
-        let tool = SendInputTool::new(mgr);
+        let tool = tool(mgr);
         let ctx = test_context_for(stranger);
 
         let result = tool
@@ -652,14 +635,14 @@ mod send_input_tool {
             .await
             .unwrap();
 
-        assert!(!result.success, "a stranger's send_input must be refused");
+        assert!(!result.success, "a stranger's tell must be refused");
         assert!(
             result
                 .error
                 .as_ref()
                 .unwrap()
-                .contains("belongs to this session"),
-            "refusal must name ownership, got: {:?}",
+                .contains("No sub-agent found"),
+            "refusal must come from the caller-scoped resolver, got: {:?}",
             result.error
         );
         // The decisive assertion: nothing reached the child's channel.
@@ -678,7 +661,7 @@ mod send_input_tool {
         let (agent, mut rx) = make_running_agent_for("a1", owner);
         mgr.insert(agent);
 
-        let tool = SendInputTool::new(mgr);
+        let tool = tool(mgr);
         let ctx = test_context_for(owner);
 
         let result = tool
@@ -690,10 +673,10 @@ mod send_input_tool {
         assert_eq!(rx.try_recv().unwrap(), "go");
     }
 
-    /// The gate precedes the state match, so a stranger learns nothing about
-    /// the child — not even that it exists, let alone what it is doing. A
-    /// completed child would otherwise answer "use resume_agent to continue",
-    /// which confirms the id.
+    /// The resolver is scoped BEFORE the state is consulted, so a stranger
+    /// learns nothing about the child — not even that it exists, let alone what
+    /// it is doing. A completed child would otherwise answer "`tell` starts it
+    /// again", which confirms the id.
     #[tokio::test]
     async fn a_stranger_learns_nothing_about_a_completed_child() {
         let mgr = Arc::new(SubAgentManager::new());
@@ -702,7 +685,7 @@ mod send_input_tool {
         mgr.insert(agent);
         mgr.mark_completed("a1", "done".to_string());
 
-        let tool = SendInputTool::new(mgr);
+        let tool = tool(mgr);
         let ctx = test_context_for(caller());
 
         let result = tool
@@ -713,21 +696,20 @@ mod send_input_tool {
         assert!(!result.success);
         let err = result.error.unwrap();
         assert!(
-            err.contains("belongs to this session"),
-            "must be the ownership refusal, got: {err}"
+            err.contains("No sub-agent found"),
+            "must be the scoped-resolver refusal, got: {err}"
         );
         assert!(
-            !err.contains("resume_agent"),
+            !err.contains("tell"),
             "the state hint must not leak to a stranger: {err}"
         );
     }
 }
 
-// ─── StopAgentTool Tests ──────────────────────────────────────────────────
+// ─── CancelTool Tests ─────────────────────────────────────────────────────
 
-mod stop_agent_tool {
-    use crate::brain::tools::subagent::StopAgentTool;
-    use crate::brain::tools::subagent::{SubAgent, SubAgentManager, SubAgentState};
+mod cancel_tool {
+    use crate::brain::tools::subagent::{CancelTool, SubAgent, SubAgentManager, SubAgentState};
     use crate::brain::tools::{Tool, ToolExecutionContext};
     use serde_json::json;
     use std::sync::Arc;
@@ -735,9 +717,9 @@ mod stop_agent_tool {
     use uuid::Uuid;
 
     /// The session these tests act as (#924). Fixed rather than random: the
-    /// ownership gate resolves only the caller's OWN children, so a fixture
-    /// parented to an independent `Uuid::new_v4()` is a stranger and
-    /// `stop_agent` correctly refuses to touch it.
+    /// resolver answers only for the caller's OWN children, so a fixture
+    /// parented to an independent `Uuid::new_v4()` is a stranger and `cancel`
+    /// correctly refuses to touch it.
     fn parent_session() -> Uuid {
         Uuid::from_u128(0x924)
     }
@@ -780,7 +762,7 @@ mod stop_agent_tool {
     #[tokio::test]
     async fn missing_agent_id_returns_error() {
         let mgr = Arc::new(SubAgentManager::new());
-        let tool = StopAgentTool::new(mgr);
+        let tool = CancelTool::new(mgr);
         let ctx = test_context();
 
         let result = tool.execute(json!({}), &ctx).await;
@@ -792,7 +774,7 @@ mod stop_agent_tool {
         // Kills the mutant that stops any id it can see: a stop must be scoped to the caller's own children, so a foreign or absent id answers identically and says so.
         isolate("nonexistent");
         let mgr = Arc::new(SubAgentManager::new());
-        let tool = StopAgentTool::new(mgr);
+        let tool = CancelTool::new(mgr);
         let ctx = test_context();
 
         let result = tool
@@ -821,7 +803,7 @@ mod stop_agent_tool {
         let token = agent.cancel_token.clone();
         mgr.insert(agent);
 
-        let tool = StopAgentTool::new(mgr.clone());
+        let tool = CancelTool::new(mgr.clone());
         let ctx = test_context();
 
         let result = tool.execute(json!({"agent_id": "a1"}), &ctx).await.unwrap();
@@ -835,7 +817,7 @@ mod stop_agent_tool {
         assert_eq!(
             mgr.get_output("a1"),
             None,
-            "a stop produces no output; writing one would let `wait_agent` hand the parent a result the child never finished"
+            "a stop produces no output; writing one would let `status` hand the parent a result the child never finished"
         );
     }
 
@@ -847,7 +829,7 @@ mod stop_agent_tool {
         mgr.insert(make_running_agent("a1"));
         mgr.mark_completed("a1", "done".to_string());
 
-        let tool = StopAgentTool::new(mgr.clone());
+        let tool = CancelTool::new(mgr.clone());
         let ctx = test_context();
 
         let result = tool.execute(json!({"agent_id": "a1"}), &ctx).await.unwrap();
@@ -859,11 +841,10 @@ mod stop_agent_tool {
     }
 }
 
-// ─── WaitAgentTool Tests ───────────────────────────────────────────────────
+// ─── StatusTool Tests ─────────────────────────────────────────────────────
 
-mod wait_agent_tool {
-    use crate::brain::tools::subagent::WaitAgentTool;
-    use crate::brain::tools::subagent::{SubAgent, SubAgentManager};
+mod status_tool {
+    use crate::brain::tools::subagent::{StatusTool, SubAgent, SubAgentManager};
     use crate::brain::tools::{Tool, ToolExecutionContext};
     use serde_json::json;
     use std::sync::Arc;
@@ -903,7 +884,7 @@ mod wait_agent_tool {
     #[tokio::test]
     async fn missing_agent_id_returns_error() {
         let mgr = Arc::new(SubAgentManager::new());
-        let tool = WaitAgentTool::new(mgr);
+        let tool = StatusTool::new(mgr);
         let ctx = test_context();
 
         let result = tool.execute(json!({}), &ctx).await;
@@ -911,9 +892,9 @@ mod wait_agent_tool {
     }
 
     #[tokio::test]
-    async fn wait_nonexistent_returns_error() {
+    async fn status_nonexistent_returns_error() {
         let mgr = Arc::new(SubAgentManager::new());
-        let tool = WaitAgentTool::new(mgr);
+        let tool = StatusTool::new(mgr);
         let ctx = test_context();
 
         let result = tool
@@ -930,13 +911,15 @@ mod wait_agent_tool {
         );
     }
 
+    /// A read of a finished child is not an error: the record is the answer,
+    /// and the state word plus the recorded output is what the parent needs.
     #[tokio::test]
-    async fn wait_already_completed_returns_immediately() {
+    async fn status_of_a_completed_child_reports_its_result() {
         let mgr = Arc::new(SubAgentManager::new());
         mgr.insert(make_running_agent("a1"));
         mgr.mark_completed("a1", "result data".to_string());
 
-        let tool = WaitAgentTool::new(mgr);
+        let tool = StatusTool::new(mgr);
         let ctx = test_context();
 
         let result = tool.execute(json!({"agent_id": "a1"}), &ctx).await.unwrap();
@@ -945,44 +928,58 @@ mod wait_agent_tool {
         assert!(result.output.contains("result data"));
     }
 
+    /// A failed child reads as a report too, and the failure REASON travels
+    /// with it — the parent's next move depends on why it died.
     #[tokio::test]
-    async fn wait_already_failed_returns_immediately() {
+    async fn status_of_a_failed_child_carries_the_reason() {
         let mgr = Arc::new(SubAgentManager::new());
         mgr.insert(make_running_agent("a1"));
         mgr.mark_failed("a1", "something broke".to_string());
 
-        let tool = WaitAgentTool::new(mgr);
+        let tool = StatusTool::new(mgr);
         let ctx = test_context();
 
         let result = tool.execute(json!({"agent_id": "a1"}), &ctx).await.unwrap();
-        assert!(!result.success);
-        let err = result.error.as_ref().unwrap();
-        assert!(err.contains("failed"));
-        assert!(err.contains("something broke"));
+        assert!(
+            result.success,
+            "reading a failed child is a successful READ: {:?}",
+            result.error
+        );
+        assert!(result.output.contains("failed"));
+        assert!(result.output.contains("something broke"));
     }
 
+    /// A stopped child is not a dead end: #924 makes a stop end the WORK, not
+    /// the agent, so the report has to say so and name the verb that continues
+    /// it. The old wording said "was cancelled", which read as terminal and
+    /// stranded the work.
     #[tokio::test]
-    async fn wait_cancelled_returns_immediately() {
+    async fn status_of_a_cancelled_child_names_the_way_back() {
         let mgr = Arc::new(SubAgentManager::new());
         mgr.insert(make_running_agent("a1"));
         mgr.cancel("a1");
 
-        let tool = WaitAgentTool::new(mgr);
+        let tool = StatusTool::new(mgr);
         let ctx = test_context();
 
         let result = tool.execute(json!({"agent_id": "a1"}), &ctx).await.unwrap();
-        assert!(!result.success);
-        // Kills the mutant that reports a stopped agent as a dead end: #924
-        // makes a stop end the WORK, not the agent, so the message has to
-        // name the stop AND point at resume_agent. The old wording said
-        // "was cancelled", which read as terminal and stranded the work.
-        let err = result.error.as_ref().unwrap();
-        assert!(err.contains("stopped"));
-        assert!(err.contains("resume_agent"));
+        assert!(result.success);
+        assert!(
+            result.output.contains("cancelled"),
+            "the state must be named: {}",
+            result.output
+        );
+        assert!(
+            result.output.contains("`tell`"),
+            "the way back must be named: {}",
+            result.output
+        );
     }
 
+    /// The bounded wait is a PRECONDITION tool, not a watcher: it returns as
+    /// soon as the child leaves `Running`.
     #[tokio::test]
-    async fn wait_with_join_handle_completes() {
+    async fn a_bounded_wait_returns_when_the_child_finishes() {
         let mgr = Arc::new(SubAgentManager::new());
         let mgr_clone = mgr.clone();
         mgr.insert(make_running_agent("a1"));
@@ -994,59 +991,62 @@ mod wait_agent_tool {
         });
         mgr.set_join_handle("a1", handle);
 
-        let tool = WaitAgentTool::new(mgr);
+        let tool = StatusTool::new(mgr);
         let ctx = test_context();
 
         let result = tool
-            .execute(json!({"agent_id": "a1", "timeout_secs": 5}), &ctx)
+            .execute(json!({"agent_id": "a1", "wait_secs": 5}), &ctx)
             .await
             .unwrap();
         assert!(result.success);
         assert!(result.output.contains("async result"));
     }
 
+    /// A wait that expires is a report, not an error: the child is still
+    /// working, and an error here drove models to abandon the parent turn.
     #[tokio::test]
-    async fn wait_timeout_returns_progress_not_error() {
-        // New semantics: on timeout we return success with a progress
-        // preview (or "No output yet.") so the LLM sees work-in-flight
-        // and can keep polling. The old "Timed out" error wording drove
-        // LLMs to abandon the parent turn after a few retries — replaced
-        // by "still running after {secs}s" success messaging.
+    async fn an_expired_wait_reports_the_child_still_working() {
         let mgr = Arc::new(SubAgentManager::new());
         mgr.insert(make_running_agent("a1"));
 
-        let tool = WaitAgentTool::new(mgr);
+        let tool = StatusTool::new(mgr);
         let ctx = test_context();
 
         let result = tool
-            .execute(json!({"agent_id": "a1", "timeout_secs": 1}), &ctx)
+            .execute(json!({"agent_id": "a1", "wait_secs": 1}), &ctx)
             .await
             .unwrap();
         assert!(result.success);
-        assert!(result.output.contains("still running"));
+        assert!(
+            result.output.contains("Still running"),
+            "got: {}",
+            result.output
+        );
     }
 
+    /// A child parked at a round boundary returns immediately with the buffered
+    /// round output — the real fix for the 2026-04-17 deadlock, where a wait
+    /// blocked on task-join that never resolves between rounds.
     #[tokio::test]
-    async fn wait_returns_round_output_on_awaiting_input() {
-        // Replaces the old no-handle test. The real fix for the
-        // 2026-04-17 deadlock: sub-agents transition to AwaitingInput
-        // at a round boundary, and wait_agent returns immediately with
-        // the buffered round output instead of blocking on task-join
-        // (which never resolves between rounds).
+    async fn status_of_a_parked_child_carries_the_round_output() {
         let mgr = Arc::new(SubAgentManager::new());
         mgr.insert(make_running_agent("a1"));
         mgr.update_output("a1", "round 1 results go here".to_string());
         mgr.mark_awaiting_input("a1");
 
-        let tool = WaitAgentTool::new(mgr);
+        let tool = StatusTool::new(mgr);
         let ctx = test_context();
 
         let result = tool
-            .execute(json!({"agent_id": "a1", "timeout_secs": 30}), &ctx)
+            .execute(json!({"agent_id": "a1", "wait_secs": 30}), &ctx)
             .await
             .unwrap();
         assert!(result.success);
-        assert!(result.output.contains("paused for input"));
+        assert!(
+            result.output.contains("is parked"),
+            "a parked child must read as parked, got: {}",
+            result.output
+        );
         assert!(result.output.contains("round 1 results"));
     }
 }
@@ -1324,7 +1324,7 @@ mod agent_type {
 // ─── #924: a stop and a shutdown cancel the same token ─────────────────────
 //
 // The spawn loop has ONE cancel path and TWO reasons to take it: the parent
-// called `stop_agent`, or the daemon is going down. From inside the child they
+// called `cancel`, or the daemon is going down. From inside the child they
 // are indistinguishable — a `CancellationToken` carries no reason — so the exit
 // branch asks `is_deliberate_stop`, which reads the shutdown flag to separate
 // them. Getting it wrong is expensive in both directions, which is why all
@@ -1498,7 +1498,7 @@ mod interrupted_state {
         assert!(
             SubAgentState::Interrupted.is_resumable(),
             "Interrupted must be resumable: the child's session, transcript and \
-             grant all survive the restart, so `resume_agent` continues it"
+             grant all survive the restart, so `tell` continues it"
         );
         // `prepare_resume` is the manager-side half of the same gate, and it
         // must agree with the tool-side predicate. The child is put into the
@@ -1526,7 +1526,7 @@ mod interrupted_state {
             manager.get_state("gate-1"),
             Some(SubAgentState::Running),
             "a resumed child is Running again; leaving it Interrupted would make \
-             the next `wait_agent` report a restart that already happened"
+             the next `status` report a restart that already happened"
         );
     }
 
@@ -1551,7 +1551,7 @@ mod interrupted_state {
         // contract this test actually protects.
         let label = interrupted.label();
         assert!(
-            label.contains("interrupted") && label.contains("resume_agent"),
+            label.contains("interrupted") && label.contains("tell continues it"),
             "the label itself must name the state and the verb that continues it, got: {label}"
         );
         assert!(
@@ -1562,7 +1562,7 @@ mod interrupted_state {
             .advice()
             .expect("an interrupted child must say what to do next");
         assert!(
-            advice.contains("resume_agent"),
+            advice.contains("tell continues it"),
             "the advice must name the verb that continues the work, got: {advice}"
         );
         assert!(
@@ -1634,7 +1634,7 @@ mod interrupted_state {
 /// — and fail — inside that window, and then `mark_failed` found no entry: it
 /// returned `false`, so no completion notice reached the parent, and the
 /// `insert` that followed re-added the agent as `Running` for the rest of the
-/// process's life. `wait_agent`, `agent_progress` and `tasks_list` all read
+/// process's life. `status` and `tasks_list` both read
 /// this map, so the child was simultaneously unreachable and silent.
 ///
 /// This reproduces the ordering in three arms: the fixed one (register, spawn,
@@ -1770,7 +1770,8 @@ mod register_before_spawn {
 }
 // ─── Mid-round steering (#1121) ───────────────────────────────────────────
 
-/// `send_input` used to reach only a PARKED child. The receiver it writes into
+/// The steering verb — `send_input` until the 2026-11-30 surface collapse,
+/// `tell` since — used to reach only a PARKED child. The receiver it writes into
 /// was drained at exactly one place — the parked branch of the run loop — which
 /// a child still working through its tool loop never enters. The fix gives the
 /// child's `AgentService` a `message_queue_callback` that drains the SAME
@@ -1784,7 +1785,7 @@ mod mid_round_steering {
         ContentBlock, ContentDelta, LLMRequest, LLMResponse, MessageDelta, Provider,
         ProviderStream, Role, StopReason, StreamEvent, StreamMessage, TokenUsage,
     };
-    use crate::brain::tools::subagent::{SendInputTool, SubAgent, SubAgentManager};
+    use crate::brain::tools::subagent::{SubAgent, SubAgentManager, TellTool};
     use crate::brain::tools::{Tool, ToolExecutionContext, ToolRegistry};
     use crate::db::Database;
     use crate::services::{ServiceContext, SessionService};
@@ -1795,7 +1796,7 @@ mod mid_round_steering {
     use uuid::Uuid;
 
     /// The child's steering channel, wrapped exactly as the host half wraps it
-    /// (`subagent_host::spawn` / `subagent_host::resume`): one receiver behind
+    /// (`subagent_host::spawn` / `subagent_host::resume_run`): one receiver behind
     /// one lock, shared by the parked branch and the queue callback.
     #[allow(clippy::type_complexity)]
     fn child_channel() -> (
@@ -1807,7 +1808,7 @@ mod mid_round_steering {
     }
 
     /// The callback the child's `AgentService` is built with — the closure body
-    /// `subagent_host::spawn` and `subagent_host::resume` install (#1121).
+    /// `subagent_host::spawn` and `subagent_host::resume_run` install (#1121).
     /// `try_lock`, never `lock().await`: it runs inside the child's tool loop
     /// and must not block.
     fn queue_callback(
@@ -1839,14 +1840,14 @@ mod mid_round_steering {
         sent: bool,
         /// Set once a later request carries the marker — the child saw it.
         seen: Option<String>,
-        /// `ToolResult::success` of the `send_input` call.
+        /// `ToolResult::success` of the `tell` call.
         send_ok: Option<bool>,
         /// How many model completions the loop has made.
         rounds: usize,
     }
 
     /// A provider that drives the child's tool loop through several iterations,
-    /// steers the child with the REAL `SendInputTool` at the first tool
+    /// steers the child with the REAL `TellTool` at the first tool
     /// boundary, and then checks whether the marker shows up in a later
     /// request's messages. That is the child observing the steer, and it can
     /// only have arrived through the queue callback — the marker is minted at
@@ -1944,7 +1945,12 @@ mod mid_round_steering {
             };
             if steer_now {
                 self.state.lock().unwrap().sent = true;
-                let tool = SendInputTool::new(self.manager.clone());
+                // Two args, and the registry is genuinely unused here: the
+                // child is Running, so `tell` takes the deliver branch and
+                // never reaches `resume_child`. It is constructed fresh rather
+                // than held on the provider so this fixture cannot drift from
+                // the real ctor's arity.
+                let tool = TellTool::new(self.manager.clone(), Arc::new(ToolRegistry::new()));
                 let mut ctx = ToolExecutionContext::new(self.parent)
                     .with_working_directory(std::path::PathBuf::from("/tmp"))
                     .with_auto_approve(true);
@@ -1955,7 +1961,7 @@ mod mid_round_steering {
                         &ctx,
                     )
                     .await
-                    .expect("send_input must not error against a live child");
+                    .expect("tell must not error against a live child");
                 self.state.lock().unwrap().send_ok = Some(result.success);
             }
 
@@ -2062,17 +2068,17 @@ mod mid_round_steering {
         }
     }
 
-    /// THE regression (#1121): `send_input` must reach a child that is
+    /// THE regression (#1121): `tell` must reach a child that is
     /// MID-ROUND, not only one that has already parked.
     ///
     /// A real `AgentService` runs a real tool loop whose queue callback drains
     /// the child's steering channel. The parent steers with the real
-    /// `SendInputTool` at the first tool boundary, and the child is asserted to
+    /// `TellTool` at the first tool boundary, and the child is asserted to
     /// have seen the marker in a later request. The marker is minted at runtime,
     /// so it exists in no prompt, fixture or assertion string — a match can only
     /// come from the steer.
     #[tokio::test]
-    async fn send_input_reaches_a_child_mid_round() {
+    async fn tell_reaches_a_child_mid_round() {
         let db = Database::connect_in_memory().await.unwrap();
         db.run_migrations().await.unwrap();
         let context = ServiceContext::new(db.pool().clone());
@@ -2083,13 +2089,13 @@ mod mid_round_steering {
             .await
             .unwrap();
         let child_session_id = session.id;
-        // `send_input`'s ownership gate compares the caller against the child's
-        // parent, so the child is its own parent here.
+        // The ownership gate compares the caller against the child's parent,
+        // so the child is its own parent here.
         let parent = child_session_id;
 
-        // The roster entry is what `send_input` writes into; the callback is
-        // what the child's engine drains between iterations. Both read the ONE
-        // receiver, exactly as production wires them.
+        // The roster entry is what `tell` writes into; the callback is what the
+        // child's engine drains between iterations. Both read the ONE receiver,
+        // exactly as production wires them.
         let mgr = Arc::new(SubAgentManager::new());
         let (input_tx, rx) = child_channel();
         mgr.insert(SubAgent {
@@ -2130,7 +2136,7 @@ mod mid_round_steering {
         assert_eq!(
             st.send_ok,
             Some(true),
-            "send_input must accept a child that is mid-round"
+            "tell must accept a child that is mid-round"
         );
         assert!(
             st.rounds >= 4,

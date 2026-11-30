@@ -1457,10 +1457,9 @@ pub(crate) const KNOWN_TOOL_NAMES: &[&str] = &[
     "evolve",
     "tool_manage",
     "spawn_agent",
-    "wait_agent",
-    "send_input",
-    "stop_agent",
-    "resume_agent",
+    "tell",
+    "cancel",
+    "status",
     "cowork_connect",
     "provider_vision",
     // #892: `suggest_options` was missing, so a leaked call naming it was

@@ -9,7 +9,7 @@
 //! * **Host** — parse the model's tool input, re-resolve the provider pair,
 //!   rebuild the child's registry from its FROZEN grant, and construct the
 //!   engine. All of that needs the tool framework, so it lives in
-//!   `subagent_host::resume`.
+//!   `subagent_host::resume_run`.
 //! * **Runtime (here)** — own the round's durable record, run the
 //!   prompt → wait → prompt loop, and settle every exit exactly once.
 //!

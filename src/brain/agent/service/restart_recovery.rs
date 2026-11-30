@@ -1265,7 +1265,7 @@ fn clear_persisted_tombstones(session_id: Uuid) {
 /// observe the sub-agent's death, and it cannot know whether the sub-agent ran,
 /// how far it got, or whether its work is on disk. A sub-agent's work survives a
 /// restart far more readily than a command's: its status file persists by
-/// design, `resume_agent` continues it across a restart (#852), and if it wrote
+/// design, `tell` continues it across a restart (#852), and if it wrote
 /// code that code sits in a worktree and branch nothing about the restart
 /// removed. Telling the parent it "produced no result" pushes it toward
 /// re-spawning work that is already there.
@@ -1299,13 +1299,13 @@ pub(crate) fn subagent_interrupted_message(
     }
     // #1080: the CONTEXT is the thing a parent most needs to know survives.
     // The restart kills the process, not the child's session: its transcript
-    // lives in `opencrabs.db` and `resume_agent` continues from it, which is
+    // lives in `opencrabs.db` and `tell` continues from it, which is
     // why the state is `Interrupted` and not `Failed`. Measured on this box
     // 2026-11-28, 4.3 MB across 35 messages sat intact for children reported as
     // failures, and 4 of them were re-spawned for work already done.
     context_text.push_str(
         "\n\nIts context is preserved: the child's session transcript survives in the database, \
-         so `resume_agent` with this id CONTINUES it rather than restarting it — and if it wrote \
+         so `tell` with this id CONTINUES it rather than restarting it — and if it wrote \
          code, the worktree and branch named when it was spawned hold that work. Decide whether \
          to resume it or to check what it produced, based on what you were doing; do not assume \
          it succeeded or failed, and do not re-run work that may already be done.",
@@ -1315,7 +1315,7 @@ pub(crate) fn subagent_interrupted_message(
         // The headline is the decision, not the diagnosis: a parent reading
         // "interrupted by restart" alone concludes the work was destroyed.
         display_text: format!(
-            "⚠️ Sub-agent interrupted by a restart — context preserved, `resume_agent` continues it: {}",
+            "⚠️ Sub-agent interrupted by a restart — context preserved, `tell` continues it: {}",
             status.label
         ),
         origin: PushOrigin::Recovery,

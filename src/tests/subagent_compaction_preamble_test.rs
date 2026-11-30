@@ -128,7 +128,7 @@ fn the_block_names_the_tools_the_ids_are_for() {
     mgr.insert(agent("abc12345", "research-foo", SubAgentState::Running));
 
     let block = mgr.format_running_for_compaction().expect("block");
-    for tool in ["wait_agent", "send_input", "resume_agent", "stop_agent"] {
+    for tool in ["`tell`", "`cancel`", "`status`"] {
         assert!(block.contains(tool), "must mention {tool}:\n{block}");
     }
     assert!(

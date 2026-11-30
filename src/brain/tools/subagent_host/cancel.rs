@@ -1,4 +1,4 @@
-//! stop_agent tool — stops a running or parked child agent.
+//! `cancel` — stop a child's work without destroying the child.
 
 use crate::brain::tools::error::{Result, ToolError};
 use crate::brain::tools::subagent::SubAgentManager;
@@ -7,31 +7,31 @@ use async_trait::async_trait;
 use serde_json::Value;
 use std::sync::Arc;
 
-/// Tool that stops a spawned sub-agent without deleting it.
-pub struct StopAgentTool {
+/// Tool that cancels a spawned sub-agent without deleting it.
+pub struct CancelTool {
     manager: Arc<SubAgentManager>,
 }
 
-impl StopAgentTool {
+impl CancelTool {
     pub fn new(manager: Arc<SubAgentManager>) -> Self {
         Self { manager }
     }
 }
 
 #[async_trait]
-impl Tool for StopAgentTool {
+impl Tool for CancelTool {
     fn name(&self) -> &str {
-        "stop_agent"
+        "cancel"
     }
 
     fn description(&self) -> &str {
-        "Stop a sub-agent that is still running or parked waiting for input. \
-         The agent keeps its id, its status file and its ledger — stopping work \
-         is not deleting the agent — so resume_agent can continue it later with \
-         a new prompt. An agent that already completed, failed or was stopped is \
+        "Cancel a sub-agent that is still running or parked waiting for input. \
+         The agent keeps its id, its status and its ledger — cancelling work is \
+         not deleting the agent — so `tell` can continue it later with a new \
+         message. An agent that already completed, failed or was cancelled is \
          left untouched and the result says so. Only the caller's OWN children \
-         can be stopped; an id belonging to another session is refused. Use this \
-         when a sub-agent's work is no longer needed."
+         can be cancelled; an id belonging to another session is refused. Use \
+         this when a sub-agent's work is no longer needed."
     }
 
     fn input_schema(&self) -> Value {
@@ -40,7 +40,7 @@ impl Tool for StopAgentTool {
             "properties": {
                 "agent_id": {
                     "type": "string",
-                    "description": "The ID of the sub-agent to stop"
+                    "description": "The ID of the sub-agent to cancel"
                 }
             },
             "required": ["agent_id"]
@@ -63,13 +63,13 @@ impl Tool for StopAgentTool {
 
         // Scope and existence in ONE gate: `resolve` answers only for the
         // caller's own children (#191), and rehydrates a disk-only agent the
-        // same way `resume_agent` does. An unknown id and a stranger's id are
+        // same way the resume path does. An unknown id and a stranger's id are
         // deliberately indistinguishable — telling them apart would leak the
         // existence of another session's child.
         if self.manager.resolve(agent_id, context.session_id).is_none() {
             return Ok(ToolResult::error(format!(
                 "No sub-agent '{agent_id}' belongs to this session. Check the id \
-                 with tasks_list; a detached shell command is stopped by its pgid, \
+                 with tasks_list; a detached shell command is cancelled by its pgid, \
                  not here."
             )));
         }
@@ -77,15 +77,15 @@ impl Tool for StopAgentTool {
         // `cancel()` IS the receipt: it takes the write lock, re-checks the
         // state itself and returns false when nothing was live. Reading the
         // state first and cancelling after would leave a window in which the
-        // agent finishes between the two calls and the tool reports a stop
+        // agent finishes between the two calls and the tool reports a cancel
         // that never happened.
         if self.manager.cancel(agent_id) {
             Ok(ToolResult::success(format!(
-                "Sub-agent {agent_id} stopped."
+                "Sub-agent {agent_id} cancelled."
             )))
         } else {
             Ok(ToolResult::success(format!(
-                "Sub-agent {agent_id} was already finished — nothing to stop."
+                "Sub-agent {agent_id} was already finished — nothing to cancel."
             )))
         }
     }

@@ -239,13 +239,10 @@ pub(crate) fn push_result(
 /// The closing line therefore says what is due and — just as importantly —
 /// that nothing is due this second, so a parent mid-turn can finish its
 /// thought instead of dropping everything.
-/// `parked` says which of the two situations this is, because the parent's next
-/// move differs and the old wording asserted the wrong one for half its callers
-/// (#984). A child that parks at a round boundary is still `Running`/
-/// `AwaitingInput` and takes `send_input`. A child that reports a blocker and
-/// ends its turn has COMPLETED — `send_input` refuses a completed agent with
-/// "use resume_agent to continue it", so naming `send_input` there sent the
-/// parent at the one verb that cannot work.
+/// `parked` says which of the two situations this is, because the WORDING
+/// differs — a parked child will wait, a finished turn will not (#984). The
+/// verb does not differ any more: `tell` reaches both, so the message names it
+/// either way and never sends a parent at a tool that refuses.
 pub(crate) fn attention_message(
     label: &str,
     agent_id: &str,
@@ -266,16 +263,16 @@ pub(crate) fn attention_message(
     let next_move = if parked {
         format!(
             "Nothing is blocked on you reading this now — it is parked, not finished, and will \
-             wait. When you get to it, answer with `send_input {agent_id}` (it resumes from \
-             where it stopped) or read its full history with `agent_progress {agent_id}`. Do \
-             not report its work as done: it has not finished."
+             wait. When you get to it, answer with `tell {agent_id}` (it resumes from where it \
+             stopped) or read its record with `status {agent_id}`. Do not report its work as \
+             done: it has not finished."
         )
     } else {
         format!(
             "Nothing is blocked on you reading this now. It ended its turn to tell you, so it \
-             is no longer running: continue it with `resume_agent {agent_id}` (same context, no \
-             re-brief) or read its history with `agent_progress {agent_id}`. Do not report its \
-             work as done: it has not finished."
+             is no longer running: continue it with `tell {agent_id}` (same context, no \
+             re-brief) or read its record with `status {agent_id}`. Do not report its work as \
+             done: it has not finished."
         )
     };
     let context_text = format!(
@@ -381,8 +378,8 @@ pub(crate) fn live_cap() -> usize {
 /// live count, and the verbs that free a slot — are testable without a
 /// manager, a session or a provider. It names the next verb the caller should
 /// use, matching the house style for a refusal that has an obvious remedy
-/// (`resume_agent`'s "Use wait_agent first or stop_agent to cancel", and this
-/// file's own "refused: … nesting permissions").
+/// (`cancel`'s "already finished — nothing to cancel", and this file's own
+/// "refused: … nesting permissions").
 ///
 /// It says "No child was created" on purpose: a refusal must cost nothing, and
 /// the caller has to be able to trust that.
@@ -390,9 +387,9 @@ pub fn live_cap_refusal(cap: usize, live: usize) -> String {
     format!(
         "refused: this session already has {live} live sub-agent(s), at the \
          [agent] max_live_subagents cap of {cap}. No child was created, no session and no \
-         worktree. Free a slot first: `wait_agent <id>` collects a child that has finished \
-         its round, `stop_agent <id>` ends one you no longer need — a child that is \
-         Completed, Failed or Cancelled holds no slot, only Running and AwaitingInput do. \
+         worktree. Free a slot first: `cancel <id>` ends a child you no longer need — a \
+         child that is Completed, Failed or Cancelled holds no slot, only Running and \
+         AwaitingInput do. \
          Then spawn again, or do this piece of the work yourself."
     )
 }
@@ -408,12 +405,12 @@ pub(crate) fn panic_failure_message(detail: &str) -> String {
     let detail = detail.trim();
     if detail.is_empty() {
         "the child panicked mid-run; its transcript is preserved in the session store — read \
-         it with agent_progress before deciding whether to resume it"
+         it with status before deciding whether to continue it with tell"
             .to_string()
     } else {
         format!(
             "the child panicked mid-run: {detail}; its transcript is preserved in the session \
-             store — read it with agent_progress before deciding whether to resume it"
+             store — read it with status before deciding whether to continue it with tell"
         )
     }
 }
@@ -441,8 +438,8 @@ pub(crate) fn panic_payload_detail(payload: &(dyn std::any::Any + Send)) -> Stri
 ///
 /// A panic unwinds past the exit block that writes the terminal record, so
 /// before this BOTH the in-memory roster entry and the durable `WorkStatus`
-/// file stayed `Running`: `wait_agent` polled to its deadline, `tasks_list`
-/// listed a child that could never move, and `resume_agent` refused it because
+/// file stayed `Running`: `status` waited to its deadline, `tasks_list`
+/// listed a child that could never move, and `tell` refused it because
 /// its precondition is a terminal state. The child was unreachable by every
 /// verb its parent had, and the parent was never told.
 ///
@@ -482,7 +479,7 @@ pub(crate) fn settle_panicked_child(
 
     // 1. The DURABLE record, only when it is not already terminal. This is
     //    what every disk-based surface reads (`task_output`, `tasks_list`,
-    //    `agent_progress`).
+    //    `status`).
     match WorkStatus::read(agent_id) {
         Some(mut status) if !status.state.is_terminal() => {
             match status.mark_failed(message.clone()) {
@@ -572,7 +569,7 @@ pub struct ChildLaunch {
     ///
     /// Behind a lock because TWO places drain it (#1121): the parked branch
     /// below, and the child engine's message-queue callback, which is what
-    /// lets `send_input` reach a child that is still mid-round. One receiver,
+    /// lets `tell` reach a child that is still mid-round. One receiver,
     /// one lock, so a message is never consumed by both or lost between them.
     pub input_rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<String>>>,
 }
@@ -648,7 +645,7 @@ pub fn launch_child(manager: Arc<SubAgentManager>, launch: ChildLaunch) -> Resul
     // that failed in that window was never registered: `mark_failed` found
     // no entry, returned `false` (so no push reached the parent), and the
     // insert that followed then re-added the agent as `Running` forever.
-    // `wait_agent`, `agent_progress` and `tasks_list` all read this map, so
+    // `status` and `tasks_list` all read this map, so
     // such a child was both unreachable and silent.
     //
     // Every field below is ALREADY known at this point — the grant flags
@@ -815,7 +812,7 @@ pub fn launch_child(manager: Arc<SubAgentManager>, launch: ChildLaunch) -> Resul
                     // its answer — completing here delivers the result to
                     // the parent instead of parking the agent as
                     // phantom-"Running" forever. Interactive follow-ups
-                    // remain available via `resume_agent`, which accepts
+                    // remain available via `tell`, which starts
                     // Completed agents.
                     if !response.stop_reason_is_tool_use {
                         tracing::info!(
@@ -826,7 +823,7 @@ pub fn launch_child(manager: Arc<SubAgentManager>, launch: ChildLaunch) -> Resul
                         break Ok(response.content);
                     }
                     // Genuinely gated (pending approval / cap): park so
-                    // wait_agent can observe round-boundary progress and
+                    // status can observe round-boundary progress and
                     // the parent can nudge with input. The status file
                     // parks too (#1183): a parked agent reading
                     // `state: "Running"` with `completed_at: null` misled
@@ -982,7 +979,7 @@ pub fn launch_child(manager: Arc<SubAgentManager>, launch: ChildLaunch) -> Resul
             // A stop is the parent's decision, not a failure. Record it as
             // `Cancelled` and push NOTHING: the parent asked for this and
             // is not waiting on a report, so a completion here would be a
-            // message about work it deliberately abandoned. `wait_agent`
+            // message about work it deliberately abandoned. `status`
             // waiters are already released by `manager.cancel()`, which
             // the stop path called before this.
             tracing::info!(

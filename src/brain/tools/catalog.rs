@@ -150,15 +150,11 @@ pub const EXTENDED_TOOL_INVENTORY: &[(&str, &[&str])] = &[
         // `spawn_agent` is deliberately ABSENT: #861 promoted it to CORE_TOOLS,
         // so its schema always ships and listing it here would advertise a
         // tool_search round-trip that no longer does anything.
+        //
+        // The other three are the post-collapse verbs: `tell` reaches a child
+        // in any state, `cancel` ends its work, `status` reads its record.
         "agents",
-        &[
-            "wait_agent",
-            "send_input",
-            "stop_agent",
-            "resume_agent",
-            "agent_progress",
-            "session_notify",
-        ],
+        &["tell", "cancel", "status", "session_notify"],
     ),
     ("media", &["generate_image"]),
     (
@@ -321,10 +317,9 @@ pub fn tool_category(name: &str) -> &'static str {
             "channels"
         }
         n if n.starts_with("spawn_agent")
-            || n.starts_with("wait_agent")
-            || n.starts_with("send_input")
-            || n.starts_with("stop_agent")
-            || n.starts_with("resume_agent")
+            || n.starts_with("tell")
+            || n.starts_with("cancel")
+            || n.starts_with("status")
             || n.starts_with("session_notify") =>
         {
             "agents"
