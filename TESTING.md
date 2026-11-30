@@ -375,6 +375,7 @@ Born from two real incidents (#646, #1178): hard-coded fixture constants broke o
 | Tests — Memory Store Profile | 3 | `src/tests/memory_store_profile_test.rs` |
 | Tests — Memory Store | 8 | `src/tests/memory_store_test.rs` |
 | Tests — Memory Symbol Extractor | 5 | `src/tests/memory_symbol_extractor_test.rs` |
+| Tests — Memory Symbol Extractor Bash | 9 | `src/tests/memory_symbol_extractor_bash_test.rs` |
 | Tests — Memory Symbol Extractor Tree | 11 | `src/tests/memory_symbol_extractor_tree_test.rs` |
 | Tests — Memory Vector Scan Cap | 3 | `src/tests/memory_vector_scan_cap_test.rs` |
 | Tests — Menu Auto Solo | 6 | `src/tests/menu_auto_solo_test.rs` |
@@ -883,7 +884,7 @@ Some tests only compile/run with specific feature flags:
 |---------|-------|
 | `local-stt` | Local whisper inline tests, candle whisper tests, STT dispatch local-mode tests, codec tests, availability cycling tests |
 | `local-tts` | TTS voice cycling, Piper voice Up/Down |
-| `code-graph` | `memory_symbol_extractor_test`, `memory_symbol_extractor_tree_test`, `memory_search_code_graph_test` (tree-sitter symbol extraction and structural search) |
+| `code-graph` | `memory_symbol_extractor_test`, `memory_symbol_extractor_tree_test`, `memory_symbol_extractor_bash_test`, `memory_search_code_graph_test` (tree-sitter symbol extraction and structural search) |
 
 All feature-gated tests use `#[cfg(feature = "...")]` and are automatically included when running with `--all-features`.
 

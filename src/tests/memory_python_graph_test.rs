@@ -452,12 +452,27 @@ fn non_source_extension_produces_no_graph_rows() {
         "extract on an unregistered extension must be an explicit error, got {result:?}"
     );
 
-    // And the shared predicate the indexing gates read agrees.
-    assert!(!is_parseable_source(key), ".txt is not a parseable source");
-    assert!(is_parseable_source("/fixture/mod.rs"));
-    assert!(is_parseable_source("/fixture/mod.py"));
+    // And the shared predicate the indexing gates read agrees. It takes the
+    // body too, since #1094: half the bash corpus is extensionless and only a
+    // shebang can recognise it, so the predicate needs the content.
+    assert!(
+        !is_parseable_source(key, ""),
+        ".txt is not a parseable source"
+    );
+    assert!(is_parseable_source("/fixture/mod.rs", ""));
+    assert!(is_parseable_source("/fixture/mod.py", ""));
     // #1074: markdown is a parseable source, through the same one predicate.
-    assert!(is_parseable_source("/fixture/notes.md"));
+    assert!(is_parseable_source("/fixture/notes.md", ""));
+    // #1094: bash by suffix, and by shebang when the name has no suffix at all.
+    assert!(is_parseable_source("/fixture/deploy.sh", ""));
+    assert!(is_parseable_source(
+        "/fixture/oc-ledger",
+        "#!/usr/bin/env bash\n"
+    ));
+    assert!(!is_parseable_source(
+        "/fixture/oc-ledger",
+        "#!/usr/bin/env python3\n"
+    ));
 }
 
 /// (9) The stamp contract, Python side: a `.py` file gets the current

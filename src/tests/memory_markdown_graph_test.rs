@@ -432,8 +432,8 @@ fn a_brain_markdown_file_gets_a_graph_under_its_basename() {
 /// extractor's dispatch agrees with it.
 #[test]
 fn markdown_is_a_parseable_source() {
-    assert!(is_parseable_source("/fixture/README.md"));
-    assert!(is_parseable_source("AGENTS.md"));
+    assert!(is_parseable_source("/fixture/README.md", ""));
+    assert!(is_parseable_source("AGENTS.md", ""));
 
     let mut extractor = SymbolExtractor::new().expect("extractor");
     let (symbols, edges) = extractor

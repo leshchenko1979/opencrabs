@@ -167,6 +167,9 @@ fn sweep_root(
                 }
             } else if path.is_file()
                 && !excluded(&rel_str, &name, false, excludes)
+                // #1094: never read a backup copy — same reason as the cold
+                // walk in `external.rs`.
+                && !super::types::is_backup_file(&rel_str)
                 && root.pattern.matches(&rel_str)
             {
                 let doc_key = path.to_string_lossy().to_string();

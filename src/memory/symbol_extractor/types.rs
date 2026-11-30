@@ -137,9 +137,9 @@ impl Language {
     /// `oc-ship.2026-11-28T093740.bak` is a byte-copy of a live script that
     /// keeps its shebang, so sniffing would index a duplicate of every symbol
     /// in the file it backs up (#1094 Blocker 3). See
-    /// [`super::super::is_backup_file`].
+    /// [`super::super::types::is_backup_file`].
     pub(crate) fn for_source(path: &Path, source: &str) -> Option<Self> {
-        if super::super::is_backup_file(&path.to_string_lossy()) {
+        if super::super::types::is_backup_file(&path.to_string_lossy()) {
             return None;
         }
         if let Some(language) = Self::for_path(path) {
@@ -175,7 +175,10 @@ impl Language {
 /// `#!/bin/zsh` do not.
 pub(crate) fn shebang_is_shell(source: &str) -> bool {
     let first = source.lines().next().unwrap_or("");
-    first.starts_with("#!") && (first.contains("bash") || first.contains("/sh"))
+    // `contains("/sh")` covers `#!/bin/sh`; the trailing ` sh` arm covers the
+    // equally common `#!/usr/bin/env sh`, which no `/`-prefixed test can see.
+    first.starts_with("#!")
+        && (first.contains("bash") || first.contains("/sh") || first.trim_end().ends_with(" sh"))
 }
 
 /// Is `key` a file the code graph can parse, given its body?

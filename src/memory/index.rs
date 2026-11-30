@@ -177,7 +177,20 @@ pub(crate) fn index_file_sync_keyed(
     doc_key: &str,
     body: &str,
 ) -> Result<bool, String> {
-    index_file_sync_keyed_with_corpus(store, collection, doc_key, body, None)
+    // The corpus parameter itself is feature-gated (its type lives in the
+    // `code-graph`-gated `symbol_extractor` module), so the delegating call has
+    // to be gated too rather than passing an unconditional `None`. Written as
+    // block expressions rather than `return`s so the single surviving arm is
+    // the function's tail expression (clippy `needless_return` runs with
+    // `-D warnings` in CI).
+    #[cfg(feature = "code-graph")]
+    {
+        index_file_sync_keyed_with_corpus(store, collection, doc_key, body, None)
+    }
+    #[cfg(not(feature = "code-graph"))]
+    {
+        index_file_sync_keyed_with_corpus(store, collection, doc_key, body)
+    }
 }
 
 /// [`index_file_sync_keyed`], with the corpus bash's inter-file callee tier

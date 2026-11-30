@@ -42,7 +42,7 @@ pub(crate) mod types;
 // non-test lib target never carries an unused re-export.
 pub(crate) use bash::BashCorpus;
 pub(crate) use extractor::SymbolExtractor;
-pub(crate) use store::extract_and_store;
+pub(crate) use store::{extract_and_store, extract_and_store_with_corpus};
 pub(crate) use types::{
     CallEdge, GRAPH_SEMANTICS_VERSION, Language, Symbol, SymbolKind, is_parseable_source,
 };
