@@ -59,9 +59,15 @@
 //! The state word comes from the roster, and a roster entry can outlive the
 //! child it describes — the notice used to say "it is running after 1h21m
 //! alive, not finished" about a child that had been dead for 81 minutes. The
-//! notice therefore states what was MEASURED (the last recorded activity, and
-//! whether the run task has ended) and attributes the state word to the roster
-//! instead of asserting it.
+//! notice therefore states what was MEASURED (which signal produced the newest
+//! activity instant, and whether the run task has ended) and attributes the
+//! state word to the roster instead of asserting it.
+//!
+//! It also states ONE duration. An earlier draft printed the quiet interval
+//! beside a second, independently derived "last activity N ago", and the two
+//! disagreed by construction — the quiet interval is the max over all evidence,
+//! so it is the shorter of the two. Two true numbers about different clocks
+//! still read as a contradiction, so the source is named without a duration.
 
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
@@ -905,6 +911,66 @@ mod tests {
             msg.context_text
         );
         with_state(|s| s.clear());
+    }
+
+    /// The notice states ONE duration (#1145, third face).
+    ///
+    /// Measured live: "no new output for 10m17s" in one breath and "last
+    /// activity 0s ago" in the next. Both were true of their own clock — the
+    /// interval counts from the watchdog's high-water mark, the second from the
+    /// newest record — and together they read as a message that does not know
+    /// what it is saying. A parent cannot act on a contradiction, so there must
+    /// be exactly one duration in the body and the provenance must be prose
+    /// without a number.
+    #[test]
+    fn the_notice_carries_one_duration_not_two() {
+        isolate("one_duration");
+        let m = SubAgentManager::new();
+        let mut child = SubAgent::new("onedur", "worker", Uuid::new_v4(), Uuid::new_v4());
+        let born = Utc::now() - chrono::Duration::seconds(5000);
+        child.spawned_at = born;
+        m.insert(child);
+
+        // Activity 40s ago, while the child is 5000s old: the two clocks the old
+        // wording rendered side by side, disagreeing by two orders of magnitude.
+        let at = born + chrono::Duration::seconds(4960);
+        append_at("onedur", at, "still working");
+
+        let roster = m.resolved_all();
+        let agent = roster.iter().find(|a| a.id == "onedur").expect("roster");
+        // A quiet label that cannot collide with the age label (5000 s renders
+        // "1h23m"), or the count below would be measuring the wrong thing.
+        let msg = silence_message(
+            agent,
+            "2h05m",
+            &activity_of("onedur"),
+            &roster,
+            Utc::now(),
+            &m,
+        );
+
+        let body = &msg.context_text;
+        assert_eq!(
+            body.matches("2h05m").count(),
+            1,
+            "the quiet interval must appear exactly once:\n{body}"
+        );
+        // And the evidence clause names its source WITHOUT a second duration.
+        assert!(
+            body.contains("The newest evidence is from its progress ledger."),
+            "the source must be named as prose, with no duration of its own:\n{body}"
+        );
+        assert!(
+            !body.contains("40s ago"),
+            "a second, independently derived duration is the contradiction:\n{body}"
+        );
+        assert!(
+            !body.contains("ago, from its"),
+            "the old two-duration phrasing must be gone:\n{body}"
+        );
+        // No `lock_tests()` and no `with_state(|s| s.clear())`: this test never
+        // touches the process-global map, and clearing it unlocked would race a
+        // sibling test that holds the lock.
     }
 
     /// And when the process CAN tell, it tells: a finished task is reported as
