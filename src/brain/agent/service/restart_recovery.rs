@@ -1015,11 +1015,13 @@ pub async fn recover(local: Option<MessageEnqueueCallback>) -> usize {
     // Finally the durable notify queue (#111): pushes parked in memory by a
     // process that died before their session claimed them. Re-offered AFTER
     // the crash-recovery reports so the death announcements go first.
-    let redelivered = super::notify_queue::redeliver_persisted().await;
-    if redelivered > 0 {
+    let report = super::notify_queue::redeliver_persisted().await;
+    if report.delivered > 0 || report.parked > 0 {
         tracing::info!(
             target: "background_task",
-            "Boot notify queue: redelivered={redelivered}"
+            "Boot notify queue: delivered={} parked={}",
+            report.delivered,
+            report.parked
         );
     }
 
