@@ -63,7 +63,7 @@ impl Tool for SpawnAgentTool {
          with send_input <id>, and continue one that ended its turn with resume_agent <id>. \
          wait_agent is the EXCEPTION, for a genuine precondition such as before resume_agent \
          — never to wait for work you will be woken for. A child that goes QUIET is \
-         watched too: when it has produced no new output for ten minutes the daemon tells \
+         watched too: when it has recorded no activity for ten minutes the daemon tells \
          you in your own context, unprompted — you will be told, so do not poll it and do \
          not spawn a replacement for work that is still running. \
          There is also a hard cap on how many children this session may have ALIVE at once \
