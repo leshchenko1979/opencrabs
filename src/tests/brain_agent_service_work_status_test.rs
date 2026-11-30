@@ -827,6 +827,17 @@ fn cleanup_stale_ages_a_finished_command_record_on_its_short_window() {
     finished_command("cmd3", FIVE_DAYS);
     finished_agent("agent3", FIVE_DAYS);
 
+    // Resolve the LIVE path BEFORE the sweep. A command is written under its
+    // session-qualified name (`sess-cmd__cmd3.json`, #991), so hard-coding
+    // `status_dir().join("cmd3.json")` would assert on a path that never
+    // existed — true before the sweep as well as after, and therefore unable
+    // to fail. Capturing it here makes the assertion below load-bearing.
+    let live_before = status_path("cmd3");
+    assert!(
+        live_before.exists() && !live_before.starts_with(archive_dir()),
+        "fixture precondition: the command record is live before the sweep"
+    );
+
     let (_, removed) = cleanup_stale(split_windows()).unwrap();
 
     assert_eq!(removed, 1, "only the finished command's record ages out");
@@ -835,7 +846,7 @@ fn cleanup_stale_ages_a_finished_command_record_on_its_short_window() {
     // walks the archive after the live dir, so its `.exists()` stays true by
     // design; assert the live copy and the archive landing separately.
     assert!(
-        !status_dir().join("cmd3.json").exists(),
+        !live_before.exists(),
         "the finished command's record leaves the live directory"
     );
     assert!(
