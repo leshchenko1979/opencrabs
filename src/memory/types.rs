@@ -55,14 +55,55 @@ pub(crate) fn is_backup_file(path: &str) -> bool {
 /// extractor disagreed about which files exist.
 ///
 /// [`Language::for_source`]: crate::memory::symbol_extractor::Language::for_source
-// Only the graph selector reads this, and that module is feature-gated; without
-// `code-graph` the predicate is still compiled (the walk's own copy is gated
-// too, so the two can never disagree) but has no caller.
-#[cfg_attr(not(feature = "code-graph"), allow(dead_code))]
 pub(crate) fn shebang_is_shell(source: &str) -> bool {
     let first = source.lines().next().unwrap_or("");
     // `contains("/sh")` covers `#!/bin/sh`; the trailing ` sh` arm covers the
     // equally common `#!/usr/bin/env sh`, which no `/`-prefixed test can see.
     first.starts_with("#!")
         && (first.contains("bash") || first.contains("/sh") || first.trim_end().ends_with(" sh"))
+}
+
+/// How much of a file the shebang peek reads. A shebang is one short line; 256
+/// bytes covers every real one with room to spare, and the cap is what keeps a
+/// multi-gigabyte extensionless binary from being read to look for a line that
+/// is not there.
+pub(crate) const SHEBANG_PEEK_BYTES: u64 = 256;
+
+/// Does the file at `path` start with a `bash`/`sh` shebang?
+///
+/// Reads at most [`SHEBANG_PEEK_BYTES`] and applies [`shebang_is_shell`] to the
+/// head, so this is the same rule the graph selector applies to a body — never
+/// a second opinion about what a shell script is.
+pub(crate) fn file_has_shell_shebang(path: &std::path::Path) -> bool {
+    use std::io::Read;
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut head = Vec::new();
+    if file
+        .take(SHEBANG_PEEK_BYTES)
+        .read_to_end(&mut head)
+        .is_err()
+    {
+        return false;
+    }
+    // Lossy on purpose: a first line that is not UTF-8 cannot carry a valid
+    // shebang, and the replacement characters make `shebang_is_shell` refuse it.
+    shebang_is_shell(&String::from_utf8_lossy(&head))
+}
+
+/// Is this a shell script that carries no suffix at all?
+///
+/// The one file class no glob can name (#1144): `**/*.sh` misses
+/// `tools/state/oc-ledger` entirely, and the only pattern that reaches it,
+/// `**/*`, also reaches every binary, lock file and build artefact beside it.
+/// So the external walk admits this class by asking the SAME question the
+/// graph's selector asks of a body — a `bash`/`sh` shebang on the first line —
+/// and asks it with a bounded peek.
+///
+/// Ungated on purpose. The walk runs whether or not `code-graph` is compiled
+/// in, and a config whose meaning changed with a build feature would be a trap;
+/// a build without the graph simply indexes these files as text.
+pub(crate) fn is_extensionless_shell_script(path: &std::path::Path) -> bool {
+    path.extension().is_none() && file_has_shell_shebang(path)
 }

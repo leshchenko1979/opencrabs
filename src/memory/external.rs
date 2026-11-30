@@ -28,15 +28,15 @@ pub(crate) struct ResolvedRoot {
     pub root: PathBuf,
     /// Include glob, matched against root-relative paths.
     pub pattern: glob::Pattern,
-    /// Admit the files the indexer can parse, on top of `pattern` matches
+    /// Also admit an extensionless shell script, on top of `pattern` matches
     /// (#1144). Set for a BARE config entry; `false` for an entry that carries
     /// an explicit pattern, where the glob is the whole contract.
     ///
     /// This is a flag rather than a wider `pattern` because the two facts do
-    /// not fit in one glob: `glob` has no alternation, so "markdown OR the
-    /// parseable set" cannot be written as a single pattern, and `**/*` would
-    /// admit every binary and lock file in the tree — a worse defect than the
-    /// one this fixes. See `ExtraPath::admits_source`.
+    /// not fit in one glob: `glob` has no alternation, so "markdown OR
+    /// extensionless script" cannot be written as a single pattern, and `**/*`
+    /// would admit every binary and lock file in the tree — a worse defect than
+    /// the one this fixes. See `ExtraPath::admits_source`.
     pub admits_source: bool,
 }
 
@@ -51,20 +51,20 @@ pub(crate) struct ResolvedRoot {
 /// Two legs, and the second exists only for a bare entry:
 ///
 /// 1. the configured glob (a bare entry's `**/*.md`);
-/// 2. the files the code graph can parse (see `admits_parseable_source`).
+/// 2. a shell script with NO SUFFIX at all (see
+///    `is_extensionless_shell_script`).
 ///
 /// Leg 2 is why a bare `skills` root now reaches `tools/state/oc-ledger`: the
-/// file has no suffix, so no glob names it, and the extractor recognises it by
-/// its shebang. Leg 2 is deliberately NOT a widening to `**/*`: it is decided
-/// by metadata (suffix) and, for the suffixless case only, one bounded peek at
-/// the first line, so lock files, JSON, images and binaries are never admitted
-/// — they would otherwise flood the text index, which is a worse defect than
-/// the one this fixes.
+/// file has no suffix, so no glob names it, and one bounded peek at the first
+/// line identifies it as a `bash`/`sh` script. Leg 2 is deliberately NOT a
+/// widening to `**/*`, and not even to "everything the extractor can parse":
+/// it is exactly the class no pattern can express, so lock files, JSON, images,
+/// binaries and suffixed source are all untouched. A bare entry pointed at a
+/// docs directory therefore gains the scripts sitting in it and nothing else.
 ///
 /// A file admitted here still only becomes SYMBOLS if `is_parseable_source`
 /// accepts its body at the indexing chokepoint, so the two predicates stay in
 /// the order they were designed for: reachability, then parseability.
-///
 pub(crate) fn root_admits(root: &ResolvedRoot, path: &Path, rel: &str) -> bool {
     if root.pattern.matches(rel) {
         return true;
@@ -81,23 +81,7 @@ pub(crate) fn root_admits(root: &ResolvedRoot, path: &Path, rel: &str) -> bool {
     {
         return false;
     }
-    admits_parseable_source(path)
-}
-
-/// The graph's own answer to "can this file be parsed?", or `false` when the
-/// graph is not compiled in.
-///
-/// Without `code-graph` there is no extractor to reach, so a bare entry keeps
-/// its pre-#1144 meaning exactly: the `**/*.md` glob and nothing else. That
-/// keeps the feature honest rather than admitting files nothing will read.
-#[cfg(feature = "code-graph")]
-fn admits_parseable_source(path: &Path) -> bool {
-    super::symbol_extractor::file_is_graph_source(path)
-}
-
-#[cfg(not(feature = "code-graph"))]
-fn admits_parseable_source(_path: &Path) -> bool {
-    false
+    super::types::is_extensionless_shell_script(path)
 }
 
 /// What happened during resolve + walk + prune. Callers turn this into
