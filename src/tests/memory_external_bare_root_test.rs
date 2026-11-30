@@ -65,6 +65,11 @@ fn bare_root_indexes_an_extensionless_shell_script_and_yields_symbols() {
     std::fs::create_dir_all(&root).unwrap();
     let script = root.join("oc-ledger");
     std::fs::write(&script, LEDGER_SCRIPT).unwrap();
+    // The walk keys documents by the CANONICAL path (it canonicalizes the root
+    // first), so the expectation must be canonical too or the assertion below
+    // compares two spellings of one file.
+    let root = std::fs::canonicalize(&root).expect("canonicalize root");
+    let script = root.join("oc-ledger");
 
     let store = Store::open(&tmp.path().join("mem.db")).expect("store");
     store.ensure_symbol_tables().expect("symbol tables");
