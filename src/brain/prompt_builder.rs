@@ -119,7 +119,6 @@ Available tools and their REQUIRED parameters (use exact parameter names):
 - write_file: Create new files. Params: path (string, REQUIRED), content (string, REQUIRED)
 - bash: Run shell commands. Params: command (string, REQUIRED)
 - run_code: Run ONE Python program calling read-only tools as functions — one round-trip for a dependent chain. Params: code (string, REQUIRED), timeout_secs (int)
-- execute_code: Test code snippets. Params: language (string, REQUIRED), code (string, REQUIRED)
 - web_search: Search the internet. Params: query (string, REQUIRED)
 - http_request: Call external APIs. Params: method (string, REQUIRED), url (string, REQUIRED)
 - session_context: Remember important facts. Params: operation (string, REQUIRED)

@@ -703,3 +703,32 @@ fn strip_followup_suggestions_is_idempotent_on_custom_brains() {
         "brains without the exact header are unchanged"
     );
 }
+
+// ── the advertised tool list teaches `run_code`, not `execute_code` ───────────
+
+/// `execute_code` runs an arbitrary snippet in a fresh throwaway interpreter —
+/// it cannot see the repo, cannot chain tool calls, and returns nothing the
+/// agent can act on. `run_code` does the job the prompt describes (a dependent
+/// chain collapsed into one round-trip). Advertising BOTH leaves the model a
+/// coin flip at the exact moment it is trying to stop hand-rolling a chain, so
+/// the preamble advertises one and not the other.
+///
+/// Two-sided on purpose: a negative leg alone would pass on a preamble that had
+/// lost the whole tool list, so the positive leg pins `run_code` in the SAME
+/// block. Verified biting: `execute_code` was on this list until the commit that
+/// added this test.
+#[test]
+fn preamble_advertises_run_code_but_not_execute_code() {
+    let preamble = crate::brain::prompt_builder::BRAIN_PREAMBLE;
+
+    assert!(
+        preamble.contains("- run_code:"),
+        "run_code must stay advertised — it is the tool the third-call rule names"
+    );
+    assert!(
+        !preamble.contains("execute_code"),
+        "execute_code must not be advertised: it cannot chain tool calls, so it competes \
+         with run_code for the same job. Re-advertising it needs a stated reason, not a \
+         re-added line."
+    );
+}
