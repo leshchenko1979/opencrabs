@@ -428,6 +428,7 @@ pub mod memory_db_test;
 pub mod memory_embedding_key_test;
 pub mod memory_external_sweep_test;
 pub mod memory_external_test;
+pub mod memory_fts_stopword_test;
 #[cfg(feature = "code-graph")]
 pub mod memory_gc_graph_survival_test;
 #[cfg(feature = "code-graph")]

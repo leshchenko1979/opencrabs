@@ -432,6 +432,9 @@ pub(crate) async fn search_core(
     if fts_query.is_empty() {
         return Ok(vec![]);
     }
+    // #1129: when the AND of the content terms matches nothing (one term is
+    // absent from the corpus), retry once as OR over the same terms.
+    let or_fts_query = sanitize_fts_query_or(query);
 
     let query_owned = query.to_string();
 
@@ -466,9 +469,11 @@ pub(crate) async fn search_core(
             .map_err(|e| format!("Store lock poisoned: {e}"))?;
         let home = crate::config::opencrabs_home();
 
-        let fts_results = store
-            .search_fts(&fts_query, n, collection)
-            .map_err(|e| format!("FTS search failed: {e}"))?;
+        let fts_results = fts_with_or_fallback(&fts_query, or_fts_query.as_deref(), |q| {
+            store
+                .search_fts(q, n, collection)
+                .map_err(|e| format!("FTS search failed: {e}"))
+        })?;
 
         // Hybrid path: combine FTS + vector results via Reciprocal Rank Fusion
         if let Some(ref query_emb) = query_embedding {
@@ -543,6 +548,8 @@ pub async fn search_brain(
     if fts_query.is_empty() {
         return Ok(vec![]);
     }
+    // #1129: same AND-then-OR fallback as `search_core`.
+    let or_fts_query = sanitize_fts_query_or(query);
 
     tokio::task::spawn_blocking(move || {
         let store = store
@@ -550,9 +557,11 @@ pub async fn search_brain(
             .map_err(|e| format!("Store lock poisoned: {e}"))?;
         let home = crate::config::opencrabs_home();
 
-        let fts_results = store
-            .search_fts(&fts_query, n, Some(COLLECTION_BRAIN))
-            .map_err(|e| format!("FTS search failed: {e}"))?;
+        let fts_results = fts_with_or_fallback(&fts_query, or_fts_query.as_deref(), |q| {
+            store
+                .search_fts(q, n, Some(COLLECTION_BRAIN))
+                .map_err(|e| format!("FTS search failed: {e}"))
+        })?;
 
         Ok(fts_results
             .iter()
@@ -696,9 +705,64 @@ pub(crate) fn resolve_path(home: &Path, collection: &str, doc_path: &str) -> Str
     p.to_string_lossy().to_string()
 }
 
-/// Sanitize a search query for FTS5: wrap each word in double quotes
-/// to avoid syntax errors from special characters, then join with spaces (implicit AND).
-pub(crate) fn sanitize_fts_query(query: &str) -> String {
+/// English stopwords dropped before building an FTS5 expression (#1129).
+///
+/// A natural-language query is mostly function words. Quoted as
+/// `"where" "is" "the"` they carry full BM25 weight and drown the content
+/// terms, so the lexical leg ranks the wrong document first. Dropping them
+/// leaves the AND of the surviving content terms, which is what the query
+/// actually meant. One module-level table, so there is exactly one place to
+/// extend it.
+static FTS_STOPWORDS: &[&str] = &[
+    "a", "an", "and", "are", "as", "at", "be", "by", "did", "do", "does", "for", "from", "how",
+    "in", "is", "it", "its", "of", "on", "or", "that", "the", "their", "there", "this", "to",
+    "was", "were", "what", "when", "where", "which", "who", "why", "with",
+];
+
+/// Shortest token kept in an FTS expression (#1129).
+const FTS_MIN_TERM_LEN: usize = 2;
+
+/// True when a quote-stripped token is a stopword or shorter than
+/// [`FTS_MIN_TERM_LEN`]. Compared case-insensitively.
+fn is_fts_noise(token: &str) -> bool {
+    if token.chars().count() < FTS_MIN_TERM_LEN {
+        return true;
+    }
+    let lower = token.to_lowercase();
+    FTS_STOPWORDS.contains(&lower.as_str())
+}
+
+/// The content terms of a query: quote-stripped tokens that survive the
+/// stopword and minimum-length filter, in query order. The one place the
+/// filter is applied, so the AND and OR expressions can never disagree about
+/// which terms count.
+fn fts_content_terms(query: &str) -> Vec<String> {
+    query
+        .split_whitespace()
+        .map(|w| w.chars().filter(|c| *c != '"').collect::<String>())
+        .filter(|clean| !clean.is_empty() && !is_fts_noise(clean))
+        .collect()
+}
+
+/// Quote each term for FTS5 and join with `sep` (an implicit-AND separator is
+/// `" "`, the OR separator is `" OR "`). `None` when no content term survives.
+fn fts_expression(terms: &[String], sep: &str) -> Option<String> {
+    if terms.is_empty() {
+        return None;
+    }
+    Some(
+        terms
+            .iter()
+            .map(|t| format!("\"{t}\""))
+            .collect::<Vec<_>>()
+            .join(sep),
+    )
+}
+
+/// The pre-#1129 expression: every whitespace token quoted, joined by implicit
+/// AND. Kept as the fallback for an all-stopword query, so `what is it` keeps
+/// returning results instead of becoming a silent no-result.
+fn sanitize_fts_query_raw(query: &str) -> String {
     query
         .split_whitespace()
         .map(|w| {
@@ -709,15 +773,55 @@ pub(crate) fn sanitize_fts_query(query: &str) -> String {
         .join(" ")
 }
 
+/// Sanitize a search query for FTS5: strip stopwords, wrap each surviving
+/// content word in double quotes to avoid syntax errors from special
+/// characters, then join with spaces (implicit AND).
+///
+/// An all-stopword query falls back to the unfiltered expression (#1129):
+/// stripping to nothing would otherwise trip `search_core`'s empty-query
+/// early return and turn `what is it` into a silent no-result.
+pub(crate) fn sanitize_fts_query(query: &str) -> String {
+    fts_expression(&fts_content_terms(query), " ").unwrap_or_else(|| sanitize_fts_query_raw(query))
+}
+
+/// OR-joined variant over the content terms, or `None` when no content term
+/// survives. The second half of the #1129 AND-then-OR fallback: when one
+/// content term is absent from the corpus, AND returns nothing and the OR
+/// expression still surfaces the documents the present terms match.
+pub(crate) fn sanitize_fts_query_or(query: &str) -> Option<String> {
+    fts_expression(&fts_content_terms(query), " OR ")
+}
+
+/// Run an FTS query, retrying once as `or_query` when the AND expression
+/// returned no rows (#1129). `run` is the caller's own store access, so the
+/// store lock and collection filter stay with the caller.
+pub(crate) fn fts_with_or_fallback<T>(
+    and_query: &str,
+    or_query: Option<&str>,
+    run: impl Fn(&str) -> Result<Vec<T>, String>,
+) -> Result<Vec<T>, String> {
+    let hits = run(and_query)?;
+    if hits.is_empty()
+        && let Some(or_q) = or_query
+    {
+        return run(or_q);
+    }
+    Ok(hits)
+}
+
 /// Extract a snippet from body text around the first query term match.
 pub(crate) fn extract_snippet(body: &str, query: &str, max_len: usize) -> String {
     let query_lower = query.to_lowercase();
     let body_lower = body.to_lowercase();
 
     let mut best_pos = 0;
+    // Skip FTS operator words: `"in-flight" OR "guard"` would otherwise match
+    // the literal `or` that `sanitize_fts_query_or` joins terms with, and the
+    // snippet would centre on an arbitrary "or" in the body (#1129).
     for word in query_lower.split_whitespace() {
         let clean: String = word.chars().filter(|c| *c != '"').collect();
         if !clean.is_empty()
+            && clean != "or"
             && let Some(pos) = body_lower.find(&clean)
         {
             best_pos = pos;
