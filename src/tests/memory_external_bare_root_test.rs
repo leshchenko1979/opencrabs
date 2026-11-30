@@ -371,6 +371,96 @@ fn an_explicit_source_pattern_still_reaches_suffixed_source() {
     );
 }
 
+/// The live config names ONE directory twice — `"skills"` (bare) beside
+/// `{ path = "skills", pattern = "**/*.py" }` — so this pins what that costs.
+///
+/// Two facts, both unchanged by #1144 and both worth stating out loud because
+/// the narrowing depends on the first:
+///
+/// 1. Nested detection skips a root INSIDE another, not a root EQUAL to it
+///    (`cand.root != k.root`), so the duplicate survives as two roots. That is
+///    pre-existing behaviour, not something this fix introduces.
+/// 2. The two roots' file sets are DISJOINT: a bare entry admits `**/*.md`
+///    plus extensionless scripts, the patterned one admits `**/*.py`, and
+///    nothing is in both. So the same directory being named twice costs one
+///    extra `read_dir` pass and no double-indexing.
+///
+/// Point 2 is exactly what the narrower leg 2 buys. The first cut of this fix
+/// had the bare entry admit everything the graph could parse, which would have
+/// put every `.py` file in BOTH roots — the same file walked twice per pass for
+/// no gain.
+#[test]
+fn a_directory_named_twice_keeps_two_roots_with_disjoint_file_sets() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().join("skills");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("oc-ledger"), LEDGER_SCRIPT).unwrap();
+    std::fs::write(root.join("tool.py"), "def gamma():\n    pass\n").unwrap();
+    std::fs::write(root.join("README.md"), "# skills\n").unwrap();
+
+    let raw = root.to_string_lossy().to_string();
+    let entries = [
+        ExtraPath::Simple(raw.clone()),
+        ExtraPath::WithPattern {
+            path: raw,
+            pattern: "**/*.py".to_string(),
+        },
+    ];
+    let (roots, report) = resolve_roots_from(&entries);
+
+    assert_eq!(
+        roots.len(),
+        2,
+        "equal paths are not nested: both roots survive"
+    );
+    assert!(
+        report.skipped_nested.is_empty(),
+        "and neither is reported as nested: {:?}",
+        report.skipped_nested
+    );
+    assert!(
+        roots[0].admits_source,
+        "the bare entry carries the source leg"
+    );
+    assert!(
+        !roots[1].admits_source,
+        "the patterned entry does not, even on the same directory"
+    );
+
+    // The two roots must not both claim the Python file.
+    let bare_files = crate::memory::external::walk_root(&roots[0], &[]);
+    let py_files = crate::memory::external::walk_root(&roots[1], &[]);
+    let bare_names: Vec<String> = bare_files
+        .iter()
+        .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
+        .collect();
+    let py_names: Vec<String> = py_files
+        .iter()
+        .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
+        .collect();
+    assert!(
+        bare_names.contains(&"tool.py".to_string()),
+        "the bare root must not admit the suffixed Python file: {bare_names:?}"
+    );
+    assert_eq!(
+        py_names,
+        vec!["tool.py".to_string()],
+        "the patterned root admits only what its glob names: {py_names:?}"
+    );
+
+    // End to end: the Python file is indexed once, not once per root.
+    let store = Store::open(&tmp.path().join("mem.db")).expect("store");
+    store.ensure_symbol_tables().expect("symbol tables");
+    let (sweep, _dirs) = sweep_external_with(&store, &roots, &[], None);
+    assert_eq!(sweep.on_disk, 3, "oc-ledger + README.md + tool.py, deduped");
+    let paths = active_paths(&store);
+    assert_eq!(
+        paths.iter().filter(|p| p.ends_with("tool.py")).count(),
+        1,
+        "one document per absolute key: {paths:?}"
+    );
+}
+
 /// A bare root is not a licence to re-walk the world: with the pattern set
 /// unchanged, a second pass reads nothing. The fix must not turn every sweep
 /// into a full re-read.
