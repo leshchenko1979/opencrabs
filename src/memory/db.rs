@@ -923,10 +923,7 @@ impl Store {
 
         for table in ["symbols", "call_edges", "imports"] {
             conn.execute(
-                &format!(
-                    "DELETE FROM {} WHERE file_path = ?1 AND {}",
-                    table, NOT_STILL_ACTIVE
-                ),
+                &format!("DELETE FROM {table} WHERE file_path = ?1 AND {NOT_STILL_ACTIVE}"),
                 params![file_path],
             )
             .map_err(|e| format!("delete_graph_rows_for_path {table}: {e}"))?;
@@ -941,10 +938,7 @@ impl Store {
             .unwrap_or(false);
         if has_stamps {
             conn.execute(
-                &format!(
-                    "DELETE FROM graph_semantics WHERE file_path = ?1 AND {}",
-                    NOT_STILL_ACTIVE
-                ),
+                &format!("DELETE FROM graph_semantics WHERE file_path = ?1 AND {NOT_STILL_ACTIVE}"),
                 params![file_path],
             )
             .map_err(|e| format!("delete_graph_rows_for_path graph_semantics: {e}"))?;
