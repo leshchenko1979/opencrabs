@@ -273,3 +273,205 @@ async fn rich_path_renders_every_section_of_the_same_document() {
         "the rich path has no overflow to announce"
     );
 }
+
+// ---------------------------------------------------------------------------
+// #649 — the BOUNDED rich card.
+//
+// The rich arm used to assemble the WHOLE design document and then throw it
+// away when it exceeded `RICH_CARD_CEILING` (32,768), falling back to the
+// 4,096-char classic card that cuts `## Context` / `## Implementation steps`
+// mid-sentence. Measured on this box: one real plan was 338,887 chars, with
+// its two required sections alone at 18,439 + 66,861 = 85,300.
+//
+// The owner's directive: the card becomes a BOUNDED SUMMARY, the `.md` stays
+// the record, and the required sections render IN FULL whenever they fit.
+// ---------------------------------------------------------------------------
+
+use crate::channels::telegram::plan_card::{
+    BoundedRichCard, RICH_CARD_CEILING, plan_bounded_rich_prose, plan_bounded_rich_prose_with,
+    render_plan_card_markdown, render_plan_card_markdown_bounded,
+};
+
+/// The #649 fixture: a required pair that FITS the ceiling, plus one optional
+/// section that cannot. 10,000 + 12,000 + 40,000 = 62,000 chars of prose against
+/// a 32,768 ceiling — bounded, but not by so much that budgeting is hopeless.
+///
+/// The brief's sketch said a 5,000-char Context; 10,000 is used instead on
+/// purpose. At 5,000 the UNPROTECTED water-fill still hands Context its full
+/// share (28,384 / 3 ≈ 9,461 > 5,000), so the negative control would only prove
+/// half the guarantee — one required section cut, the other accidentally whole.
+/// At 10,000 both required sections lose text when protection is off, which is
+/// what makes the positive test non-vacuous.
+fn bounded_fixture() -> Vec<ProseSection> {
+    vec![
+        ProseSection {
+            heading: Some("Context".to_string()),
+            body: body_of("Context", 10_000),
+        },
+        ProseSection {
+            heading: Some("Implementation steps".to_string()),
+            body: body_of("Implementation steps", 12_000),
+        },
+        ProseSection {
+            heading: Some("Revision 41 — changelog".to_string()),
+            body: body_of("Revision 41", 40_000),
+        },
+    ]
+}
+
+/// The positive guarantee: the required pair renders WHOLE, and only the
+/// optional changelog section is cut.
+#[tokio::test]
+async fn bounded_rich_card_keeps_required_whole_and_cuts_optional() {
+    let sections = bounded_fixture();
+    let plan = plan_bounded_rich_prose(&sections, RICH_CARD_CEILING);
+
+    assert!(
+        !plan.required_overflow,
+        "the required pair (22,000) fits the 32,768 ceiling, so this fixture \
+         must take the budgeting path, not the overflow path"
+    );
+    assert_eq!(
+        plan.render.len(),
+        3,
+        "every section still renders: {plan:?}"
+    );
+    assert!(
+        plan.bodies[0].is_none(),
+        "## Context must render verbatim: it carries the approval decision"
+    );
+    assert!(
+        plan.bodies[1].is_none(),
+        "## Implementation steps must render verbatim: it carries the approval \
+         decision"
+    );
+    let optional = plan.bodies[2]
+        .as_deref()
+        .expect("the 40,000-char optional section cannot fit and must be cut");
+    assert!(
+        optional.chars().count() < 40_000,
+        "the optional body must be shorter than its original 40,000 chars, got {}",
+        optional.chars().count()
+    );
+    assert!(
+        optional.contains("truncated"),
+        "a cut body must carry `truncate_chars_tail_preserving`'s marker; \
+         without it the card claims to be the whole design"
+    );
+    assert_eq!(
+        plan.optional_cuts.len(),
+        1,
+        "exactly one section lost text, so exactly one cut is recorded: {plan:?}"
+    );
+    assert_eq!(plan.optional_cuts[0].heading, "Revision 41 — changelog");
+}
+
+/// The NEGATIVE CONTROL: the same fixture with protection switched off must
+/// cut the required sections too. Without this, the test above would pass even
+/// if the fixture simply fitted the ceiling.
+#[tokio::test]
+async fn negative_control_without_protection_required_is_cut_too() {
+    let sections = bounded_fixture();
+    let plan = plan_bounded_rich_prose_with(&sections, RICH_CARD_CEILING, false);
+
+    assert!(
+        plan.bodies[0].is_some(),
+        "with no protection the water-fill must cut ## Context; it stayed \
+         whole, so the fixture does not actually exercise the bound"
+    );
+    assert!(
+        plan.bodies[1].is_some(),
+        "with no protection the water-fill must cut ## Implementation steps; \
+         it stayed whole, so the fixture does not actually exercise the bound"
+    );
+    // And the protected run over the SAME fixture keeps both whole — the two
+    // assertions together are the proof.
+    let protected = plan_bounded_rich_prose(&sections, RICH_CARD_CEILING);
+    assert!(protected.bodies[0].is_none());
+    assert!(protected.bodies[1].is_none());
+}
+
+/// A plan that already fits must render BYTE-IDENTICALLY to the fidelity card.
+/// The bound has to be invisible to every plan that never needed it.
+#[tokio::test]
+async fn short_plan_bounded_render_is_byte_identical() {
+    let sections = vec![
+        ProseSection {
+            heading: Some("Context".to_string()),
+            body: body_of("Context", 400),
+        },
+        ProseSection {
+            heading: Some("Implementation steps".to_string()),
+            body: body_of("Implementation steps", 900),
+        },
+        ProseSection {
+            heading: Some("Notes".to_string()),
+            body: body_of("Notes", 300),
+        },
+    ];
+    let rows = vec!["- [ ] step one".to_string(), "- [ ] step two".to_string()];
+
+    let fidelity =
+        render_plan_card_markdown(Some("Short plan"), Some(&rows), Some(&sections), None)
+            .await
+            .expect("a plan with prose renders a card");
+    let bounded =
+        render_plan_card_markdown_bounded(Some("Short plan"), Some(&rows), Some(&sections), None)
+            .await;
+    let BoundedRichCard::Card(bounded) = bounded else {
+        panic!("a 1,600-char plan fits the 32,768 ceiling and must render a card");
+    };
+
+    assert_eq!(
+        bounded, fidelity,
+        "the bounded render must be byte-identical to the fidelity render for a \
+         plan that fits — otherwise the bound silently changes short cards"
+    );
+    assert!(
+        !bounded.contains("truncated"),
+        "nothing was cut, so no omission marker may appear"
+    );
+}
+
+/// The measured archive case: the required pair ALONE is 85,300 chars, 2.6x the
+/// ceiling. Budgeting cannot fix that, and the planner must say so instead of
+/// producing an over-ceiling body.
+#[tokio::test]
+async fn required_alone_over_ceiling_reports_overflow() {
+    let sections = vec![
+        ProseSection {
+            heading: Some("Context".to_string()),
+            body: body_of("Context", 18_439),
+        },
+        ProseSection {
+            heading: Some("Implementation steps".to_string()),
+            body: body_of("Implementation steps", 66_861),
+        },
+        ProseSection {
+            heading: Some("Revision 41 — changelog".to_string()),
+            body: body_of("Revision 41", 5_000),
+        },
+    ];
+    let plan = plan_bounded_rich_prose(&sections, RICH_CARD_CEILING);
+
+    assert!(
+        plan.required_overflow,
+        "18,439 + 66,861 = 85,300 chars of required prose cannot fit a 32,768 \
+         ceiling, so the planner must report overflow"
+    );
+    assert!(
+        plan.render.is_empty() && plan.bodies.is_empty(),
+        "an overflow must produce NO body: a partial render here would be an \
+         over-ceiling card that silently drops half of ## Implementation steps"
+    );
+
+    // And the renderer refuses rather than shipping the oversized body.
+    let card =
+        render_plan_card_markdown_bounded(Some("Fix CI Ship Process"), None, Some(&sections), None)
+            .await;
+    assert!(
+        matches!(card, BoundedRichCard::Overflow),
+        "the bounded renderer must report Overflow so the caller keeps the \
+         honest degraded classic card"
+    );
+}
