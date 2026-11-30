@@ -47,7 +47,12 @@ impl Tool for TellTool {
          continuing in its own context, so you never re-explain what it already \
          knows. There is no separate resume verb: whatever state the child is \
          in, this is the call. Only the caller's OWN children can be told; an \
-         id belonging to another session is refused.\n\n         Model routing for a restarted child follows the same rule as \
+         id belonging to another session is refused.\n\n         Continuation has a RETENTION BOUND: a finished child's record is kept \
+         for the configured retention window (7 days by default) and then aged \
+         out. Past that window the id can no longer be resolved and the child \
+         cannot be started again — so continue a finished child promptly rather \
+         than leaving it idle for weeks. If a child you expected is gone, the \
+         refusal says so; re-spawn rather than retrying.\n\n         Model routing for a restarted child follows the same rule as \
          `spawn_agent`: the per-call `provider` / `model` arguments win, then \
          the user's config.toml `[agent]` keys `subagent_provider` / \
          `subagent_model`, then the parent session's provider."

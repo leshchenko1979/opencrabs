@@ -78,6 +78,34 @@ pub(crate) fn resolve_agent_id(
     None
 }
 
+/// True when `raw` has the shape of an agent id: exactly the 8 lowercase hex
+/// characters `Uuid::new_v4().to_string()[..8]` mints (`manager.rs:502`).
+///
+/// Deliberately strict. A label is arbitrary prose and a typo'd id is usually
+/// too short or too long, so requiring BOTH the length and the alphabet keeps
+/// the age-out hint off a caller who merely mistyped a label — a false hint
+/// sends it hunting a retention window that was never the problem.
+fn looks_like_agent_id(raw: &str) -> bool {
+    raw.len() == 8
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+/// The clause appended to a no-match message when the caller passed something
+/// id-shaped: the record is gone, and age is the likeliest reason.
+///
+/// Without this the refusal reads identically whether the child never existed
+/// or existed and was swept, and the model's next move differs sharply between
+/// the two — re-spawn, versus give up on a child whose transcript is still on
+/// disk. Retention (`cleanup_stale`) deletes on age alone, so a terminal record
+/// disappears on a schedule the caller cannot see from here.
+const AGED_OUT_HINT: &str = "\n\nThis looks like an agent id. Ids that no longer resolve are usually \
+     records aged out by retention: a finished child's status record is kept for \
+     the retention window (7 days by default) and then swept. If that child has \
+     been idle longer than that, its id cannot be resolved again — spawn a new \
+     one.";
+
 /// Format a helpful error when no agent matches. Lists the caller's own active
 /// agents so the caller can self-correct on the next turn instead of guessing
 /// another string into the void.
@@ -94,8 +122,13 @@ pub(crate) fn unknown_agent_message(
     if active.is_empty() {
         return format!(
             "No sub-agent found with id or label '{}'. \
-             You have no active sub-agents — spawn one first with spawn_agent.",
-            raw
+             You have no active sub-agents — spawn one first with spawn_agent.{}",
+            raw,
+            if looks_like_agent_id(raw) {
+                AGED_OUT_HINT
+            } else {
+                ""
+            }
         );
     }
     let mut listing = String::new();
@@ -107,10 +140,15 @@ pub(crate) fn unknown_agent_message(
     }
     format!(
         "No sub-agent matched '{}'. {} agent{} active:\n{}\n\
-         Call tell or status with the full id from the list above, or the agent's label.",
+         Call tell or status with the full id from the list above, or the agent's label.{}",
         raw,
         active.len(),
         if active.len() == 1 { "" } else { "s" },
-        listing.trim_end()
+        listing.trim_end(),
+        if looks_like_agent_id(raw) {
+            AGED_OUT_HINT
+        } else {
+            ""
+        }
     )
 }
