@@ -1,0 +1,121 @@
+name: Fork trunk gate
+
+# Post-merge gate for the fork's `main` (ship ontology Phase 0, 2026-11-30).
+#
+# WHY A SEPARATE FILE AND NOT A SECOND JOB IN fork-fmt-net.yml.
+# That file's header says, in as many words: "DELIBERATELY NARROW. It checks
+# formatting and nothing else. A second job here would duplicate the carrier and
+# rot: the carrier gate is the authority for lint, test and build, and this file
+# must stay cheap enough that nobody is tempted to disable it." Adding clippy and
+# nextest there would have broken a documented contract and made the one gate
+# nobody wants to disable the expensive one. So the fmt net keeps its single job
+# and this file carries the verdict.
+#
+# WHAT IT IS FOR. The ship ontology's invariants describe a TRUNK VERDICT: a red
+# trunk holds the swap, and a queued manifest's carried verdict is only safe
+# because the trunk is re-proved after landing. Until this file existed, "main is
+# green" was a remembered claim, not a checked one — the only post-merge net was
+# fmt-only, and every lint/test gate lives on the `ci/quick-build-linux` carrier,
+# dispatch-driven, so nothing ran when a commit reached main.
+#
+# WHAT IT IS NOT. It is not the carrier and does not replace it. The carrier is
+# dispatch-driven, carries the full matrix, and is the authority for PR-lane
+# gating. This runs on every push to main and answers one question: did the tree
+# that just landed compile, lint and pass?
+#
+# DELIBERATELY SIMPLE. No stallwatch, no sccache, no cache tuning, no matrix.
+# Those are hard-won on the carrier for the carrier's workload (a dispatch that
+# may sit queued for an hour behind another run); a push-triggered gate that runs
+# for minutes does not need them, and copying them would be the same rot the fmt
+# net warns about. If this ever needs a watchdog, add it then, with the
+# measurement that justifies it.
+#
+# TOOLCHAIN. Pinned to 1.100.0 with `dtolnay/rust-toolchain@master` + explicit
+# `toolchain:`, exactly as fork-fmt-net.yml and ci-lane-impl.yml do. A floating
+# toolchain would report drift the carrier gate does not have. Advancing the pin
+# means bumping all three files in the same change.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-trunk-gate-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # THE VERDICT TESTS WHAT WE SHIP. The carrier resolves this from
+  # quick-build-linux.yml's dispatch default at its own ref; here it is inlined
+  # because a push-triggered workflow has no carrier ref to read from. It MUST
+  # be kept in step with that default — a trunk gate on a different feature set
+  # is gating a tree nobody ships. Measured 2026-11-30:
+  # `telegram,code-graph,browser,eval`.
+  FEATURES: telegram,code-graph,browser,eval
+
+jobs:
+  lint:
+    name: main is clippy-clean
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install system deps (pkg-config, ALSA dev, clang)
+        # libasound2-dev is what local-stt/local-tts need (cpal -> alsa-sys) and
+        # pkg-config is what alsa-sys needs to compile at all. clang stays: a
+        # build script may invoke cc/clang for a C dependency, and that is not
+        # visible from this file.
+        run: sudo apt-get update -qq && sudo apt-get install -y pkg-config libasound2-dev clang
+
+      - name: Install Rust toolchain (pinned, matches fork-fmt-net.yml)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.0
+          components: clippy
+
+      - name: Clippy
+        # Same selector as the carrier's lint leg, so this gate and the PR gate
+        # disagree about nothing: `--benches` because the tree declares two
+        # `harness = false` bench targets that nothing else compiles, and
+        # `-D warnings` because a warning that does not fail is a warning nobody
+        # reads. Measured carrier wall for this step: 2.0–10.9 min, so 30m is
+        # ~2.7x the observed max.
+        timeout-minutes: 30
+        run: cargo clippy --locked --lib --bins --tests --benches --all-features -- -D warnings
+
+  test:
+    name: main passes nextest
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install system deps (pkg-config, ALSA dev, clang)
+        run: sudo apt-get update -qq && sudo apt-get install -y pkg-config libasound2-dev clang
+
+      - name: Install Rust toolchain (pinned, matches fork-fmt-net.yml)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.0
+
+      - name: Install nextest
+        uses: taiki-e/install-action@nextest
+
+      - name: cargo nextest run
+        # `--cargo-profile ci`, NOT `--profile ci`: nextest's `--profile` selects
+        # a NEXTEST profile (a config section) and would look for `[profile.ci]`
+        # in .config/nextest.toml, where it is not. The carrier learned this the
+        # hard way; the flag is copied deliberately.
+        timeout-minutes: 40
+        run: cargo nextest run --locked --cargo-profile ci --no-default-features --features "$FEATURES"
+
+      - name: Doctests
+        # nextest runs libtest binaries only and NEVER runs doctests, so without
+        # this step those examples silently stop being tested. The carrier closes
+        # the same gap with the same step.
+        timeout-minutes: 20
+        run: cargo test --locked --doc --no-default-features --features "$FEATURES"
