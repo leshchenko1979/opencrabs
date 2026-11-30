@@ -681,15 +681,19 @@ fn render_hit(path: &Path, lines: &[&str], idx: usize, opts: Opts) -> String {
     let end = (idx + ctx + 1).min(lines.len());
     let mut out = String::new();
 
-    for offset in start..end {
-        if offset > start {
+    // Enumerate the slice rather than ranging over indices: clippy's
+    // `needless_range_loop` is right that this is clearer, and `-D warnings`
+    // makes it a build error.
+    for (i, line) in lines[start..end].iter().enumerate() {
+        let offset = start + i;
+        if i > 0 {
             out.push('\n');
         }
         let sep = if offset == idx { ':' } else { '-' };
         if opts.line_numbers {
-            out.push_str(&format!("{p}{sep}{}{sep}{}", offset + 1, lines[offset]));
+            out.push_str(&format!("{p}{sep}{}{sep}{line}", offset + 1));
         } else {
-            out.push_str(&format!("{p}{sep}{}", lines[offset]));
+            out.push_str(&format!("{p}{sep}{line}"));
         }
     }
 
