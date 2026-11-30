@@ -288,9 +288,10 @@ impl AwaitTool {
             ));
         }
         if subject != "run" && input.get("pattern").is_some() {
-            return Ok(ToolResult::error(format!(
+            return Ok(ToolResult::error(
                 "'pattern' applies only to subject='run'. A park returns nothing to match."
-            )));
+                    .to_string(),
+            ));
         }
 
         // ── The blocking path: run + wait_secs, only ──
@@ -720,10 +721,10 @@ fn resolve_run(context: &ToolExecutionContext, run_id: &str) -> Option<RunPaths>
 /// The status-file fallback matters: `resolve_agent_id` rehydrates a disk-only
 /// child, so "absent from the roster" is NOT "gone".
 fn child_resolves(context: &ToolExecutionContext, agent_id: &str) -> bool {
-    if let Some(mgr) = context.subagent_manager.as_ref() {
-        if mgr.get_state(agent_id).is_some() {
-            return true;
-        }
+    if let Some(mgr) = context.subagent_manager.as_ref()
+        && mgr.get_state(agent_id).is_some()
+    {
+        return true;
     }
     WorkStatus::read(agent_id).is_some()
 }
