@@ -67,6 +67,11 @@ pub use spawn::{completion_message, live_cap_refusal};
 // surface (E0364). It is re-exported at crate scope only, which is what
 // `child_watchdog` needs to render a progress line.
 pub(crate) use progress::snapshot_line;
+// The same E0364 rule again: the silence clock's activity signal is a
+// `pub(crate)` item, so it rides a `pub(crate) use` rather than the `pub use`
+// surface. `child_watchdog` names it from here instead of reaching into the
+// module, which is what keeps the surface list the only production path.
+pub(crate) use progress::{Activity, activity_of};
 // Same reason, and the same E0364 rule: `pub(crate)` cannot ride `pub use`.
 // The host half reaches `resolve_child_dir` through its own module path, so
 // this alias exists for the integration tests that drive it directly.

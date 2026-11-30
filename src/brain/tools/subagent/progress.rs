@@ -16,7 +16,7 @@
 //! what it had done; that full render moved with the reader tool.
 
 use super::ledger;
-use crate::brain::agent::service::work_status::WorkStatus;
+use crate::brain::agent::service::work_status::{WorkState, WorkStatus};
 
 /// How long ago the agent spawned, in the coarsest useful unit.
 pub(crate) fn elapsed_label(spawned_at: &str) -> String {
@@ -105,5 +105,79 @@ pub(crate) fn snapshot_line(agent_id: &str) -> Option<String> {
         None
     } else {
         Some(first.to_string())
+    }
+}
+
+/// When a child last DID something, and what its own record says about it
+/// (#1145).
+///
+/// The silence watchdog used to fingerprint `SubAgent::output`, which is
+/// written only at a ROUND boundary (`update_output`) and on the terminal path.
+/// A child doing ninety-eight tool calls inside one round therefore never moved
+/// it, so the clock stayed at the child's birth and `quiet_for` reported the
+/// child's AGE as its idle time — measured live as "quiet for 1h01m" about a
+/// child whose newest file was three minutes old.
+///
+/// This is the signal that actually moves inside a round. Two sources, both
+/// written by the child itself as it works:
+///
+/// - the **progress snapshot's `updated_at`**, restamped by the spawn loop's
+///   progress callback on EVERY `ToolStarted` (`update_progress_tool_count`)
+///   and again at each round boundary;
+/// - the **newest ledger entry's `ts`**, appended by `report_progress` — and
+///   the one per-call signal the RESUME loop leaves, since it carries no
+///   progress callback at all.
+///
+/// The newest of the two wins, so a child is as active as its most recent
+/// evidence. `at == None` means nothing has been recorded at all, which is the
+/// truth for a brand-new child and the reason the watchdog falls back to
+/// `spawned_at` there.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Activity {
+    /// The newest instant the child demonstrably acted.
+    pub at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Which signal produced [`Self::at`], named in the notice so a parent can
+    /// see WHAT was measured instead of being told a duration on trust.
+    pub source: Option<&'static str>,
+    /// The state the child's OWN status record carries. Memory holds the state
+    /// the run loop last wrote; the record is what survives the process, so a
+    /// disagreement between the two is worth reporting rather than hiding.
+    pub recorded_state: Option<WorkState>,
+}
+
+/// Gather [`Activity`] for one child (#1145).
+///
+/// Cheap by construction: one bounded tail read of the ledger (never the whole
+/// file — see [`ledger::tail_last`]) and one small status read. Called once per
+/// child per watchdog tick, so neither read may scale with history.
+pub(crate) fn activity_of(agent_id: &str) -> Activity {
+    let mut at: Option<chrono::DateTime<chrono::Utc>> = None;
+    let mut source = None;
+
+    if let Some(entry) = ledger::tail_last(agent_id)
+        && let Ok(ts) = chrono::DateTime::parse_from_rfc3339(&entry.ts)
+    {
+        at = Some(ts.with_timezone(&chrono::Utc));
+        source = Some("progress ledger");
+    }
+
+    let status = WorkStatus::read(agent_id);
+    if let Some(ts) = status
+        .as_ref()
+        .and_then(|s| s.progress.as_ref())
+        .and_then(|p| p.updated_at.as_deref())
+        && let Ok(ts) = chrono::DateTime::parse_from_rfc3339(ts)
+    {
+        let ts = ts.with_timezone(&chrono::Utc);
+        if at.is_none_or(|prev| ts > prev) {
+            at = Some(ts);
+            source = Some("tool-call snapshot");
+        }
+    }
+
+    Activity {
+        at,
+        source,
+        recorded_state: status.map(|s| s.state),
     }
 }
