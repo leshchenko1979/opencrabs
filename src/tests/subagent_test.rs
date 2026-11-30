@@ -491,7 +491,7 @@ mod tell_tool {
     /// `Uuid::new_v4()` calls, which made every one of these tests exercise a
     /// cross-session send without meaning to — exactly the case the gate
     /// refuses.
-
+    ///
     /// `tell` needs the parent registry only for the branch that STARTS a
     /// finished child again; every delivery into a live child short-circuits
     /// before it, so an empty registry is the honest fixture here.
@@ -2231,8 +2231,8 @@ mod mid_round_steering {
                 include_str!("../brain/tools/subagent_host/spawn.rs"),
             ),
             (
-                "subagent_host/resume.rs",
-                include_str!("../brain/tools/subagent_host/resume.rs"),
+                "subagent_host/resume_run.rs",
+                include_str!("../brain/tools/subagent_host/resume_run.rs"),
             ),
         ] {
             assert!(

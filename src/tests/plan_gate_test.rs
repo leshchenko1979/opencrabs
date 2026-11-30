@@ -704,8 +704,8 @@ fn every_production_child_registry_site_uses_the_gated_constructor() {
             include_str!("../brain/tools/subagent_host/spawn.rs"),
         ),
         (
-            "subagent_host/resume.rs",
-            include_str!("../brain/tools/subagent_host/resume.rs"),
+            "subagent_host/resume_run.rs",
+            include_str!("../brain/tools/subagent_host/resume_run.rs"),
         ),
     ] {
         assert!(
@@ -731,7 +731,7 @@ fn the_plan_review_exception_is_not_a_label_comparison() {
          text (#1075); the typed `plan_review` grant field carries it instead"
     );
 
-    let resume_src = include_str!("../brain/tools/subagent_host/resume.rs");
+    let resume_src = include_str!("../brain/tools/subagent_host/resume_run.rs");
     assert!(
         !resume_src.contains("PLAN_REVIEW_LABEL"),
         "resume must take the exception from the persisted grant, never the \

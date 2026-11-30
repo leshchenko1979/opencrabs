@@ -887,11 +887,14 @@ impl SubAgentManager {
 
     /// Register a blocking wait on `id`.
     ///
-    /// **No production caller today.** The `status` read deliberately does not
-    /// register a waiter: it must not suppress the child's own completion push,
-    /// so a completion caught inline is also delivered (one duplicate, never a
-    /// leaked-waiter coma). These survive for `await`'s block mode, which does
-    /// own the in-turn wait. Do not read their existence as "a tool uses this".
+    /// The `status` TOOL deliberately does not register one: a model-facing
+    /// read must not suppress the child's own completion push, so a completion
+    /// caught inline is also delivered (one duplicate, never a leaked-waiter
+    /// coma). The production caller is `wait_until_settled`
+    /// (`subagent_host/status.rs`) via `WaitGuard` — the inline-collect path
+    /// that spawns a child and renders its result in-turn, where a second copy
+    /// arriving as an injected message is the bug (#1036). It is not `await`:
+    /// `await` blocks on runs, never on a child.
     ///
     /// Paired with [`Self::leave_wait`]. Taken before the first state check so
     /// an agent finishing during the wait still sees the waiter and skips the

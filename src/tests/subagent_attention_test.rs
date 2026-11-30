@@ -216,7 +216,7 @@ fn every_child_prompt_carries_the_answer_channel() {
     // has been told it has no answer channel guesses instead of asking.
     for rel in [
         "src/brain/tools/subagent_host/spawn.rs",
-        "src/brain/tools/subagent_host/resume.rs",
+        "src/brain/tools/subagent_host/resume_run.rs",
     ] {
         let src = std::fs::read_to_string(repo_path(rel))
             .unwrap_or_else(|e| panic!("cannot read {rel}: {e}"));
