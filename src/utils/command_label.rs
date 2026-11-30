@@ -96,16 +96,21 @@ pub fn bash_flow_label(command: &str, cap: usize) -> String {
 
     // R0 — lossless in the sense that matters: the preamble is already gone and
     // plumbing never said what the call did.
-    let r0: Vec<String> = segments
+    let stripped: Vec<String> = segments
         .iter()
         .filter_map(|s| strip_plumbing(s))
         .map(|s| compress_paths(&s))
         .collect();
-    let r0_label = if r0.is_empty() {
-        compress_paths(&segments.join("; "))
+    // A command that is nothing BUT delivery still has to render as something
+    // (a blank row reads as broken). The fallback is the raw segments, and it
+    // becomes `r0` rather than a one-off label so every later rung descends on
+    // real text — building R1/R2 from an empty `stripped` would hand back "".
+    let r0: Vec<String> = if stripped.is_empty() {
+        segments.iter().map(|s| compress_paths(s)).collect()
     } else {
-        r0.join("; ")
+        stripped
     };
+    let r0_label = r0.join("; ");
     if fits(&r0_label, cap) {
         return r0_label;
     }
@@ -249,7 +254,7 @@ fn shorten_segment(segment: &str) -> String {
 /// `None` means the segment was pure plumbing and carries no label content.
 fn strip_plumbing(segment: &str) -> Option<String> {
     let mut s = segment.trim().to_string();
-    if s.is_empty() || is_exit_echo(&s) || s == "true" || s == ":" {
+    if s.is_empty() || is_delivery_echo(&s) || s == "true" || s == ":" {
         return None;
     }
 
@@ -275,7 +280,7 @@ fn strip_plumbing(segment: &str) -> Option<String> {
         break;
     }
 
-    if s.is_empty() || is_exit_echo(&s) {
+    if s.is_empty() || is_delivery_echo(&s) {
         return None;
     }
     Some(s)
@@ -296,25 +301,61 @@ fn is_head_or_tail(spec: &str) -> bool {
     })
 }
 
-/// `echo "RC=$?"` and its spellings: the exit status, already reported by the
-/// tool result, restated as text.
-fn is_exit_echo(segment: &str) -> bool {
+/// An `echo` that only narrates: the exit status, or a printed header.
+///
+/// Both are the same class as the `cd` preamble — they say where the run
+/// happened or that it finished, never what it did — and both are already
+/// delivered by the tool result, so a label repeating them spends its one line
+/// on nothing. Observed on a real flow card: `cd /x && git push 2>&1 | tail -5
+/// && git log --oneline -1; echo "RC=$?"` labelled as `echo "--- push ---"`,
+/// because the header echo was the only segment left with any length to it.
+///
+/// Dropped HERE and not in `command_label`, deliberately: a TUI row has a wide
+/// field and an operator scanning it may want the separator, while a flow row
+/// has one line and needs the work. That divergence is the point of the two
+/// functions.
+fn is_delivery_echo(segment: &str) -> bool {
     let Some(rest) = segment.trim().strip_prefix("echo") else {
         return false;
     };
     let rest = rest.trim();
-    if !rest.contains("$?") {
+    if rest.is_empty() {
         return false;
     }
-    let residue: String = rest
+    is_exit_status_echo(rest) || is_label_echo(rest)
+}
+
+/// `echo "RC=$?"`, `echo RC_GATE=$?`, `echo exit=$?` — the exit status, which
+/// the tool result already reports as data.
+fn is_exit_status_echo(payload: &str) -> bool {
+    if !payload.contains("$?") {
+        return false;
+    }
+    // What is left once the status and its punctuation are gone: empty for a
+    // bare `$?`, an identifier for the named spellings (`RC_GATE=$?`).
+    let residue: String = payload
         .chars()
         .filter(|c| !c.is_whitespace() && !matches!(c, '"' | '\'' | '$' | '?' | '='))
         .collect();
-    residue.is_empty()
-        || residue.eq_ignore_ascii_case("rc")
-        || residue.eq_ignore_ascii_case("exit")
-        || residue.eq_ignore_ascii_case("code")
-        || residue.eq_ignore_ascii_case("status")
+    residue.is_empty() || is_shell_name(&residue)
+}
+
+/// An `echo` that prints text and does nothing else.
+///
+/// Kept when it WRITES — `strip_plumbing` has already removed the `/dev/null`
+/// and `2>&1` suffixes, so any `>` still here points at a real file and the
+/// echo is a file operation. Kept too when it substitutes (`$(…)`, backticks):
+/// `echo "$(cat f)"` can be the only place a value appears. `echo "$VAR"` is
+/// not kept, because printing a variable is still only narration.
+fn is_label_echo(payload: &str) -> bool {
+    let text = payload.trim();
+    if text.is_empty() {
+        return false;
+    }
+    if text.contains('>') {
+        return false;
+    }
+    !text.contains("$(") && !text.contains('`')
 }
 
 /// Is this segment a bare directory change and nothing else?

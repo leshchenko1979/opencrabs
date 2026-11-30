@@ -302,6 +302,73 @@ fn flow_label_clips_a_cyrillic_overflow_by_bytes_not_chars() {
 }
 
 #[test]
+fn flow_label_drops_a_header_echo() {
+    // The reported shape: the only segment with length left was the narration,
+    // so the row read `echo "--- push ---"` and named nothing the call did.
+    let cmd = "cd /tmp/x && git push origin main 2>&1 | tail -5 && git log --oneline -1; echo \"--- push ---\"";
+    let out = bash_flow_label(cmd, BASH_LABEL_CAP);
+    assert!(
+        !out.contains("--- push ---"),
+        "a header echo must not win the label, got: {out:?}"
+    );
+    assert!(
+        out.contains("git push origin main"),
+        "the work must survive the header echo, got: {out:?}"
+    );
+}
+
+#[test]
+fn flow_label_drops_a_named_exit_echo() {
+    // `RC_GATE=$?` slipped through the old bare-`RC` residue check, so the
+    // spelling that this fleet actually uses was the one that survived.
+    for payload in ["RC=$?", "RC_GATE=$?", "exit=$?", "code=$?", "$?"] {
+        let cmd = format!("cd /tmp/x && grep -c foo out.txt; echo \"{payload}\"");
+        let out = bash_flow_label(&cmd, BASH_LABEL_CAP);
+        assert!(
+            !out.contains("echo"),
+            "exit echo {payload:?} must be dropped, got: {out:?}"
+        );
+        assert!(
+            out.contains("grep -c foo out.txt"),
+            "the work must survive {payload:?}, got: {out:?}"
+        );
+    }
+}
+
+#[test]
+fn flow_label_keeps_an_echo_that_writes() {
+    // Not narration: by the time `strip_plumbing` runs, `/dev/null` suffixes are
+    // already gone, so a remaining `>` points at a real file and the echo is a
+    // file operation whose target names the work.
+    let out = bash_flow_label("cd /tmp/x && echo done > /tmp/stamp.txt", BASH_LABEL_CAP);
+    assert!(
+        out.contains("stamp.txt"),
+        "a redirect target must survive, got: {out:?}"
+    );
+}
+
+#[test]
+fn flow_label_keeps_an_echo_that_substitutes() {
+    // `echo "$(cat f)"` can be the only place that value appears.
+    let out = bash_flow_label("cd /tmp/x && echo \"$(cat results.txt)\"", BASH_LABEL_CAP);
+    assert!(
+        out.contains("results.txt"),
+        "a command substitution must survive, got: {out:?}"
+    );
+}
+
+#[test]
+fn the_tui_label_still_keeps_a_header_echo() {
+    // Deliberate divergence: a TUI row has a wide field and a separator an
+    // operator may want; a flow row has one line and needs the work. If these
+    // two ever agree here, one of them has drifted.
+    assert_eq!(
+        command_label("cd /srv && make && echo \"--- build done ---\""),
+        "make; echo \"--- build done ---\""
+    );
+}
+
+#[test]
 fn flow_label_of_a_command_that_is_all_plumbing_is_not_empty() {
     // `strip_plumbing` returns `None` for every segment here, so R0 has nothing
     // left and the ladder falls back to the raw segments. An all-plumbing
