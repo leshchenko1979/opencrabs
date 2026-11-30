@@ -20,6 +20,22 @@ readme = "README.md"
 
 [dependencies]
 subagent-core = { path = "crates/subagent-core" }
+
+# CodeMode sandbox (issue #1127). monty-pool drives a `monty subprocess` worker
+# over framed stdio; the interpreter itself never links into this binary, so a
+# sandbox crash (stack overflow, allocator abort) kills a child, not the daemon.
+#
+# Exact pins, and NOT the git tag: 1.7.0 is the crates.io publish of tag v1.7.0
+# (every monty crate's .cargo_vcs_info.json names commit
+# 46a2daa8a6273216bd3969d23576bfcfa998b460, the tagged commit), while a git pin
+# is stripped at `cargo publish` — see the WhatsApp note below.
+#
+# No `monty-runtime` dependency on purpose: it is [[bin]]-only (Cargo warns it is
+# "missing a lib target") and exists solely to build the `monty` worker, which
+# this crate resolves at runtime (OPENCRABS_MONTY_BIN, else `monty` on PATH).
+monty-pool = { version = "=1.7.0" }
+monty-types = { version = "=1.7.0", features = ["tzdb"] }
+monty-proto = { version = "=1.7.0" }
 # Async Runtime
 tokio = { version = "1.43", features = ["full"] }
 tokio-util = { version = "0.7", features = ["codec"] }
