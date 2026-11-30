@@ -266,11 +266,11 @@ fn strip_plumbing(segment: &str) -> Option<String> {
         if changed {
             continue;
         }
-        if let Some(pos) = trimmed.rfind('|') {
-            if is_head_or_tail(trimmed[pos + 1..].trim()) {
-                s = trimmed[..pos].trim_end().to_string();
-                continue;
-            }
+        if let Some(pos) = trimmed.rfind('|')
+            && is_head_or_tail(trimmed[pos + 1..].trim())
+        {
+            s = trimmed[..pos].trim_end().to_string();
+            continue;
         }
         break;
     }
