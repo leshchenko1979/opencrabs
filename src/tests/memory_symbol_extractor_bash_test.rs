@@ -9,7 +9,9 @@
 
 #![cfg(feature = "code-graph")]
 
-use crate::memory::symbol_extractor::{BashCorpus, SymbolExtractor, SymbolKind};
+use crate::memory::symbol_extractor::{
+    BashCorpus, GRAPH_SEMANTICS_VERSION, SymbolExtractor, SymbolKind,
+};
 use std::path::PathBuf;
 
 /// (i) A bash function definition yields a `Function` symbol.
@@ -246,4 +248,32 @@ source lib/common.sh
         imports.contains(&"./other.sh"),
         "`. ./other.sh` must be an import, got {imports:?}"
     );
+}
+
+/// The version contract for bash (#1094): extraction ADDS rows and makes no
+/// stored row wrong, so `GRAPH_SEMANTICS_VERSION` must stay at 4.
+///
+/// This is the mechanism, not a preference. Before #1094 `Language::for_path`
+/// returned `None` for `.sh`/`.bash`/extensionless, so no bash file was ever
+/// passed to `extract_and_store` and none was ever stamped — its stamp is
+/// `None`. The re-extract gate in `memory::index` compares
+/// `graph_semantics_version(key) != Some(GRAPH_SEMANTICS_VERSION)`, and
+/// `None != Some(4)` is already true, so every bash file re-extracts on the
+/// first pass that reads it WITHOUT a bump. The Rust, Python and markdown
+/// walks are byte-identical to the tree this branched from, so a bump would
+/// re-extract the whole already-stamped corpus to rewrite byte-identical rows.
+///
+/// Pinned as a compile-time assertion, matching the #1074 test's style: raising
+/// the constant for a reason that does not change what an already-stamped file
+/// stores must fail the BUILD, not quietly cost a full re-index at runtime.
+#[test]
+fn test_bash_does_not_bump_graph_semantics_version() {
+    const {
+        assert!(
+            GRAPH_SEMANTICS_VERSION == 4,
+            "#1094 (bash) adds rows and makes no stored row wrong; a bump forces \
+             a whole-corpus re-extract for byte-identical output. Bump only when \
+             an already-stamped file's rows actually change."
+        )
+    };
 }

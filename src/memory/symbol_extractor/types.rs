@@ -80,19 +80,31 @@ pub struct CallEdge {
 /// 4 — #1074: markdown files enter the graph. A `.md` file previously carried
 ///     no stamp either, so this bump is what makes the ~450 already-indexed
 ///     documents re-extract instead of staying structurally invisible forever.
-/// 5 — #1094: bash enters the graph. `.sh`/`.bash` files and extensionless
-///     scripts with a shell shebang were "not a source file" before, so they
-///     carry no stamp; the bump is owed anyway because bash emits a DIFFERENT
-///     SHAPE of row than every earlier language — closed-world callee
-///     resolution against a symbol table, `source`/`.` as imports — and
-///     `GRAPH_SEMANTICS_VERSION` is the one contract that says which semantics
-///     a stored row came from. A file whose bytes never change must be
-///     re-extracted under the new semantics rather than keep rows that the
-///     current extractor would not have written; stamping 5 from this base is
-///     what makes that happen, and it also keeps two branches that both add a
-///     language from stamping the same number from different bases (the exact
-///     silent-empty failure #1074 documented).
-pub(crate) const GRAPH_SEMANTICS_VERSION: u32 = 5;
+/// #1094 (bash) deliberately does NOT bump this to 5, and the reason is
+/// mechanical rather than stylistic. This constant's contract is "bump when a
+/// change makes already-stored rows WRONG"; bash adds rows and makes none
+/// wrong:
+///
+/// - The Rust, Python and markdown walks are byte-identical to the tree this
+///   branched from, and [`Language::for_source`] falls through to
+///   [`Language::for_path`] for their suffixes, so every `.rs`/`.py`/`.md`
+///   file produces exactly the symbols, edges and imports it produced under 4.
+/// - No bash file was ever stamped. Before #1094 `for_path` returned `None`
+///   for `.sh`/`.bash`/extensionless, so `is_parseable_source` was false,
+///   `extract_and_store` never ran, and `stamp_graph_semantics` was never
+///   called for one. Its stamp is therefore `None`.
+/// - The re-extract gate in `memory::index` compares
+///   `graph_semantics_version(key) != Some(GRAPH_SEMANTICS_VERSION)`, and
+///   `None != Some(4)` is true. An unstamped bash file already re-extracts on
+///   the first pass that reads it — at 4.
+///
+/// So a 4 → 5 bump would buy bash nothing (it enters either way) while forcing
+/// every already-stamped `.rs`/`.py`/`.md` file in the corpus to be re-parsed
+/// and rewritten with byte-identical rows: a cost proportional to the whole
+/// corpus for no change in what is stored. The #1074 bump this follows was
+/// owed for the opposite reason — markdown *changed* the rows of files that
+/// already had a stamp.
+pub(crate) const GRAPH_SEMANTICS_VERSION: u32 = 4;
 
 /// The grammar a file is parsed with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
