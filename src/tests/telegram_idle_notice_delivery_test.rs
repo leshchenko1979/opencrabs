@@ -112,28 +112,35 @@ fn test_bot(server: &mockito::ServerGuard) -> teloxide::Bot {
     .set_api_url(server.url().parse().unwrap())
 }
 
-/// One message-shaped mock per send/edit endpoint, plus a `True` catch-all for
-/// reactions and chat actions.
+/// One message-shaped mock per endpoint the delivery leg can reach, each with
+/// an EXACT expectation, plus a `True` catch-all for chat actions.
 ///
-/// ORDER IS LOAD-BEARING: mockito resolves a request to the LAST matching mock
-/// when no candidate is missing hits, and every mock here is `expect_at_least(0)`
-/// (so none is ever "missing"). The catch-all is therefore created FIRST, and
-/// the endpoint-specific mocks after it, so a `SendMessage` never falls through
-/// to the `True` body — which does not decode as a `Message` and reads as a
-/// network error to the delivery leg.
+/// Expectations are EXACT (`expect(N)`, `expect(0)` for the endpoints the arm
+/// must NOT touch) because that is what makes `matched()` a real verdict:
+/// `expect_at_least(0)` is trivially true at zero hits — `matched_hits` reads
+/// `hits >= min` with `min = 0` — so a floor-of-zero mock reports "matched" on
+/// a wire that was never touched, and the live-turn arm's negative assertion
+/// (`!send.matched()`) would fail on every run while the dead-turn arm's
+/// positive wait would pass without a single request (measured, gate round 1:
+/// 46454303031 — the live arm panicked and the dead arm passed vacuously).
+///
+/// ORDER IS LOAD-BEARING: mockito resolves a request to the FIRST matching
+/// mock that still expects hits, else the LAST matching mock in definition
+/// order (docs.rs/mockito, `handle_request`). The endpoint-specific mocks are
+/// created FIRST with exact budgets, so a `SendMessage` consumes its own mock
+/// while it still has hits left; the catch-all is created LAST so requests
+/// beyond an endpoint's budget fall through to `True` — which does not decode
+/// as a `Message` and would read as a network error to the delivery leg. The
+/// catch-all stays `expect_at_least(0)` because chat actions are
+/// uncountable noise, never an assertion target.
 ///
 /// Method segments are matched case-insensitively: teloxide 0.17 sends
 /// PascalCase (`SendMessage`), the Bot API docs use lowercase.
-async fn mocked_server() -> (mockito::ServerGuard, mockito::Mock, mockito::Mock) {
+async fn mocked_server(
+    send_expect: usize,
+    edit_expect: usize,
+) -> (mockito::ServerGuard, mockito::Mock, mockito::Mock) {
     let mut server = mockito::Server::new_async().await;
-    server
-        .mock("POST", mockito::Matcher::Regex(r"(?i)bot.*".to_string()))
-        .with_status(200)
-        .with_header("content-type", "application/json")
-        .with_body(r#"{"ok":true,"result":true}"#)
-        .expect_at_least(0)
-        .create_async()
-        .await;
     let send = server
         .mock(
             "POST",
@@ -142,7 +149,7 @@ async fn mocked_server() -> (mockito::ServerGuard, mockito::Mock, mockito::Mock)
         .with_status(200)
         .with_header("content-type", "application/json")
         .with_body(MESSAGE_JSON)
-        .expect_at_least(0)
+        .expect(send_expect)
         .create_async()
         .await;
     let edit = server
@@ -153,6 +160,15 @@ async fn mocked_server() -> (mockito::ServerGuard, mockito::Mock, mockito::Mock)
         .with_status(200)
         .with_header("content-type", "application/json")
         .with_body(MESSAGE_JSON)
+        .expect(edit_expect)
+        .create_async()
+        .await;
+    // Created LAST: it only ever answers what the exact mocks above decline.
+    server
+        .mock("POST", mockito::Matcher::Regex(r"(?i)bot.*".to_string()))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(r#"{"ok":true,"result":true}"#)
         .expect_at_least(0)
         .create_async()
         .await;
@@ -243,7 +259,13 @@ fn the_flag_opens_live_and_is_cleared_inside_the_terminal_take() {
 async fn a_live_turn_queues_the_notice_and_delivers_nothing() {
     let _guard = crate::channels::telegram::governor::test_support::registry_guard().await;
     let prev = pin_config();
-    let (server, send, edit) = mocked_server().await;
+    // `expect(0)` on BOTH endpoints is the arm's own assertion surface: the
+    // budget must still be INTACT when the test ends, because the Queue arm's
+    // verdict is "nothing reached the wire" — and with an exact budget of zero
+    // `matched()` reads false until a hit lands (a floor-of-zero mock reads
+    // true always, see `mocked_server`'s doc). The 500 ms sleep gives a
+    // wrongly-spawned delivery task time to reach the wire before the verdict.
+    let (server, send, edit) = mocked_server(0, 0).await;
     let bot = test_bot(&server);
     let tg = Arc::new(TelegramState::new());
     let dir = tempfile::tempdir().expect("tempdir");
@@ -290,7 +312,11 @@ async fn a_live_turn_queues_the_notice_and_delivers_nothing() {
 async fn a_dead_turn_delivers_the_notice_through_the_shared_drain() {
     let _guard = crate::channels::telegram::governor::test_support::registry_guard().await;
     let prev = pin_config();
-    let (server, send, edit) = mocked_server().await;
+    // `expect(1)` on SendMessage is the card's OWN wire shape: rich pinned off
+    // → `try_send_intermediate_rich` returns `None` → the HTML fallback sends
+    // the card as ONE `send_html_or_plain` chunk. The wait loop polls for the
+    // hit; the final `send.assert()` then makes the count load-bearing.
+    let (server, send, edit) = mocked_server(1, 0).await;
     let bot = test_bot(&server);
     let tg = Arc::new(TelegramState::new());
     let dir = tempfile::tempdir().expect("tempdir");
@@ -320,6 +346,13 @@ async fn a_dead_turn_delivers_the_notice_through_the_shared_drain() {
         delivered,
         "the dead-turn arm must DELIVER the card (#1140) — 3 of 6 idle-merge \
          notices were lost when it only queued into a queue with no drainer"
+    );
+    // The exact budget makes the count load-bearing: the card lands as EXACTLY
+    // one SendMessage and zero edits (rich pinned off, nothing to edit).
+    send.assert_async().await;
+    assert!(
+        !edit.matched_async().await,
+        "no edit leg may fire for a standalone card on the HTML floor"
     );
     assert!(
         queued_notices(&state).is_empty(),
