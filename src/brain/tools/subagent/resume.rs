@@ -93,7 +93,12 @@ pub struct ResumeRun {
     pub cancel_token: CancellationToken,
     /// Receiver half of the steering channel, handed to the run loop. The
     /// sender is already installed on the roster entry by `prepare_resume`.
-    pub input_rx: mpsc::UnboundedReceiver<String>,
+    ///
+    /// Behind a lock for the same reason as `ChildLaunch::input_rx` (#1121):
+    /// the parked branch below and the resumed engine's message-queue callback
+    /// both drain it, and one receiver behind one lock is what keeps a message
+    /// from being consumed twice or lost between them.
+    pub input_rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<String>>>,
 }
 
 /// Start the resumed round's run loop and install the join handle.
@@ -138,7 +143,8 @@ pub fn start_resume(manager: Arc<SubAgentManager>, run: ResumeRun) {
     // for `set_join_handle` below.
     let task_manager = manager.clone();
     let agent_id_clone = agent_id.clone();
-    let mut input_rx = input_rx;
+    // #1121: `input_rx` is an `Arc<Mutex<_>>` now, shared with the resumed
+    // engine's queue callback; the task below moves the Arc, not the receiver.
 
     let handle = tokio::spawn(async move {
         tracing::info!("Sub-agent {} resuming: {}", agent_id_clone, full_prompt);
@@ -216,14 +222,21 @@ pub fn start_resume(manager: Arc<SubAgentManager>, run: ResumeRun) {
                         agent_id_clone
                     );
 
-                    let next = tokio::select! {
-                        msg = input_rx.recv() => msg,
-                        _ = cancel_clone.cancelled() => {
-                            tracing::info!(
-                                "Sub-agent {} cancelled while waiting for input",
-                                agent_id_clone
-                            );
-                            None
+                    // The guard covers the whole select (#1121): the resumed
+                    // engine's message-queue callback drains the SAME receiver
+                    // mid-round, so the parked branch must not sit in `recv`
+                    // alongside it.
+                    let next = {
+                        let mut rx = input_rx.lock().await;
+                        tokio::select! {
+                            msg = rx.recv() => msg,
+                            _ = cancel_clone.cancelled() => {
+                                tracing::info!(
+                                    "Sub-agent {} cancelled while waiting for input",
+                                    agent_id_clone
+                                );
+                                None
+                            }
                         }
                     };
 

@@ -569,7 +569,12 @@ pub struct ChildLaunch {
     /// The input channel the roster entry will expose.
     pub input_tx: mpsc::UnboundedSender<String>,
     /// Receiver half, handed to the run loop.
-    pub input_rx: mpsc::UnboundedReceiver<String>,
+    ///
+    /// Behind a lock because TWO places drain it (#1121): the parked branch
+    /// below, and the child engine's message-queue callback, which is what
+    /// lets `send_input` reach a child that is still mid-round. One receiver,
+    /// one lock, so a message is never consumed by both or lost between them.
+    pub input_rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<String>>>,
 }
 
 /// Register the child, start its run loop, and install the join handle.
@@ -632,7 +637,9 @@ pub fn launch_child(manager: Arc<SubAgentManager>, launch: ChildLaunch) -> Resul
     let worktree_for_cleanup = worktree.clone();
     let prompt_clone = full_prompt;
     let label_clone = label.clone();
-    let mut input_rx = input_rx;
+    // #1121: `input_rx` is an `Arc<Mutex<_>>` now — shared with the child
+    // engine's queue callback — so the binding above needs no `mut`, and the
+    // task below moves the Arc (not the receiver) into its closure.
     // `parent_session_id` was captured above the status-file write (#110).
 
     // Register BEFORE the task is spawned (#1082). Under a multi-threaded
@@ -856,12 +863,24 @@ pub fn launch_child(manager: Arc<SubAgentManager>, launch: ChildLaunch) -> Resul
                         );
                     }
 
-                    // Wait for follow-up input or shutdown
-                    let next = tokio::select! {
-                        msg = input_rx.recv() => msg,
-                        _ = cancel_clone.cancelled() => {
-                            tracing::info!("Sub-agent {} cancelled while waiting for input", agent_id_clone);
-                            None
+                    // Wait for follow-up input or shutdown.
+                    //
+                    // The lock is held for the whole select (#1121): the child
+                    // engine's message-queue callback drains the SAME receiver
+                    // between tool iterations, so the two must not be inside
+                    // `recv` at once. Holding the guard across the select also
+                    // means a message can never be swallowed by a cancel that
+                    // fires at the same moment — either the recv arm wins and
+                    // the guard drops with the message, or the cancel arm wins
+                    // and the guard drops with nothing taken.
+                    let next = {
+                        let mut rx = input_rx.lock().await;
+                        tokio::select! {
+                            msg = rx.recv() => msg,
+                            _ = cancel_clone.cancelled() => {
+                                tracing::info!("Sub-agent {} cancelled while waiting for input", agent_id_clone);
+                                None
+                            }
                         }
                     };
 

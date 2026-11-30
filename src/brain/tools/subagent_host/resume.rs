@@ -180,6 +180,13 @@ impl Tool for ResumeAgentTool {
         // Create new cancel token and input channel
         let cancel_token = CancellationToken::new();
         let (input_tx, input_rx) = mpsc::unbounded_channel::<String>();
+        // #1121: same sharing as spawn — the resumed child's parked branch and
+        // its engine's queue callback drain this one receiver behind one lock,
+        // so `send_input` reaches a resumed child MID-ROUND too, not only once
+        // it has parked again.
+        let input_rx = std::sync::Arc::new(tokio::sync::Mutex::new(input_rx));
+        let rx_for_callback = input_rx.clone();
+        let cb_session_id = session_id;
 
         // Prepare the agent for resumption
         let agent_id_str = agent_id.to_string();
@@ -343,7 +350,34 @@ impl Tool for ResumeAgentTool {
                     // #1108: the child's own tree, not the caller's.
                     .with_working_directory(child_dir.clone())
                     // #129: a resumed child is still headless (owner ruling C).
-                    .with_headless(true);
+                    .with_headless(true)
+                    // #1121: the resumed child's tool loop drains the same
+                    // steering channel the parked branch reads, so `send_input`
+                    // lands between tool iterations rather than waiting for the
+                    // child to park.
+                    .with_message_queue_callback(Some(std::sync::Arc::new(
+                        move |session_id: uuid::Uuid| {
+                            let rx = rx_for_callback.clone();
+                            Box::pin(async move {
+                                if session_id != cb_session_id {
+                                    return None;
+                                }
+                                // try_lock, NEVER lock().await: this runs inside
+                                // the child's tool loop and must not block
+                                // (MessageQueueCallback contract). Losing the
+                                // race just defers delivery by one iteration.
+                                let mut guard = rx.try_lock().ok()?;
+                                let text = guard.try_recv().ok()?;
+                                Some(crate::brain::agent::QueuedUserMessage {
+                                    context_text: text.clone(),
+                                    display_text: text,
+                                    origin: crate::brain::agent::PushOrigin::Ingress,
+                                    bg_meta: None,
+                                    history_text: None,
+                                })
+                            })
+                        },
+                    )));
 
             if let Some(brain) = system_brain {
                 builder = builder.with_system_brain(brain);
