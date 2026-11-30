@@ -87,6 +87,22 @@ pub const CORE_TOOLS: &[&str] = &[
     // this list ships no schema, so a child would hold a tool it can never
     // call. Root sessions are unaffected — nothing registers it there.
     "report_progress",
+    // 2026-11-30 owner order (#1137): "the agent tools need all to go to the
+    // core set since they are first class now." #861 promoted `spawn_agent`
+    // alone and measured why (77 spawns in 42,011 calls, 0.18%, while it was
+    // extended); the verbs that ACT on a spawned child had the identical
+    // problem — a session could delegate, then had to `tool_search` before it
+    // could steer, stop or read the child it had just created. `report_progress`
+    // above is the child-side half of the surface; these three are the
+    // parent-side half.
+    //
+    // Children are unaffected: `build_child_registry` copies by name and skips
+    // `ALWAYS_EXCLUDED`, which lists all three, so no child ever receives one.
+    // Core status here governs only whether a PARENT's request ships the
+    // schema (`registry.rs` `get_tool_definitions_filtered`).
+    "tell",
+    "cancel",
+    "status",
     // The discovery tool itself
     TOOL_SEARCH_NAME,
 ];
@@ -151,10 +167,18 @@ pub const EXTENDED_TOOL_INVENTORY: &[(&str, &[&str])] = &[
         // so its schema always ships and listing it here would advertise a
         // tool_search round-trip that no longer does anything.
         //
-        // The other three are the post-collapse verbs: `tell` reaches a child
-        // in any state, `cancel` ends its work, `status` reads its record.
+        // 2026-11-30 (#1137): the three post-collapse verbs — `tell`, `cancel`,
+        // `status` — are ABSENT for the same reason. They were the parent-side
+        // half of a surface whose spawn primitive had already been made core,
+        // which left a session able to delegate but unable to steer, stop or
+        // read the child without a discovery round-trip first. `is_core` is the
+        // exact gate for schema shipping (`registry.rs`), so their promotion is
+        // a real change to every request, not a label.
+        //
+        // `session_notify` stays: it is a cross-SESSION push (#1203), not a
+        // sub-agent verb, and it remains interactive-only (`HEADLESS_UNADVERTISED`).
         "agents",
-        &["tell", "cancel", "status", "session_notify"],
+        &["session_notify"],
     ),
     ("media", &["generate_image"]),
     (

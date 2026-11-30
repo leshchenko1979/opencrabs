@@ -179,16 +179,24 @@ fn headless_roster_excludes_interactive_only_tools() {
         "headless roster must not advertise suggest_options (v0.4.98 ruling a)"
     );
     // Sanity: the filter must not gut the roster — a real headless-reachable
-    // tool still shows, and the agents group survives (minus its pair).
+    // tool still shows.
     //
-    // #861: the agents group is proven by `tell`/`status`, not by
-    // `spawn_agent` — promotion to CORE_TOOLS took `spawn_agent` out of the
-    // roster entirely (core schemas ship, so there is nothing to advertise),
-    // and asserting its presence here would now demand the very regression
-    // step 1 removed.
+    // #1137: the `agents` group can no longer prove that. After the 2026-11-30
+    // owner order, `tell`/`cancel`/`status` are CORE (so they ship as schemas
+    // and appear in NO roster, headless or interactive), which leaves
+    // `session_notify` as the group's only member — and it is exactly the name
+    // the headless filter strips. So on a headless surface the group renders
+    // EMPTY and is skipped by `tool_inventory_prompt`'s `names.is_empty()`
+    // guard. Pin both halves: another group still reaches the roster, and the
+    // agents group is genuinely gone rather than silently malformed.
     assert!(
-        headless.contains("tell") && headless.contains("status"),
-        "headless roster must keep the agents group's other members"
+        headless.contains("cron_manage") && headless.contains("browser_navigate"),
+        "headless roster must still carry real extended tools from other groups"
+    );
+    assert!(
+        !headless.contains("tell") && !headless.contains("status") && !headless.contains("cancel"),
+        "the agents verbs are CORE now (#1137): core schemas ship, so no roster \
+         advertises them on any surface. Roster:\n{headless}"
     );
 
     // The roster only prints EXTENDED groups; suggest_options is a CORE tool

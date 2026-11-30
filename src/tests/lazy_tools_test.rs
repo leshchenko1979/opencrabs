@@ -65,16 +65,27 @@ fn catalog_splits_core_from_extended() {
     // #861: `tool_category` short-circuits on `is_core`, so a promoted tool
     // reports "core" and its old group is no longer where it lives.
     assert_eq!(catalog::tool_category("spawn_agent"), "core");
-    assert_eq!(catalog::tool_category("status"), "agents");
-    // #924: `cancel` is the only tool whose category comes from the
-    // `n.starts_with(…)` arm alone — no other test pins it, so missing that
-    // arm would silently drop it out of `tool_search`'s `agents` group with
-    // no error and no failing test.
-    assert_eq!(catalog::tool_category("cancel"), "agents");
-    // #924: `cancel` is extended, never core. Promoting it would ship its
-    // schema to every session (it is a parent-only brake) AND break the
-    // inventory guard below, which refuses a core name in the extended list.
-    assert!(!catalog::is_core("cancel"));
+    // #1137 (2026-11-30 owner order): the three verbs that ACT on a spawned
+    // child are core too. `tool_category` short-circuits on `is_core`, so each
+    // reports "core" and its old `agents` group is no longer where it lives.
+    //
+    // This retires the #924 rule that stood here — "`cancel` is extended, never
+    // core … it is a parent-only brake" — which #1137 overturns: a session that
+    // can delegate must be able to steer, stop and read what it delegated
+    // without a `tool_search` round-trip first, and the ~1,050-token schema
+    // cost on every request is the owner-approved price of that.
+    assert!(catalog::is_core("tell"));
+    assert!(catalog::is_core("cancel"));
+    assert!(catalog::is_core("status"));
+    assert_eq!(catalog::tool_category("tell"), "core");
+    assert_eq!(catalog::tool_category("cancel"), "core");
+    assert_eq!(catalog::tool_category("status"), "core");
+    // #924's real concern survives: SOME tool must pin the `n.starts_with(…)`
+    // arm that derives the `agents` category, or a typo there would silently
+    // drop the group out of `tool_search` with no error and no failing test.
+    // `session_notify` is that tool now — it is the group's only member left.
+    assert_eq!(catalog::tool_category("session_notify"), "agents");
+    assert!(!catalog::is_core("session_notify"));
     assert_eq!(catalog::tool_category("generate_image"), "media");
     assert_eq!(catalog::tool_category("self_improve"), "system");
 }
@@ -101,30 +112,38 @@ fn tool_inventory_names_are_extended_not_core() {
     }
 }
 
-/// `cancel` is registered in exactly the two places a tool needs to be
-/// discoverable, and stripped from exactly one place it must never reach.
+/// `cancel` is CORE — so its schema ships to every parent request — and is
+/// stripped from exactly one place it must never reach: a child's registry.
 ///
-/// The mutant this kills: the rename landing in the catalog but not in
-/// `ALWAYS_EXCLUDED`. That would hand every spawned child a tool that cancels
-/// its own siblings — the ownership gate would refuse it, so nothing would
-/// crash, and the only symptom would be a child that can be talked into trying.
-/// Missing from the inventory instead is quieter still: `tool_search` would
-/// never surface it, so the parent's own brake becomes undiscoverable and the
-/// model reports that it cannot stop an agent.
+/// The mutant this kills: the #1137 promotion landing in `CORE_TOOLS` but not
+/// in `ALWAYS_EXCLUDED`. That would hand every spawned child a tool that
+/// cancels its own siblings — the ownership gate would refuse the call, so
+/// nothing would crash, and the only symptom would be a child that can be
+/// talked into trying.
+///
+/// The inventory half is the mirror: a core name must never be advertised for
+/// `tool_search`, because a core schema already ships and the round-trip it
+/// promises does nothing.
 #[test]
-fn cancel_is_inventoried_and_withheld_from_children() {
+fn cancel_is_core_and_withheld_from_children() {
+    assert!(
+        catalog::is_core("cancel"),
+        "cancel must be CORE (#1137): a parent that can spawn must be able to stop \
+         what it spawned without a tool_search round-trip first"
+    );
+    assert!(
+        crate::brain::tools::subagent::ALWAYS_EXCLUDED.contains(&"cancel"),
+        "cancel must be stripped from a child's registry — a child has no children of its own to cancel"
+    );
     let agents = catalog::EXTENDED_TOOL_INVENTORY
         .iter()
         .find(|(category, _)| *category == "agents")
         .map(|(_, names)| *names)
         .expect("the 'agents' inventory group exists");
     assert!(
-        agents.contains(&"cancel"),
-        "cancel must be advertised under 'agents', or tool_search never surfaces it"
-    );
-    assert!(
-        crate::brain::tools::subagent::ALWAYS_EXCLUDED.contains(&"cancel"),
-        "cancel must be stripped from a child's registry — a child has no children of its own to cancel"
+        !agents.contains(&"cancel"),
+        "cancel is core now, so advertising it under 'agents' would promise a \
+         tool_search round-trip that activates nothing"
     );
 }
 
@@ -144,10 +163,13 @@ fn tool_access_prompt_pairs_directive_with_roster() {
     );
     // A representative name from several groups must render, proving the
     // inventory formatter walked the whole const, not just the first group.
+    // #1137: the `agents` representative is `session_notify`, not `status` —
+    // promotion to CORE_TOOLS took `tell`/`cancel`/`status` out of the roster
+    // entirely (a core schema ships, so there is nothing to advertise).
     for name in [
         "telegram_send",
         "browser_navigate",
-        "status",
+        "session_notify",
         "generate_document",
         "cron_manage",
         "self_improve",

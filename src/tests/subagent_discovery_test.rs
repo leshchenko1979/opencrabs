@@ -1,4 +1,5 @@
-//! Sentinel for `spawn_agent`'s reachability and its description (#861).
+//! Sentinel for `spawn_agent`'s reachability and its description (#861), plus
+//! the #1137 promotion that finished the job.
 //!
 //! Context (2026-11-17): `spawn_agent` was an EXTENDED tool, so a session only
 //! saw it after calling `tool_search` — and nothing told it to. Measured over
@@ -19,19 +20,26 @@
 //! keeps a "reply yes" turn from shipping ~95 schemas. The discovery win is
 //! structural, not a better score.
 //!
-//! 2026-11-30 surface collapse: the extended sibling used to be `wait_agent`;
-//! it is now `status` (the read, with an optional bounded wait). The asymmetry
-//! is unchanged — `spawn_agent` is core, the read is extended.
+//! 2026-11-30, two changes on the same day:
+//!  1. Surface collapse — the extended sibling used to be `wait_agent`; it is
+//!     now `status` (the read, with an optional bounded wait).
+//!  2. #1137 owner order — *"the agent tools need all to go to the core set
+//!     since they are first class now."* `tell`/`cancel`/`status` joined
+//!     `spawn_agent` in `CORE_TOOLS`, so the whole parent-side agent surface
+//!     ships unconditionally. The asymmetry is now `spawn_agent` (core) vs
+//!     `session_notify` (still extended, and a cross-SESSION tool rather than a
+//!     sub-agent verb) — the extended control in these tests is that name.
 
 use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::brain::tools::Tool;
 use crate::brain::tools::ToolRegistry;
+use crate::brain::tools::session::SessionNotifyTool;
 use crate::brain::tools::subagent::{SpawnAgentTool, StatusTool, SubAgentManager};
 
-/// A registry holding the two sub-agent tools whose visibility differs: one
-/// promoted to core, one still extended.
+/// A registry holding one core sub-agent tool and one still-extended tool, so
+/// the two visibility paths can be told apart.
 fn registry_with_subagent_tools() -> ToolRegistry {
     let manager = Arc::new(SubAgentManager::new());
     let reg = ToolRegistry::new();
@@ -40,14 +48,17 @@ fn registry_with_subagent_tools() -> ToolRegistry {
         Arc::new(ToolRegistry::new()),
     )));
     reg.register(Arc::new(StatusTool::new(manager)));
+    reg.register(Arc::new(SessionNotifyTool));
     reg
 }
 
-/// The point of #861: a session sees `spawn_agent` WITHOUT having discovered
-/// it, while `status` still costs a `tool_search`. If this flips back, the
-/// 0.18% adoption rate comes back with it.
+/// The point of #861, extended by #1137: a session sees the agent tools WITHOUT
+/// having discovered them. `spawn_agent` and the verbs that act on a child all
+/// ship; `session_notify` — a cross-session push, not a sub-agent verb — still
+/// costs a `tool_search`. If the first half flips back, the 0.18% adoption rate
+/// comes back with it.
 #[test]
-fn spawn_agent_ships_without_activation_while_extended_tools_do_not() {
+fn agent_tools_ship_without_activation_while_extended_tools_do_not() {
     let reg = registry_with_subagent_tools();
     let shipped: Vec<String> = reg
         .get_tool_definitions_filtered(&HashSet::new())
@@ -55,21 +66,24 @@ fn spawn_agent_ships_without_activation_while_extended_tools_do_not() {
         .map(|t| t.name)
         .collect();
 
+    for core in ["spawn_agent", "status"] {
+        assert!(
+            shipped.iter().any(|n| n == core),
+            "{core} must be in the DEFAULT definitions (no tool_search needed) — \
+             that is the fix for #861/#1137. Shipped set: {shipped:?}"
+        );
+    }
     assert!(
-        shipped.iter().any(|n| n == "spawn_agent"),
-        "spawn_agent must be in the DEFAULT definitions (no tool_search needed) — \
-         that is the whole fix for #861. Shipped set: {shipped:?}"
-    );
-    assert!(
-        !shipped.iter().any(|n| n == "status"),
-        "status must stay EXTENDED: it is only useful after a spawn, so shipping \
-         its schema to every session is pure cost. Shipped set: {shipped:?}"
+        !shipped.iter().any(|n| n == "session_notify"),
+        "session_notify must stay EXTENDED: it pushes into another session's queue, \
+         which a default turn does not need, so shipping its schema unconditionally \
+         is pure cost. Shipped set: {shipped:?}"
     );
 }
 
 /// The control that keeps the test above honest. `search_tools` hides
 /// `spawn_agent` because it is core — so prove the query path still works by
-/// finding the extended sibling with the same query family. Without this, a
+/// finding the extended tool with the same query family. Without this, a
 /// broken `search_tools` would pass the previous test too.
 #[test]
 fn search_tools_still_reaches_extended_agent_tools_but_not_core_ones() {
@@ -80,23 +94,25 @@ fn search_tools_still_reaches_extended_agent_tools_but_not_core_ones() {
         .into_iter()
         .map(|(name, ..)| name)
         .collect();
-    assert!(
-        !found.iter().any(|n| n == "spawn_agent"),
-        "spawn_agent is CORE now, and search_tools filters core tools out by design \
-         (their schemas already ship). Returning it here would mean the filter broke. \
-         Found: {found:?}"
-    );
+    for core in ["spawn_agent", "tell", "cancel", "status"] {
+        assert!(
+            !found.iter().any(|n| n == core),
+            "{core} is CORE now, and search_tools filters core tools out by design \
+             (their schemas already ship). Returning it here would mean the filter \
+             broke. Found: {found:?}"
+        );
+    }
 
     let control: Vec<String> = reg
-        .search_tools("agent", 10)
+        .search_tools("session", 10)
         .into_iter()
         .map(|(name, ..)| name)
         .collect();
     assert!(
-        control.iter().any(|n| n == "status"),
-        "CONTROL: search_tools must still find an extended agent tool, otherwise the \
-         assertion above passes for the wrong reason (a dead search path). \
-         Found: {control:?}"
+        control.iter().any(|n| n == "session_notify"),
+        "CONTROL: search_tools must still find an extended session-layer tool, \
+         otherwise the assertions above pass for the wrong reason (a dead search \
+         path). Found: {control:?}"
     );
 }
 
