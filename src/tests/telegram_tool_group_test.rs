@@ -1152,3 +1152,46 @@ fn test_tool_class_icons() {
         "title: HQ"
     );
 }
+
+/// #1135: the bash flow row must name the work, not the delivery.
+///
+/// The card used to middle-truncate the RAW command to 80 bytes, and
+/// `truncate_middle` keeps both ends — so the invariant `cd <path>` survived at
+/// the head and `| tail -40` at the tail while every argument that identified
+/// the call was deleted. This is the #909 shape that produced the complaint.
+#[test]
+fn bash_flow_row_names_the_work_not_the_preamble() {
+    const FLOW_909: &str = "cd /tmp/af-something && ~/.opencrabs/profiles/ops/skills/opencrabs-dev/tools/harvest/oc-prchecks fix/x --wait 2400 2>&1 | tail -40; echo \"RC=$?\"";
+
+    let line = bash_line(FLOW_909);
+    let context = match &line {
+        FlowLine::Tool { context, .. } => context.clone(),
+        other => panic!("expected a FlowLine::Tool, got: {other:?}"),
+    };
+
+    assert!(
+        context.contains("oc-prchecks"),
+        "the row must name the tool being run, got: {context:?}"
+    );
+    assert!(
+        !context.starts_with("cd"),
+        "the invariant preamble must not lead the row, got: {context:?}"
+    );
+    assert!(
+        !context.contains("tail -40") && !context.contains("RC="),
+        "delivery plumbing is not the work, got: {context:?}"
+    );
+    assert!(
+        context.len() <= crate::utils::command_label::BASH_LABEL_CAP,
+        "row is {} bytes, over the {}-byte cap: {context:?}",
+        context.len(),
+        crate::utils::command_label::BASH_LABEL_CAP
+    );
+
+    // The cap is the labeler's, so the raw command must still be intact
+    // downstream: #488 reads `#` comments out of `raw_context`.
+    match &line {
+        FlowLine::Tool { raw_context, .. } => assert_eq!(raw_context, FLOW_909),
+        _ => unreachable!(),
+    }
+}
