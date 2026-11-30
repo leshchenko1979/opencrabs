@@ -187,7 +187,7 @@ pub const EXTENDED_TOOL_INVENTORY: &[(&str, &[&str])] = &[
         &[
             "cron_manage",
             "goal_manage",
-            "await_external",
+            "await",
             "session_search",
             "channel_search",
             "brave_search",
@@ -197,7 +197,6 @@ pub const EXTENDED_TOOL_INVENTORY: &[(&str, &[&str])] = &[
             "profile_list",
             "tasks_list",
             "task_output",
-            "task_wait",
             "execute_code",
             "notebook_edit",
             "web_scrape",
@@ -292,7 +291,7 @@ pub fn is_protected_builtin(name: &str) -> bool {
                 | "profile_list"
                 | "tasks_list"
                 | "task_output"
-                | "task_wait"
+                | "await"
                 | "tool_manage"
                 | "execute_code"
                 | "run_code"
@@ -363,7 +362,7 @@ pub fn tool_category(name: &str) -> &'static str {
             || n == "profile_list"
             || n == "tasks_list"
             || n == "task_output"
-            || n == "task_wait" =>
+            || n == "await" =>
         {
             "utility"
         }

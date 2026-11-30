@@ -62,7 +62,7 @@ pub(crate) fn subagent_status_file(id: &str) -> String {
 /// One detached-command roster row.
 ///
 /// Carries the run's address, not just its label: the id is what `task_output`
-/// and `task_wait` take, the pgid is what stop it (owner directive 2026-09-29 —
+/// and `await` take, the pgid is what stop it (owner directive 2026-09-29 —
 /// the harness reports the number, the skill signals it), and the two paths are
 /// where the live
 /// streams are. A row with a label alone told the model WHAT was running but
@@ -198,7 +198,7 @@ impl Tool for TasksListTool {
          state, elapsed, stdout path, stderr path, status-file path). Read-only. \
          Use it to check what is running instead of re-spawning or busy-waiting; \
          results are pushed to you on completion either way. The run id works \
-         with task_output (read live output) and task_wait (block on it); the \
+         with task_output (read live output) and await (block on it or park); the \
          pgid is what you signal to stop one."
     }
 

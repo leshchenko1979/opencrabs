@@ -119,17 +119,16 @@ pub(crate) fn register_core_agent_tools(
     // the human to type /goal. The post-turn judge already activates on any
     // active goal row, tool-set or slash-set alike.
     tool_registry.register(Arc::new(crate::brain::tools::goal_manage::GoalManageTool));
-    // Await external — the durable write path for a lane parking on an
-    // external completion (#344). Both the boot classifier's `awaiting` bucket
-    // and the periodic sweep read the record this writes, so neither a daemon
+    // Await — ONE wait verb over three substrates (#1078, merging #344's
+    // `await_external` and #692's blocking wait). The park path writes a durable
+    // record on the session binding, which both the boot classifier's
+    // `awaiting` bucket and the periodic sweep read, so neither a daemon
     // restart nor a completion that never arrives can leave a lane silently
     // comatose. It needs the session-binding repository because the record IS
-    // the binding row.
-    tool_registry.register(Arc::new(
-        crate::brain::tools::await_external::AwaitExternalTool::new(
-            crate::db::SessionBindingRepository::new(db.pool().clone()),
-        ),
-    ));
+    // the binding row; the block path needs nothing but the run's captures.
+    tool_registry.register(Arc::new(crate::brain::tools::await_tool::AwaitTool::new(
+        crate::db::SessionBindingRepository::new(db.pool().clone()),
+    )));
     // A2A send — agent can communicate with remote A2A agents
     tool_registry.register(Arc::new(crate::brain::tools::a2a_send::A2aSendTool::new()));
     tool_registry.register(Arc::new(
@@ -139,8 +138,6 @@ pub(crate) fn register_core_agent_tools(
     tool_registry.register(Arc::new(
         crate::brain::tools::tasks_list::TasksListTool::new(),
     ));
-    // Task wait — block on a detached run until a line matches or it finishes (#692)
-    tool_registry.register(Arc::new(crate::brain::tools::task_wait::TaskWaitTool::new()));
     // Task output — read a detached run's capture mid-run or after it finishes (#692)
     tool_registry.register(Arc::new(
         crate::brain::tools::task_output::TaskOutputTool::new(),

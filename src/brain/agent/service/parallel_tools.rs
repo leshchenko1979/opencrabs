@@ -95,6 +95,16 @@ impl super::AgentService {
         if !all_auto_approved {
             return false;
         }
+        // A tool whose RESULT may ask for the turn to end cannot be batched
+        // (#1139). The parallel path reassembles results after the join and
+        // carries no per-result metadata, so an `end_turn` request would be
+        // dropped there — and the park's siblings would run to completion
+        // anyway, spending work the park was ending. `await` is the only
+        // producer of that request today; name it here rather than inventing
+        // a trait method for a single caller.
+        if tool_uses.iter().any(|(_, name, _)| name == "await") {
+            return false;
+        }
         // Two calls that write one path must not overlap (#593). Each writer
         // is a whole-file read-modify-write: run concurrently they both read
         // the same original, and the later write replaces the file outright,

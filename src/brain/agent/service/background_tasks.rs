@@ -62,7 +62,7 @@ pub struct RunningTask {
     /// When it was spawned, for the elapsed time a surface displays.
     pub started: std::time::Instant,
     /// Stable run id (#692) — the handle `tasks_list`, `task_output` and
-    /// `task_wait` all address the run by.
+    /// `await` all address the run by.
     pub id: String,
 }
 
@@ -396,7 +396,7 @@ impl BackgroundTaskManager {
     /// A mirrored external row (#1776) is deliberately absent. It is a
     /// label-only shadow with no run id, no pid and no stream paths, and every
     /// consumer of this method reads those fields — `tasks_list` prints a pgid
-    /// and two capture paths per row, `task_wait` and `task_output` address a
+    /// and two capture paths per row, `await` and `task_output` address a
     /// run by id. Its visibility lives in [`Self::running_for`] and
     /// [`Self::running_tasks`] instead.
     pub fn handles_for(&self, session_id: Uuid) -> Vec<RunHandle> {
@@ -794,7 +794,7 @@ impl BackgroundTaskManager {
         let cap = run_output_cap_bytes();
         // The masters and the pipes are two ways to fill the SAME two files, so
         // everything downstream — the inline `collect_capture`, `task_output`,
-        // `task_wait`'s scanner — is indifferent to which one this run got.
+        // `await`'s scanner — is indifferent to which one this run got.
         // Each reader also carries its own cap MARKER path: per-stream, because
         // the two streams cap independently (#692 D7).
         let (out_reader, err_reader) = match masters {
@@ -983,7 +983,7 @@ pub enum Handover {
     Inline(std::process::Output),
     /// Outlived the window; the run continues in the background.
     Detached {
-        /// The run's handle for `tasks_list` / `task_output` / `task_wait`.
+        /// The run's handle for `tasks_list` / `task_output` / `await`.
         id: String,
         /// The run's process-GROUP id, when the platform gave us one.
         ///
@@ -1741,7 +1741,7 @@ async fn clear_row(run_uuid: Uuid, label: &str) {
 
 /// How often the wake watcher polls a detached run's streams (#692).
 ///
-/// 250 ms is the same cadence `task_wait` polls at, so a wake and a wait
+/// 250 ms is the same cadence `await` polls at, so a wake and a wait
 /// watching the same run see a line at the same moment. Faster would burn CPU
 /// re-statting a file that a build writes in bursts; slower would let a
 /// prompt-worthy line sit unread long enough for the agent to have moved on.
@@ -1859,7 +1859,7 @@ pub(crate) fn wake_message(
          Why you asked: {reason}\n\
          Matched on {stream}:\n{shown}\n\n\
          The task is STILL RUNNING — this is not its result. Read more with \
-         task_output (run {id}), or wait on it with task_wait. Do not re-run the command.]"
+         task_output (run {id}), or wait on it with await. Do not re-run the command.]"
     );
     let display = format!("👀 {label}: output matched");
     let mut msg = QueuedUserMessage::system(context, display);

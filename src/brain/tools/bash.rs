@@ -393,7 +393,7 @@ pub(crate) fn handover_notice(
         ),
     };
     format!(
-        "Still running {waited} — handed to the background manager instead of being killed: {label}\n\nrun id: {id}{gid_line}\nstdout: {out}\nstderr: {err}\n{capture}{out_block}{err_block}\n\nIt keeps running, and I'll be told when it finishes.\nTo watch it from here: task_wait with the run id (give a pattern and it returns the moment a matching line appears, or omit one to wait for it to finish). To read what it has said so far, live: task_output with the run id (the two paths above are its captures, if you would rather read them directly). {stop} tasks_list shows every run in this session.",
+        "Still running {waited} — handed to the background manager instead of being killed: {label}\n\nrun id: {id}{gid_line}\nstdout: {out}\nstderr: {err}\n{capture}{out_block}{err_block}\n\nIt keeps running, and I'll be told when it finishes.\nTo watch it from here: await with subject='run' and the run id (give wait_secs plus a pattern to return the moment a matching line appears, or omit wait_secs to park and be woken when it finishes). To read what it has said so far, live: task_output with the run id (the two paths above are its captures, if you would rather read them directly). {stop} tasks_list shows every run in this session.",
         out = output_out.display(),
         err = output_err.display(),
     )
