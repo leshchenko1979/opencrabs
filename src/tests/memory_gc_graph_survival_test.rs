@@ -174,55 +174,68 @@ fn no_stamp_survives_without_its_rows_and_a_returning_file_re_extracts() {
 }
 
 /// (d) The external half still works: a live external file keeps its rows
-/// across a gc pass, and a deactivated one does not keep them at all.
+/// across a gc pass, a deactivated one loses them at deactivation, and a
+/// genuinely orphaned row — one whose path has no document at all — is still
+/// collected by the gc.
 ///
 /// This is the control that keeps (a) from being satisfied by a prune that
 /// simply never fires. Since #1143 the deactivation itself deletes the rows
 /// (in the same transaction as `active = 0`), so the gc has nothing left to
-/// collect for that path and reports 0 — the assertion moved from "the gc
-/// pruned them" to "they are gone", which is the property that actually
-/// matters and no longer depends on a maintenance pass running at all.
+/// collect for a DEACTIVATED path and reports only the true orphan — the
+/// assertion moved from "the gc pruned the deactivated file" to "the rows are
+/// gone before the gc runs, and the gc still collects real orphans", which is
+/// the pair of properties that actually matter.
 #[test]
 fn external_rows_survive_and_orphans_are_still_pruned() {
     let (_temp, store) = open_store();
 
     const LIVE: &str = "/fixture/live.rs";
     const GONE: &str = "/fixture/gone.rs";
+    // A path with no `documents` row at all — the orphan shape the gc exists
+    // for, and the one #1143's deactivation delete cannot reach.
+    const ORPHAN: &str = "/fixture/never_documented.rs";
     const BODY: &str = "fn alpha() {}\n";
 
     assert!(index_file_sync_keyed(&store, COLLECTION_EXTERNAL, LIVE, BODY).unwrap());
     assert!(index_file_sync_keyed(&store, COLLECTION_EXTERNAL, GONE, BODY).unwrap());
+    store
+        .insert_symbol("orphaned_symbol", "function", ORPHAN, 1, 2)
+        .expect("insert orphaned symbol");
+
     store
         .deactivate_document(COLLECTION_EXTERNAL, GONE)
         .expect("deactivate");
 
     let report = store.gc_orphans().expect("gc_orphans");
 
-    let live_rows: i64 = store
-        .conn()
-        .query_row(
-            "SELECT COUNT(*) FROM symbols WHERE file_path = ?1",
-            [LIVE],
-            |r| r.get(0),
-        )
-        .unwrap();
-    let gone_rows: i64 = store
-        .conn()
-        .query_row(
-            "SELECT COUNT(*) FROM symbols WHERE file_path = ?1",
-            [GONE],
-            |r| r.get(0),
-        )
-        .unwrap();
+    let rows_for = |path: &str| -> i64 {
+        store
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM symbols WHERE file_path = ?1",
+                [path],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
 
-    assert!(live_rows >= 1, "an active external file keeps its symbols");
+    assert!(
+        rows_for(LIVE) >= 1,
+        "an active external file keeps its symbols"
+    );
     assert_eq!(
-        gone_rows, 0,
+        rows_for(GONE),
+        0,
         "a deactivated external file's rows are gone before the gc even runs"
     );
     assert_eq!(
-        report.orphaned_symbols_pruned, 0,
-        "the gc has nothing left to collect for a path #1143 already cleaned: \
-         {report:?}"
+        rows_for(ORPHAN),
+        0,
+        "a row whose path has no document at all is still the gc's to collect"
+    );
+    assert_eq!(
+        report.orphaned_symbols_pruned, 1,
+        "exactly the true orphan is pruned — the deactivated path was already \
+         clean: {report:?}"
     );
 }
