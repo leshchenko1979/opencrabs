@@ -63,10 +63,14 @@ pub(crate) fn register_core_agent_tools(
     tool_registry.register(Arc::new(WebSearchTool::default()));
     tool_registry.register(Arc::new(CodeExecTool));
     // CodeMode (#1127): one Python program chaining our READ-ONLY tools, so a
-    // dependent chain costs one round-trip instead of N. Registered ONLY when
-    // `[agent] codemode_enabled` is true — a tool that is advertised but dead
-    // (no `monty` worker on this host) is a phantom-call magnet, so the gate is
-    // at registration, not inside the tool.
+    // dependent chain costs one round-trip instead of N. Two gates, and they
+    // answer different questions:
+    //   * compile time — the whole module is behind `--features codemode`, so a
+    //     build without it carries no monty tree and has no `RunCodeTool` at all;
+    //   * run time — `[agent] codemode_enabled`, because a tool that is
+    //     advertised but dead (no `monty` worker on this host) is a
+    //     phantom-call magnet. The flag defaults to false for that reason.
+    #[cfg(feature = "codemode")]
     if config.agent.codemode_enabled {
         tool_registry.register(Arc::new(crate::brain::tools::codemode::RunCodeTool::new(
             config.agent.codemode_timeout_secs,

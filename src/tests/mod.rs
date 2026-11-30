@@ -217,6 +217,7 @@ pub mod cli_silent_failure_test;
 pub mod cli_supported_models_test;
 pub mod cli_test;
 pub mod clipboard_image_paste_test;
+#[cfg(feature = "codemode")]
 pub mod codemode_test;
 pub mod codex_cli_test;
 pub mod collapse_build_output_test;
