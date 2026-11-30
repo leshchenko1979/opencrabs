@@ -607,8 +607,8 @@ pub fn drain_other_surfaces(session_id: Uuid, own: &'static str) -> Option<Queue
 /// `notify_queue::clear_on_delivery`, which reaches the parked-queue state
 /// `restart_recovery::test_guard` serializes — and the suites that register a
 /// telegram drain take THAT lock, so holding it here is what makes this suite
-/// mutually exclusive with them. Acquisition order is always parked → drains;
-/// nothing takes them the other way, so the pair cannot deadlock.
+/// mutually exclusive with them. Acquisition order is always parked → drains
+/// and nothing takes them the other way, so the pair cannot deadlock.
 #[cfg(test)]
 pub(crate) struct QueueDrainTestGuard {
     _drains: std::sync::MutexGuard<'static, ()>,
@@ -620,9 +620,9 @@ pub(crate) struct QueueDrainTestGuard {
 ///
 /// The table is keyed by surface NAME, so a sibling suite's `"telegram"`
 /// registration would otherwise answer this suite's fall-through query with a
-/// foreign, empty queue — and the failure lands in whichever test happened to be
-/// running. Same shape #1206 fixed for the parked queue: the lock lives beside
-/// the state it guards. Production never calls this.
+/// foreign, empty queue — and the failure lands in whichever test happened to
+/// be running. Same shape #1206 fixed for the parked queue: the lock lives
+/// beside the state it guards. Production never calls this.
 #[cfg(test)]
 pub(crate) fn queue_drain_test_guard() -> QueueDrainTestGuard {
     static TEST_LOCK: Mutex<()> = Mutex::new(());
