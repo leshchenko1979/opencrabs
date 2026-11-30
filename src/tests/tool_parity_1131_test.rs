@@ -428,11 +428,13 @@ async fn grep_file_pattern_brace_expansion_matches() {
         .expect("grep executes");
 
     let out = &result.output;
-    assert!(out.contains("a.rs"), "*.{rs,md} must match a.rs: {out}");
-    assert!(out.contains("b.md"), "*.{rs,md} must match b.md: {out}");
+    // `{{` / `}}` because these are format strings: a bare `{rs,md}` is a
+    // format-spec parse error, which is exactly how this cost a gate run.
+    assert!(out.contains("a.rs"), "*.{{rs,md}} must match a.rs: {out}");
+    assert!(out.contains("b.md"), "*.{{rs,md}} must match b.md: {out}");
     assert!(
         !out.contains("c.txt"),
-        "*.{rs,md} must NOT match c.txt: {out}"
+        "*.{{rs,md}} must NOT match c.txt: {out}"
     );
 }
 
