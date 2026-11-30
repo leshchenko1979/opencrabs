@@ -17,6 +17,11 @@
 //! peek and `wait_agent` keeps child block: a second blocking read for the same
 //! subject is exactly the duplication this merge exists to delete.
 //!
+//! The names here follow **main's** surface (`wait_agent`, `agent_progress`), not
+//! the post-collapse verbs on the subagent-redesign branch. That is deliberate:
+//! a reviewer diffing this against main must find names that exist on main. Flip
+//! them back once the collapse lands.
+//!
 //! **There is no `mode` parameter, and that is deliberate.** The tool picks
 //! block-or-park from state it can observe. A caller choosing `block` while
 //! believing it is restart-safe is the one way this merge could mislead, and
