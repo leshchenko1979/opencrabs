@@ -55,6 +55,7 @@ fn walk_finds_matching_files_skips_excludes_and_symlinks() {
     let resolved = ResolvedRoot {
         root: root.to_path_buf(),
         pattern: glob::Pattern::new("**/*.md").unwrap(),
+        admits_source: false,
     };
     let excludes = pats(&[".git", "node_modules"]);
     let found = walk_root(&resolved, &excludes);
@@ -106,6 +107,7 @@ fn nested_roots_are_skipped_with_report() {
     let kept = [ResolvedRoot {
         root: outer_c.clone(),
         pattern: glob::Pattern::new("**/*.md").unwrap(),
+        admits_source: false,
     }];
     let nested = kept
         .iter()

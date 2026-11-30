@@ -11,16 +11,16 @@ use glob::Pattern;
 use std::path::Path;
 
 fn md_root(path: &Path) -> ResolvedRoot {
-    ResolvedRoot {
-        root: path.to_path_buf(),
-        pattern: Pattern::new("**/*.md").unwrap(),
-    }
+    root_with(path, "**/*.md")
 }
 
+/// A root with an explicit pattern — the shape a `{ path, pattern }` config
+/// entry resolves to, so the source leg is off (#1144).
 fn root_with(path: &Path, pattern: &str) -> ResolvedRoot {
     ResolvedRoot {
         root: path.to_path_buf(),
         pattern: Pattern::new(pattern).unwrap(),
+        admits_source: false,
     }
 }
 
