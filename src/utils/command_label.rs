@@ -22,9 +22,18 @@
 /// Returns an empty string for an empty command; callers supply their own
 /// placeholder.
 pub fn command_label(command: &str) -> String {
+    label_segments(command).join("; ")
+}
+
+/// `command_label`'s segments, before the join.
+///
+/// Split out because the channel cap ladder (#1135) has to shorten segment by
+/// segment: joining first and re-splitting would have to guess which `; ` was
+/// a separator and which one was inside a quoted argument.
+fn label_segments(command: &str) -> Vec<String> {
     let segments = split_segments(command);
     if segments.is_empty() {
-        return String::new();
+        return Vec::new();
     }
 
     // Strip only LEADING `cd`s and LEADING bare assignments. A `cd` in the
@@ -49,10 +58,263 @@ pub fn command_label(command: &str) -> String {
         kept = segments.iter().collect();
     }
 
-    kept.iter()
-        .map(|s| collapse_whitespace(s))
-        .collect::<Vec<_>>()
-        .join("; ")
+    kept.iter().map(|s| collapse_whitespace(s)).collect()
+}
+
+/// Total byte cap for a bash label rendered in a channel flow row (#1135).
+///
+/// Telegram wraps inside `<code>` without truncating, so this bound is about
+/// scanability (~3 phone lines), not the message limit. By the time a label
+/// reaches it, `command_label` has already dropped the `cd` preamble and the
+/// ladder has compressed paths and stripped plumbing, so most commands fit
+/// without losing a single argument.
+pub const BASH_LABEL_CAP: usize = 240;
+
+/// A bash label for a channel flow row: the TUI labeler's output, capped by a
+/// ladder that loses information in a defined order instead of clipping the
+/// middle (#1135).
+///
+/// The bug this replaces: the flow card middle-truncated the RAW command to 80
+/// bytes, and `truncate_middle` keeps both ends — so the invariant `cd <path>`
+/// survived at the head and the pipeline noise `| tail -40` at the tail, while
+/// every argument that identified the work was deleted. Same labeler as the
+/// TUI, then a cap that degrades in rungs:
+///
+/// * **R0** — compress paths, strip plumbing. What it removes never described
+///   the work.
+/// * **R1** — per segment, keep the command word(s) and the last argument.
+/// * **R2** — keep the leading segments at R1 shape, count the rest.
+/// * **R3** — `truncate_middle`, the total fallback, so this is never empty.
+///
+/// Every rung re-checks the cap, so it is a hard invariant rather than a final
+/// clip: the ladder only ever descends.
+pub fn bash_flow_label(command: &str, cap: usize) -> String {
+    let segments = label_segments(command);
+    if segments.is_empty() {
+        return String::new();
+    }
+
+    // R0 — lossless in the sense that matters: the preamble is already gone and
+    // plumbing never said what the call did.
+    let r0: Vec<String> = segments
+        .iter()
+        .filter_map(|s| strip_plumbing(s))
+        .map(|s| compress_paths(&s))
+        .collect();
+    let r0_label = if r0.is_empty() {
+        compress_paths(&segments.join("; "))
+    } else {
+        r0.join("; ")
+    };
+    if fits(&r0_label, cap) {
+        return r0_label;
+    }
+
+    // R1 — drop each segment's middle arguments, keeping its last one.
+    let r1: Vec<String> = r0.iter().map(|s| shorten_segment(s)).collect();
+    let r1_label = r1.join("; ");
+    if fits(&r1_label, cap) {
+        return r1_label;
+    }
+
+    // R2 — as many leading segments as fit, plus a count of the rest.
+    let mut kept: Vec<&str> = Vec::new();
+    for (i, seg) in r1.iter().enumerate() {
+        let remaining_after = r1.len() - i - 1;
+        let tail = if remaining_after > 0 {
+            format!(" +{} more", remaining_after)
+        } else {
+            String::new()
+        };
+        let mut candidate = kept.join("; ");
+        if !candidate.is_empty() {
+            candidate.push_str("; ");
+        }
+        candidate.push_str(seg);
+        candidate.push_str(&tail);
+        if fits(&candidate, cap) {
+            kept.push(seg.as_str());
+        } else {
+            break;
+        }
+    }
+    if !kept.is_empty() {
+        let remaining = r1.len() - kept.len();
+        let label = if remaining > 0 {
+            format!("{} +{} more", kept.join("; "), remaining)
+        } else {
+            kept.join("; ")
+        };
+        if fits(&label, cap) {
+            return label;
+        }
+    }
+
+    // R3 — the total fallback: a single segment longer than the whole cap still
+    // has to render as something.
+    crate::utils::string::truncate_middle(&r1_label, cap)
+}
+
+/// The cap check every rung uses, so there is exactly one definition of "fits".
+fn fits(label: &str, cap: usize) -> bool {
+    label.len() <= cap
+}
+
+/// Display sugar for this box's layout: longest prefix first, so the skills
+/// tree wins over its parent. A path that matches nothing is left alone.
+const ROOT_PREFIXES: &[(&str, &str)] = &[
+    ("~/.opencrabs/profiles/ops/skills/opencrabs-dev/tools", "T"),
+    ("~/.opencrabs/profiles/ops", "ops"),
+    ("~/opencrabs", "oc"),
+    ("/tmp/af-", "af/"),
+];
+
+/// Compress known long roots to short tokens (`~/opencrabs` -> `oc`).
+///
+/// Token-boundary aware on BOTH sides: `~/opencrabs-dev` is not rewritten to
+/// `oc-dev`, and `/tmp/after` is not rewritten at all, because `/tmp/af-` does
+/// not prefix it. Without this, the longest paths in a command — the fleet's
+/// own tool paths — would eat the entire cap before any argument appeared.
+fn compress_paths(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut prev: Option<char> = None;
+    let mut idx = 0usize;
+    while idx < text.len() {
+        let starts_token = match prev {
+            None => true,
+            Some(c) => {
+                c.is_whitespace() || matches!(c, '"' | '\'' | '(' | '=' | ':' | ';' | '|' | '&')
+            }
+        };
+        if starts_token {
+            let mut matched = false;
+            for (prefix, short) in ROOT_PREFIXES {
+                if let Some(after) = text[idx..].strip_prefix(prefix)
+                    && ends_token(after)
+                {
+                    out.push_str(short);
+                    prev = short.chars().next_back();
+                    idx += prefix.len();
+                    matched = true;
+                    break;
+                }
+            }
+            if matched {
+                continue;
+            }
+        }
+        let ch = text[idx..].chars().next().expect("in-bounds char");
+        out.push(ch);
+        prev = Some(ch);
+        idx += ch.len_utf8();
+    }
+    out
+}
+
+/// Is `after` a place where a path token may end? A prefix that continues into
+/// a longer name (`~/opencrabs-dev`) must not be rewritten.
+fn ends_token(after: &str) -> bool {
+    match after.chars().next() {
+        None => true,
+        Some('/') => true,
+        Some(c) => {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '"' | '\'' | ';' | '|' | '&' | ')' | ']' | ',' | ':' | '='
+                )
+        }
+    }
+}
+
+/// R1: keep a segment's command word(s) and its LAST argument.
+///
+/// Tail-biased on purpose: a filename or a flag identifies the work, the middle
+/// arguments are usually a path already covered by the segment before.
+fn shorten_segment(segment: &str) -> String {
+    let words: Vec<&str> = segment.split_whitespace().collect();
+    if words.len() <= 3 {
+        return segment.to_string();
+    }
+    let head = words[..2].join(" ");
+    let last = words[words.len() - 1];
+    if words[..2].contains(&last) {
+        return segment.to_string();
+    }
+    format!("{} … {}", head, last)
+}
+
+/// R0: remove the parts of a segment that describe delivery, not the work.
+///
+/// `None` means the segment was pure plumbing and carries no label content.
+fn strip_plumbing(segment: &str) -> Option<String> {
+    let mut s = segment.trim().to_string();
+    if s.is_empty() || is_exit_echo(&s) || s == "true" || s == ":" {
+        return None;
+    }
+
+    loop {
+        let mut changed = false;
+        let trimmed = s.trim_end().to_string();
+        for suffix in ["2>&1", "2>/dev/null", ">/dev/null", "&>/dev/null"] {
+            if let Some(head) = trimmed.strip_suffix(suffix) {
+                s = head.trim_end().to_string();
+                changed = true;
+                break;
+            }
+        }
+        if changed {
+            continue;
+        }
+        if let Some(pos) = trimmed.rfind('|')
+            && is_head_or_tail(trimmed[pos + 1..].trim())
+        {
+            s = trimmed[..pos].trim_end().to_string();
+            continue;
+        }
+        break;
+    }
+
+    if s.is_empty() || is_exit_echo(&s) {
+        return None;
+    }
+    Some(s)
+}
+
+/// `tail -40`, `head -n 20`, bare `tail` — a delivery pipe, never the work.
+fn is_head_or_tail(spec: &str) -> bool {
+    let mut it = spec.split_whitespace();
+    let Some(cmd) = it.next() else {
+        return false;
+    };
+    if cmd != "tail" && cmd != "head" {
+        return false;
+    }
+    it.all(|w| {
+        w == "-n"
+            || (w.starts_with('-') && w.len() > 1 && w[1..].chars().all(|c| c.is_ascii_digit()))
+    })
+}
+
+/// `echo "RC=$?"` and its spellings: the exit status, already reported by the
+/// tool result, restated as text.
+fn is_exit_echo(segment: &str) -> bool {
+    let Some(rest) = segment.trim().strip_prefix("echo") else {
+        return false;
+    };
+    let rest = rest.trim();
+    if !rest.contains("$?") {
+        return false;
+    }
+    let residue: String = rest
+        .chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '"' | '\'' | '$' | '?' | '='))
+        .collect();
+    residue.is_empty()
+        || residue.eq_ignore_ascii_case("rc")
+        || residue.eq_ignore_ascii_case("exit")
+        || residue.eq_ignore_ascii_case("code")
+        || residue.eq_ignore_ascii_case("status")
 }
 
 /// Is this segment a bare directory change and nothing else?

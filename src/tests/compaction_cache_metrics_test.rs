@@ -3,9 +3,9 @@
 //! Three surfaces are pinned here:
 //!
 //! 1. the break-index arithmetic per action (unit level, `cache_impact`);
-//! 2. the notice subline on all three Telegram receipts — `🧹 compact:`,
-//!    `📎 offloaded:` and `🧹 idle merge:` — because a metric nobody sees is a
-//!    metric nobody acts on;
+//! 2. the notice subline on the two surviving Telegram receipts — `🧹 compact:`
+//!    and `🧹 idle merge:` — because a metric nobody sees is a metric nobody
+//!    acts on (the `📎 offloaded:` card was removed in #1125);
 //! 3. the structured `compaction_event` fields, so the log and the notice
 //!    cannot disagree about what one action cost.
 
@@ -24,8 +24,7 @@ use crate::brain::agent::service::compaction_event::{
 };
 use crate::brain::provider::{ContentBlock, Message, Role};
 use crate::channels::telegram::flow::{
-    CompactionBreakdown, ToolOffloadNotice, compaction_breakdown, idle_compaction_notice,
-    tool_offload_notice,
+    CompactionBreakdown, compaction_breakdown, idle_compaction_notice,
 };
 
 fn text_msg(role: Role, text: &str) -> Message {
@@ -142,30 +141,6 @@ fn an_estimate_remembers_which_action_armed_it() {
 // Notice sublines
 // ---------------------------------------------------------------------------
 
-/// `📎 offloaded:` carries the cache line under its table, outside it — the
-/// figure is an estimate of the NEXT request, not a measurement of this one.
-#[test]
-fn the_offload_notice_carries_the_cache_subline() {
-    let notice = tool_offload_notice(&ToolOffloadNotice {
-        blocks_offloaded: 3,
-        tokens_freed: 41_000,
-        before_pct: 71.0,
-        after_pct: 56.0,
-        before_tokens: 71_000,
-        after_tokens: 56_000,
-        ctx_max: 100_000,
-        cache_hint: Some("cache: ~42k of 68k re-read (62%)".to_string()),
-    });
-    assert!(
-        notice.ends_with("cache: ~42k of 68k re-read (62%)"),
-        "the cache line closes the notice, got:\n{notice}"
-    );
-    // Outside the table: the last table row must come BEFORE it.
-    let cache_at = notice.find("cache:").expect("cache line present");
-    let last_row = notice.rfind("| fill |").expect("fill row present");
-    assert!(last_row < cache_at);
-}
-
 /// The idle-merge receipt carries the same line, in the same position.
 #[test]
 fn the_idle_merge_notice_carries_the_cache_subline() {
@@ -209,23 +184,6 @@ fn the_compaction_card_carries_the_cache_subline() {
         card.ends_with("cache: ~41k of 130k re-read (32%)"),
         "got:\n{card}"
     );
-}
-
-/// A notice with no estimate prints no line — an action that did not mutate the
-/// prompt must not borrow the authority of one that did.
-#[test]
-fn a_notice_without_an_estimate_prints_no_cache_line() {
-    let notice = tool_offload_notice(&ToolOffloadNotice {
-        blocks_offloaded: 1,
-        tokens_freed: 2_000,
-        before_pct: 70.0,
-        after_pct: 66.0,
-        before_tokens: 70_000,
-        after_tokens: 68_000,
-        ctx_max: 100_000,
-        cache_hint: None,
-    });
-    assert!(!notice.contains("cache:"));
 }
 
 /// The rendered figure never claims to be a measurement.

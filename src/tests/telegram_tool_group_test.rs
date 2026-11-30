@@ -244,6 +244,31 @@ fn preview_is_none_when_empty() {
     assert_eq!(latest_activity_preview(&[]), None);
 }
 
+// ── bash flow rows name the work (#1135) ──
+
+#[test]
+fn bash_flow_hint_names_the_work_not_the_cd() {
+    // The #909 shape end-to-end through the hint the flow row renders: the old
+    // 80-byte middle truncation of the RAW command kept `cd <path>` at the head
+    // and `| tail -40` at the tail and deleted the arguments. The ladder keeps
+    // the tool name and its identifying argument and drops the preamble, so the
+    // row never opens with the working-directory change.
+    let out = bash_line(
+        "cd /tmp/af-something && ~/.opencrabs/profiles/ops/skills/opencrabs-dev/tools/harvest/oc-prchecks fix/x --wait 2400 2>&1 | tail -40; echo \"RC=$?\"",
+    );
+    let FlowLine::Tool { context, .. } = out else {
+        panic!("bash_line must produce a Tool line");
+    };
+    assert!(
+        context.contains("oc-prchecks"),
+        "the row must name the tool being run, got: {context:?}"
+    );
+    assert!(
+        !context.starts_with("cd"),
+        "the row must not open with the invariant `cd`, got: {context:?}"
+    );
+}
+
 // ── extract_status_from_text: bash line-start # comments (#482) ──
 
 #[test]
@@ -1126,4 +1151,49 @@ fn test_tool_class_icons() {
         crate::utils::tool_context_hint("session_search", &search_title),
         "title: HQ"
     );
+}
+
+/// #1135: the bash flow row must name the work, not the delivery.
+///
+/// The card used to middle-truncate the RAW command to 80 bytes, and
+/// `truncate_middle` keeps both ends — so the invariant `cd <path>` survived at
+/// the head and `| tail -40` at the tail while every argument that identified
+/// the call was deleted. This is the #909 shape that produced the complaint.
+#[test]
+fn bash_flow_row_names_the_work_not_the_preamble() {
+    const FLOW_909: &str = "cd /tmp/af-something && ~/.opencrabs/profiles/ops/skills/opencrabs-dev/tools/harvest/oc-prchecks fix/x --wait 2400 2>&1 | tail -40; echo \"RC=$?\"";
+
+    let line = bash_line(FLOW_909);
+    let context = match &line {
+        FlowLine::Tool { context, .. } => context.clone(),
+        // No `{other:?}` here: `FlowLine` has no `Debug` derive, and adding one
+        // would expose `raw_context` (unredacted commands) in any log line.
+        _ => panic!("expected a FlowLine::Tool from bash_line()"),
+    };
+
+    assert!(
+        context.contains("oc-prchecks"),
+        "the row must name the tool being run, got: {context:?}"
+    );
+    assert!(
+        !context.starts_with("cd"),
+        "the invariant preamble must not lead the row, got: {context:?}"
+    );
+    assert!(
+        !context.contains("tail -40") && !context.contains("RC="),
+        "delivery plumbing is not the work, got: {context:?}"
+    );
+    assert!(
+        context.len() <= crate::utils::command_label::BASH_LABEL_CAP,
+        "row is {} bytes, over the {}-byte cap: {context:?}",
+        context.len(),
+        crate::utils::command_label::BASH_LABEL_CAP
+    );
+
+    // The cap is the labeler's, so the raw command must still be intact
+    // downstream: #488 reads `#` comments out of `raw_context`.
+    match &line {
+        FlowLine::Tool { raw_context, .. } => assert_eq!(raw_context, FLOW_909),
+        _ => unreachable!(),
+    }
 }

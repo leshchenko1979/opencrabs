@@ -301,7 +301,7 @@ async fn a_72h_row_whose_session_is_gone_is_reaped_without_being_offered() {
     .await;
 
     let offers = AtomicUsize::new(0);
-    let redelivered = notify_queue::redeliver_pass_with(&repo, |_, _| {
+    let report = notify_queue::redeliver_pass_with(&repo, |_, _| {
         offers.fetch_add(1, Ordering::SeqCst);
         false
     })
@@ -312,7 +312,11 @@ async fn a_72h_row_whose_session_is_gone_is_reaped_without_being_offered() {
         0,
         "a dead-session row is reaped by clear_dead_sessions BEFORE the offer loop"
     );
-    assert_eq!(redelivered, 0);
+    assert_eq!(report.delivered, 0);
+    assert_eq!(
+        report.parked, 0,
+        "a reaped row is neither delivered nor parked"
+    );
     assert!(
         repo.all().await.expect("all").is_empty(),
         "the periodic pass must clear a row whose session no longer exists"
@@ -345,13 +349,14 @@ async fn a_72h_row_with_a_live_route_is_delivered_and_cleared_not_reaped() {
         }),
     );
 
-    let redelivered = notify_queue::redeliver_pass_with(&repo, deliver_or_park).await;
+    let report = notify_queue::redeliver_pass_with(&repo, deliver_or_park).await;
 
     assert_eq!(
-        redelivered, 1,
+        report.delivered, 1,
         "the 100h row must still be OFFERED: a pass that reaped by age first would \
          return 0 here, which is the data-loss regression"
     );
+    assert_eq!(report.parked, 0, "a live route took it, nothing parked");
     assert_eq!(
         seen.lock().expect("receipt sink").len(),
         1,
@@ -381,7 +386,7 @@ async fn a_72h_row_for_an_unrouted_session_is_offered_and_only_then_reaped() {
     .await;
 
     let offers = AtomicUsize::new(0);
-    let redelivered = notify_queue::redeliver_pass_with(&repo, |_, _| {
+    let report = notify_queue::redeliver_pass_with(&repo, |_, _| {
         offers.fetch_add(1, Ordering::SeqCst);
         false // deliver_or_park's "re-parked" answer
     })
@@ -393,7 +398,14 @@ async fn a_72h_row_for_an_unrouted_session_is_offered_and_only_then_reaped() {
         "the row must be OFFERED before it is reaped: an offer-less reap is exactly \
          the data loss this ordering forbids"
     );
-    assert_eq!(redelivered, 1);
+    assert_eq!(
+        report.delivered, 0,
+        "no route took it, so nothing was delivered"
+    );
+    assert_eq!(
+        report.parked, 1,
+        "the declined offer is a park, not a delivery (#1138)"
+    );
     assert!(
         repo.all().await.expect("all").is_empty(),
         "past the ceiling, a row that parked again is reaped by the tail of the pass"

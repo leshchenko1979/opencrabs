@@ -10,7 +10,7 @@
 //!
 //! Fixtures use a synthetic home path and carry no user identifiers.
 
-use crate::utils::command_label::command_label;
+use crate::utils::command_label::{BASH_LABEL_CAP, bash_flow_label, command_label};
 
 /// The observed shape: enter the directory, then run the real work, separated
 /// by a newline rather than `&&`.
@@ -158,5 +158,191 @@ fn an_assignment_after_the_command_is_preserved() {
     assert_eq!(
         command_label("cd /srv && MODE=fast pytest -q"),
         "MODE=fast pytest -q"
+    );
+}
+
+// ── bash_flow_label: the channel cap ladder (#1135) ──
+//
+// The flow card used to middle-truncate the RAW command to 80 bytes, and
+// `truncate_middle` keeps BOTH ends — so the invariant `cd <path>` survived at
+// the head and the pipeline noise `| tail -40` at the tail, while every
+// argument that named the work was deleted. The ladder drops the delivery, then
+// shortens, then counts, then clips — in that order, re-checking the cap at
+// every rung. Length assertions below are `.len()` (BYTES) on purpose: `…` is 3
+// bytes and a Cyrillic path is 2 bytes per char, so a char count would let a
+// label far over the cap pass.
+
+/// The observed #909 shape: enter a directory, run the real work from an
+/// absolute path under the skills tree, then plumbing and an exit echo.
+const FLOW_909: &str = "cd /tmp/af-something && ~/.opencrabs/profiles/ops/skills/opencrabs-dev/tools/harvest/oc-prchecks fix/x --wait 2400 2>&1 | tail -40; echo \"RC=$?\"";
+
+#[test]
+fn flow_label_names_the_work_and_drops_the_preamble() {
+    let out = bash_flow_label(FLOW_909, BASH_LABEL_CAP);
+    assert!(
+        out.contains("oc-prchecks"),
+        "the label must name the tool being run, got: {out:?}"
+    );
+    assert!(
+        out.contains("--wait 2400"),
+        "the argument that identifies the call must survive, got: {out:?}"
+    );
+    assert!(
+        !out.contains("cd "),
+        "the invariant preamble must not win the row, got: {out:?}"
+    );
+    assert!(
+        !out.contains("tail -40"),
+        "delivery plumbing is not the work, got: {out:?}"
+    );
+    assert!(
+        !out.contains("RC="),
+        "the exit echo restates the tool result, got: {out:?}"
+    );
+}
+
+#[test]
+fn flow_label_returns_a_short_command_whole() {
+    // R0 must not touch what already fits: shortening a readable command would
+    // be a regression dressed up as a cap.
+    assert_eq!(
+        bash_flow_label("cargo test --lib", BASH_LABEL_CAP),
+        "cargo test --lib"
+    );
+}
+
+#[test]
+fn flow_label_never_exceeds_the_cap_in_bytes() {
+    // The cap is an invariant of every rung, not a final clip applied to one
+    // shape — so a table of real commands, each reaching a different rung,
+    // must all come back within budget.
+    let commands: [String; 10] = [
+        // R0 — fits as-is.
+        "cargo test --lib".to_string(),
+        // R0 — path compression pays for the arguments.
+        FLOW_909.to_string(),
+        "cd ~/opencrabs && cargo clippy --all-features --all-targets 2>&1 | tail -60".to_string(),
+        "~/.opencrabs/profiles/ops/skills/opencrabs-dev/tools/oc-fmt src/utils/command_label.rs src/utils/tool_context.rs".to_string(),
+        "~/.opencrabs/profiles/ops/skills/opencrabs-dev/tools/harvest/oc-prchecks fix/flow-bash-label --test-threads 2 --wait 2700".to_string(),
+        "cd /tmp/af-flowlabel && cargo fmt --all && cargo clippy --all-features --all-targets 2>&1 | tail -80 && cargo test --all-features --lib 2>&1 | tail -200 && cargo build --release 2>&1 | tail -20; echo \"RC=$?\"".to_string(),
+        // R1 — one segment of many arguments, middle dropped.
+        "cd /tmp/af-flowlabel && git add src/utils/command_label.rs src/utils/tool_context.rs src/tests/command_label_test.rs && git commit -m \"feat(telegram): name the work in bash flow rows via a cap ladder (#1135)\" && git push origin fix/flow-bash-label 2>&1 | tail -5 && git log --oneline -1; echo \"RC=$?\"".to_string(),
+        // R2 — leading segments kept, the rest counted.
+        "cd /tmp/af-flowlabel && cargo test --lib module_00 --all-features -- --nocapture && cargo test --lib module_01 --all-features -- --nocapture && cargo test --lib module_02 --all-features -- --nocapture && cargo test --lib module_03 --all-features -- --nocapture && cargo test --lib module_04 --all-features -- --nocapture && cargo test --lib module_05 --all-features -- --nocapture && cargo test --lib module_06 --all-features -- --nocapture && cargo test --lib module_07 --all-features -- --nocapture && cargo test --lib module_08 --all-features -- --nocapture && cargo test --lib module_09 --all-features -- --nocapture".to_string(),
+        // R3 — a single token longer than the whole cap.
+        "x".repeat(400),
+        // Cyrillic: 2 bytes per char, so a char-based budget would pass a
+        // label that is twice the cap in bytes.
+        "cd /tmp/af-кириллица-очень-длинный-путь-к-рабочей-директории && grep -rn \"привет-мир\" src/ | head -20 && echo \"готово\"".to_string(),
+    ];
+    for cmd in &commands {
+        let out = bash_flow_label(cmd, BASH_LABEL_CAP);
+        assert!(
+            out.len() <= BASH_LABEL_CAP,
+            "label is {} bytes, over the {BASH_LABEL_CAP}-byte cap: {out:?} (from {cmd:?})",
+            out.len()
+        );
+        assert!(!out.is_empty(), "a label must never be empty: {cmd:?}");
+    }
+}
+
+#[test]
+fn flow_label_compresses_known_roots_only() {
+    // `/tmp/af-` is a fleet root; `/tmp/after` merely shares its first letters
+    // and must survive verbatim — a path the user cannot read back is a
+    // different path. The skills tree is the longest prefix, so it wins.
+    let out = bash_flow_label(
+        "ls -la /tmp/after && ~/.opencrabs/profiles/ops/skills/opencrabs-dev/tools/harvest/oc-prchecks --wait 60",
+        BASH_LABEL_CAP,
+    );
+    assert!(
+        out.contains("/tmp/after"),
+        "an unrelated path must not be rewritten, got: {out:?}"
+    );
+    assert!(
+        out.contains("T/harvest"),
+        "the skills tree must compress to `T`, got: {out:?}"
+    );
+}
+
+#[test]
+fn flow_label_falls_back_to_a_clip_when_one_segment_exceeds_the_cap() {
+    // R3: a single segment too long to shorten still has to render, and still
+    // inside the cap. It must not come back empty (a blank row reads as broken)
+    // and must not come back whole.
+    let long = "x".repeat(400);
+    let out = bash_flow_label(&long, BASH_LABEL_CAP);
+    assert!(!out.is_empty(), "R3 must never return an empty label");
+    assert!(
+        out.len() <= BASH_LABEL_CAP,
+        "R3 returned {} bytes, over the {BASH_LABEL_CAP}-byte cap",
+        out.len()
+    );
+}
+
+#[test]
+fn flow_label_clips_a_cyrillic_overflow_by_bytes_not_chars() {
+    // 305 bytes / 155 chars: a chars-based budget would see a string under the
+    // cap and hand back all 305 bytes. Only a byte budget keeps the row inside
+    // it, and `…` (3 bytes) has to be paid for from the same budget.
+    let cmd = format!("echo {}", "я".repeat(150));
+    assert!(
+        cmd.len() > BASH_LABEL_CAP && cmd.chars().count() < BASH_LABEL_CAP,
+        "fixture must overflow in bytes but not in chars: {} bytes, {} chars",
+        cmd.len(),
+        cmd.chars().count()
+    );
+    let out = bash_flow_label(&cmd, BASH_LABEL_CAP);
+    assert!(!out.is_empty(), "R3 must never return an empty label");
+    assert!(
+        out.len() <= BASH_LABEL_CAP,
+        "R3 returned {} bytes for a Cyrillic overflow, over the {BASH_LABEL_CAP}-byte cap",
+        out.len()
+    );
+}
+
+#[test]
+fn flow_label_of_a_command_that_is_all_plumbing_is_not_empty() {
+    // `strip_plumbing` returns `None` for every segment here, so R0 has nothing
+    // left and the ladder falls back to the raw segments. An all-plumbing
+    // command must still render a row rather than a blank.
+    let out = bash_flow_label("true; echo \"RC=$?\"", BASH_LABEL_CAP);
+    assert!(
+        !out.is_empty(),
+        "an all-plumbing command must still render a non-empty label"
+    );
+    assert!(
+        out.len() <= BASH_LABEL_CAP,
+        "all-plumbing fallback is {} bytes, over the cap",
+        out.len()
+    );
+}
+
+#[test]
+fn status_source_keeps_the_comment_the_hint_cannot() {
+    // `tool_status_source` is the `#`-comment extractor's input (#482/#488) and
+    // the bash early-return in `tool_context_hint` must not reach it: the hint
+    // is capped and shortened, the status source is the redacted command
+    // verbatim. A comment on the last line of a long command is the case that
+    // distinguishes them — the hint has dropped or mangled it by then.
+    let cmd = "cd /tmp/af-flowlabel && cargo fmt --all && cargo clippy --all-features --all-targets 2>&1 | tail -80 && cargo test --all-features --lib 2>&1 | tail -200 && cargo build --release 2>&1 | tail -20\n# --- Step two: commit ---\ngit commit -am fix --no-verify";
+    let input = serde_json::json!({ "command": cmd });
+
+    let raw = crate::utils::tool_status_source("bash", &input);
+    assert!(
+        raw.contains("# --- Step two: commit ---"),
+        "the status source must keep the comment verbatim, got: {raw:?}"
+    );
+    assert!(
+        raw.contains("git commit -am fix --no-verify"),
+        "the status source must not be shortened, got: {raw:?}"
+    );
+
+    // And the display hint really is a different string: capped, and shorter.
+    let hint = crate::utils::tool_context_hint("bash", &input);
+    assert!(hint.len() <= BASH_LABEL_CAP);
+    assert_ne!(
+        hint, raw,
+        "the hint and the status source must not collapse into one path"
     );
 }

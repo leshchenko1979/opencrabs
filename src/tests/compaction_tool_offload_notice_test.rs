@@ -1,4 +1,6 @@
-//! Tier-0 offload progress + Telegram notice (#1020).
+//! Mid-loop context budget: a 65% crossing compacts instead of offloading
+//! (#1088). The Telegram `📎 offloaded:` notice card this file once pinned was
+//! removed in #1125.
 
 use std::sync::{Arc, Mutex};
 
@@ -13,10 +15,6 @@ use crate::brain::provider::{
     ContentBlock, ContentDelta, LLMRequest, LLMResponse, Message, MessageDelta, Provider,
     ProviderStream, Role, StopReason, StreamEvent, StreamMessage, TokenUsage,
 };
-use crate::channels::telegram::flow::{
-    ToolOffloadNotice, compacted_flow_line, tool_offload_notice,
-};
-use crate::channels::telegram::intermediates::is_compaction_card;
 use crate::db::Database;
 use crate::services::ServiceContext;
 
@@ -206,31 +204,6 @@ fn had_compacting(events: &[ProgressEvent]) -> bool {
     events
         .iter()
         .any(|e| matches!(e, ProgressEvent::Compacting { .. }))
-}
-
-#[test]
-fn offload_notice_is_visually_distinct_from_summariser_card() {
-    let notice = tool_offload_notice(&ToolOffloadNotice {
-        blocks_offloaded: 4,
-        tokens_freed: 12_000,
-        before_pct: 71.0,
-        after_pct: 58.0,
-        before_tokens: 71_000,
-        after_tokens: 58_000,
-        ctx_max: 100_000,
-        cache_hint: None,
-    });
-    assert!(notice.starts_with("📎 offloaded:"));
-    assert!(notice.contains("tool-output offloaded"));
-    assert!(!notice.contains("| scope |"));
-    assert!(!notice.contains("post-compaction"));
-    assert!(
-        is_compaction_card(&notice),
-        "offload notice must promote as a compaction receipt (#1023)"
-    );
-    let summary_head = compacted_flow_line(71.0, 58.0, std::time::Duration::from_secs(1));
-    assert!(summary_head.starts_with("🧹 compact:"));
-    assert_ne!(notice.lines().next().unwrap(), summary_head.as_str());
 }
 
 /// #1088 acceptance: a 65% crossing with plenty of offloadable tool output no

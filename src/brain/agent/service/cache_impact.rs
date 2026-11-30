@@ -210,8 +210,9 @@ fn short_tokens(tokens: usize) -> String {
     }
 }
 
-/// One-line hint appended to the `🧹 compact:` / `📎 offloaded:` /
-/// `🧹 idle merge:` notices: `cache: ~42k of 68k re-read (62%)`.
+/// One-line hint appended to the `🧹 compact:` / `🧹 idle merge:` notices:
+/// `cache: ~42k of 68k re-read (62%)` (the `📎 offloaded:` notice that once
+/// carried it too was removed in #1125).
 ///
 /// The `~` is load-bearing — the figure is a local estimate, not a provider
 /// count, and the notice must not read as a measurement it did not make.

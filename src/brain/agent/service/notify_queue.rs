@@ -251,13 +251,38 @@ pub(crate) fn persist(session_id: Uuid, msg: &QueuedUserMessage) {
 /// ever claim them), then each surviving row's push is offered to its
 /// session: one that lands on a live route is cleared, one that parks again
 /// keeps its row and keeps surviving restarts until the park is genuinely
-/// delivered (the consume sites clear it). Returns how many rows were
-/// re-offered.
-pub(crate) async fn redeliver_persisted() -> usize {
+/// delivered (the consume sites clear it).
+///
+/// Returns a [`PassReport`] that keeps the two outcomes APART (#1138). The
+/// pre-#1138 pass returned one `usize` incremented once per row regardless of
+/// the offer's answer, so a queue that delivered nothing reported
+/// `redelivered=202` — a churning table reading as full health.
+pub(crate) async fn redeliver_persisted() -> PassReport {
     match repo() {
         Some(repo) => redeliver_pass_with(&repo, super::restart_recovery::deliver_or_park).await,
-        None => 0,
+        None => PassReport::default(),
     }
+}
+
+/// What one redelivery pass actually did (#1138).
+///
+/// `delivered` counts rows the offer ACCEPTED (a live route took them and the
+/// pass cleared them). `parked` counts rows the offer DECLINED, i.e. no route
+/// could take the push this pass and the row survives for the next one.
+///
+/// CAVEAT that must travel with `delivered` until defect 2 lands: "accepted"
+/// is the route EXISTING and being handed the message, not a consumer having
+/// drained it. `deliver_or_park` returns `true` on route existence, so a route
+/// that enqueues into a queue nobody polls still reads as delivered here. The
+/// counter stops lying about the PARKED class (the measured churn: sub-agent
+/// sessions with no route at all, mislabelled delivered); it does not yet
+/// prove consumption. See `restart_recovery::deliver_or_park`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PassReport {
+    /// Rows the offer accepted and the pass cleared (a route took them).
+    pub delivered: usize,
+    /// Rows the offer declined and the pass left for the next tick.
+    pub parked: usize,
 }
 
 /// The redelivery pass itself, against an explicit repository and offer.
@@ -270,7 +295,7 @@ pub(crate) async fn redeliver_persisted() -> usize {
 /// watching the offers happen, which a repository-level assertion cannot do.
 /// `offer` is [`super::restart_recovery::deliver_or_park`] in production and
 /// returns `true` when the push reached a live route.
-pub(crate) async fn redeliver_pass_with<F>(repo: &NotifyQueueRepository, offer: F) -> usize
+pub(crate) async fn redeliver_pass_with<F>(repo: &NotifyQueueRepository, offer: F) -> PassReport
 where
     F: Fn(Uuid, QueuedUserMessage) -> bool,
 {
@@ -318,10 +343,10 @@ where
                 target: "background_task",
                 "Could not read persisted notify-queue rows: {e:#}"
             );
-            return 0;
+            return PassReport::default();
         }
     };
-    let mut count = 0usize;
+    let mut report = PassReport::default();
     let mut delivered_ids = Vec::new();
     for row in rows {
         // Origin and bg_meta are preserved: the echo rendering and the
@@ -336,10 +361,17 @@ where
         };
         if offer(row.session_id, msg) {
             delivered_ids.push(row.id);
+            report.delivered += 1;
         } else {
             // Parked again (#111 follow-up, Part C): a row that keeps
             // surviving boots has no clear path. Log it as a defect rather
             // than re-offering it silently forever.
+            //
+            // This is the class #1138 measured: sub-agent sessions with no
+            // route at all. Before #1138 the counter incremented HERE as well,
+            // so 200 such rows reported `redelivered=202` — a queue delivering
+            // nothing, reading as full health.
+            report.parked += 1;
             let age_secs = now_unix().saturating_sub(row.created_at);
             if age_secs > STALE_ROW_SECS {
                 tracing::warn!(
@@ -353,7 +385,6 @@ where
                 );
             }
         }
-        count += 1;
     }
 
     if let Err(e) = repo.clear_batch(&delivered_ids).await {
@@ -374,7 +405,7 @@ where
     // which is the one outcome this module's contract forbids.
     reap_stale_after_redelivery(repo).await;
 
-    count
+    report
 }
 
 /// One periodic tick: run the WHOLE redelivery pass (#931).
@@ -398,11 +429,16 @@ pub(crate) async fn run_periodic_pass() {
         );
         return;
     };
-    let redelivered = redeliver_persisted().await;
-    if redelivered > 0 {
+    let report = redeliver_persisted().await;
+    // Log when EITHER outcome is non-zero: a pass of all-parked rows is the
+    // churn signature #1138 exists to make visible, and the old `> 0` on a
+    // single combined count logged it as healthy redelivery.
+    if report.delivered > 0 || report.parked > 0 {
         tracing::info!(
             target: "background_task",
-            "Notify queue: periodic redelivery pass redelivered={redelivered}"
+            "Notify queue: periodic redelivery pass delivered={} parked={}",
+            report.delivered,
+            report.parked
         );
     }
 }

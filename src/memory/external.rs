@@ -160,6 +160,12 @@ pub(crate) fn excluded(rel: &str, name: &str, is_dir: bool, excludes: &[glob::Pa
 /// Symlinks inside the tree are skipped (Q8): the root itself was already
 /// canonicalized by the caller. Walking is iterative with an explicit stack,
 /// no recursion depth limits to worry about.
+///
+/// `.bak` files are skipped here as well as at the grammar selector (#1094): a
+/// backup copy is byte-identical to a live script, so it would index a second
+/// copy of every symbol in the file it backs up. Excluding it at the walk means
+/// it never reaches `index_file_sync_keyed` at all, so it can never be stored,
+/// pruned, or counted as `on_disk`.
 pub(crate) fn walk_root(root: &ResolvedRoot, excludes: &[glob::Pattern]) -> Vec<PathBuf> {
     let mut files = Vec::new();
     let mut stack = vec![root.root.clone()];
@@ -186,6 +192,7 @@ pub(crate) fn walk_root(root: &ResolvedRoot, excludes: &[glob::Pattern]) -> Vec<
                     stack.push(path);
                 }
             } else if path.is_file()
+                && !super::types::is_backup_file(&name)
                 && !excluded(&rel_str, &name, false, excludes)
                 && root.pattern.matches(&rel_str)
             {
@@ -217,37 +224,64 @@ pub(crate) fn reindex_external(store: &Store) -> ExternalReport {
     // Symbol extraction happens inside `index_file_sync_keyed` (the single
     // indexing chokepoint), so both this cold walk and the periodic sweep
     // populate the graph from one place.
-
+    //
+    // The walk is TWO passes over one file list (#1094). Bash's inter-file
+    // callee tier needs the corpus of every file in scope BEFORE the first file
+    // is indexed — `tools/ship/oc-ship` calling `oc-ledger` resolves only if
+    // `oc-ledger` is already known — and a corpus grown as the walk proceeds
+    // would make the edge depend on path order, minting it for some callers and
+    // not others. Collecting the paths first costs one extra `read_dir` pass and
+    // buys order independence.
+    let mut files: Vec<PathBuf> = Vec::new();
     for root in &roots {
-        for path in walk_root(root, &excludes) {
-            let key = path.to_string_lossy().to_string();
-            on_disk.push(key.clone());
-            match std::fs::read_to_string(&path) {
-                Ok(body) if !body.trim().is_empty() => {
-                    match super::index::index_file_sync_keyed(
-                        store,
-                        COLLECTION_EXTERNAL,
-                        &key,
-                        &body,
-                    ) {
-                        Ok(true) => {
-                            report.indexed += 1;
-                        }
-                        Ok(false) => {}
-                        Err(e) => {
-                            tracing::warn!("memory: failed to index external file {key}: {e}")
-                        }
+        files.extend(walk_root(root, &excludes));
+    }
+
+    // The on-disk corpus, built from the walk's own list (not from the already
+    // indexed rows, which lag by one pass).
+    #[cfg(feature = "code-graph")]
+    let corpus = {
+        let keys: Vec<String> = files
+            .iter()
+            .map(|p| p.to_string_lossy().to_string())
+            .collect();
+        crate::memory::symbol_extractor::BashCorpus::from_paths(keys.iter().map(String::as_str))
+    };
+
+    for path in files {
+        let key = path.to_string_lossy().to_string();
+        on_disk.push(key.clone());
+        match std::fs::read_to_string(&path) {
+            Ok(body) if !body.trim().is_empty() => {
+                #[cfg(feature = "code-graph")]
+                let result = super::index::index_file_sync_keyed_with_corpus(
+                    store,
+                    COLLECTION_EXTERNAL,
+                    &key,
+                    &body,
+                    Some(&corpus),
+                );
+                #[cfg(not(feature = "code-graph"))]
+                let result =
+                    super::index::index_file_sync_keyed(store, COLLECTION_EXTERNAL, &key, &body);
+                match result {
+                    Ok(true) => {
+                        report.indexed += 1;
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        tracing::warn!("memory: failed to index external file {key}: {e}")
                     }
                 }
-                Ok(_) => {
-                    // Empty file: drop it from the on-disk set so a stale
-                    // index entry gets pruned instead of preserved.
-                    on_disk.pop();
-                }
-                Err(e) => {
-                    tracing::warn!("memory: unreadable external file {key}: {e}");
-                    on_disk.pop();
-                }
+            }
+            Ok(_) => {
+                // Empty file: drop it from the on-disk set so a stale
+                // index entry gets pruned instead of preserved.
+                on_disk.pop();
+            }
+            Err(e) => {
+                tracing::warn!("memory: unreadable external file {key}: {e}");
+                on_disk.pop();
             }
         }
     }

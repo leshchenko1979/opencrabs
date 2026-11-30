@@ -5,7 +5,7 @@
 //! refresh — writes the graph from this one place.
 
 use super::super::db::Store;
-use super::{GRAPH_SEMANTICS_VERSION, SymbolExtractor, SymbolKind};
+use super::{BashCorpus, GRAPH_SEMANTICS_VERSION, SymbolExtractor, SymbolKind};
 
 /// Extract symbols, call edges and imports from one source file and store them
 /// in the symbol graph.
@@ -21,9 +21,30 @@ use super::{GRAPH_SEMANTICS_VERSION, SymbolExtractor, SymbolKind};
 /// silent `true` on a failed write claims work that did not happen, and on the
 /// unchanged-content path it claims it again on every pass, because no stamp
 /// means the retry gate stays open forever (#1074).
+#[cfg(test)]
 pub(crate) fn extract_and_store(store: &Store, key: &str, body: &str) -> bool {
+    extract_and_store_with_corpus(store, key, body, None)
+}
+
+/// `extract_and_store`, with the corpus bash's inter-file callee tier
+/// resolves against (#1094).
+///
+/// Only the external walk builds one, from the file list it is about to index;
+/// every other caller passes `None` and bash edges resolve against the file's
+/// own functions, which is the honest answer for a lone file. Kept as a
+/// separate function so the twenty-odd existing `extract_and_store` call sites
+/// (tests included) need no new argument.
+pub(crate) fn extract_and_store_with_corpus(
+    store: &Store,
+    key: &str,
+    body: &str,
+    corpus: Option<&BashCorpus>,
+) -> bool {
     let mut extractor = match SymbolExtractor::new() {
-        Ok(e) => e,
+        Ok(e) => match corpus {
+            Some(c) => e.with_bash_corpus(c.clone()),
+            None => e,
+        },
         Err(e) => {
             tracing::debug!("code-graph: extractor init failed: {e}");
             return false;

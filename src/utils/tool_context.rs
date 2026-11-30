@@ -12,11 +12,24 @@ use super::string::{tilde_home, truncate_middle};
 /// Returns a formatted string like ` ("hint")` or empty string if no hint found.
 pub fn tool_context_hint(name: &str, input: &serde_json::Value) -> String {
     let safe = redact_tool_input(input);
-    let hint: Option<String> = match name {
-        "bash" => safe
+    // Bash gets the TUI's labeler plus its own cap ladder (#1135): the raw
+    // command middle-truncated to 80 bytes kept `cd <path>` at the head and
+    // `| tail -40` at the tail and deleted every argument that named the work.
+    // `command_label` already drops the preamble, so the two surfaces cannot
+    // drift. Non-bash hints keep the 80-byte middle truncation below, which is
+    // right for a path or a pattern — the bash arm is the only one that has a
+    // labeler to own its own cap.
+    if name == "bash" {
+        return safe
             .get("command")
             .and_then(|v| v.as_str())
-            .map(String::from),
+            .map(|cmd| {
+                let tilde = tilde_home(cmd);
+                super::command_label::bash_flow_label(&tilde, super::command_label::BASH_LABEL_CAP)
+            })
+            .unwrap_or_default();
+    }
+    let hint: Option<String> = match name {
         "read" | "read_file" | "write" | "write_file" | "edit" | "edit_file" => safe
             .get("path")
             .or_else(|| safe.get("file_path"))

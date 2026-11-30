@@ -456,6 +456,8 @@ pub mod memory_search_test;
 pub mod memory_store_profile_test;
 pub mod memory_store_test;
 #[cfg(feature = "code-graph")]
+pub mod memory_symbol_extractor_bash_test;
+#[cfg(feature = "code-graph")]
 pub mod memory_symbol_extractor_test;
 pub mod memory_vector_scan_cap_test;
 pub mod menu_auto_solo_test;
@@ -1123,6 +1125,7 @@ pub mod memory_search_code_graph_test;
 pub mod memory_symbol_extractor_tree_test;
 pub mod no_direct_terminal_writes_test;
 pub mod notify_policy_test;
+pub mod notify_queue_offer_counter_test;
 pub mod notify_queue_reap_order_test;
 pub mod notify_queue_test;
 pub mod notify_receipts_test;

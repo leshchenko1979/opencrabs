@@ -2,8 +2,9 @@
 //! dispatch table, and the extractor-semantics stamp.
 //!
 //! These types are per-graph, not per-language — the node-kind walks that fill
-//! them live in [`super::rust`] and [`super::python`] (#1073 split the single
-//! file once a second language arrived).
+//! them live in [`super::rust`], [`super::python`], [`super::markdown`] and
+//! [`super::bash`] (#1073 split the single file once a second language arrived;
+//! #1094 added the fourth).
 
 use std::path::Path;
 use tree_sitter::Node;
@@ -79,9 +80,33 @@ pub struct CallEdge {
 /// 4 — #1074: markdown files enter the graph. A `.md` file previously carried
 ///     no stamp either, so this bump is what makes the ~450 already-indexed
 ///     documents re-extract instead of staying structurally invisible forever.
+/// #1094 (bash) deliberately does NOT bump this to 5, and the reason is
+/// mechanical rather than stylistic. This constant's contract is "bump when a
+/// change makes already-stored rows WRONG"; bash adds rows and makes none
+/// wrong:
+///
+/// - The Rust, Python and markdown walks are byte-identical to the tree this
+///   branched from, and [`Language::for_source`] falls through to
+///   [`Language::for_path`] for their suffixes, so every `.rs`/`.py`/`.md`
+///   file produces exactly the symbols, edges and imports it produced under 4.
+/// - No bash file was ever stamped. Before #1094 `for_path` returned `None`
+///   for `.sh`/`.bash`/extensionless, so `is_parseable_source` was false,
+///   `extract_and_store` never ran, and `stamp_graph_semantics` was never
+///   called for one. Its stamp is therefore `None`.
+/// - The re-extract gate in `memory::index` compares
+///   `graph_semantics_version(key) != Some(GRAPH_SEMANTICS_VERSION)`, and
+///   `None != Some(4)` is true. An unstamped bash file already re-extracts on
+///   the first pass that reads it — at 4.
+///
+/// So a 4 → 5 bump would buy bash nothing (it enters either way) while forcing
+/// every already-stamped `.rs`/`.py`/`.md` file in the corpus to be re-parsed
+/// and rewritten with byte-identical rows: a cost proportional to the whole
+/// corpus for no change in what is stored. The #1074 bump this follows was
+/// owed for the opposite reason — markdown *changed* the rows of files that
+/// already had a stamp.
 pub(crate) const GRAPH_SEMANTICS_VERSION: u32 = 4;
 
-/// The grammar a file is parsed with, chosen by extension.
+/// The grammar a file is parsed with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Language {
     Rust,
@@ -89,22 +114,57 @@ pub(crate) enum Language {
     /// Markdown: a reference graph, not a call graph (#1074). Parsed with the
     /// block grammar; [`super::markdown`] re-parses inline content itself.
     Markdown,
+    /// Bash / POSIX sh (#1094): function definitions plus a closed-world call
+    /// graph. Selected by suffix `.sh`/`.bash`, or — for the half of the fleet
+    /// tooling that has no suffix at all — by a `bash`/`sh` shebang.
+    Bash,
 }
 
 impl Language {
-    /// The grammar for `path`, or `None` when no grammar is registered.
+    /// The grammar for `path` by SUFFIX alone, or `None` when no suffix is
+    /// registered.
     ///
-    /// This is the single source of truth for "can the code graph parse this
-    /// file": the indexing gates ([`super::is_parseable_source`]) and the
-    /// extractor's own dispatch both read it, so the two can never disagree
-    /// about which suffixes are in scope.
+    /// This is the fast path: it never reads the file. [`Self::for_source`] is
+    /// the authoritative selector because 50 of the 79 fleet scripts carry no
+    /// suffix at all and can only be recognised by their shebang.
     pub(crate) fn for_path(path: &Path) -> Option<Self> {
         match path.extension().and_then(|ext| ext.to_str()) {
             Some("rs") => Some(Self::Rust),
             Some("py") => Some(Self::Python),
             Some("md") => Some(Self::Markdown),
+            Some("sh" | "bash") => Some(Self::Bash),
             _ => None,
         }
+    }
+
+    /// The grammar for a file, given its path AND its first bytes.
+    ///
+    /// Suffix first — the Rust and Python fast paths are untouched. Only when
+    /// the suffix matches nothing does the shebang decide, because the fleet's
+    /// `oc-*` tools are extensionless (`tools/state/oc-ledger`,
+    /// `tools/ship/oc-ship`) and an extension-only dispatch misses the entire
+    /// surface worth graphing (#1094 Blocker 1).
+    ///
+    /// Backup copies (`.bak`) are refused before either test: a
+    /// `oc-ship.2026-11-28T093740.bak` is a byte-copy of a live script that
+    /// keeps its shebang, so sniffing would index a duplicate of every symbol
+    /// in the file it backs up (#1094 Blocker 3). See
+    /// [`super::super::types::is_backup_file`].
+    pub(crate) fn for_source(path: &Path, source: &str) -> Option<Self> {
+        if super::super::types::is_backup_file(&path.to_string_lossy()) {
+            return None;
+        }
+        if let Some(language) = Self::for_path(path) {
+            return Some(language);
+        }
+        // No registered suffix: the first line is the only remaining signal.
+        // A path WITH an unregistered suffix (`notes.txt`, `x.json`) is not a
+        // shell script even if it happens to start with `#!`, so the shebang
+        // tier is reached only for extensionless names.
+        if path.extension().is_none() && shebang_is_shell(source) {
+            return Some(Self::Bash);
+        }
+        None
     }
 
     /// The tree-sitter language for this grammar.
@@ -113,18 +173,36 @@ impl Language {
             Self::Rust => tree_sitter_rust::LANGUAGE.into(),
             Self::Python => tree_sitter_python::LANGUAGE.into(),
             Self::Markdown => tree_sitter_md::LANGUAGE.into(),
+            Self::Bash => tree_sitter_bash::LANGUAGE.into(),
         }
     }
 }
 
-/// Is `key` a file the code graph can parse?
+/// Does `source` start with a shebang naming a bash/POSIX shell?
+///
+/// Reads the FIRST LINE only — one bounded line, never the whole file — and
+/// matches the same predicate the issue's corpus count was measured with
+/// (`^#!.*(bash|/sh)`): `#!/usr/bin/env bash`, `#!/bin/bash`, `#!/bin/sh`,
+/// `#!/usr/bin/env -S bash -e` all qualify; `#!/usr/bin/env python3` and
+/// `#!/bin/zsh` do not.
+pub(crate) fn shebang_is_shell(source: &str) -> bool {
+    let first = source.lines().next().unwrap_or("");
+    // `contains("/sh")` covers `#!/bin/sh`; the trailing ` sh` arm covers the
+    // equally common `#!/usr/bin/env sh`, which no `/`-prefixed test can see.
+    first.starts_with("#!")
+        && (first.contains("bash") || first.contains("/sh") || first.trim_end().ends_with(" sh"))
+}
+
+/// Is `key` a file the code graph can parse, given its body?
 ///
 /// The one predicate the indexing chokepoint gates on, called from both the
 /// cold/changed path and the unchanged-content re-extract path in
 /// `memory::index` (#1073). A suffix list kept in two places drifts; this one
-/// cannot, because it is [`Language::for_path`].
-pub(crate) fn is_parseable_source(key: &str) -> bool {
-    Language::for_path(Path::new(key)).is_some()
+/// cannot, because it is [`Language::for_source`]. The body is a parameter
+/// because a shebang — the only way to recognise half the bash corpus — lives
+/// in the content, not the name.
+pub(crate) fn is_parseable_source(key: &str, body: &str) -> bool {
+    Language::for_source(Path::new(key), body).is_some()
 }
 
 /// The UTF-8 text of a node, or `""` for a node spanning invalid UTF-8.

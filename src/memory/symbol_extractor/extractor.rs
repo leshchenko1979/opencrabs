@@ -1,14 +1,15 @@
-//! The extractor: one tree-sitter parser, dispatched per file extension.
+//! The extractor: one tree-sitter parser, dispatched per file.
 //!
 //! Before #1073 this was a single file that hardcoded `tree_sitter_rust::LANGUAGE`
 //! and one Rust node-kind match. The walk now lives in [`super::rust`] and the
-//! grammar is chosen per file by [`Language::for_path`], so adding a language
-//! (Python here, markdown in #1074) never touches an existing language's arms.
+//! grammar is chosen per file by [`Language::for_source`], so adding a language
+//! (Python #1073, markdown #1074, bash #1094) never touches an existing
+//! language's arms.
 
 use std::path::Path;
 use tree_sitter::Parser;
 
-use super::{CallEdge, Language, Symbol, markdown, python, rust};
+use super::{BashCorpus, CallEdge, Language, Symbol, bash, markdown, python, rust};
 
 /// Extracts symbols and call graphs from source files using tree-sitter.
 pub struct SymbolExtractor {
@@ -16,6 +17,10 @@ pub struct SymbolExtractor {
     /// The grammar currently loaded in `parser`, tracked so a run of files in
     /// one language pays `set_language` once rather than per file.
     language: Language,
+    /// The corpus the bash inter-file tier resolves against (#1094). Empty by
+    /// default: a single-file caller has no walk to build one from, so bash
+    /// edges then resolve against the file's own functions only.
+    bash_corpus: BashCorpus,
 }
 
 impl SymbolExtractor {
@@ -23,21 +28,33 @@ impl SymbolExtractor {
     ///
     /// Priming keeps `new()`'s historical contract — it fails only when a
     /// grammar cannot be loaded — and [`Self::extract`] switches grammars for
-    /// any file whose extension asks for a different one.
+    /// any file whose path or shebang asks for a different one.
     pub fn new() -> Result<Self, anyhow::Error> {
         let mut parser = Parser::new();
         parser.set_language(&Language::Rust.parser_language())?;
         Ok(Self {
             parser,
             language: Language::Rust,
+            bash_corpus: BashCorpus::default(),
         })
+    }
+
+    /// Attach the corpus bash's inter-file callee tier resolves against.
+    ///
+    /// Only the external walk builds one (from the file list it is about to
+    /// index); every other caller leaves the default empty corpus and gets
+    /// intra-file resolution, which is the honest answer for a lone file.
+    pub fn with_bash_corpus(mut self, corpus: BashCorpus) -> Self {
+        self.bash_corpus = corpus;
+        self
     }
 
     /// Parse a source file and extract all symbols and call edges.
     ///
-    /// The grammar comes from the path's extension ([`Language::for_path`]). A
-    /// path with no registered grammar is an explicit error, logged here and by
-    /// the caller: returning an empty `Ok` would let the chokepoint store an
+    /// The grammar comes from the path's suffix, falling back to the first
+    /// line's shebang for an extensionless script ([`Language::for_source`]).
+    /// A path with no registered grammar is an explicit error, logged here and
+    /// by the caller: returning an empty `Ok` would let the chokepoint store an
     /// empty graph for a file it never parsed, which is indistinguishable from
     /// "this file defines nothing".
     pub fn extract(
@@ -45,7 +62,7 @@ impl SymbolExtractor {
         file_path: &Path,
         source: &str,
     ) -> Result<(Vec<Symbol>, Vec<CallEdge>), anyhow::Error> {
-        let Some(language) = Language::for_path(file_path) else {
+        let Some(language) = Language::for_source(file_path, source) else {
             tracing::debug!(
                 "code-graph: no grammar registered for {}",
                 file_path.display()
@@ -91,6 +108,14 @@ impl SymbolExtractor {
                 &file_path_str,
                 &mut symbols,
                 &mut call_edges,
+            ),
+            Language::Bash => bash::extract(
+                tree.root_node(),
+                source,
+                &file_path_str,
+                &mut symbols,
+                &mut call_edges,
+                Some(&self.bash_corpus),
             ),
         }
 

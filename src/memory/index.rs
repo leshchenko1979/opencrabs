@@ -177,6 +177,38 @@ pub(crate) fn index_file_sync_keyed(
     doc_key: &str,
     body: &str,
 ) -> Result<bool, String> {
+    // The corpus parameter itself is feature-gated (its type lives in the
+    // `code-graph`-gated `symbol_extractor` module), so the delegating call has
+    // to be gated too rather than passing an unconditional `None`. Written as
+    // block expressions rather than `return`s so the single surviving arm is
+    // the function's tail expression (clippy `needless_return` runs with
+    // `-D warnings` in CI).
+    #[cfg(feature = "code-graph")]
+    {
+        index_file_sync_keyed_with_corpus(store, collection, doc_key, body, None)
+    }
+    #[cfg(not(feature = "code-graph"))]
+    {
+        index_file_sync_keyed_with_corpus(store, collection, doc_key, body)
+    }
+}
+
+/// [`index_file_sync_keyed`], with the corpus bash's inter-file callee tier
+/// resolves against (#1094).
+///
+/// The external walk and its sweep are the only callers that pass one: they
+/// hold the whole file list, so `oc-ship` calling `oc-ledger` resolves even
+/// when the callee has not been indexed yet. Every other caller passes `None`
+/// (through the wrapper above) and bash edges resolve against the file's own
+/// functions.
+#[cfg_attr(not(feature = "code-graph"), allow(unused_variables))]
+pub(crate) fn index_file_sync_keyed_with_corpus(
+    store: &Store,
+    collection: &str,
+    doc_key: &str,
+    body: &str,
+    #[cfg(feature = "code-graph")] corpus: Option<&super::symbol_extractor::BashCorpus>,
+) -> Result<bool, String> {
     // #869: dated daily notes are excluded from the index on request. Gated HERE,
     // at the chokepoint, so the post-compaction hook (`context.rs`) and
     // `write_opencrabs_file` cannot re-add one between reindexes. `reindex`'s own
@@ -211,12 +243,12 @@ pub(crate) fn index_file_sync_keyed(
         // store without the graph tables it claimed it on every pass forever —
         // the missing stamp keeps this gate open, so nothing settles (#1074).
         #[cfg(feature = "code-graph")]
-        if super::symbol_extractor::is_parseable_source(doc_key)
+        if super::symbol_extractor::is_parseable_source(doc_key, body)
             && store.graph_semantics_version(doc_key)
                 != Some(super::symbol_extractor::GRAPH_SEMANTICS_VERSION)
         {
-            return Ok(super::symbol_extractor::extract_and_store(
-                store, doc_key, body,
+            return Ok(super::symbol_extractor::extract_and_store_with_corpus(
+                store, doc_key, body, corpus,
             ));
         }
         return Ok(false);
@@ -275,19 +307,22 @@ pub(crate) fn index_file_sync_keyed(
     // Symbol-graph chokepoint: every indexing path funnels through here, so
     // extracting at this one spot covers the cold external walk, the periodic
     // sweep, and lazy refreshes alike (feature-gated; the gate is the shared
-    // `is_parseable_source` predicate, so `.rs`, `.py` and `.md` can never
-    // drift apart).
+    // `is_parseable_source` predicate, so `.rs`, `.py`, `.md` and `.sh` can
+    // never drift apart).
     //
-    // One gate, two kinds of graph. A source file is dispatched by
-    // `Language::for_path`: `.rs`/`.py` to a call-graph walk, `.md` to the
-    // reference walk (#1074), which emits heading symbols and `imports` rows
-    // and never a call edge — prose calls nothing. The split lives in the
-    // dispatch table rather than in a second predicate here, because a second
-    // predicate would have to be kept in step at both call sites, which is
-    // exactly the drift `is_parseable_source` exists to prevent.
+    // One gate, several kinds of graph. A source file is dispatched by
+    // `Language::for_source`, which takes the body as well as the path: half
+    // the bash corpus is extensionless, so the shebang on line 1 is the only
+    // way to recognise it (#1094). `.rs`/`.py` to a call-graph walk, `.md` to
+    // the reference walk (#1074, heading symbols and `imports` rows, never a
+    // call edge — prose calls nothing), bash to its closed-world walk. The
+    // split lives in the dispatch table rather than in a second predicate
+    // here, because a second predicate would have to be kept in step at both
+    // call sites, which is exactly the drift `is_parseable_source` exists to
+    // prevent.
     #[cfg(feature = "code-graph")]
-    if super::symbol_extractor::is_parseable_source(doc_key) {
-        super::symbol_extractor::extract_and_store(store, doc_key, body);
+    if super::symbol_extractor::is_parseable_source(doc_key, body) {
+        super::symbol_extractor::extract_and_store_with_corpus(store, doc_key, body, corpus);
     }
 
     tracing::debug!("Indexed {collection} document: {doc_key}");

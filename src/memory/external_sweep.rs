@@ -126,6 +126,21 @@ fn sweep_root(
     root_repatterned: bool,
 ) {
     let mut stack = vec![root.root.clone()];
+
+    // Bash's inter-file callee tier needs the corpus of this root's files
+    // (#1094). It is built LAZILY — only when a file is actually indexed — so a
+    // settled pass that reads nothing pays nothing, and it is built from
+    // `walk_root`'s metadata walk rather than from the store, so a callee is
+    // known even when its own row has not been written yet.
+    //
+    // Without this the sweep would index a changed bash file with intra-file
+    // resolution only, stamp it at the current `GRAPH_SEMANTICS_VERSION`, and
+    // the stamp would then block every later revisit: that file's inter-file
+    // edges would be missing for as long as its bytes stayed the same, i.e. the
+    // one thing the stamp exists to prevent.
+    #[cfg(feature = "code-graph")]
+    let mut bash_corpus: Option<crate::memory::symbol_extractor::BashCorpus> = None;
+
     while let Some(dir) = stack.pop() {
         let mtime = std::fs::metadata(&dir).and_then(|m| m.modified()).ok();
         if let Some(t) = mtime {
@@ -167,6 +182,9 @@ fn sweep_root(
                 }
             } else if path.is_file()
                 && !excluded(&rel_str, &name, false, excludes)
+                // #1094: never read a backup copy — same reason as the cold
+                // walk in `external.rs`.
+                && !super::types::is_backup_file(&rel_str)
                 && root.pattern.matches(&rel_str)
             {
                 let doc_key = path.to_string_lossy().to_string();
@@ -175,12 +193,34 @@ fn sweep_root(
                     report.reads += 1;
                     match std::fs::read_to_string(&path) {
                         Ok(body) if !body.trim().is_empty() => {
-                            match super::index::index_file_sync_keyed(
+                            #[cfg(feature = "code-graph")]
+                            let result = {
+                                let corpus = bash_corpus.get_or_insert_with(|| {
+                                    let files = super::external::walk_root(root, excludes);
+                                    let keys: Vec<String> = files
+                                        .iter()
+                                        .map(|p| p.to_string_lossy().to_string())
+                                        .collect();
+                                    crate::memory::symbol_extractor::BashCorpus::from_paths(
+                                        keys.iter().map(String::as_str),
+                                    )
+                                });
+                                super::index::index_file_sync_keyed_with_corpus(
+                                    store,
+                                    COLLECTION_EXTERNAL,
+                                    &doc_key,
+                                    &body,
+                                    Some(&*corpus),
+                                )
+                            };
+                            #[cfg(not(feature = "code-graph"))]
+                            let result = super::index::index_file_sync_keyed(
                                 store,
                                 COLLECTION_EXTERNAL,
                                 &doc_key,
                                 &body,
-                            ) {
+                            );
+                            match result {
                                 Ok(true) => report.indexed += 1,
                                 Ok(false) => {}
                                 Err(e) => {

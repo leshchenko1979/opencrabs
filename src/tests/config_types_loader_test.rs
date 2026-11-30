@@ -403,10 +403,12 @@ fn compaction_notice_leaves_the_roast_alone() {
 
 #[test]
 fn every_compaction_surface_reads_the_flag() {
-    // The whole compaction chrome is opt-in (#1686): the two numbered lines
-    // AND the header pin. Structural pin only. These arms are closures built
-    // inside handle_message, and no test in this repo constructs a Telegram
-    // StreamingState, so this proves the source shape rather than behaviour.
+    // The whole compaction chrome is opt-in (#1686): the numbered lines AND
+    // the header pin. Structural pin only. The `📎 offloaded:` notice card was
+    // removed in #1125, so two numbered lines and three guards remain. These
+    // arms are closures built inside handle_message, and no test in this repo
+    // constructs a Telegram StreamingState, so this proves the source shape
+    // rather than behaviour.
     // The containment window is measured from the enclosing `st.lock()` block
     // rather than by bare index order, so a guard that opens elsewhere in the
     // file cannot satisfy it.
@@ -419,18 +421,18 @@ fn every_compaction_surface_reads_the_flag() {
     for (name, src) in [("progress.rs", PROGRESS), ("resume.rs", RESUME)] {
         assert_eq!(
             src.matches("compacting_flow_line(").count()
-                + src.matches("compaction_breakdown(").count()
-                + src.matches("tool_offload_notice(").count(),
-            3,
-            "{name} renders exactly three numbered flow lines, all gated — \
-             summariser start, tier-0 offload (#1020), and the #824 breakdown card"
+                + src.matches("compaction_breakdown(").count(),
+            2,
+            "{name} renders exactly two numbered flow lines, all gated — \
+             the summariser start and the #824 breakdown card (#1125 removed \
+             the tier-0 offload notice)"
         );
-        let expected_guards = 4;
+        let expected_guards = 3;
         assert_eq!(
             src.matches(GUARD).count(),
             expected_guards,
             "{name} has exactly {expected_guards} gated surfaces \
-             (summariser, offload, idle merge #1023, breakdown)"
+             (summariser, idle merge #1023, breakdown)"
         );
         assert_eq!(src.matches(SET).count(), 1, "{name} sets the pin once");
         assert_eq!(src.matches(LIFT).count(), 1, "{name} lifts the pin once");

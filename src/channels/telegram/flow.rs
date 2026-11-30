@@ -1127,53 +1127,6 @@ pub(crate) fn compacted_flow_line(
     format!("🧹 compact: {:.0}% → {:.0}% 🧠", before_pct, after_pct)
 }
 
-/// Inputs for the tier-0 tool-output offload notice (#1020).
-pub(crate) struct ToolOffloadNotice {
-    pub(crate) blocks_offloaded: u32,
-    pub(crate) tokens_freed: usize,
-    pub(crate) before_pct: f64,
-    pub(crate) after_pct: f64,
-    pub(crate) before_tokens: usize,
-    pub(crate) after_tokens: usize,
-    pub(crate) ctx_max: u32,
-    /// `cache: ~42k of 68k re-read (62%)` (#1025), already rendered by
-    /// `cache_impact::format_hint` so the wording lives in one place.
-    pub(crate) cache_hint: Option<String>,
-}
-
-/// Flow-block body for a completed tier-0 offload — distinct from the summariser
-/// card (`compaction_breakdown`, which opens with `🧹 compact:`).
-pub(crate) fn tool_offload_notice(n: &ToolOffloadNotice) -> String {
-    let tok = |n: usize| crate::utils::format_token_count(n.min(u32::MAX as usize) as u32);
-    let mut lines: Vec<String> = Vec::with_capacity(8);
-    lines.push(format!(
-        "📎 offloaded: {:.0}% → {:.0}% 🧠",
-        n.before_pct, n.after_pct
-    ));
-    lines.push("   **tool-output offloaded**".to_string());
-    lines.push(String::new());
-    lines.push("| metric | value |".to_string());
-    lines.push("|---|---|".to_string());
-    lines.push(format!("| blocks | {} |", n.blocks_offloaded));
-    lines.push(format!("| freed | {} |", tok(n.tokens_freed)));
-    lines.push(format!(
-        "| tokens | {} → {} |",
-        tok(n.before_tokens),
-        tok(n.after_tokens)
-    ));
-    lines.push(format!(
-        "| fill | {:.0}% → {:.0}% of {} |",
-        n.before_pct,
-        n.after_pct,
-        tok(n.ctx_max as usize)
-    ));
-    if let Some(hint) = &n.cache_hint {
-        lines.push(String::new());
-        lines.push(hint.clone());
-    }
-    lines.join("\n")
-}
-
 /// Headline for idle post-turn consolidation (#1016) — not the 65% gate card.
 pub(crate) fn idle_compacted_flow_line(
     before_pct: f64,
