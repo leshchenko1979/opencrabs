@@ -244,6 +244,31 @@ fn preview_is_none_when_empty() {
     assert_eq!(latest_activity_preview(&[]), None);
 }
 
+// ── bash flow rows name the work (#1135) ──
+
+#[test]
+fn bash_flow_hint_names_the_work_not_the_cd() {
+    // The #909 shape end-to-end through the hint the flow row renders: the old
+    // 80-byte middle truncation of the RAW command kept `cd <path>` at the head
+    // and `| tail -40` at the tail and deleted the arguments. The ladder keeps
+    // the tool name and its identifying argument and drops the preamble, so the
+    // row never opens with the working-directory change.
+    let out = bash_line(
+        "cd /tmp/af-something && ~/.opencrabs/profiles/ops/skills/opencrabs-dev/tools/harvest/oc-prchecks fix/x --wait 2400 2>&1 | tail -40; echo \"RC=$?\"",
+    );
+    let FlowLine::Tool { context, .. } = out else {
+        panic!("bash_line must produce a Tool line");
+    };
+    assert!(
+        context.contains("oc-prchecks"),
+        "the row must name the tool being run, got: {context:?}"
+    );
+    assert!(
+        !context.starts_with("cd"),
+        "the row must not open with the invariant `cd`, got: {context:?}"
+    );
+}
+
 // ── extract_status_from_text: bash line-start # comments (#482) ──
 
 #[test]
