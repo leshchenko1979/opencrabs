@@ -489,14 +489,18 @@ fn legacy_migration_with_no_legacy_dir_is_a_noop() {
 ///
 /// The sub-agent keeps ONE status handle for the child's whole life, taken at
 /// spawn. The progress callback writes `tool_count` through its own fresh read;
-/// the round-end `update_progress` then re-serialises the spawn-time copy, and
-/// because it derives `prev_tool_count` from that copy it wrote 0 over the
+/// the round-end `update_progress` then re-serialised the spawn-time copy, and
+/// because it derived `prev_tool_count` from that copy it wrote 0 over the
 /// callback's count — every round. That alone explains the at-rest census (0 of
 /// 273 status files with a truthy `tool_count`), which is why the census could
 /// never settle whether the callback fires at all.
 ///
-/// Both halves are pinned: the hazard (writing from the stale copy clobbers)
-/// and the fix (reload first, and the count survives).
+/// Both halves are pinned: the hazard (writing from the stale copy used to
+/// clobber) and the fix (the count survives without the caller doing anything).
+///
+/// Since #862 step 10 the merge is internal, so the caller no longer reloads at
+/// all — which is the stronger claim: the stale handle is used deliberately
+/// below and STILL keeps the callback's count, so no call site can forget.
 #[test]
 fn round_end_write_keeps_a_mid_round_tool_count() {
     isolate("round_end_count");
@@ -518,16 +522,18 @@ fn round_end_write_keeps_a_mid_round_tool_count() {
         5
     );
 
-    // THE HAZARD, pinned deliberately: writing from the spawn-time handle
-    // clobbers the callback's count back to 0. This is the pre-fix behaviour.
+    // THE HAZARD, pinned deliberately: this is the write that used to clobber
+    // the callback's count back to 0, done from the spawn-time handle with no
+    // reload anywhere in sight.
     let mut stale = spawn_handle.clone();
     stale
         .update_progress(1, None, Some("tool call(s) completed".to_string()))
         .unwrap();
     assert_eq!(
         WorkStatus::read(id).unwrap().progress.unwrap().tool_count,
-        0,
-        "writing from the spawn-time copy IS the clobber this fix removes"
+        5,
+        "the stale handle's write must CARRY the callback's count — the merge is \
+         internal, so forgetting to reload is no longer possible"
     );
 
     // The callback writes again (a later tool in the same round).
@@ -536,8 +542,8 @@ fn round_end_write_keeps_a_mid_round_tool_count() {
         .update_progress_tool_count(1, 6, Some("read_file".to_string()), None)
         .unwrap();
 
-    // THE FIX: reload first, then the round-end write.
-    assert!(spawn_handle.reload(), "the status file is there to re-read");
+    // THE FIX: no reload — `update_progress` re-reads internally, so the
+    // round-end write carries the count the caller never saw.
     spawn_handle
         .update_progress(1, None, Some("tool call(s) completed".to_string()))
         .unwrap();

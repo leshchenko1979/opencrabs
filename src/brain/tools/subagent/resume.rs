@@ -183,11 +183,10 @@ pub fn start_resume(manager: Arc<SubAgentManager>, run: ResumeRun) {
                 Ok(response) => {
                     task_manager.update_output(&agent_id_clone, response.content.clone());
                     // #1080: record the round on disk, the way spawn.rs does at
-                    // its own round boundary. `reload` first, so a field another
-                    // writer touched between rounds is not clobbered by this
-                    // handle's copy.
+                    // its own round boundary. `update_progress` re-reads before
+                    // merging, so a field another writer touched between rounds
+                    // survives this handle's copy (#862 step 10).
                     if let Some(status) = resume_status.as_mut() {
-                        status.reload();
                         let summary = if response.stop_reason_is_tool_use {
                             "tool call(s) completed".to_string()
                         } else {

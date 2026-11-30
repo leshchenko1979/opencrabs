@@ -1224,12 +1224,22 @@ impl WorkStatus {
     }
 
     /// Update the progress snapshot after each tool-loop iteration or tool execution (#155).
+    ///
+    /// The read-modify-write is INTERNAL, and that is the point (#862 step 10).
+    /// `tool_count` is owned by whoever last wrote it — the progress callback
+    /// writes it through its own fresh read — so merging from the caller's
+    /// stale copy would reset it to 0 at every round boundary. That requirement
+    /// used to live only in a comment at each call site, and a caller who
+    /// forgot it silently lost the count; re-reading here makes the merge
+    /// impossible to get wrong, and leaves the handle matching the disk so the
+    /// caller's next write starts from what is actually there.
     pub fn update_progress(
         &mut self,
         iteration: usize,
         last_tool: Option<String>,
         last_event: Option<String>,
     ) -> std::io::Result<()> {
+        self.reload();
         let prev_tool_count = self.progress.as_ref().map(|p| p.tool_count).unwrap_or(0);
         self.progress = Some(ProgressSnapshot {
             iteration,
@@ -1337,11 +1347,13 @@ impl WorkStatus {
     ///
     /// A `WorkStatus` is a SNAPSHOT, not a live view: `read` is called once and
     /// every later write re-serialises whatever that copy held. That becomes a
-    /// clobber as soon as a second writer updates the same file — the sub-agent
-    /// progress callback writes `tool_count` through its own fresh read, and
-    /// the round-end `update_progress`, whose `prev_tool_count` comes from the
-    /// spawn-time copy, reset it to 0 at every round boundary. Reload before
-    /// such a write so the other writer's fields survive it.
+    /// clobber as soon as a second writer updates the same file.
+    ///
+    /// `update_progress` therefore re-reads internally rather than trusting the
+    /// caller to do it (#862 step 10): the merge that keeps another writer's
+    /// `tool_count` belongs to the method that performs it, not to a comment at
+    /// each call site. Use this directly only when a caller genuinely needs the
+    /// fresh record before deciding what to write.
     ///
     /// A vanished file leaves the handle untouched: the caller is mid-write on
     /// a status the sweep may have aged out, and blanking the handle would turn
