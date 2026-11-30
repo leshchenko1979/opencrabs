@@ -330,6 +330,12 @@ pub struct DrainOutcome {
     /// Children that had no terminal record of their own, recorded as
     /// `Interrupted` by the drain.
     pub interrupted: usize,
+    /// Children whose interruption report was handed to the durable queue
+    /// (#1141). This is the count the PARENT will be told about on the next
+    /// boot, and it is deliberately separate from `interrupted`: a child that
+    /// wrote its own `Interrupted` during the bounded wait counts here but not
+    /// there, because there was nothing left for the drain to correct.
+    pub reported: usize,
 }
 
 /// Move a child's status record to `Interrupted`, unless it already reached a
@@ -345,8 +351,17 @@ pub struct DrainOutcome {
 ///
 /// The write itself lives in [`super::record::mark_interrupted_on_disk`] — the
 /// single writer module (#862 step 10), which carries this same terminal gate
-/// and returns whether it wrote.
-fn record_interrupted_if_unfinished(id: &str) -> bool {
+/// and hands back the record it stamped.
+///
+/// Returns the stamped record when one was written, so the caller can queue the
+/// report it implies (#1141). `None` means the child already had a terminal
+/// record of its own — nothing to correct, and nothing for this function to
+/// say about it. The drain needs the RECORD rather than a bare `bool`: the
+/// report it queues is keyed by the child's id and carries the child's label,
+/// so it must be built from the record the drain itself settled — a second
+/// `WorkStatus::read` at the call site would reopen the window the writer just
+/// closed, and could report a child that settled in between.
+fn record_interrupted_if_unfinished(id: &str) -> Option<WorkStatus> {
     super::record::mark_interrupted_on_disk(id)
 }
 
@@ -822,19 +837,52 @@ impl SubAgentManager {
         }
 
         // Step 3: one record per touched child, terminal states respected.
+        //
+        // #1141: stamping the record is only half the job. `Interrupted` is
+        // TERMINAL, so the boot reconcile that reports interrupted children
+        // (`reconcile.rs`'s `!state.is_terminal()` predicate) will never select
+        // this record — the process that stamped it is also the only one that
+        // could have told the parent, and it is exiting. So a durable
+        // interruption report is queued here for boot's
+        // `redeliver_persisted_tombstones` to deliver. Without it the parent is
+        // told nothing and its watchdog later reports the dead child as still
+        // running.
+        //
+        // EXACTLY ONCE, and the split is structural rather than a de-duplicating
+        // check. Two writers can produce the record:
+        //
+        // * the child's own exit block, when it settled inside the bounded wait
+        //   above (`spawn.rs`'s `interrupted_by_shutdown` branch) — that branch
+        //   queues its own report, and `record_interrupted_if_unfinished` then
+        //   answers `None` here because the record is already terminal;
+        // * this drain, for a child whose task was dropped before it got that
+        //   far — the only case in which the `Some` arm below runs.
+        //
+        // The two sets are disjoint because `mark_interrupted` is idempotent and
+        // first-writer-wins: whoever writes it, the other sees a terminal record.
+        // So this loop queues only for children it stamped ITSELF, and no child
+        // is reported twice.
         for (id, _) in &drained {
-            if record_interrupted_if_unfinished(id) {
-                outcome.interrupted += 1;
+            let Some(status) = record_interrupted_if_unfinished(id) else {
+                continue;
+            };
+            outcome.interrupted += 1;
+            if crate::brain::agent::service::restart_recovery::queue_shutdown_interruption(&status)
+                .await
+            {
+                outcome.reported += 1;
             }
         }
 
         tracing::warn!(
             target: "subagent",
-            "Shutdown drain: {} live child(ren), {} settled within {:?}, {} recorded interrupted",
+            "Shutdown drain: {} live child(ren), {} settled within {:?}, {} recorded interrupted, \
+             {} interruption report(s) queued for the next boot",
             outcome.live,
             outcome.settled,
             deadline,
-            outcome.interrupted
+            outcome.interrupted,
+            outcome.reported
         );
         outcome
     }

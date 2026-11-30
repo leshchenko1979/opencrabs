@@ -140,25 +140,31 @@ pub(super) fn mark_interrupted_status(status: &mut WorkStatus) {
 /// [`mark_running_on_disk`]. The shutdown drain uses this: it has already set
 /// the roster to `Cancelled` in its own pass and needs only the durable copy.
 ///
-/// Returns whether a record was written — the shutdown drain counts them.
-pub(super) fn mark_interrupted_on_disk(id: &str) -> bool {
+/// Returns the record it stamped, or `None` when there was nothing to correct
+/// (#1141). The shutdown drain counts the `Some`s as `interrupted` and queues an
+/// interruption report for each, so it needs the RECORD rather than a bare
+/// `bool`: the report is keyed by the child's id and carries the child's label,
+/// and a second `WorkStatus::read` at the call site would reopen the window this
+/// writer just closed — a child that settled in between would be reported as cut
+/// off by the shutdown.
+pub(super) fn mark_interrupted_on_disk(id: &str) -> Option<WorkStatus> {
     let Some(mut status) = WorkStatus::read(id) else {
         // No record on disk: a child that never got as far as writing one, or
         // a manager entry created outside a spawn. Nothing to correct.
-        return false;
+        return None;
     };
     if status.state.is_terminal() {
-        return false;
+        return None;
     }
     match status.mark_interrupted() {
-        Ok(()) => true,
+        Ok(()) => Some(status),
         Err(e) => {
             tracing::error!(
                 target: "subagent",
                 "Sub-agent {id} was cut off by shutdown but its interrupted status could not be \
                  written, so it will keep reading as running: {e}"
             );
-            false
+            None
         }
     }
 }
@@ -275,6 +281,6 @@ pub(super) fn mark_cancelled(manager: &SubAgentManager, id: &str) {
 /// transition and is what the shutdown path used inline before this module
 /// existed.
 pub(super) fn mark_interrupted(manager: &SubAgentManager, id: &str) {
-    mark_interrupted_on_disk(id);
+    let _ = mark_interrupted_on_disk(id);
     let _ = manager.cancel(id);
 }

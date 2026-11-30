@@ -983,6 +983,27 @@ pub fn launch_child(manager: Arc<SubAgentManager>, launch: ChildLaunch) -> Resul
             // state through `cancel`, which is idempotent — a state the drain
             // already set is left alone.
             record::mark_interrupted(&task_manager, &agent_id_clone);
+            // #1141: the record is now TERMINAL, which is exactly why nothing
+            // downstream will report it. Boot reconcile selects only
+            // non-terminal records, so a child stamped here would be silently
+            // lost — measured on the host that filed #1141, 55 restart notices
+            // in one session and ZERO naming a sub-agent.
+            //
+            // So leave a DURABLE report behind instead of a live push: the
+            // parent is exiting with us, but its session row is not, and boot's
+            // `redeliver_persisted_tombstones` delivers this the moment the
+            // parent's route exists. The row is keyed by the agent id, so a
+            // drain that also tries to report this child writes the SAME row
+            // rather than a second notice (exactly-once across both writers).
+            //
+            // Read the settled record back rather than reporting from the local
+            // `status`: `record::mark_interrupted` (the single writer, #862 step
+            // 10) re-reads the file, so what is on disk is authoritative. The
+            // local copy is only the fallback for a write that could not land,
+            // where a report from a stale copy still beats silence.
+            let record = WorkStatus::read(&agent_id_clone).unwrap_or_else(|| status.clone());
+            crate::brain::agent::service::restart_recovery::queue_shutdown_interruption(&record)
+                .await;
         } else {
             match outcome {
                 Ok(output) => {
