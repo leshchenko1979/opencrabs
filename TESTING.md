@@ -778,6 +778,7 @@ Born from two real incidents (#646, #1178): hard-coded fixture constants broke o
 | Tests — Tool Execution Stats | 2 | `src/tests/tool_execution_stats_test.rs` |
 | Tests — Tool Loop Helpers | 40 | `src/tests/tool_loop_helpers_test.rs` |
 | Tests — Tool Name Heal | 11 | `src/tests/tool_name_heal_test.rs` |
+| Tests — Tool Parity 1131 | 25 | `src/tests/tool_parity_1131_test.rs` |
 | Tests — Tool Process Kill On Drop | 2 | `src/tests/tool_process_kill_on_drop_test.rs` |
 | Tests — Tool Repeat | 13 | `src/tests/tool_repeat_test.rs` |
 | Tests — Tool Search Activation | 5 | `src/tests/tool_search_activation_test.rs` |
