@@ -373,12 +373,15 @@ fn silence_message(
     // asserted "it is {state} ... not finished" on the strength of a roster
     // entry alone — and that entry outlives the child, which is how a child
     // dead for 81 minutes was reported as running.
+    // ONE duration, not two. Printing "nothing new for 10m12s" beside "last
+    // activity 28s ago" is what made the notice read as self-contradictory even
+    // when both numbers were true of different clocks (#1145): the interval is
+    // the conservative max over all evidence, so it can only ever be the
+    // SHORTER of the two. The source is named without a second duration, which
+    // keeps the provenance and loses the contradiction.
     let evidence = match (activity.source, activity.at) {
-        (Some(source), Some(at)) => format!(
-            "last recorded activity was {} ago, from its {source}",
-            quiet_label((now - at.min(now)).num_seconds().max(0) as u64)
-        ),
-        _ => "it has recorded no activity at all since it spawned".to_string(),
+        (Some(source), Some(_)) => format!("The newest evidence is from its {source}."),
+        _ => "It has recorded no activity at all since it spawned.".to_string(),
     };
 
     // The one liveness fact this process can actually establish. `None` means
@@ -386,7 +389,7 @@ fn silence_message(
     // evidence of life and must not be rendered as such.
     let task = match manager.task_finished(&agent.id) {
         Some(true) => "its run task has ENDED, so nothing is executing it — the \
-                       state below is stale"
+                       state it reports is stale"
             .to_string(),
         Some(false) => "its run task is still executing".to_string(),
         None => "this process holds no handle for it, so its liveness is NOT \
@@ -395,8 +398,8 @@ fn silence_message(
     };
 
     let mut body = format!(
-        "Sub-agent {id} [{label}] has recorded nothing new for {quiet_label} \
-         ({evidence}). Its own record says {state}, {alive} after spawning; {task}. \
+        "Sub-agent {id} [{label}] has recorded no activity for {quiet_label}. \
+         {evidence} Its own record says {state}, {alive} after spawning; {task}. \
          Nothing was stopped.\n\
          \n\
          What it is doing: {doing}\n",
