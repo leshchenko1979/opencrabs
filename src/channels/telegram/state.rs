@@ -2086,7 +2086,7 @@ impl TelegramState {
     }
 
     /// This surface's name in the per-session drain registry (#1134).
-    pub(crate) const QUEUE_SURFACE: &'static str = "telegram";
+    pub(crate) const QUEUE_SURFACE: &str = "telegram";
 
     /// A [`MessageQueueCallback`](crate::brain::agent::MessageQueueCallback) that
     /// drains this state's pending reactions, keyed per session. Wired into the
