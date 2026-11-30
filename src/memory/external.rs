@@ -18,7 +18,8 @@
 
 use super::db::Store;
 use super::{COLLECTION_EXTERNAL, external_excludes, extra_paths_config};
-use std::path::PathBuf;
+use crate::config::ExtraPath;
+use std::path::{Path, PathBuf};
 
 /// One configured extra path after resolution.
 #[derive(Debug)]
@@ -27,6 +28,76 @@ pub(crate) struct ResolvedRoot {
     pub root: PathBuf,
     /// Include glob, matched against root-relative paths.
     pub pattern: glob::Pattern,
+    /// Admit the files the indexer can parse, on top of `pattern` matches
+    /// (#1144). Set for a BARE config entry; `false` for an entry that carries
+    /// an explicit pattern, where the glob is the whole contract.
+    ///
+    /// This is a flag rather than a wider `pattern` because the two facts do
+    /// not fit in one glob: `glob` has no alternation, so "markdown OR the
+    /// parseable set" cannot be written as a single pattern, and `**/*` would
+    /// admit every binary and lock file in the tree — a worse defect than the
+    /// one this fixes. See `ExtraPath::admits_source`.
+    pub admits_source: bool,
+}
+
+/// Does `root` admit the file at `path`, whose root-relative form is `rel`?
+///
+/// The ONE admission predicate, called by both walkers — the cold walk in this
+/// module and the incremental sweep — so the two cannot drift on which files a
+/// root covers. That drift is exactly what #1144 was: both walkers agreed with
+/// each other and disagreed with the extractor, so the bash graph covered an
+/// empty set.
+///
+/// Two legs, and the second exists only for a bare entry:
+///
+/// 1. the configured glob (a bare entry's `**/*.md`);
+/// 2. the files the code graph can parse (see `admits_parseable_source`).
+///
+/// Leg 2 is why a bare `skills` root now reaches `tools/state/oc-ledger`: the
+/// file has no suffix, so no glob names it, and the extractor recognises it by
+/// its shebang. Leg 2 is deliberately NOT a widening to `**/*`: it is decided
+/// by metadata (suffix) and, for the suffixless case only, one bounded peek at
+/// the first line, so lock files, JSON, images and binaries are never admitted
+/// — they would otherwise flood the text index, which is a worse defect than
+/// the one this fixes.
+///
+/// A file admitted here still only becomes SYMBOLS if `is_parseable_source`
+/// accepts its body at the indexing chokepoint, so the two predicates stay in
+/// the order they were designed for: reachability, then parseability.
+///
+pub(crate) fn root_admits(root: &ResolvedRoot, path: &Path, rel: &str) -> bool {
+    if root.pattern.matches(rel) {
+        return true;
+    }
+    if !root.admits_source {
+        return false;
+    }
+    // A hidden name is configuration, not source: `.gitignore` and friends
+    // carry no suffix either, and a bare entry must not drag them in.
+    if path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with('.'))
+    {
+        return false;
+    }
+    admits_parseable_source(path)
+}
+
+/// The graph's own answer to "can this file be parsed?", or `false` when the
+/// graph is not compiled in.
+///
+/// Without `code-graph` there is no extractor to reach, so a bare entry keeps
+/// its pre-#1144 meaning exactly: the `**/*.md` glob and nothing else. That
+/// keeps the feature honest rather than admitting files nothing will read.
+#[cfg(feature = "code-graph")]
+fn admits_parseable_source(path: &Path) -> bool {
+    super::symbol_extractor::file_is_graph_source(path)
+}
+
+#[cfg(not(feature = "code-graph"))]
+fn admits_parseable_source(_path: &Path) -> bool {
+    false
 }
 
 /// What happened during resolve + walk + prune. Callers turn this into
@@ -93,10 +164,18 @@ pub(crate) fn expand_path(raw: &str) -> PathBuf {
 /// skipped with a warning — indexing `/a` and `/a/b` would double-index
 /// everything under `/a/b`.
 pub(crate) fn resolve_roots() -> (Vec<ResolvedRoot>, ExternalReport) {
+    resolve_roots_from(&extra_paths_config())
+}
+
+/// Resolve an EXPLICIT entry list. [`resolve_roots`] is this over the live
+/// config; the split exists so a test can configure a bare root without
+/// writing the process's `config.toml` (#1144) — the alternative was a test
+/// that depends on the machine it runs on.
+pub(crate) fn resolve_roots_from(entries: &[ExtraPath]) -> (Vec<ResolvedRoot>, ExternalReport) {
     let mut report = ExternalReport::default();
     let mut resolved: Vec<(String, ResolvedRoot)> = Vec::new();
 
-    for entry in extra_paths_config() {
+    for entry in entries {
         let raw = entry.path().to_string();
         let expanded = expand_path(&raw);
         let root = match std::fs::canonicalize(&expanded) {
@@ -124,7 +203,14 @@ pub(crate) fn resolve_roots() -> (Vec<ResolvedRoot>, ExternalReport) {
             }
         };
 
-        resolved.push((raw, ResolvedRoot { root, pattern }));
+        resolved.push((
+            raw,
+            ResolvedRoot {
+                root,
+                pattern,
+                admits_source: entry.admits_source(),
+            },
+        ));
     }
 
     // Nested-path detection: skip any root whose canonical path is inside an
@@ -194,7 +280,7 @@ pub(crate) fn walk_root(root: &ResolvedRoot, excludes: &[glob::Pattern]) -> Vec<
             } else if path.is_file()
                 && !super::types::is_backup_file(&name)
                 && !excluded(&rel_str, &name, false, excludes)
-                && root.pattern.matches(&rel_str)
+                && root_admits(root, &path, &rel_str)
             {
                 files.push(path);
             }
