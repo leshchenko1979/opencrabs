@@ -180,7 +180,7 @@ fn existing_status_path(id: &str) -> Option<PathBuf> {
 /// can be in exactly one of them and the live copy is the one every writer
 /// touches. Without the second arm a record that the retention sweep moved would
 /// report "no record for this id" — indistinguishable from one that was
-/// destroyed, and the exact failure class #1183 fixed on the age side.
+/// destroyed, and the exact failure class #1142 fixed on the age side.
 ///
 /// The archive walk is bounded by construction: it descends two levels
 /// (`<kind>/<day>`) and stats only names that match `id` under either naming
@@ -2345,7 +2345,7 @@ pub fn is_stale(status: Option<&WorkStatus>, path: &Path, windows: StaleWindows)
     match status {
         Some(status) => {
             // A live AGENT is never eviction-eligible, whatever its mtime says
-            // (#1183). A child parked at a round boundary writes nothing while
+            // (#1142). A child parked at a round boundary writes nothing while
             // it waits, so its age is evidence of idleness, not of death —
             // before this guard the agent retention window deleted the record of
             // a live child. This does not make an agent record immortal: the
@@ -2554,7 +2554,7 @@ mod stale_sweep_tests {
         );
     }
 
-    /// End-to-end through the REAL removal path (#1183). The tests above pin the
+    /// End-to-end through the REAL removal path (#1142). The tests above pin the
     /// predicate; this one pins the consequence, because `cleanup_stale` is what
     /// a daemon actually runs and a predicate that is right but unused would
     /// still delete a live child.
@@ -2595,7 +2595,7 @@ mod stale_sweep_tests {
         assert_eq!(removed, 1, "exactly one record was eviction-eligible");
         assert!(
             live_path.exists(),
-            "a live parked child SURVIVES the sweep — this is #1183"
+            "a live parked child SURVIVES the sweep — this is #1142"
         );
 
         // The finished record is no longer DELETED, it is MOVED. Two assertions,
@@ -2702,7 +2702,7 @@ mod stale_sweep_tests {
 
     /// The live-record guard must hold on BOTH legs, not just the sweep.
     ///
-    /// A parked child is alive and silent (#1183). It must never be moved into
+    /// A parked child is alive and silent (#1142). It must never be moved into
     /// the archive by the sweep, and — belt and braces — a bucket can only be
     /// created by a move, so asserting the live directory still holds it covers
     /// the archive side by construction.
