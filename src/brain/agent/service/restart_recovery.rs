@@ -907,6 +907,49 @@ fn unknown_outcome_message(row: &crate::db::BackgroundTaskRow) -> QueuedUserMess
 /// channels): there is nothing to flush TO, so parked reports keep waiting
 /// for a channel to claim their session instead of being handed to a
 /// destination that would discard them (#1206).
+///
+/// # Which sessions wake, and why (#1150)
+///
+/// Five mechanisms answer that question here, and they answer **different**
+/// questions. The body explains each leg as it runs; this is the map, because
+/// a reader arriving at "how does boot know what to resume?" finds five
+/// unrelated-looking blocks and no statement of what each one covers.
+///
+/// | Mechanism | Survives a kill as | Answers | Replays a turn? |
+/// |---|---|---|---|
+/// | `pending_requests` row | a row per in-flight turn | "was a turn literally mid-loop?" | **yes** |
+/// | Boot classifier | `turn_open_at` + last sender + active goal/plan | "was it between turns with work owed?" | yes, via its own arm |
+/// | Durable await record | `await_kind`/`await_ref`/`await_at` on the binding | "was it parked on something slower than the window?" | no — re-parks |
+/// | `background_tasks` row | a row per detached command | "was a shell command running?" | **no** — reported only |
+/// | Notify queue + tombstones | a parked push | "was a report produced but never claimed?" | no — re-delivers |
+///
+/// The first two are the only ones that re-run anything, and the difference
+/// between them is the reason both exist: the journal catches a turn killed
+/// *inside* the tool loop, while the classifier catches a session killed
+/// *between* turns with an open goal or plan (#1224, #1227). A turn that
+/// finished writing its reply is invisible to the journal and visible to the
+/// classifier; a turn mid-tool-call is the reverse.
+///
+/// Nothing here is resumed blindly, because the restart records no result and
+/// a resumed turn cannot be told apart from one that already did its work.
+/// That is why a detached command is reported and never re-run — a shell
+/// command is not replayable — and why the notify queue's job is delivery,
+/// not execution.
+///
+/// ## Sub-agents are not a sixth mechanism
+///
+/// A child's turn is journalled like any other, so it is woken by the first
+/// mechanism. What it lacks is a wake source of its own: the classifier walks
+/// **telegram session bindings** (`recent_for_channel`), and a child on a
+/// headless or TUI session has no binding, so it is invisible there. That is
+/// not a gap to close by adding a mechanism — the journal already reaches the
+/// child. What was wrong was what happened when it arrived: the row carried
+/// `PendingOrigin::User`, so boot could not tell a child from a user turn and
+/// resumed it on the main service, where the child's `read_only`,
+/// `allow_nested` and private worktree do not exist (#1150, and #852's class
+/// of defect reached by a route #852 never covered). The fix is an origin the
+/// boot loop can branch on, and a child-aware arm that rebuilds the service
+/// from the grant recorded at spawn.
 pub async fn recover(local: Option<MessageEnqueueCallback>) -> usize {
     // Migrate pre-#26 sub-agent status files into the unified detached dir
     // before reconciliation, so sub-agents in flight across upgrades are preserved (#1038, #192).
