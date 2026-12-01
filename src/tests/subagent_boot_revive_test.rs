@@ -22,7 +22,7 @@
 
 use uuid::Uuid;
 
-use crate::brain::agent::service::types::PendingOrigin;
+use crate::brain::agent::service::PendingOrigin;
 use crate::brain::agent::service::work_status::AgentGrant;
 use crate::db::Database;
 use crate::db::repository::PendingRequestRepository;

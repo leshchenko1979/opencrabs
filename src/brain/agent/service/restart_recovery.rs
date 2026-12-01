@@ -1181,10 +1181,10 @@ async fn has_pending_subagent_row(session_id: &str) -> bool {
     let Some(pool) = crate::db::global_pool() else {
         return false;
     };
-    match crate::db::PendingRequestRepository::new(pool)
+    match crate::db::PendingRequestRepository::new(pool.clone())
         .has_origin(
             session_id,
-            crate::brain::agent::service::types::PendingOrigin::SubAgent.as_db_str(),
+            crate::brain::agent::service::PendingOrigin::SubAgent.as_db_str(),
         )
         .await
     {
