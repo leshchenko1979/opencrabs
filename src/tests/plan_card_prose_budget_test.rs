@@ -614,3 +614,52 @@ async fn required_pair_inside_the_ceiling_is_not_refused_by_the_estimate() {
         "the truncated card must state what it dropped"
     );
 }
+
+/// REGRESSION (#649 follow-up): the truncation path must charge chrome for the
+/// sections it actually RENDERS, not for every section in the document.
+///
+/// Measured live on a 42-section design (session `8daa376e`): required prose
+/// 84,605 chars, but the shipped card carried only 75,680 — 8,925 dropped —
+/// while still leaving 2,971 chars of headroom under the ceiling. The reserve
+/// was `4_096 + 42 * 96 = 8,128`, charging markup for 40 sections the truncation
+/// path withholds and never emits. Only two `<details>` blocks render, so the
+/// reserve is `4_096 + 2 * 96 = 4,288`.
+#[tokio::test]
+async fn required_truncation_reserves_chrome_only_for_rendered_sections() {
+    // Two required sections plus 40 optional ones the truncation path withholds.
+    let mut sections = vec![
+        ProseSection {
+            heading: Some("Context".to_string()),
+            body: body_of("Context", 18_437),
+        },
+        ProseSection {
+            heading: Some("Implementation steps".to_string()),
+            body: body_of("Implementation steps", 66_168),
+        },
+    ];
+    for k in 0..40 {
+        sections.push(ProseSection {
+            heading: Some(format!("Revision {k} — changelog")),
+            body: body_of("changelog", 5_000),
+        });
+    }
+    let plan = plan_bounded_rich_prose(&sections, RICH_CARD_CEILING);
+    assert!(plan.required_truncated, "84,605 required chars cannot fit");
+    assert_eq!(plan.render.len(), 2, "only the required pair renders");
+
+    let kept: usize = plan
+        .bodies
+        .iter()
+        .flatten()
+        .map(|b| b.chars().count())
+        .sum();
+    // With the bug the budget was 32_768 - 8_128 = 24_640; with the fix it is
+    // 32_768 - 4_288 = 28_480. Assert the FIXED floor, so the old arithmetic
+    // fails this test by 3,840 chars.
+    assert!(
+        kept > 27_000,
+        "the truncation path must not reserve markup for sections it withholds: \
+         kept {kept} chars, expected the ~28,480 budget the two rendered \
+         sections actually share"
+    );
+}

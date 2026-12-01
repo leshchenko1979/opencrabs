@@ -626,7 +626,12 @@ pub(crate) fn plan_bounded_rich_prose_with(
     // notice. So the required pair shares the whole ceiling and each loses
     // text with its own inline omission marker.
     if required_total + reserve > ceiling {
-        return plan_required_truncated(sections, &lens, &required, ceiling, reserve);
+        // Only the required sections RENDER on this path, so only THEIR markup
+        // costs chrome. Charging the whole document's 96-per-section against a
+        // two-section card reserved markup that is never emitted — 3,840 chars
+        // of prose lost on a 42-section design (#649 follow-up).
+        let required_reserve = bounded_card_reserve(required.len());
+        return plan_required_truncated(sections, &lens, &required, ceiling, required_reserve);
     }
 
     // Step 4: required at FULL length, optional water-filled across the rest.
@@ -1127,7 +1132,7 @@ pub(crate) async fn render_plan_card_markdown_bounded(
             return BoundedRichCard::Empty;
         };
         let mut budget = RICH_CARD_CEILING;
-        let mut best: Option<String> = None;
+        let mut best_fit: Option<(usize, BoundedRichPlan, String)> = None;
         for _ in 0..4 {
             let planned = plan_bounded_rich_prose(sections, budget);
             let Some(card) =
@@ -1137,36 +1142,51 @@ pub(crate) async fn render_plan_card_markdown_bounded(
             };
             let len = card.chars().count();
             if len <= RICH_CARD_CEILING {
-                for cut in &planned.cuts {
-                    tracing::warn!(
-                        "Telegram plan card: required section '{}' truncated by {} chars — \
-                         the design is longer than the {RICH_CARD_CEILING}-char rich \
-                         ceiling, so the card carries a proportional summary (#649)",
-                        cut.heading,
-                        cut.dropped
-                    );
+                let headroom = RICH_CARD_CEILING - len;
+                let improved = best_fit.as_ref().is_none_or(|(best, _, _)| len > *best);
+                if improved {
+                    best_fit = Some((len, planned, card));
                 }
-                tracing::debug!(
-                    "Telegram plan card: required sections exceed the \
-                     {RICH_CARD_CEILING}-char rich ceiling — shipping the \
-                     SMART-TRUNCATED rich card ({len} chars) rather than degrading to \
-                     the classic arm (#649)"
-                );
-                return BoundedRichCard::Card(card);
+                // The planner sizes prose against an ESTIMATE of the chrome, so a
+                // fitting card usually leaves headroom unspent. One grow pass
+                // reclaims it — otherwise a 42-section design ships 2,971 chars
+                // short of the ceiling for no reason (#649 follow-up).
+                if headroom > 256 {
+                    budget = budget.saturating_add(headroom - 256);
+                    continue;
+                }
+                break;
             }
             // Over by `len - ceiling`; the marker of each newly-cut section
             // grows too, so take the overage plus a margin off the budget.
             budget = budget.saturating_sub((len - RICH_CARD_CEILING) + 256);
-            best = Some(card);
         }
-        // Did not converge. Shipping `best` here would be the very thing this
-        // change removes — an over-ceiling rich body the caller then refuses —
-        // so report Overflow and let the classic arm carry the trim notice.
+        if let Some((len, planned, card)) = best_fit {
+            for cut in &planned.cuts {
+                tracing::warn!(
+                    "Telegram plan card: required section '{}' truncated by {} chars — \
+                     the design is longer than the {RICH_CARD_CEILING}-char rich \
+                     ceiling, so the card carries a proportional summary (#649)",
+                    cut.heading,
+                    cut.dropped
+                );
+            }
+            tracing::debug!(
+                "Telegram plan card: required sections exceed the \
+                 {RICH_CARD_CEILING}-char rich ceiling — shipping the \
+                 SMART-TRUNCATED rich card ({len} chars) rather than degrading to \
+                 the classic arm (#649)"
+            );
+            return BoundedRichCard::Card(card);
+        }
+        // Did not converge: no pass produced a card that fits. Shipping an
+        // over-ceiling body here would be the very thing this change removes —
+        // the caller would refuse it — so report Overflow and let the classic
+        // arm carry the trim notice.
         tracing::warn!(
             "Telegram plan card: truncated rich card did not converge inside \
-             {RICH_CARD_CEILING} chars after 4 passes (last {} chars) — falling back to \
-             the classic arm (#649)",
-            best.as_ref().map_or(0, |c| c.chars().count())
+             {RICH_CARD_CEILING} chars after 4 passes — falling back to the \
+             classic arm (#649)"
         );
         return BoundedRichCard::Overflow;
     }
