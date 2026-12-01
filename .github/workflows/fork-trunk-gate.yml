@@ -2,14 +2,23 @@ name: Fork trunk gate
 
 # Post-merge gate for the fork's `main` (ship ontology Phase 0, 2026-11-30).
 #
-# WHY A SEPARATE FILE AND NOT A SECOND JOB IN fork-fmt-net.yml.
-# That file's header says, in as many words: "DELIBERATELY NARROW. It checks
-# formatting and nothing else. A second job here would duplicate the carrier and
-# rot: the carrier gate is the authority for lint, test and build, and this file
-# must stay cheap enough that nobody is tempted to disable it." Adding clippy and
-# nextest there would have broken a documented contract and made the one gate
-# nobody wants to disable the expensive one. So the fmt net keeps its single job
-# and this file carries the verdict.
+# WHY THE FMT LEG LIVES HERE NOW (2026-12-01). `fork-fmt-net.yml` was DELETED
+# and its single job folded in as the `fmt` job below. The reasoning that once
+# justified two files was that the fmt net was "deliberately narrow" and cheap
+# enough that nobody would disable it — while a second job there would duplicate
+# the carrier and rot. The fold preserves both halves of that: the fmt job stays
+# ONE job, ONE step, seconds of runner time, no matrix, and it is not duplicated
+# from the carrier (the carrier's `cargo fmt --all -- --check` at
+# ci-lane-impl.yml:478 gates the PR lane; this one gates the trunk, which the
+# carrier never sees). What the split cost was a second workflow file, a second
+# concurrency group and a second toolchain pin to keep in step — three things to
+# drift for no gain. One file gating one push is the smaller surface.
+#
+# The deleted file's own record, kept because it is why a trunk gate exists at
+# all: measured 2026-11-21, pushing 50c820772 to main created ZERO runs, and the
+# one workflow on main carrying `on: push` (upstream's `ci.yml`) is
+# `disabled_manually` — which is how 520 hunks across 206 files accumulated
+# invisibly until a human dispatched a run (factory #123).
 #
 # WHAT IT IS FOR. The ship ontology's invariants describe a TRUNK VERDICT: a red
 # trunk holds the swap, and a queued manifest's carried verdict is only safe
@@ -31,7 +40,7 @@ name: Fork trunk gate
 # measurement that justifies it.
 #
 # TOOLCHAIN. Pinned to 1.100.0 with `dtolnay/rust-toolchain@master` + explicit
-# `toolchain:`, exactly as fork-fmt-net.yml and ci-lane-impl.yml do. A floating
+# `toolchain:`, exactly as ci-lane-impl.yml does. A floating
 # toolchain would report drift the carrier gate does not have. Advancing the pin
 # means bumping all three files in the same change.
 
@@ -71,11 +80,11 @@ jobs:
         # visible from this file.
         run: sudo apt-get update -qq && sudo apt-get install -y pkg-config libasound2-dev clang
 
-      - name: Install Rust toolchain (pinned, matches fork-fmt-net.yml)
+      - name: Install Rust toolchain (pinned, matches ci-lane-impl.yml)
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.100.0
-          components: clippy
+          components: clippy, rustfmt
 
       - name: Clippy
         # Same selector as the carrier's lint leg, so this gate and the PR gate
@@ -87,6 +96,27 @@ jobs:
         timeout-minutes: 30
         run: cargo clippy --locked --lib --bins --tests --benches --all-features -- -D warnings
 
+  fmt:
+    name: main is fmt-clean
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust toolchain (pinned, matches ci-lane-impl.yml)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.0
+          components: rustfmt
+
+      - name: cargo fmt --all -- --check
+        # Folded in from fork-fmt-net.yml on 2026-12-01. rustfmt output differs
+        # between releases, so the pin matters exactly as much as it does for
+        # the clippy job: a net on a floating toolchain reports drift the gate
+        # does not have, or misses drift it does. Advancing the pin means
+        # bumping this file and ci-lane-impl.yml in the same change.
+        run: cargo fmt --all -- --check
+
   test:
     name: main passes nextest
     runs-on: ubuntu-latest
@@ -97,7 +127,7 @@ jobs:
       - name: Install system deps (pkg-config, ALSA dev, clang)
         run: sudo apt-get update -qq && sudo apt-get install -y pkg-config libasound2-dev clang
 
-      - name: Install Rust toolchain (pinned, matches fork-fmt-net.yml)
+      - name: Install Rust toolchain (pinned, matches ci-lane-impl.yml)
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.100.0

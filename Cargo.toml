@@ -336,7 +336,8 @@ strip = true
 # CI runners rather than runtime perf. Thin LTO compiles ~3-4x faster
 # than fat LTO with most of the optimisation; 16 codegen units use
 # the runner's full parallelism. Used by `cargo build --profile ci`
-# and `cargo nextest run --cargo-profile ci` in .github/workflows/ci.yml.
+# and `cargo nextest run --cargo-profile ci` in .github/workflows/ci-lane-impl.yml
+# (the PR lane) and .github/workflows/fork-trunk-gate.yml (the trunk).
 [profile.ci]
 inherits = "release"
 lto = "thin"
