@@ -414,6 +414,31 @@ impl BackgroundTaskManager {
         out
     }
 
+    /// Every live run this manager holds, across every session (#1157).
+    ///
+    /// The turn-end digest in `child_watchdog` needs the whole population, not
+    /// one session's slice: the sessions that OWE a digest are the union of the
+    /// child roster's parents and the sessions holding a live run, so the run
+    /// side has to be enumerable before any session id is known.
+    ///
+    /// Mirrored rows are excluded for the same reason [`Self::handles_for`]
+    /// excludes them: a shadow has no pid and no capture paths, and the digest
+    /// renders both.
+    pub(crate) fn all_handles(&self) -> Vec<RunHandle> {
+        let mut out: Vec<RunHandle> = self
+            .runs
+            .lock()
+            .map(|m| {
+                m.values()
+                    .filter(|r| !r.id.starts_with(MIRROR_ID_PREFIX))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.sort_by_key(|r| r.started);
+        out
+    }
+
     /// Register a shadow row for an external task (#1776 seam 2).
     ///
     /// A mirrored row is a run id that addresses no process: the id is prefixed
