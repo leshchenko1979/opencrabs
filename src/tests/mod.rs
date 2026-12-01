@@ -1033,6 +1033,7 @@ pub mod subagent_provider_pair_test;
 pub mod subagent_push_result_test;
 pub mod subagent_resolve_test;
 pub mod subagent_restart_reach_test;
+pub mod subagent_resume_origin_test;
 pub mod subagent_session_ttl_test;
 pub mod subagent_shutdown_drain_test;
 pub mod subagent_test;
