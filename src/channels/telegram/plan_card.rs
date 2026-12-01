@@ -12,7 +12,6 @@ use super::handler::escape_html;
 use super::send::message_in_thread;
 use crate::brain::agent::AgentService;
 use crate::config::Config;
-use crate::utils::string::truncate_chars_tail_preserving;
 use crate::utils::truncate_chars;
 use std::sync::Arc;
 use teloxide::prelude::*;
@@ -29,7 +28,7 @@ pub(crate) const CARD_PROSE_BUDGET: usize = 2400;
 ///
 /// 2400 / 200 — 200 chars is the minimum body worth showing. This is a
 /// readability bound, not an arithmetic consequence of the marker floor:
-/// `truncate_chars_tail_preserving` reserves 40 chars for its marker and
+/// `truncate_markup_tail_preserving` reserves 40 chars for its marker and
 /// silently degrades to a marker-less head-only cut below 80
 /// (`src/utils/string.rs:57-64`), which at 2400 chars would only bite past
 /// 29 sections. Without a bound at all, a 40-section document yields 40
@@ -90,7 +89,7 @@ pub(crate) const RICH_CARD_CEILING: usize = 32_768;
 /// Telegram's `sendMessage` cap, measured in-tree (`picker_limits.rs` records
 /// `editMessageText` answering `MESSAGE_TOO_LONG` at 4,096). The classic card's
 /// last-resort ceiling: when the required sections alone cannot fit it, they
-/// are cut with `truncate_chars_tail_preserving` and the cut is WARNED (#1110).
+/// are cut with `truncate_markup_tail_preserving` and the cut is WARNED (#1110).
 pub(crate) const CLASSIC_CARD_CEILING: usize = 4_096;
 
 /// The line a degraded card carries, so the reader knows the card is not the
@@ -350,7 +349,7 @@ pub(crate) struct ClassicProsePlan {
 ///    its share renders whole and a section that does not carries its marker.
 /// 5. Only when a ceiling is in force and the required sections alone exceed it
 ///    is a required body cut — with the omission marker
-///    `truncate_chars_tail_preserving` inserts — and the cut is RECORDED so the
+///    `truncate_markup_tail_preserving` inserts — and the cut is RECORDED so the
 ///    caller can warn naming the section and the loss (step 6).
 pub(crate) fn plan_classic_prose(
     sections: &[ProseSection],
@@ -475,7 +474,8 @@ pub(crate) fn plan_classic_prose(
             plan.withheld += 1;
             continue;
         }
-        let cut = (share < len).then(|| truncate_chars_tail_preserving(&sections[i].body, share).0);
+        let cut =
+            (share < len).then(|| truncate_markup_tail_preserving(&sections[i].body, share).0);
         plan.render.push(i);
         plan.bodies.push(cut);
     }
@@ -501,7 +501,7 @@ pub(crate) const BOUNDED_CARD_CHROME_RESERVE: usize = 4_096;
 /// reserves 4,128 chars of markup.
 pub(crate) const BOUNDED_SECTION_MARKUP: usize = 96;
 
-/// The marker floor `truncate_chars_tail_preserving` documents
+/// The marker floor `truncate_markup_tail_preserving` documents
 /// (`src/utils/string.rs`): below 80 chars it degrades to a marker-less
 /// head-only cut. An optional section offered less than this is WITHHELD and
 /// counted instead — a 40-char stub with no marker reads as the section.
@@ -549,7 +549,7 @@ pub(crate) struct BoundedRichPlan {
 /// `## Implementation steps` — the two sections the approval decision rests on
 /// — render IN FULL whenever they fit; supporting detail is water-filled inside
 /// what the ceiling leaves, and a cut is announced inline by
-/// [`truncate_chars_tail_preserving`]'s own marker plus the card-level
+/// [`truncate_markup_tail_preserving`]'s own marker plus the card-level
 /// [`CARD_TRIM_NOTICE`] line the renderer appends (the same sentence the
 /// degraded classic card carries — reused, not duplicated: both say the full
 /// design is in the plan document).
@@ -669,7 +669,8 @@ pub(crate) fn plan_bounded_rich_prose_with(
             });
             continue;
         }
-        let cut = (share < len).then(|| truncate_chars_tail_preserving(&sections[i].body, share).0);
+        let cut =
+            (share < len).then(|| truncate_markup_tail_preserving(&sections[i].body, share).0);
         if cut.is_some() {
             // Under the default policy step 3 already refused the case where a
             // REQUIRED section would be cut, so every recorded cut is optional.
@@ -696,7 +697,7 @@ pub(crate) fn plan_bounded_rich_prose_with(
 ///
 /// 1. shares the whole ceiling across the required pair by water-fill, so a
 ///    long `## Implementation steps` cannot starve `## Context` and vice versa;
-/// 2. cuts each with [`truncate_chars_tail_preserving`], which keeps BOTH ends
+/// 2. cuts each with [`truncate_markup_tail_preserving`], which keeps BOTH ends
 ///    (the headline at the top, the closing at the bottom) and states the exact
 ///    count dropped inline;
 /// 3. records every cut in `cuts` so the card-level [`CARD_TRIM_NOTICE`] line
@@ -728,7 +729,8 @@ fn plan_required_truncated(
     for (k, &i) in required.iter().enumerate() {
         let share = alloc_required[k];
         let len = lens[i];
-        let cut = (share < len).then(|| truncate_chars_tail_preserving(&sections[i].body, share).0);
+        let cut =
+            (share < len).then(|| truncate_markup_tail_preserving(&sections[i].body, share).0);
         if share < len {
             plan.cuts.push(RequiredCut {
                 heading: sections[i].heading.clone().unwrap_or_default(),
@@ -3077,4 +3079,139 @@ mod prose_budget_tests {
         assert_eq!(alloc, vec![100, 200]);
         assert_eq!(shortfall, 0, "index 0 counted once, index 99 ignored");
     }
+}
+
+// ---------------------------------------------------------------------------
+// Markup-aware truncation (#649)
+// ---------------------------------------------------------------------------
+
+/// Char spans of fenced code blocks as `(open_index, close_index_exclusive)`.
+///
+/// A delimiter is a run of three or more backticks. An unclosed fence runs to
+/// the end of the text, so a card that opens a block and never closes it yields
+/// one span reaching the final char.
+fn fence_spans(chars: &[char]) -> Vec<(usize, usize)> {
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut open: Option<usize> = None;
+    let n = chars.len();
+    let mut i = 0usize;
+    while i < n {
+        if chars[i] == '`' {
+            let start = i;
+            while i < n && chars[i] == '`' {
+                i += 1;
+            }
+            if i - start >= 3 {
+                match open {
+                    None => open = Some(start),
+                    Some(o) => {
+                        spans.push((o, i));
+                        open = None;
+                    }
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    if let Some(o) = open {
+        spans.push((o, n));
+    }
+    spans
+}
+
+/// Pull `head_len` back so it never ends between `<` and `>`.
+fn retreat_out_of_tag(chars: &[char], head_len: usize) -> usize {
+    let mut i = head_len;
+    while i > 0 {
+        i -= 1;
+        match chars[i] {
+            '>' => return head_len, // a completed tag ends before the cut
+            '<' => return i,        // cut sits inside an open tag: back up to it
+            _ => {}
+        }
+    }
+    head_len
+}
+
+/// Push `tail_start` forward so it never starts between `<` and `>`.
+fn advance_out_of_tag(chars: &[char], tail_start: usize) -> usize {
+    let n = chars.len();
+    let mut i = tail_start;
+    while i < n {
+        match chars[i] {
+            '<' => return tail_start, // a new tag opens at the cut: it is clean
+            '>' => return i + 1,      // cut sits inside a tag: resume after it
+            _ => {}
+        }
+        i += 1;
+    }
+    tail_start
+}
+
+/// Both-ends-preserving cut that never splits a fenced block or an HTML tag.
+///
+/// [`truncate_chars_tail_preserving`] cuts at a character offset, which can land
+/// mid-``` fence: the preserved tail then renders as raw monospace instead of
+/// formatted prose, and everything after it inherits the open fence. Measured on
+/// a live card (#649): the marker fell inside a `mermaid` block 20,275 chars
+/// before the fence closed, so the entire tail rendered as code.
+///
+/// This variant computes the same head-heavy window, then walks both boundaries
+/// back to a safe position:
+///
+/// - head: if it would end inside a fence, it ends at that fence's opening
+///   delimiter; if it would end inside an HTML tag, it ends at that tag's `<`.
+/// - tail: if it would start inside a fence, it starts after that fence's
+///   closing delimiter; if it would start inside an HTML tag, it starts after
+///   that tag's `>`.
+///
+/// Both adjustments only shrink the window, so the result is never longer than
+/// `max_chars`. The dropped count is the true difference between input and the
+/// two preserved pieces.
+pub(crate) fn truncate_markup_tail_preserving(s: &str, max_chars: usize) -> (String, usize) {
+    let chars: Vec<char> = s.chars().collect();
+    let total = chars.len();
+    if total <= max_chars {
+        return (s.to_string(), 0);
+    }
+    const MARKER_RESERVE: usize = 40;
+    if max_chars <= MARKER_RESERVE * 2 {
+        let head: String = chars[..max_chars].iter().collect();
+        return (head, total - max_chars);
+    }
+
+    let budget = max_chars - MARKER_RESERVE;
+    let mut head_len = budget * 2 / 3;
+    let mut tail_start = total - (budget - head_len);
+
+    let spans = fence_spans(&chars);
+    for &(open, close) in &spans {
+        if head_len > open && head_len < close {
+            head_len = open;
+            break;
+        }
+    }
+    for &(open, close) in &spans {
+        if tail_start > open && tail_start < close {
+            tail_start = close;
+            break;
+        }
+    }
+
+    head_len = retreat_out_of_tag(&chars, head_len);
+    tail_start = advance_out_of_tag(&chars, tail_start);
+
+    // Keep the window ordered and non-empty after the adjustments.
+    if tail_start <= head_len {
+        tail_start = (head_len + 1).min(total);
+    }
+
+    let head: String = chars[..head_len].iter().collect();
+    let tail: String = chars[tail_start..].iter().collect();
+    let dropped = tail_start - head_len;
+    (
+        format!("{head}\n… (truncated {dropped} chars) …\n{tail}"),
+        dropped,
+    )
 }

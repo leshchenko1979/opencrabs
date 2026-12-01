@@ -290,6 +290,7 @@ async fn rich_path_renders_every_section_of_the_same_document() {
 use crate::channels::telegram::plan_card::{
     BoundedRichCard, CARD_TRIM_NOTICE, RICH_CARD_CEILING, plan_bounded_rich_prose,
     plan_bounded_rich_prose_with, render_plan_card_markdown, render_plan_card_markdown_bounded,
+    truncate_markup_tail_preserving,
 };
 
 /// The #649 fixture: a required pair that FITS the ceiling, plus one optional
@@ -662,4 +663,117 @@ async fn required_truncation_reserves_chrome_only_for_rendered_sections() {
          kept {kept} chars, expected the ~28,480 budget the two rendered \
          sections actually share"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Markup-aware truncation (#649)
+// ---------------------------------------------------------------------------
+
+/// A body whose 2:1 head lands INSIDE an open fenced block.
+///
+/// Layout: 40 chars of prose, then a 6,000-char fence, then 2,000 chars of
+/// prose. A 3,000-char budget puts the head at ~1,973 — 1,933 chars into the
+/// fence — which is exactly the live failure: the preserved tail then renders
+/// as code because the fence was never closed.
+fn body_with_fence_across_the_head_cut() -> String {
+    let mut s = String::from("## Implementation steps\n\nIntro line before the block.\n\n");
+    s.push_str("```mermaid\n");
+    for i in 0..200 {
+        s.push_str(&format!("    A->>B: step {i} of the diagram\n"));
+    }
+    s.push_str("```\n\n");
+    for i in 0..60 {
+        s.push_str(&format!("{i}. trailing numbered step after the diagram\n"));
+    }
+    s
+}
+
+#[test]
+fn cut_never_lands_inside_a_fenced_block() {
+    let body = body_with_fence_across_the_head_cut();
+    let total = body.chars().count();
+    let budget = 3_000;
+    let (out, dropped) = truncate_markup_tail_preserving(&body, budget);
+
+    // The cut happened, and the reported loss is real.
+    assert!(
+        dropped > 0,
+        "fixture must exceed the budget: {total} vs {budget}"
+    );
+    assert_eq!(
+        out.chars().count() - dropped,
+        total,
+        "dropped must equal the true loss"
+    );
+
+    // The guarantee: the head ends at the fence's OPENING delimiter, so the
+    // preserved head carries no unbalanced fence.
+    let head = out
+        .split("\n… (truncated")
+        .next()
+        .expect("head before marker");
+    assert_eq!(
+        head.matches("```").count() % 2,
+        0,
+        "head must not end inside an open fence; got {} fences",
+        head.matches("```").count()
+    );
+
+    // And the whole output is fence-balanced: what renders after the marker is
+    // prose, not monospace.
+    assert_eq!(
+        out.matches("```").count() % 2,
+        0,
+        "output must be fence-balanced"
+    );
+}
+
+/// The control: the plain character cut DOES break the fence on the same body.
+/// Without this, the test above could pass on a fixture that never had a fence
+/// straddling the boundary.
+#[test]
+fn naive_character_cut_breaks_the_same_fence() {
+    let body = body_with_fence_across_the_head_cut();
+    let (naive, _) = crate::utils::string::truncate_chars_tail_preserving(&body, 3_000);
+    let head = naive
+        .split("\n… (truncated")
+        .next()
+        .expect("head before marker");
+    assert_eq!(
+        head.matches("```").count() % 2,
+        1,
+        "the naive cut is expected to end INSIDE the fence — that is the defect"
+    );
+}
+
+#[test]
+fn cut_never_splits_an_html_tag() {
+    let mut body = String::from("## Context\n\n");
+    body.push_str(&"filler prose that pads the head. ".repeat(120));
+    body.push_str("<b>CRITICAL-CLAIM</b>");
+    body.push_str(&" tail prose after the tag. ".repeat(60));
+
+    let (out, _) = truncate_markup_tail_preserving(&body, 2_600);
+    let head = out
+        .split("\n… (truncated")
+        .next()
+        .expect("head before marker");
+    assert!(
+        !head.ends_with("<b"),
+        "head must not end mid-tag; ended with {:?}",
+        &head[head.len().saturating_sub(12)..]
+    );
+    assert_eq!(
+        head.matches('<').count() >= head.matches('>').count(),
+        true,
+        "head must not leave a tag opened and unclosed"
+    );
+}
+
+#[test]
+fn short_body_is_returned_verbatim() {
+    let body = "## Context\n\nShort.\n\n```\ncode\n```\n";
+    let (out, dropped) = truncate_markup_tail_preserving(body, 4_000);
+    assert_eq!(out, body, "under budget the body must be untouched");
+    assert_eq!(dropped, 0);
 }
