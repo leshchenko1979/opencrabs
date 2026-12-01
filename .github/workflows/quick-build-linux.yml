@@ -1,0 +1,141 @@
+name: Quick Linux Build
+
+# Super-quick Linux amd64 binary. Feature set is a constant declared in THIS
+# file (its `default:`) — the single source of truth for what we ship, not any
+# skill doc. No tests, no matrix, no multi-platform.
+#
+# ---------------------------------------------------------------------------
+# THIS FILE NOW LIVES ON `main` AND FIRES ON THE LANDING (2026-12-01).
+#
+# It used to live only on the `ci/quick-build-linux` carrier branch, and every
+# build was a `gh workflow run --ref ci/quick-build-linux` dispatch issued by
+# `oc-build` from the ops host. That made the build a step somebody had to
+# REMEMBER, and it left `fork_version` hostage to a counter (`baseline.json`)
+# that only exists on this host.
+#
+# A push trigger in a file that is not on the ref being pushed never fires —
+# the same structural fact that made pr-checks.yml un-PR-triggerable. So the
+# file had to move here first, and the two dispatch-only inputs had to be
+# answered for a push event, which cannot carry `-f`:
+#
+#   features      -> moved into this file as the `default:` below. It is a
+#                    constant; there was never a reason for a caller to choose.
+#   fork_version  -> DERIVED on the runner. See `Resolve binary identity`.
+#
+# WHY A PUSH TRIGGER IS SAFE HERE NOW, having been ruled unsafe before: the
+# old objection was that a push event cannot supply the four inputs, so the
+# trigger would either fail Gate 1 SHAPE or build a binary whose version does
+# not match its release. Both are answered: `source_ref` falls back to
+# `github.sha` (a real 40-hex, satisfying Gate 1), and `fork_version` is
+# computed from committed state instead of host state.
+#
+# THE TRIGGER IS ONLY HALF THE CHANGE. A build that finishes at t+17 still
+# waits for the shipper's next 15-minute tick unless its completion wakes the
+# shipper, and then the tick is the latency floor and the trigger is cosmetic.
+# The wake ships with it (`workflow_run: completed` -> shipper).
+# ---------------------------------------------------------------------------
+#
+# THE CARRIER DISPATCH ARM IS NOT DEAD and is not removed: a re-build of a sha
+# whose push run is gone, and every pre-migration chain, still needs it. It is
+# now the EXCEPTION — `oc-build` adopts a push run when one exists and
+# dispatches only when none does.
+#
+# CARRIER LANE SPLIT (owner-approved 2026-09-21): this file is a THIN SHELL.
+# The `gates` and `build` job bodies live in ci-lane-impl.yml (`on:
+# workflow_call`) because this file and pr-checks.yml carried ~90% of the same
+# gate body and the two had begun to drift. This shell keeps ONLY its name, its
+# triggers, its inputs and its concurrency group — plus one caller job that
+# maps them into the shared body.
+#
+# DISPATCH FORM, when you do need it (the `--ref` is still mandatory there,
+# because a workflow_dispatch resolves the file from the default branch):
+#   gh workflow run quick-build-linux.yml --ref main \
+#     -f source_ref=<FULL-40-hex-sha> -f features=<comma-set>
+#
+# Revert = delete this file from main and restore the carrier-only copy.
+
+on:
+  push:
+    # THE LANDING. Only main: a feature-branch push is the PR gate's job
+    # (pr-checks.yml), and building every branch head would burn a 35-minute
+    # compile per push for an artifact nothing swaps.
+    branches:
+      - main
+    # DOCS-ONLY SKIP, mirroring pr-checks.yml's set AND shipchain_docs_only()
+    # (oc-ship:982-1007). That predicate gates unless EVERY changed path is
+    # markdown AND none of them is `include_str!`/`include_bytes!`-compiled — a
+    # compiled .md changes binary output, so touching one MUST build.
+    #
+    # GitHub evaluates these IN ORDER: a negative pattern after a positive one
+    # excludes, a positive pattern after a negative one re-includes. Include
+    # everything, drop all markdown, then put the compiled set back.
+    #
+    # The compiled set is read off the tree, not guessed:
+    #   grep -rloE 'include_(str|bytes)!\([[:space:]]*"[^"]+\.md"' src --include=*.rs
+    # `src/docs/reference/**` over-includes any non-compiled markdown there,
+    # which errs toward BUILDING (the safe direction).
+    paths:
+      - '**'
+      - '!*.md'
+      - '!**/*.md'
+      - 'README.md'
+      - 'src/docs/reference/**'
+      - 'src/eval/fixtures/**'
+
+  workflow_dispatch:
+    inputs:
+      source_repository:
+        description: 'Repository to check out (owner/name)'
+        required: false
+        default: 'adolfousier/opencrabs'
+      source_ref:
+        description: 'Git ref to build (branch/tag/sha)'
+        required: false
+        default: 'main'
+      features:
+        description: 'Cargo feature set passed to --features (comma-separated)'
+        required: false
+        default: 'telegram,code-graph,browser,eval,codemode'
+      fork_version:
+        description: 'Version the binary reports, <upstream-ver>+fork.<cycle> (empty = DERIVED on the runner; the literal "derive" = same)'
+        required: false
+        default: ''
+
+concurrency:
+  # A landing supersedes an in-flight build of an EARLIER sha: the newer tree is
+  # the one that ships, and letting the old build finish only delays it.
+  #
+  # BUT NEVER CANCEL A DISPATCH. An immutable 40-hex re-dispatch is a DUPLICATE,
+  # not a supersede, and cancelling it SIGTERMs a live 35-minute compile for a
+  # verdict the chain is actively waiting on (same class as pr-checks' receipt
+  # run 35279942039). `github.event_name` is the discriminator: a push may be
+  # cancelled by a later push, a dispatch never is.
+  group: quick-build-linux-${{ github.event_name == 'push' && 'push' || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'push' }}
+
+jobs:
+  # Thin caller — the ORDER gates and the build body live in ci-lane-impl.yml.
+  # `name:` is pinned to the short token `ship` (NOT an expression) for the
+  # first-decodable-match reason documented in pr-checks.yml.
+  ship:
+    name: ship
+    uses: ./.github/workflows/ci-lane-impl.yml
+    with:
+      mode: build
+      # PUSH ARM: no `-f source_repository`, so fall back to the repo the
+      # workflow is running in. An empty value reaches actions/checkout as a
+      # blank repository and the job dies before compiling anything.
+      source_repository: ${{ inputs.source_repository || github.repository }}
+      # PUSH ARM: there is no `-f source_ref`, and on a push `github.sha` IS the
+      # commit being built — a real 40-hex, so Gate 1 SHAPE is satisfied
+      # without inventing a ref. DISPATCH ARM: the input, unchanged.
+      source_ref: ${{ github.event_name == 'push' && github.sha || inputs.source_ref }}
+      # PUSH ARM: no `-f features`, so fall back to the constant this file
+      # declares as the dispatch default — the single source of truth for the
+      # shipped set. Without this the callee's non-empty guard fails on every
+      # push build, which is a build that never starts.
+      features: ${{ inputs.features || 'telegram,code-graph,browser,eval,codemode' }}
+      # #865: binary identity. The sentinel `derive` is resolved inside the
+      # callee, where the checked-out tree is available; a push leaves this
+      # empty, which the callee reads as "derive".
+      fork_version: ${{ inputs.fork_version }}
