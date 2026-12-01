@@ -1120,6 +1120,12 @@ pub(crate) async fn render_plan_card_markdown_bounded(
         // Convergence is quick (each pass removes the measured excess plus a
         // margin for the growing omission markers); the bound is a safety net,
         // not the mechanism.
+        // `sections` is `Some` here by construction — the plan that reported
+        // `required_truncated` was built from it — but the binding is an
+        // `Option`, so unwrap it explicitly rather than reach through.
+        let Some(sections) = sections else {
+            return BoundedRichCard::Empty;
+        };
         let mut budget = RICH_CARD_CEILING;
         let mut best: Option<String> = None;
         for _ in 0..4 {
