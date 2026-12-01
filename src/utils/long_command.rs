@@ -217,14 +217,38 @@ const SEGMENT_BREAKS: [char; 8] = [';', '&', '|', '(', '{', '\n', '`', ')'];
 
 /// When `prefix` ends with a complete `timeout [OPTIONS] DURATION` that itself
 /// sits at a command boundary, the wrapper's cap in seconds.
+///
+/// This is the PREFIX form: `prefix` stops where the wrapped command begins, so
+/// the duration is the last word. See [`parse_timeout_head`].
 fn timeout_wrapper_cap_at(prefix: &str) -> Option<u64> {
     let start = prefix
         .char_indices()
-        .filter(|(_, c)| SEGMENT_BREAKS.contains(c))
-        .next_back()
+        .rfind(|(_, c)| SEGMENT_BREAKS.contains(c))
         .map(|(i, c)| i + c.len_utf8())
         .unwrap_or(0);
-    let words: Vec<&str> = prefix[start..].split_whitespace().collect();
+    parse_timeout_head(&prefix[start..], DurationIs::Last)
+}
+
+/// Whether the duration must end the text it is parsed from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DurationIs {
+    /// The text stops at the wrapped command, so nothing may follow the
+    /// duration (`timeout 1800 ` read as a prefix before `cargo test`).
+    Last,
+    /// The wrapped command follows the duration (`timeout 1800 cargo test`
+    /// read as a whole command line).
+    FollowedByCommand,
+}
+
+/// Parse `timeout [OPTIONS] DURATION …` from `text`, which must begin with the
+/// wrapper once any argument-less prefixes are skipped.
+///
+/// The two callers need opposite rules about what may follow the duration, and
+/// conflating them is what made `timeout_wrapper_cap` return `None` for every
+/// real command while `classify` worked: a prefix ends AT the wrapped command,
+/// a whole command line continues past it.
+fn parse_timeout_head(text: &str, duration_is: DurationIs) -> Option<u64> {
+    let words: Vec<&str> = text.split_whitespace().collect();
     // Skip wrappers that take no argument of their own, so a nested form
     // (`time timeout 1800 cargo test`, `nohup timeout …`) still reads.
     let mut head = 0;
@@ -252,9 +276,9 @@ fn timeout_wrapper_cap_at(prefix: &str) -> Option<u64> {
         if word.starts_with('-') {
             continue;
         }
-        // The first bare word is the DURATION; for the wrapper to end here it
-        // has to be the last word too.
-        if i + 1 != words.len() {
+        // The first bare word is the DURATION. In prefix form it has to be the
+        // last word too, or the text is not a wrapper ending at a command.
+        if duration_is == DurationIs::Last && i + 1 != words.len() {
             return None;
         }
         return parse_duration_secs(word);
@@ -282,8 +306,12 @@ pub fn has_timeout_wrapper(command: &str) -> bool {
 /// not be read — both callers treat that as "no opinion" and keep the
 /// pre-existing behaviour.
 pub fn timeout_wrapper_cap(command: &str) -> Option<u64> {
-    let shell = shell_scan::blank_quoted(&strip_heredoc_bodies(command));
-    timeout_wrapper_cap_at(shell.trim_start())
+    // Lowercased like `classify` and `has_timeout_wrapper`, so the three agree
+    // on what the wrapper is called.
+    let shell = shell_scan::blank_quoted(&strip_heredoc_bodies(command)).to_lowercase();
+    // Head-anchored on the whole command: a wrapper after `&&` caps only that
+    // segment, not the run, so it must not be found by skipping ahead.
+    parse_timeout_head(shell.trim_start(), DurationIs::FollowedByCommand)
 }
 
 /// `1800` · `1.5` · `30m` · `2h` · `1d` · `infinity` → whole seconds, rounded
