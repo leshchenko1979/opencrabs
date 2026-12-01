@@ -92,6 +92,72 @@ fn other_failures_during_shutdown_do_not_keep_the_row() {
     });
 }
 
+// ── #1152: the synthesis arm must not swallow a shutdown cancel ──────────
+
+/// The defect: the loop broke on a cancel, `final_response` was `None`, the
+/// accumulated text made the synthesised-partial arm produce an `Ok`, and the
+/// cleanup above then read `Ok` as "the turn finished" and deleted the row.
+/// Measured on the live box 2026-12-01 04:48:07 — a sub-agent killed by the
+/// shutdown drain logged "Synthesizing partial response from 21 chars", its
+/// status was stamped `Interrupted`, and boot at 04:50:03 found zero
+/// `origin=subagent` rows to revive.
+#[test]
+fn a_shutdown_cancel_beats_the_synthesised_partial() {
+    with_clean_flag(|| {
+        shutdown::mark_shutting_down();
+        assert!(
+            shutdown::cancel_beats_synthesis(false, 21, true),
+            "a shutdown-cancelled turn with accumulated text must return Cancelled, \
+             not a synthesised Ok — the Ok deletes the recovery row (#1152)"
+        );
+    });
+}
+
+/// The other half of the same discriminator. A deliberate stop cancels too, and
+/// there the partial must still be delivered with its row deleted.
+#[test]
+fn a_user_stop_still_synthesises_its_partial() {
+    with_clean_flag(|| {
+        // No shutdown raised: Esc twice, /stop, /discard, a stop word.
+        assert!(
+            !shutdown::cancel_beats_synthesis(false, 21, true),
+            "without the shutdown flag this is an abandoned turn: deliver the \
+             partial and delete the row"
+        );
+    });
+}
+
+/// A turn that reached a real response was not cancelled, whatever the token
+/// says by the time the cleanup runs — it must synthesise nothing and keep
+/// nothing, or the next boot replays work that was already answered.
+#[test]
+fn a_finished_turn_is_never_short_circuited() {
+    with_clean_flag(|| {
+        shutdown::mark_shutting_down();
+        assert!(!shutdown::cancel_beats_synthesis(true, 500, true));
+        assert!(!shutdown::cancel_beats_synthesis(false, 0, true));
+        assert!(!shutdown::cancel_beats_synthesis(false, 21, false));
+    });
+}
+
+/// The wiring, in the same shape as `the_delete_is_guarded_by_the_shutdown_decision`:
+/// the predicate could be perfect and still never be called.
+#[test]
+fn the_tool_loop_asks_the_predicate_before_synthesising() {
+    let call_at = TOOL_LOOP_SRC
+        .find("super::shutdown::cancel_beats_synthesis(")
+        .expect("the tool loop must ask whether a cancel beats the synthesised partial (#1152)");
+    let synth_at = TOOL_LOOP_SRC
+        .find("Synthesizing partial response from")
+        .expect("the synthesis arm is gone — this guard now guards nothing");
+
+    assert!(
+        call_at < synth_at,
+        "the check must run BEFORE the synthesised partial: after it, the turn is \
+         already an Ok and the recovery row is already forfeit (#1152)"
+    );
+}
+
 #[test]
 fn the_flag_starts_down_and_latches() {
     with_clean_flag(|| {

@@ -9022,6 +9022,28 @@ impl AgentService {
             let _ = self.learn_context_window_from_response(session_id, resp);
         }
 
+        // #1462's missing half (#1152): a shutdown cancel must reach
+        // `keeps_recovery_row` as `Err(Cancelled)`, or the outer cleanup reads
+        // the synthesised partial below as "the turn finished" and deletes the
+        // pending row — the only record that this turn was in flight. Boot then
+        // has nothing to revive, which is exactly what #1150's child-aware arm
+        // needs in order to fire at all.
+        //
+        // The predicate lives in `shutdown` beside the flag it reads, so it can
+        // be tested against the real rule rather than a copy of it.
+        if super::shutdown::cancel_beats_synthesis(
+            final_response.is_some(),
+            accumulated_text.chars().count(),
+            cancel_token.as_ref().is_some_and(|t| t.is_cancelled()),
+        ) {
+            tracing::info!(
+                "Turn cancelled by shutdown with {} chars accumulated — returning Cancelled \
+                 so the recovery row survives for the next boot (#1152)",
+                accumulated_text.len()
+            );
+            return Err(AgentError::Cancelled);
+        }
+
         let response = match final_response {
             Some(resp) => resp,
             None if !accumulated_text.is_empty() => {

@@ -72,6 +72,33 @@ pub(crate) fn keeps_recovery_row<T>(
     ) && is_shutting_down()
 }
 
+/// Should a cancelled turn short-circuit to `Err(Cancelled)` instead of
+/// synthesising a partial response from its accumulated text? (#1152)
+///
+/// The synthesised-partial arm exists so a broken loop still hands the user the
+/// text they already saw. On a SHUTDOWN that courtesy costs the recovery row:
+/// the arm turns the turn into `Ok`, [`keeps_recovery_row`] then answers `false`
+/// for a result that was never a completion, and the pending row — the only
+/// record that the turn was in flight — is deleted. Boot has nothing to resume,
+/// which for a sub-agent means #1150's child-aware revive can never fire.
+///
+/// So the two must agree, and they read the same discriminator: the shutdown
+/// FLAG, never the token alone. A deliberate stop also cancels, and there the
+/// partial must still be delivered and the row still deleted — the user
+/// abandoned it. `Cancelled` carries no reason, so the flag is the only signal
+/// that separates a kill from a decision.
+///
+/// Returning early loses nothing the user could still see: the accumulated text
+/// already reached them as `IntermediateText` and is already persisted from
+/// real-time writes. The synthesis arm is documented as content/usage handoff.
+pub(crate) fn cancel_beats_synthesis(
+    has_final_response: bool,
+    accumulated_chars: usize,
+    cancel_token_fired: bool,
+) -> bool {
+    !has_final_response && accumulated_chars > 0 && cancel_token_fired && is_shutting_down()
+}
+
 /// Test-only reset so cases cannot leak the flag into each other.
 #[cfg(test)]
 pub(crate) fn reset_for_test() {
