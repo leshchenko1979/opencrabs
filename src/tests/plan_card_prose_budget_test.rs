@@ -288,8 +288,8 @@ async fn rich_path_renders_every_section_of_the_same_document() {
 // ---------------------------------------------------------------------------
 
 use crate::channels::telegram::plan_card::{
-    BoundedRichCard, RICH_CARD_CEILING, plan_bounded_rich_prose, plan_bounded_rich_prose_with,
-    render_plan_card_markdown, render_plan_card_markdown_bounded,
+    BoundedRichCard, CARD_TRIM_NOTICE, RICH_CARD_CEILING, plan_bounded_rich_prose,
+    plan_bounded_rich_prose_with, render_plan_card_markdown, render_plan_card_markdown_bounded,
 };
 
 /// The #649 fixture: a required pair that FITS the ceiling, plus one optional
@@ -327,7 +327,7 @@ async fn bounded_rich_card_keeps_required_whole_and_cuts_optional() {
     let plan = plan_bounded_rich_prose(&sections, RICH_CARD_CEILING);
 
     assert!(
-        !plan.required_overflow,
+        !plan.required_truncated,
         "the required pair (22,000) fits the 32,768 ceiling, so this fixture \
          must take the budgeting path, not the overflow path"
     );
@@ -359,11 +359,11 @@ async fn bounded_rich_card_keeps_required_whole_and_cuts_optional() {
          without it the card claims to be the whole design"
     );
     assert_eq!(
-        plan.optional_cuts.len(),
+        plan.cuts.len(),
         1,
         "exactly one section lost text, so exactly one cut is recorded: {plan:?}"
     );
-    assert_eq!(plan.optional_cuts[0].heading, "Revision 41 — changelog");
+    assert_eq!(plan.cuts[0].heading, "Revision 41 — changelog");
 }
 
 /// The NEGATIVE CONTROL: the same fixture with protection switched off must
@@ -437,7 +437,7 @@ async fn short_plan_bounded_render_is_byte_identical() {
 /// ceiling. Budgeting cannot fix that, and the planner must say so instead of
 /// producing an over-ceiling body.
 #[tokio::test]
-async fn required_alone_over_ceiling_reports_overflow() {
+async fn required_alone_over_ceiling_ships_a_truncated_rich_card() {
     let sections = vec![
         ProseSection {
             heading: Some("Context".to_string()),
@@ -455,24 +455,66 @@ async fn required_alone_over_ceiling_reports_overflow() {
     let plan = plan_bounded_rich_prose(&sections, RICH_CARD_CEILING);
 
     assert!(
-        plan.required_overflow,
+        plan.required_truncated,
         "18,439 + 66,861 = 85,300 chars of required prose cannot fit a 32,768 \
-         ceiling, so the planner must report overflow"
+         ceiling, so the planner must take the smart-truncation path"
     );
-    assert!(
-        plan.render.is_empty() && plan.bodies.is_empty(),
-        "an overflow must produce NO body: a partial render here would be an \
-         over-ceiling card that silently drops half of ## Implementation steps"
+    // The owner's directive: the card stays RICH and is truncated smartly. Both
+    // required sections must still be present, each carrying its own inline
+    // omission marker — not dropped, not stubbed, not handed to the classic arm.
+    assert_eq!(
+        plan.render.len(),
+        2,
+        "both required sections must still render: {plan:?}"
+    );
+    for (k, body) in plan.bodies.iter().enumerate() {
+        let body = body
+            .as_deref()
+            .unwrap_or_else(|| panic!("required section {k} must carry a truncated body"));
+        assert!(
+            body.contains("… (truncated "),
+            "required section {k} must state its own omission inline: {body:.80}"
+        );
+    }
+    assert_eq!(
+        plan.cuts.len(),
+        2,
+        "both required cuts must be recorded so each is logged and announced"
+    );
+    assert_eq!(
+        plan.withheld, 1,
+        "supporting detail cannot share a budget that is already overspent"
     );
 
-    // And the renderer refuses rather than shipping the oversized body.
+    // And the RENDERER ships that card — a rich body inside the ceiling — rather
+    // than degrading to the classic arm.
     let card =
         render_plan_card_markdown_bounded(Some("Fix CI Ship Process"), None, Some(&sections), None)
             .await;
+    let BoundedRichCard::Card(md) = card else {
+        panic!(
+            "an over-long design must still ship a RICH card with smart \
+             truncation, not degrade to the plain classic card"
+        );
+    };
     assert!(
-        matches!(card, BoundedRichCard::Overflow),
-        "the bounded renderer must report Overflow so the caller keeps the \
-         honest degraded classic card"
+        md.chars().count() <= RICH_CARD_CEILING,
+        "the truncated card must fit the ceiling: {} chars",
+        md.chars().count()
+    );
+    for heading in ["Context", "Implementation steps"] {
+        assert!(
+            md.contains(heading),
+            "the truncated rich card must still carry '{heading}'"
+        );
+    }
+    assert!(
+        md.contains("… (truncated "),
+        "the truncated rich card must state its omission inline"
+    );
+    assert!(
+        md.contains(CARD_TRIM_NOTICE.trim()),
+        "the truncated rich card must point at the design document"
     );
 }
 
@@ -505,7 +547,7 @@ async fn required_pair_inside_the_ceiling_is_not_refused_by_the_estimate() {
     ];
     let plan = plan_bounded_rich_prose(&sections, RICH_CARD_CEILING);
     assert!(
-        plan.required_overflow,
+        plan.required_truncated,
         "the ESTIMATE must still report overflow here — that is the condition \
          this test exercises: the estimate is pessimistic"
     );
@@ -556,9 +598,19 @@ async fn required_pair_inside_the_ceiling_is_not_refused_by_the_estimate() {
         None,
     )
     .await;
+    let BoundedRichCard::Card(md) = card else {
+        panic!(
+            "an 85,300-char required pair must still ship a RICH card with \
+             smart truncation — never the plain classic card"
+        );
+    };
     assert!(
-        matches!(card, BoundedRichCard::Overflow),
-        "an 85,300-char required pair cannot fit 32,768 and must still report \
-         Overflow — the rescue must not swallow the real case"
+        md.chars().count() <= RICH_CARD_CEILING,
+        "even the truncated card must fit the ceiling: {} chars",
+        md.chars().count()
+    );
+    assert!(
+        md.contains("… (truncated "),
+        "the truncated card must state what it dropped"
     );
 }

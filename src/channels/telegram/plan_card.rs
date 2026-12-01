@@ -291,7 +291,7 @@ pub(crate) const CARD_CHROME_RESERVE: usize = 512;
 /// way this case becomes measurable rather than folklore.
 ///
 /// The same shape carries the bounded rich arm's OPTIONAL cuts
-/// ([`BoundedRichPlan::optional_cuts`], #649): there the section is supporting
+/// ([`BoundedRichPlan::cuts`], #649): there the section is supporting
 /// detail rather than a required one, but the record the caller logs is
 /// identical — a heading and a count.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -519,8 +519,8 @@ pub(crate) fn bounded_card_reserve(section_count: usize) -> usize {
 /// for different wires — which sections render, and how much of each — so the
 /// renderer can consume either. The difference is the policy: the rich card is
 /// bounded by `RICH_CARD_CEILING` and protects the required sections from the
-/// BUDGET (not from a 4,096-char last resort), so its failure mode is
-/// `required_overflow` rather than a cut.
+/// BUDGET (not from a 4,096-char last resort) and truncates them by water-fill
+/// when they cannot be whole, so its output is always a renderable rich body.
 #[derive(Debug, Default)]
 pub(crate) struct BoundedRichPlan {
     /// Indices into the caller's `sections`, in document order.
@@ -531,12 +531,15 @@ pub(crate) struct BoundedRichPlan {
     /// [`BOUNDED_MIN_SECTION_CHARS`]; announced on the card.
     pub(crate) withheld: usize,
     /// Sections that lost text (or were withheld whole), so each loss can be
-    /// logged by name. Under the default policy these are all optional; the
-    /// unprotected negative-control path can put a required section here too.
-    pub(crate) optional_cuts: Vec<RequiredCut>,
-    /// The required sections alone do not fit `ceiling - reserve`. Budgeting
-    /// cannot fix this, so the caller must keep today's honest degradation.
-    pub(crate) required_overflow: bool,
+    /// logged by name and the card-level [`CARD_TRIM_NOTICE`] line can be
+    /// appended. Required sections land here when the design is longer than the
+    /// wire — that is the smart-truncation path, not a failure.
+    pub(crate) cuts: Vec<RequiredCut>,
+    /// The required sections alone did not fit `ceiling - reserve`, so they were
+    /// truncated alongside the rest instead of being dropped. The card still
+    /// ships — as a proportional summary of the whole design, every cut marked
+    /// inline — and never degrades to the plain classic card for this reason.
+    pub(crate) required_truncated: bool,
 }
 
 /// Decide the bounded rich card's prose (#649).
@@ -559,11 +562,13 @@ pub(crate) struct BoundedRichPlan {
 ///    The caller then renders verbatim, so a short plan's bounded card is
 ///    BYTE-IDENTICAL to its fidelity card — the bound is invisible to plans
 ///    that never needed it. Hard requirement.
-/// 3. If the required sections alone exceed `ceiling - reserve`, set
-///    `required_overflow` and return nothing renderable. That case cannot be
-///    fixed by budgeting (measured: 18,439 + 66,861 = 85,300 chars against a
-///    32,768 ceiling, 2.6×), and the honest answer is to say so rather than
-///    ship a rich body that silently drops half of `## Implementation steps`.
+/// 3. If the required sections alone exceed `ceiling - reserve`, the card is
+///    still RICH: [`plan_required_truncated`] shares the whole ceiling across
+///    the required pair by water-fill and cuts each with its inline marker
+///    (measured case: 18,439 + 66,861 = 85,300 chars against a 32,768 ceiling,
+///    2.6×). Giving up on the rich arm here would hand the approval surface to
+///    a 4,096-char classic card carrying stubs of the two sections the decision
+///    rests on.
 /// 4. Otherwise the required sections take their full length, and the optional
 ///    sections share `ceiling - reserve - required_len` through
 ///    [`allocate_prose_budget`] with `protected = &[]` — one allocator in this
@@ -609,18 +614,19 @@ pub(crate) fn plan_bounded_rich_prose_with(
             render: (0..sections.len()).collect(),
             bodies: vec![None; sections.len()],
             withheld: 0,
-            optional_cuts: Vec::new(),
-            required_overflow: false,
+            cuts: Vec::new(),
+            required_truncated: false,
         };
     }
 
-    // Step 3: the required sections alone do not fit. Not a budgeting problem —
-    // say so and let the caller keep the pre-existing degradation.
+    // Step 3: the required sections alone do not fit. Budgeting cannot rescue
+    // them, but GIVING UP is not the answer either — the owner's directive is
+    // that the card stays RICH and is truncated SMARTLY (#649 follow-up):
+    // a plain classic card carrying 3,584-char stubs is not a card, it is a
+    // notice. So the required pair shares the whole ceiling and each loses
+    // text with its own inline omission marker.
     if required_total + reserve > ceiling {
-        return BoundedRichPlan {
-            required_overflow: true,
-            ..BoundedRichPlan::default()
-        };
+        return plan_required_truncated(&sections, &lens, &required, ceiling, reserve);
     }
 
     // Step 4: required at FULL length, optional water-filled across the rest.
@@ -642,8 +648,8 @@ pub(crate) fn plan_bounded_rich_prose_with(
         render: Vec::with_capacity(sections.len()),
         bodies: Vec::with_capacity(sections.len()),
         withheld: 0,
-        optional_cuts: Vec::new(),
-        required_overflow: false,
+        cuts: Vec::new(),
+        required_truncated: false,
     };
     for (i, &len) in lens.iter().enumerate() {
         let share = alloc[i];
@@ -652,7 +658,7 @@ pub(crate) fn plan_bounded_rich_prose_with(
             // Nothing worth showing: withhold and COUNT it rather than render
             // an unmarked stub, and record the whole body as dropped.
             plan.withheld += 1;
-            plan.optional_cuts.push(RequiredCut {
+            plan.cuts.push(RequiredCut {
                 heading: sections[i].heading.clone().unwrap_or_default(),
                 dropped: len,
             });
@@ -662,7 +668,7 @@ pub(crate) fn plan_bounded_rich_prose_with(
         if cut.is_some() {
             // Under the default policy step 3 already refused the case where a
             // REQUIRED section would be cut, so every recorded cut is optional.
-            plan.optional_cuts.push(RequiredCut {
+            plan.cuts.push(RequiredCut {
                 heading: sections[i].heading.clone().unwrap_or_default(),
                 dropped: len - share,
             });
@@ -670,6 +676,65 @@ pub(crate) fn plan_bounded_rich_prose_with(
         plan.render.push(i);
         plan.bodies.push(cut);
     }
+    plan
+}
+
+/// Step 3 of [`plan_bounded_rich_prose_with`]: the required sections alone
+/// outgrow the ceiling, so the card cannot show them whole — but it CAN still
+/// be a rich card (#649 follow-up).
+///
+/// The owner's directive: *"We need to send a rich card with smart truncation."*
+/// A design whose required pair is 85,300 chars against a 32,768 ceiling has no
+/// renderable form at full length, and the pre-existing answer — drop the rich
+/// arm entirely and ship the 4,096-char classic card — turned the approval
+/// surface into a stub of itself. This arm instead:
+///
+/// 1. shares the whole ceiling across the required pair by water-fill, so a
+///    long `## Implementation steps` cannot starve `## Context` and vice versa;
+/// 2. cuts each with [`truncate_chars_tail_preserving`], which keeps BOTH ends
+///    (the headline at the top, the closing at the bottom) and states the exact
+///    count dropped inline;
+/// 3. records every cut in `cuts` so the card-level [`CARD_TRIM_NOTICE`] line
+///    is appended and each loss is logged by heading and count.
+///
+/// Optional sections are WITHHELD here rather than squeezed: with the required
+/// pair already over budget there is nothing left to share, and a 40-char stub
+/// of supporting detail would cost the required pair real characters.
+fn plan_required_truncated(
+    sections: &[ProseSection],
+    lens: &[usize],
+    required: &[usize],
+    ceiling: usize,
+    reserve: usize,
+) -> BoundedRichPlan {
+    let required_budget = ceiling.saturating_sub(reserve);
+    let required_lens: Vec<usize> = required.iter().map(|&i| lens[i]).collect();
+    // Water-fill the required pair, protecting none: every member of the set is
+    // already known to overflow, so a fair share is the whole point.
+    let (alloc_required, _) = allocate_prose_budget(&required_lens, required_budget, &[]);
+
+    let mut plan = BoundedRichPlan {
+        render: Vec::with_capacity(sections.len()),
+        bodies: Vec::with_capacity(sections.len()),
+        withheld: 0,
+        cuts: Vec::new(),
+        required_truncated: true,
+    };
+    for (k, &i) in required.iter().enumerate() {
+        let share = alloc_required[k];
+        let len = lens[i];
+        let cut = (share < len).then(|| truncate_chars_tail_preserving(&sections[i].body, share).0);
+        if share < len {
+            plan.cuts.push(RequiredCut {
+                heading: sections[i].heading.clone().unwrap_or_default(),
+                dropped: len - share,
+            });
+        }
+        plan.render.push(i);
+        plan.bodies.push(cut);
+    }
+    // Supporting detail cannot share a budget that is already overspent.
+    plan.withheld = lens.len().saturating_sub(required.len());
     plan
 }
 
@@ -1002,37 +1067,38 @@ pub(crate) async fn render_plan_card_markdown(
 /// optional detail trimmed with its inline omission marker and a final
 /// [`CARD_TRIM_NOTICE`] line pointing at the document.
 ///
-/// Returns [`BoundedRichCard::Overflow`] when the required sections alone cannot
-/// fit the ceiling: that design has no bounded body to send, and the caller must
-/// fall back to the degraded classic card rather than ship something that
-/// pretends otherwise. The three-way answer is deliberate — an `Option<String>`
-/// would collapse "this design does not fit" into "there is no card", and those
-/// two need different chrome on the fallback arm.
+/// A design whose required sections alone exceed the ceiling is NOT handed to
+/// the classic fallback: it ships as a rich card carrying a proportional
+/// summary of both, every cut marked inline, ending with
+/// [`CARD_TRIM_NOTICE`]. That is the owner's directive for #649 — smart
+/// truncation on the rich arm, never a 4,096-char card of stubs.
 pub(crate) async fn render_plan_card_markdown_bounded(
     title: Option<&str>,
     checklist: Option<&[String]>,
     prose: Option<&[ProseSection]>,
     goal: Option<&GoalSection>,
 ) -> BoundedRichCard {
-    let plan = prose
-        .filter(|s| !s.is_empty())
-        .map(|sections| plan_bounded_rich_prose(sections, RICH_CARD_CEILING));
-    if plan.as_ref().is_some_and(|p| p.required_overflow) {
-        // The reserve above is an ESTIMATE with headroom, and an estimate must
-        // never be the authority on whether a card is renderable. Before
-        // declaring the design unrenderable, measure the card we would actually
-        // send: if the WHOLE design fits the ceiling, ship it verbatim.
+    // Bound ONCE so the truncation loop below can re-plan against a shrinking
+    // budget without re-deriving the slice. `Option<&[T]>` is `Copy`.
+    let sections = prose.filter(|s| !s.is_empty());
+    let plan = sections.map(|s| plan_bounded_rich_prose(s, RICH_CARD_CEILING));
+    if plan.as_ref().is_some_and(|p| p.required_truncated) {
+        // The required pair could not be shown whole. The owner's directive
+        // (#649 follow-up): *"We need to send a rich card with smart
+        // truncation."* So this arm NEVER degrades to the plain classic card for
+        // this reason — it renders the truncated body the planner already sized.
         //
-        // Measured regression this fixes (#649 follow-up): a 28,696-char
-        // required pair plus the 4,288 estimate read as 32,984 > 32,768, so the
-        // planner reported overflow — while the assembled card was 30,083 chars
-        // and fit with 2,685 to spare. Every plan in that band degraded to the
-        // plain classic card despite fitting the rich one.
+        // One guard remains, and it is about the ESTIMATE, not the design: the
+        // reserve above is deliberately generous (4,096 chrome where the
+        // measured non-chrome cost is 2,496, plus 96 per section), so a design
+        // that would actually fit can trip this branch. Measure the fidelity
+        // card first and ship it whole when it fits — a plan in that band must
+        // never be cut for no reason.
         //
-        // Being optimistic here is safe: the caller measures the assembled body
-        // again (`rich_card_verdict`, footer and media included) and skips the
-        // rich send if it really is too long, so this can only ever rescue a
-        // card that fits — never smuggle an over-ceiling body past the guard.
+        // Measured regression this fixes: a 28,696-char required pair plus the
+        // 4,288 estimate read as 32,984 > 32,768, so the planner reported
+        // overflow — while the assembled card was 30,083 chars and fit with
+        // 2,685 to spare. Every plan in that band degraded to the plain card.
         if let Some(card) = render_plan_card_markdown_with_plan(title, checklist, prose, goal, None)
             && card.chars().count() <= RICH_CARD_CEILING
         {
@@ -1044,10 +1110,57 @@ pub(crate) async fn render_plan_card_markdown_bounded(
             );
             return BoundedRichCard::Card(card);
         }
+        // Genuinely longer than the wire: ship the truncated rich card.
+        //
+        // The planner sized the prose against an ESTIMATE of the chrome, and the
+        // caller re-measures the assembled body (footer and media included) and
+        // would skip the rich send if it overshot — which is exactly the
+        // fallback this change exists to remove. So measure here and shrink the
+        // prose budget by the overage until the assembled card provably fits.
+        // Convergence is quick (each pass removes the measured excess plus a
+        // margin for the growing omission markers); the bound is a safety net,
+        // not the mechanism.
+        let mut budget = RICH_CARD_CEILING;
+        let mut best: Option<String> = None;
+        for _ in 0..4 {
+            let planned = plan_bounded_rich_prose(sections, budget);
+            let Some(card) =
+                render_plan_card_markdown_with_plan(title, checklist, prose, goal, Some(&planned))
+            else {
+                break;
+            };
+            let len = card.chars().count();
+            if len <= RICH_CARD_CEILING {
+                for cut in &planned.cuts {
+                    tracing::warn!(
+                        "Telegram plan card: required section '{}' truncated by {} chars — \
+                         the design is longer than the {RICH_CARD_CEILING}-char rich \
+                         ceiling, so the card carries a proportional summary (#649)",
+                        cut.heading,
+                        cut.dropped
+                    );
+                }
+                tracing::debug!(
+                    "Telegram plan card: required sections exceed the \
+                     {RICH_CARD_CEILING}-char rich ceiling — shipping the \
+                     SMART-TRUNCATED rich card ({len} chars) rather than degrading to \
+                     the classic arm (#649)"
+                );
+                return BoundedRichCard::Card(card);
+            }
+            // Over by `len - ceiling`; the marker of each newly-cut section
+            // grows too, so take the overage plus a margin off the budget.
+            budget = budget.saturating_sub((len - RICH_CARD_CEILING) + 256);
+            best = Some(card);
+        }
+        // Did not converge. Shipping `best` here would be the very thing this
+        // change removes — an over-ceiling rich body the caller then refuses —
+        // so report Overflow and let the classic arm carry the trim notice.
         tracing::warn!(
-            "Telegram plan card: required sections alone exceed the \
-             {RICH_CARD_CEILING}-char rich ceiling — no bounded body can carry them; \
-             falling back to the degraded classic card (#649)"
+            "Telegram plan card: truncated rich card did not converge inside \
+             {RICH_CARD_CEILING} chars after 4 passes (last {} chars) — falling back to \
+             the classic arm (#649)",
+            best.as_ref().map_or(0, |c| c.chars().count())
         );
         return BoundedRichCard::Overflow;
     }
@@ -1059,9 +1172,16 @@ pub(crate) async fn render_plan_card_markdown_bounded(
 
 /// What [`render_plan_card_markdown_bounded`] produced (#649).
 ///
-/// `Card` is a sendable body; `Overflow` means the design's REQUIRED sections
-/// alone outgrow `RICH_CARD_CEILING` so no bounded body exists; `Empty` means
-/// there was no plan content to render at all.
+/// `Card` is a sendable body — including the smart-truncated one for a design
+/// longer than the wire, which is still a rich card. `Empty` means there was no
+/// plan content to render at all.
+///
+/// `Overflow` is now a genuine last resort, not the answer to "this design is
+/// long": an over-long design ships a rich card with smart truncation (the
+/// owner's directive for #649), and `Overflow` is reached only if the shrink
+/// loop cannot converge on a body inside the ceiling in four passes — a case
+/// that should not occur, and one where the classic card's trim notice is
+/// better than an over-ceiling body the caller would refuse anyway.
 pub(crate) enum BoundedRichCard {
     Card(String),
     Overflow,
@@ -1108,7 +1228,7 @@ fn render_plan_card_markdown_with_plan(
         // arm names its required cuts — a shortened card is then measurable
         // rather than inferable from a shorter body.
         if let Some(p) = plan {
-            for cut in &p.optional_cuts {
+            for cut in &p.cuts {
                 tracing::debug!(
                     "Telegram plan card: optional section '{}' lost {} chars to the \
                      {RICH_CARD_CEILING}-char rich ceiling (#649)",
@@ -1194,7 +1314,7 @@ fn render_plan_card_markdown_with_plan(
     // #649: the bounded arm ADMITS what it cut, in the same sentence the
     // degraded classic arm carries — the design document is the record, and the
     // reader is told where the rest of it is.
-    if plan.is_some_and(|p| !p.optional_cuts.is_empty()) {
+    if plan.is_some_and(|p| !p.cuts.is_empty()) {
         blocks.push(CardBlock::Line(CARD_TRIM_NOTICE.to_string()));
     }
 
@@ -2063,11 +2183,10 @@ pub(crate) async fn refresh_plan_card(
     // `## Implementation steps` render whole whenever they fit
     // `RICH_CARD_CEILING`, optional detail is trimmed with its omission marker
     // and a pointer to the document, and a design whose required sections alone
-    // exceed the ceiling reports `Overflow` here — the honest degradation below
-    // (`render_plan_card_html_trim_notice`) then ships the classic card that
-    // says it was trimmed. Before this, an over-ceiling card was assembled in
-    // full and thrown away by the verdict, so a 338,887-char design (measured)
-    // always lost the rich arm entirely.
+    // exceed the ceiling still ships RICH — a proportional summary of both with
+    // every cut marked (#649 follow-up). Before that, such a design was
+    // assembled in full and thrown away by the verdict, so a 338,887-char design
+    // (measured) always lost the rich arm entirely.
     let rich_card = if use_rich {
         render_plan_card_markdown_bounded(
             title.as_deref(),
@@ -2080,9 +2199,11 @@ pub(crate) async fn refresh_plan_card(
         BoundedRichCard::Empty
     };
     if matches!(&rich_card, BoundedRichCard::Overflow) {
-        // The design's required sections alone outgrow the rich ceiling: no
-        // bounded body exists, so the classic arm must ship the card that SAYS
-        // it was trimmed (#649, #1110).
+        // RETAINED for an arm that no longer produces it: the bounded renderer
+        // now ships a smart-truncated RICH card for an over-long design instead
+        // of handing it to the classic fallback (#649 follow-up). Kept so a
+        // future arm that genuinely has no body to send still lands on the
+        // card-that-says-it-was-trimmed path rather than silently vanishing.
         rich_card_skipped = true;
     }
     if let BoundedRichCard::Card(md) = rich_card {
