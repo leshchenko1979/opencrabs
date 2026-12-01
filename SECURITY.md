@@ -65,15 +65,51 @@ not intend, including:
 
 ## Known and tracked
 
-Some advisories in the dependency tree are known, recorded with their
-reasoning, and suppressed deliberately in CI rather than by accident. They are
-annotated in `.github/workflows/ci.yml` with why each one stands and what
-would clear it.
+Nine advisories in the dependency tree are known, recorded with their reasoning,
+and suppressed deliberately rather than by accident. **Every one is a transitive
+dependency** — none is declared in our `Cargo.toml`, so the lever is always an
+upstream crate, never a version bump we can make here. Each is at its upstream's
+latest published release, re-checked 2026-09-04 (#1344), so a routine
+`cargo update` will not shift them; only an upstream release or dropping the
+dependency will.
 
-Before reporting a dependency advisory, please check that list and
-[#1402](https://github.com/adolfousier/opencrabs/issues/1402). A report that
-one of them is *reachable in a way we have not accounted for* is very welcome
-and is not a duplicate.
+Six of the nine trace to ONE dependency, `rwhisper` (the `local-stt` feature),
+whose tree is still on reqwest 0.11 / hyper 0.14 / candle 0.8. rwhisper 0.4.1 is
+the latest published release, so there is nothing to move to. If `local-stt` is
+ever dropped or rwhisper updates, most of this list goes with it.
+
+| Advisory | Kind | Path | Would clear on |
+|---|---|---|---|
+| `RUSTSEC-2026-0258` | h2 — low DoS, unbounded empty DATA frames | h2 0.3.27 via rwhisper → kalosm-common → reqwest 0.11 → hyper 0.14. Our direct h2 is patched (0.4.17). | rwhisper moving to a reqwest on hyper 1.x. The 0.3 line has no fixed release. We are an HTTP *client*, so the described flood needs a hostile endpoint we are already talking to. |
+| `RUSTSEC-2026-0253` | lru — unsound `pop()` panic safety | via rwhisper → kalosm | upstream lru release |
+| `RUSTSEC-2026-0002` | lru — unsound `IterMut` | via rwhisper → kalosm | upstream lru release |
+| `RUSTSEC-2025-0134` | rustls-pemfile — unmaintained | via rwhisper → kalosm | rwhisper drop/move |
+| `RUSTSEC-2025-0119` | number_prefix — unmaintained | via rwhisper → kalosm → indicatif → hf-hub | rwhisper drop/move |
+| `RUSTSEC-2024-0436` | paste — unmaintained (candle/gemm) | via rwhisper → kalosm → hf-hub | upstream candle/gemm |
+| `RUSTSEC-2025-0141` | bincode — unmaintained | TWO paths, both needed: syntect's `dump-load` (how we load the bundled syntax/theme dumps) and printpdf → azul-layout → hyphenation | upstream releases on both |
+| `RUSTSEC-2026-0192` | ttf-parser — unmaintained | via pdf-extract → lopdf. pdf-extract 0.12.0 is the latest release. | upstream pdf-extract |
+| `RUSTSEC-2026-0173` | proc-macro-error2 — unmaintained | via teloxide → aquamarine. teloxide 0.17.0 is latest. | upstream teloxide |
+
+**Cleared — do not re-add without evidence.** `RUSTSEC-2024-0320` (yaml-rust) is
+gone: syntect no longer pulls it, because we only load the bundled binary dumps,
+so the YAML syntax loader was dead weight and the feature set was narrowed off
+`default-fancy`. `RUSTSEC-2026-0187` (lopdf) is gone: printpdf 0.12.7 moved off
+lopdf 0.39 and the ignore had been stale. `chacha20` (yanked) is gone:
+`cargo update` moved it 0.10.1 → 0.10.2 — it never had an ignore, since audit
+does not fail on yanked crates, so it had been passing silently.
+
+**This list is currently UNWATCHED.** It lived in `.github/workflows/ci.yml`,
+which was deleted on 2026-12-01 (the workflow had been `disabled_manually` since
+v0.4.312 and had 0 successes in its last 300 runs). Nothing scans the RustSec DB
+automatically until a replacement lands; restoring it is a ~40-line weekly
+`audit.yml` carrying the same nine `--ignore` flags, tracked as a parked owner
+decision. The list above is the authority in the meantime — it is why deleting
+that workflow lost no reasoning.
+
+Before reporting a dependency advisory, please check this list and
+[#1402](https://github.com/adolfousier/opencrabs/issues/1402). A report that one
+of them is *reachable in a way we have not accounted for* is very welcome and is
+not a duplicate.
 
 ## A note on the other SECURITY.md
 
