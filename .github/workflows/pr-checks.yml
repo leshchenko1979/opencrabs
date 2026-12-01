@@ -220,13 +220,22 @@ jobs:
       # 40-hex into the callee's job name (`PR-lane gates (<sha>)`), the token
       # oc-ship's LEG1 identity scan matches exactly.
       ref: ${{ inputs.ref || github.sha }}
-      fix: ${{ inputs.fix }}
-      lockregen: ${{ inputs.lockregen }}
-      lockupdate: ${{ inputs.lockupdate }}
-      lock_pins: ${{ inputs.lock_pins }}
-      swap: ${{ inputs.swap }}
-      fast: ${{ inputs.fast }}
-      diagnose: ${{ inputs.diagnose }}
+      # COERCED, and every line of this is load-bearing (measured 2026-12-01).
+      # On a `push` there is no dispatch form, so `inputs.fix` and its siblings
+      # are UNDEFINED and dereference to the EMPTY STRING. The callee declares
+      # them `type: boolean`, and "" is not a boolean: the call fails workflow
+      # VALIDATION, the run starts with ZERO jobs and concludes `failure` in
+      # ~98 s. Nothing in the log says why -- there is no log, because no job
+      # ever ran. Three probe pushes died that way before the cause was
+      # isolated; `inputs.X == true` yields a real boolean and the same call
+      # then runs normally, with the 40-hex still in the job name.
+      fix: ${{ inputs.fix == true }}
+      lockregen: ${{ inputs.lockregen == true }}
+      lockupdate: ${{ inputs.lockupdate == true }}
+      lock_pins: ${{ inputs.lock_pins || '' }}
+      swap: ${{ inputs.swap == true }}
+      fast: ${{ inputs.fast == true }}
+      diagnose: ${{ inputs.diagnose == true }}
       # NO test_threads / hangdump relay (deleted 2026-11-22): the callee has no
       # such inputs and nothing read them. They stay declared on THIS file only,
       # as the dispatch-surface no-op described in the header.
