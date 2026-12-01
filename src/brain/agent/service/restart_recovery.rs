@@ -383,6 +383,14 @@ pub enum RowOutcome {
     /// does not exist yet. Reporting it as a parse failure would send the next
     /// reader hunting a malformed UUID that was never malformed.
     Deferred,
+    /// A sub-agent row whose child was handed to the child-aware revive
+    /// (#1150) and the row was cleared.
+    ///
+    /// Distinct from [`HandedOff`](Self::HandedOff) because the hand-off is to a
+    /// DIFFERENT surface: the generic arm resumes a session on the main service,
+    /// this one resumes a child on a service rebuilt from its recorded grant.
+    /// One counter for both would hide which path a boot actually took.
+    RevivedChild,
 }
 
 impl RowOutcome {
@@ -393,6 +401,7 @@ impl RowOutcome {
             Self::Superseded => "superseded",
             Self::NotDispatched => "not_dispatched",
             Self::Deferred => "deferred",
+            Self::RevivedChild => "revived_child",
         }
     }
 }

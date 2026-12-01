@@ -42,6 +42,7 @@
 //! [`runner`](crate::brain::tools::subagent_host::runner).
 
 pub(crate) mod agent_type;
+pub(crate) mod boot_revive;
 pub(crate) mod brain;
 pub(crate) mod cancel;
 pub(crate) mod deliver;

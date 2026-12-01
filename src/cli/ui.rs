@@ -1500,15 +1500,48 @@ async fn cmd_chat_inner(
                         // consults them. Resuming there is how a read-only
                         // child comes back writable (#852's class).
                         //
-                        // The child-aware revive that replaces this arm is
-                        // #1150's second step; until it exists the row is left
-                        // in place rather than mis-resumed, so the boot summary
-                        // reports it instead of silently running it wrong.
+                        // The child-aware revive below rebuilds that service
+                        // from the child's recorded grant and runs it in its own
+                        // tree. It is deliberately the SAME function `tell`
+                        // uses, so a revived child and a told child cannot
+                        // diverge on what their grant permits.
                         if req.origin == "subagent" {
+                            let outcome = match crate::brain::tools::subagent_host::boot_revive::revive_subagent_row(
+                                &subagent_manager,
+                                &shared_tool_registry,
+                                &service_context,
+                                session_id,
+                                working_directory.clone(),
+                            )
+                            .await
+                            {
+                                Ok(()) => {
+                                    tracing::info!(
+                                        "Revived sub-agent session {} on its recorded grant",
+                                        &req.session_id[..8.min(req.session_id.len())]
+                                    );
+                                    crate::brain::agent::service::restart_recovery::RowOutcome::RevivedChild
+                                }
+                                Err(reason) => {
+                                    // The row stays for the next boot: nothing
+                                    // was revived, so clearing it would erase the
+                                    // only record that this child was
+                                    // interrupted. `Deferred` is the honest
+                                    // outcome — the refusal is ours, not a
+                                    // malformed row.
+                                    tracing::warn!(
+                                        target: "restart_recovery",
+                                        session_id = %req.session_id,
+                                        reason = %reason,
+                                        "could not revive a sub-agent row; left in place"
+                                    );
+                                    crate::brain::agent::service::restart_recovery::RowOutcome::Deferred
+                                }
+                            };
                             crate::brain::agent::service::restart_recovery::dispose_pending_row(
                                 &pending_repo,
                                 &req,
-                                crate::brain::agent::service::restart_recovery::RowOutcome::Deferred,
+                                outcome,
                             )
                             .await;
                             continue;
