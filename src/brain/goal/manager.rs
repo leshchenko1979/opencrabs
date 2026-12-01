@@ -389,7 +389,7 @@ impl GoalManager {
         // nothing while the wait is genuine.
         //
         // Scoped to `DEFERRED_AWAIT_KIND`, which only the deferral writes:
-        // `await_external` accepts `ci_run | peer_lane | owner_gate | external`,
+        // `await` accepts `ci_run | peer_lane | owner_gate | external`,
         // so a wait declared through that tool is untouched (#344).
         self.clear_deferral_await(session_id).await;
 
