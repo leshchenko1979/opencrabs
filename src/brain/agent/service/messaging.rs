@@ -246,6 +246,9 @@ impl AgentService {
     ///
     /// `channel` and `channel_chat_id` identify the originating channel for
     /// crash recovery routing.
+    ///
+    /// Tracks the turn as [`PendingOrigin::User`]; callers that are not user
+    /// turns use [`send_message_with_tools_and_callback_tracked`] (#1150).
     #[allow(clippy::too_many_arguments)]
     pub async fn send_message_with_tools_and_callback(
         &self,
@@ -259,6 +262,41 @@ impl AgentService {
         channel_chat_id: Option<&str>,
         channel_thread_id: Option<&str>,
     ) -> Result<AgentResponse> {
+        self.send_message_with_tools_and_callback_tracked(
+            session_id,
+            user_message,
+            model,
+            cancel_token,
+            override_approval_callback,
+            override_progress_callback,
+            channel,
+            channel_chat_id,
+            channel_thread_id,
+            PendingOrigin::User,
+        )
+        .await
+    }
+
+    /// [`send_message_with_tools_and_callback`] with an explicit pending origin.
+    ///
+    /// A sub-agent's turn is not a user turn (#1150): it must be journalled as
+    /// [`PendingOrigin::SubAgent`] so boot revives it on a child service rebuilt
+    /// from its recorded grant, rather than on the main registry where a
+    /// `read_only` child comes back writable.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_message_with_tools_and_callback_tracked(
+        &self,
+        session_id: Uuid,
+        user_message: String,
+        model: Option<String>,
+        cancel_token: Option<CancellationToken>,
+        override_approval_callback: Option<ApprovalCallback>,
+        override_progress_callback: Option<ProgressCallback>,
+        channel: &str,
+        channel_chat_id: Option<&str>,
+        channel_thread_id: Option<&str>,
+        origin: PendingOrigin,
+    ) -> Result<AgentResponse> {
         self.run_tool_loop(
             session_id,
             user_message,
@@ -271,7 +309,7 @@ impl AgentService {
             channel,
             channel_chat_id,
             channel_thread_id,
-            Some(PendingOrigin::User),
+            Some(origin),
         )
         .await
     }

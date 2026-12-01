@@ -407,3 +407,91 @@ fn boot_recovery_arms_ride_the_tracked_entry_point() {
          `resume_session`; without it the recovery turn is untracked (#481)"
     );
 }
+
+/// #1150: the new `subagent` origin round-trips through the DB spelling.
+///
+/// The boot loop branches on the raw `origin` string, so the variant and its
+/// persisted value must agree in both directions — a mismatch here would send a
+/// child row down the user arm without any compile error, which is exactly the
+/// shape of the bug this variant exists to prevent.
+#[test]
+fn subagent_origin_round_trips_through_db_spelling() {
+    use crate::brain::agent::PendingOrigin;
+
+    assert_eq!(PendingOrigin::SubAgent.as_db_str(), "subagent");
+    assert!(matches!(
+        PendingOrigin::from_db_str("subagent"),
+        PendingOrigin::SubAgent
+    ));
+    // Pre-#1150 rows carry no such value; they must keep the historical
+    // replay behaviour rather than being reinterpreted as children.
+    assert!(matches!(
+        PendingOrigin::from_db_str("user"),
+        PendingOrigin::User
+    ));
+    assert!(matches!(
+        PendingOrigin::from_db_str("system"),
+        PendingOrigin::System
+    ));
+    assert!(
+        matches!(PendingOrigin::from_db_str("nonsense"), PendingOrigin::User),
+        "an unknown origin must fall back to `user`, never to `subagent`"
+    );
+}
+
+/// #1150: a sub-agent's turn is journalled as `subagent`, not `user`.
+///
+/// This is the whole first step: boot can only route a child row correctly if
+/// the row says what it is. Before this, the child runner went through the
+/// nine-argument path that hardcodes `User`, so the only clue was the channel
+/// string — and the boot loop never read it for routing.
+#[tokio::test]
+async fn a_subagent_turn_is_tracked_with_subagent_origin() {
+    let db = Database::connect_in_memory().await.unwrap();
+    db.run_migrations().await.unwrap();
+    let pool = db.pool().clone();
+    let context = ServiceContext::new(pool.clone());
+
+    let session_service = SessionService::new(context.clone());
+    let session = session_service
+        .create_session(Some("Sub-agent turn tracking".to_string()))
+        .await
+        .unwrap();
+
+    let (svc, observed, origin, ran) =
+        probe_service_with_origin(pool.clone(), context.clone()).await;
+
+    svc.send_message_with_tools_and_callback_tracked(
+        session.id,
+        "child turn".to_string(),
+        None,
+        None,
+        None,
+        None,
+        "subagent",
+        None,
+        None,
+        crate::brain::agent::PendingOrigin::SubAgent,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(ran.load(Ordering::SeqCst), 1, "probe should run once");
+    assert!(
+        observed.load(Ordering::SeqCst),
+        "a child turn must still be tracked while it runs (#1150)"
+    );
+    assert_eq!(
+        origin.lock().unwrap().as_deref(),
+        Some("subagent"),
+        "a child's pending row must carry origin 'subagent', not 'user' — \
+         otherwise boot revives it on the main service and drops its grant (#1150)"
+    );
+
+    // Same delete-at-exit invariant as every other tracked turn.
+    let repo = PendingRequestRepository::new(pool);
+    assert!(
+        repo.get_interrupted().await.unwrap().is_empty(),
+        "no pending rows should survive a completed child turn"
+    );
+}

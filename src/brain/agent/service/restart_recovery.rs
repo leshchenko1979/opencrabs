@@ -374,6 +374,15 @@ pub enum RowOutcome {
     /// the only evidence that session was ever interrupted, and erasing a row no
     /// boot can resume would hide the one fact worth keeping.
     NotDispatched,
+    /// The row was understood and deliberately NOT dispatched, and is LEFT IN
+    /// PLACE (#1150).
+    ///
+    /// Distinct from [`NotDispatched`](Self::NotDispatched), which means "could
+    /// not even parse the target": here the target is known and correct, and the
+    /// refusal is a policy decision — a sub-agent row whose child-aware revive
+    /// does not exist yet. Reporting it as a parse failure would send the next
+    /// reader hunting a malformed UUID that was never malformed.
+    Deferred,
 }
 
 impl RowOutcome {
@@ -383,6 +392,7 @@ impl RowOutcome {
             Self::HandedOff => "handed_off",
             Self::Superseded => "superseded",
             Self::NotDispatched => "not_dispatched",
+            Self::Deferred => "deferred",
         }
     }
 }
@@ -432,6 +442,22 @@ pub async fn dispose_pending_row(
             origin = %log_field(&row.origin),
             outcome = outcome.as_str(),
             "boot recovery could not dispatch this row — session_id is not a UUID; left in place"
+        );
+        return false;
+    }
+
+    if outcome == RowOutcome::Deferred {
+        // The row parsed fine and the refusal was deliberate (#1150): a
+        // sub-agent row whose child-aware revive owns it. Left in place for the
+        // same reason as the arm above — it is the only record of the
+        // interruption — but the wording must not accuse the UUID.
+        tracing::warn!(
+            target: "restart_recovery",
+            row_id = %log_field(&row.id),
+            session_id = %log_field(&row.session_id),
+            origin = %log_field(&row.origin),
+            outcome = outcome.as_str(),
+            "boot recovery deliberately did not dispatch this row; left in place"
         );
         return false;
     }

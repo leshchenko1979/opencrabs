@@ -38,7 +38,7 @@ impl ChildRunner for AgentService {
         progress: Option<crate::brain::agent::ProgressCallback>,
     ) -> crate::brain::agent::error::Result<ChildTurnOutcome> {
         let response = self
-            .send_message_with_tools_and_callback(
+            .send_message_with_tools_and_callback_tracked(
                 turn.session_id,
                 turn.prompt,
                 turn.model_override,
@@ -50,6 +50,11 @@ impl ChildRunner for AgentService {
                 "subagent",
                 None,
                 None,
+                // #1150: a child's turn is NOT a user turn. Naming the origin
+                // is what lets boot revive it on a child service rebuilt from
+                // the recorded grant instead of on the main registry, where a
+                // `read_only` child would come back writable.
+                crate::brain::agent::PendingOrigin::SubAgent,
             )
             .await?;
         Ok(ChildTurnOutcome {

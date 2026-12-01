@@ -443,6 +443,18 @@ pub enum PendingOrigin {
     /// surface instead, which re-drives the intent through the normal wake
     /// path.
     System,
+    /// A sub-agent's own turn (#1150).
+    ///
+    /// Boot must revive it on a **child** service rebuilt from the recorded
+    /// grant, never on the main one: the child's `read_only`, `allow_nested`
+    /// and isolation live in the per-child service built at spawn, and the
+    /// main registry carries none of them — a `read_only` child resumed there
+    /// comes back writable, which is the class #852 was filed about.
+    ///
+    /// Naming the origin is the point: before this variant the child's row was
+    /// indistinguishable from a user turn, so the channel string was the only
+    /// clue and the revive path could not branch on it.
+    SubAgent,
 }
 
 impl PendingOrigin {
@@ -451,6 +463,7 @@ impl PendingOrigin {
         match self {
             PendingOrigin::User => "user",
             PendingOrigin::System => "system",
+            PendingOrigin::SubAgent => "subagent",
         }
     }
 
@@ -460,6 +473,7 @@ impl PendingOrigin {
     pub fn from_db_str(value: &str) -> Self {
         match value {
             "system" => PendingOrigin::System,
+            "subagent" => PendingOrigin::SubAgent,
             _ => PendingOrigin::User,
         }
     }

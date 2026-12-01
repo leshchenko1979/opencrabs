@@ -1185,6 +1185,24 @@ pub(crate) async fn resume_session_inner(
                 )
                 .await
         }
+        Some(crate::brain::agent::PendingOrigin::SubAgent) => {
+            // #1150: a sub-agent's turn must NEVER be replayed on this path.
+            //
+            // `agent` here is the MAIN service, and a child's restrictions —
+            // `read_only`, `allow_nested`, its isolation tree — live in the
+            // per-child service built at spawn. Replaying here is precisely how
+            // a read-only child comes back writable (#852's class). A child has
+            // no Telegram route either, so there is nothing to deliver to.
+            //
+            // Refusing loudly beats replaying wrongly: the caller reports the
+            // error and leaves the row in place, so the boot summary names it.
+            Err(crate::brain::agent::error::AgentError::InvalidRequest(
+                format!(
+                    "sub-agent turn (session {session_id}) must not be replayed on \
+                 the main service — the child-aware revive owns it (#1150)"
+                ),
+            ))
+        }
         None => {
             // Boot replay of an interrupted turn: resume-of-resume must stay
             // untracked (#729/#12) so failures or restarts don't leave perpetual

@@ -1491,6 +1491,28 @@ async fn cmd_chat_inner(
                             .await;
                             continue;
                         }
+                        // #1150: a sub-agent's row is NOT a user turn. It must
+                        // never reach the generic resume below, which runs on
+                        // the main service and restores the parent's working
+                        // directory: the child's `read_only` / `allow_nested`
+                        // and its isolation tree live in the per-child service
+                        // built at spawn, and nothing in the generic arm
+                        // consults them. Resuming there is how a read-only
+                        // child comes back writable (#852's class).
+                        //
+                        // The child-aware revive that replaces this arm is
+                        // #1150's second step; until it exists the row is left
+                        // in place rather than mis-resumed, so the boot summary
+                        // reports it instead of silently running it wrong.
+                        if req.origin == "subagent" {
+                            crate::brain::agent::service::restart_recovery::dispose_pending_row(
+                                &pending_repo,
+                                &req,
+                                crate::brain::agent::service::restart_recovery::RowOutcome::Deferred,
+                            )
+                            .await;
+                            continue;
+                        }
                         boot_report::record_resumed(session_id);
                         // Restore the session's saved working directory before
                         // resuming so the agent runs tools in the right CWD.
