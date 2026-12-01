@@ -1956,6 +1956,25 @@ mod tests {
 
         let mut st = State::default();
         let now = Utc::now();
+        // The child is pre-seeded the way the silence pass would already have
+        // it — quiet for two hours, with the output fingerprint the pass will
+        // itself compute. That matters: an UNSEEDED entry would be created by
+        // `pass` below with a fresh fingerprint, which restarts the silence
+        // clock and would hold the notice for a reason that has nothing to do
+        // with the digest. Seeded, `last_notice_at` is the only thing that can
+        // suppress it, which is exactly what D7 claims.
+        with_state(&mut st, |s| {
+            s.insert(
+                "dig4".to_string(),
+                WatchState {
+                    output_fingerprint: fingerprint_of(None),
+                    quiet_since: now - chrono::Duration::seconds(7200),
+                    last_notice_at: None,
+                    orphan_warned: false,
+                },
+            );
+        });
+
         digest_pass(&mut st, &roster, &[], now, 600, 600);
         let fired = now + chrono::Duration::seconds(601);
         digest_pass(&mut st, &roster, &[], fired, 600, 600);
@@ -1971,8 +1990,9 @@ mod tests {
             "the digest must stamp `last_notice_at` on every child it covers"
         );
 
-        // The silence pass on the very next tick: this child is silent for two
-        // hours, so only the repeat gate can hold it.
+        // The silence pass on the very next tick: the child is silent for two
+        // hours and its fingerprint is unchanged, so `pass` would select it —
+        // only the repeat gate can hold it now.
         pass(
             &mut st,
             std::slice::from_ref(&m),
