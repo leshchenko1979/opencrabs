@@ -7,7 +7,7 @@
 use crate::brain::agent::service::work_status::{
     self, CommandPaths, StaleWindows, WorkState, WorkStatus,
 };
-use crate::brain::tools::subagent::reconcile::reconcile;
+use crate::brain::tools::subagent::reconcile::{index_entry, reconcile};
 use std::fs;
 use uuid::Uuid;
 
@@ -821,4 +821,72 @@ fn the_name_gate_agrees_with_what_each_writer_actually_names() {
          boot pass never interrupts a command, and these are ~99 % of the \
          directory on a long-lived host"
     );
+}
+
+// ── #1158: the boot index must admit what the revive lookup accepts ──────
+
+/// The index entry a parsed record contributes must follow the LOOKUP's
+/// predicate, not the orphan pass's.
+///
+/// This is the whole defect in one function call. `reconcile` built the boot
+/// index from the records it had just INTERRUPTED — `!state.is_terminal()` —
+/// while `find_agent_by_session` accepts `Interrupted` on purpose, because that
+/// is the state a revive exists to pick up. `is_terminal()` counts
+/// `Interrupted`, so the two sets were disjoint on exactly that state: every
+/// boot after a clean shutdown (whose drain writes `Interrupted`) installed an
+/// index that did not contain the child the revive was about to look for, and
+/// the lookup's "a miss is final" rule turned that into "no sub-agent record for
+/// session …" for a file sitting on disk.
+///
+/// Pinned per state rather than with one example, because the failure was a
+/// state the two predicates disagreed about — a fix that special-cased
+/// `Interrupted` without unifying the definitions would pass a single example
+/// and drift again later.
+#[test]
+fn the_boot_index_admits_exactly_what_the_revive_lookup_accepts() {
+    isolate("index-entry");
+
+    let cases = [
+        (WorkState::Pending, true),
+        (WorkState::Running, true),
+        (WorkState::AwaitingInput, true),
+        // The state this defect is about: terminal to the orphan pass,
+        // revivable to the lookup.
+        (WorkState::Interrupted, true),
+        // Decided outcomes: a revive would replay work that already finished.
+        (WorkState::Completed, false),
+        (WorkState::Failed, false),
+        (WorkState::Cancelled, false),
+    ];
+
+    for (state, expected) in cases {
+        let session = Uuid::new_v4().to_string();
+        let mut status =
+            WorkStatus::new_agent("agent-state", "lens", &session, "task", None, None).unwrap();
+        status.state = state.clone();
+        assert_eq!(
+            index_entry(&status).is_some(),
+            expected,
+            "state {state:?} must be {} the boot index",
+            if expected { "in" } else { "out" }
+        );
+        // The invariant that was violated, asserted directly rather than
+        // inferred from a walk: the index build and the lookup agree.
+        assert_eq!(
+            index_entry(&status).is_some(),
+            status.is_revivable_agent(),
+            "the index build and the lookup must not disagree about {state:?}"
+        );
+    }
+
+    // A command record is never a sub-agent, whatever its state.
+    let cmd = WorkStatus::new_command(
+        "cmd-1",
+        &Uuid::new_v4().to_string(),
+        "a command",
+        "ls",
+        CommandPaths::none(),
+    )
+    .unwrap();
+    assert!(index_entry(&cmd).is_none(), "a command is not revivable");
 }

@@ -1506,7 +1506,25 @@ async fn cmd_chat_inner(
                         // uses, so a revived child and a told child cannot
                         // diverge on what their grant permits.
                         if req.origin == "subagent" {
-                            let outcome = match crate::brain::tools::subagent_host::boot_revive::revive_subagent_row(
+                            // The arms answer with the revive's RESULT; the
+                            // disposition it earns is decided in ONE place
+                            // (`revive_outcome`), not by this arm's own
+                            // spelling. The `Err` branch used to answer
+                            // `RevivedChild` itself, so a revive that had just
+                            // failed was accounted for as a success: measured
+                            // live, one boot logged `could not revive a
+                            // sub-agent row` and then, 400 µs later,
+                            // `outcome="revived_child"` — which is how a broken
+                            // revive read as a working feature (#1158).
+                            //
+                            // The row is cleared on BOTH outcomes. On failure
+                            // that is deliberate: the revive reported the
+                            // interruption itself before returning (#1150), so
+                            // the row is accounted for, and leaving it would
+                            // replay the same doomed revive on every boot while
+                            // keeping the reconcile pass holding the
+                            // announcement it already made.
+                            let revived: Result<(), String> = match crate::brain::tools::subagent_host::boot_revive::revive_subagent_row(
                                 &subagent_manager,
                                 &shared_tool_registry,
                                 &service_context,
@@ -1520,24 +1538,22 @@ async fn cmd_chat_inner(
                                         "Revived sub-agent session {} on its recorded grant",
                                         &req.session_id[..8.min(req.session_id.len())]
                                     );
-                                    crate::brain::agent::service::restart_recovery::RowOutcome::RevivedChild
+                                    Ok(())
                                 }
                                 Err(reason) => {
-                                    // The revive reported the interruption
-                                    // itself before returning (#1150), so the
-                                    // row is now accounted for and is cleared —
-                                    // leaving it would replay the same revive on
-                                    // every boot AND keep the reconcile pass
-                                    // holding the announcement it already made.
                                     tracing::warn!(
                                         target: "restart_recovery",
                                         session_id = %req.session_id,
                                         reason = %reason,
                                         "could not revive a sub-agent row; reported as interrupted"
                                     );
-                                    crate::brain::agent::service::restart_recovery::RowOutcome::RevivedChild
+                                    Err(reason)
                                 }
                             };
+                            let outcome =
+                                crate::brain::agent::service::restart_recovery::revive_outcome(
+                                    revived,
+                                );
                             crate::brain::agent::service::restart_recovery::dispose_pending_row(
                                 &pending_repo,
                                 &req,

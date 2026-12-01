@@ -29,8 +29,38 @@
 //! ([`crate::services::maintenance::MaintenanceService`]), which is the
 //! scheduler this process already has. This pass marks genuinely live orphans
 //! and nothing else.
+//!
+//! # It also builds the revive index, and that is a SECOND question (#1158)
+//!
+//! The session→run map this pass hands to boot (#848) used to be built from the
+//! orphans it had just interrupted, on the belief that the orphan set and the
+//! revive lookup's set were the same. They are not: an orphan is
+//! `!state.is_terminal()`, `is_terminal()` counts `Interrupted`, and the lookup
+//! accepts `Interrupted` — that is the state a revive exists to pick up. The
+//! shutdown drain stamps it on the way down, so a boot after a clean shutdown
+//! interrupted nothing, installed an empty index, and the revive answered "no
+//! sub-agent record" for a record on disk. The map is now built from
+//! [`WorkStatus::is_revivable_agent`] over every record the pass parsed, which
+//! is the lookup's own predicate.
 
 use crate::brain::agent::service::work_status::{self, WorkKind, WorkStatus};
+
+/// The index entry one parsed record contributes, or `None` when a revive could
+/// never resolve to it (#1158).
+///
+/// Extracted from the walk so the decision has a name and a test. It is the
+/// ONLY place that decides what the boot index holds, and it deliberately asks
+/// [`WorkStatus::is_revivable_agent`] — the same predicate
+/// [`WorkStatus::find_agent_by_session`] applies — rather than repeating the
+/// orphan pass's `!is_terminal()`. Those two differ on `Interrupted`, which is
+/// the whole defect: the index used to hold only what the pass interrupted, so
+/// a record the previous process had already stamped `Interrupted` was in
+/// neither, and the lookup's "a miss is final" rule reported it missing.
+pub(crate) fn index_entry(status: &WorkStatus) -> Option<(String, String)> {
+    status
+        .is_revivable_agent()
+        .then(|| (status.session_id.clone(), status.id.clone()))
+}
 
 /// One pass over the status directory: interrupt every sub-agent still
 /// mid-flight.
@@ -126,6 +156,25 @@ pub fn reconcile() -> Vec<WorkStatus> {
     // silently dropped from it.
     let mut scanned = 0usize;
     let mut skipped = 0usize;
+    // Every record [`WorkStatus::find_agent_by_session`] could return, whether
+    // or not this pass interrupted it (#1158).
+    //
+    // The index below used to be built from `interrupted` alone, on the stated
+    // belief that the orphan pass "collects every non-terminal agent file, which
+    // is exactly the set find_agent_by_session can match". It is not: the
+    // lookup accepts `Interrupted`, and `is_terminal()` counts `Interrupted` as
+    // terminal, so a record the previous process already stamped `Interrupted`
+    // is neither an orphan nor indexed. The shutdown drain writes exactly that
+    // state, so after a clean shutdown the pass interrupted 0, installed an
+    // EMPTY index, and the revive's reverse lookup answered "no sub-agent
+    // record" for a file that was sitting on disk the whole time — measured
+    // live, `0 interrupted` at boot followed 400 ms later by a revive miss.
+    //
+    // Collecting from the records already parsed costs one comparison each and
+    // makes the map mean what its doc says. `is_revivable_agent` is the
+    // lookup's own predicate, shared rather than restated, so the two cannot
+    // drift apart again.
+    let mut revivable: Vec<(String, String)> = Vec::new();
 
     // A file that did not exist when this pass began cannot belong to a dead
     // process — and now that the pass runs detached (#858), a new agent CAN
@@ -205,6 +254,15 @@ pub fn reconcile() -> Vec<WorkStatus> {
                         }
                     };
 
+                    // Indexed BEFORE the orphan decision, because the two
+                    // questions differ: "is this orphaned?" excludes terminal
+                    // states, "can a revive find this?" excludes only decided
+                    // outcomes. A record is added once, here, whatever the pass
+                    // then decides to do with it.
+                    if let Some(entry) = status.as_ref().and_then(index_entry) {
+                        revivable.push(entry);
+                    }
+
                     let is_orphan = matches!(
                         status.as_ref(),
                         Some(s) if s.kind == WorkKind::Agent
@@ -258,12 +316,12 @@ pub fn reconcile() -> Vec<WorkStatus> {
     // Hand the session→run map to the boot-resume path (#848). This pass has
     // just read every agent file, so the map is free here — and it saves the
     // resume path a second walk of the same directory to answer one lookup.
-    work_status::install_agent_index(
-        interrupted
-            .iter()
-            .map(|s| (s.session_id.clone(), s.id.clone()))
-            .collect(),
-    );
+    //
+    // Built from `revivable`, NOT from `interrupted` (#1158): the lookup's
+    // accepted set and the orphan pass's collected set are different, and the
+    // index must cover the former or its "a miss is final" rule turns a real
+    // record into a reported absence.
+    work_status::install_agent_index(revivable.into_iter().collect());
 
     let elapsed_ms = started.elapsed().as_millis();
     let interrupted_count = interrupted.len();

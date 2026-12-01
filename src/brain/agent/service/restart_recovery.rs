@@ -382,6 +382,44 @@ pub enum RowOutcome {
     /// this one resumes a child on a service rebuilt from its recorded grant.
     /// One counter for both would hide which path a boot actually took.
     RevivedChild,
+    /// A sub-agent row whose revive was ATTEMPTED and failed, so the row was
+    /// cleared anyway.
+    ///
+    /// It exists because the failure arm used to report
+    /// [`RevivedChild`](Self::RevivedChild), which made a failed revive
+    /// indistinguishable from a successful one in the one line a boot leaves
+    /// behind — measured on a live boot that logged `outcome="revived_child"`
+    /// 400 µs after `could not revive a sub-agent row`. Reading that line alone
+    /// was enough to call the feature working when nothing had been revived.
+    ///
+    /// The row is still cleared, and that is deliberate: the revive reports the
+    /// interruption itself before returning (#1150), so the row is accounted
+    /// for, and leaving it would replay the same doomed revive on every boot
+    /// while keeping the reconcile pass holding the announcement it already
+    /// made. Naming the outcome is what keeps "cleared because it worked" and
+    /// "cleared because it could not work" apart.
+    ReviveFailed,
+}
+
+/// The disposition a sub-agent revive's result earns (#1158).
+///
+/// The boot arm used to spell this mapping inline, and its `Err` arm returned
+/// [`RowOutcome::RevivedChild`] — so a revive that had just failed was accounted
+/// for as a success. The mapping lives here, in one place, so the arm and the
+/// test that pins it cannot disagree: a boot's `outcome=` field is the only
+/// statement it makes about what it did, and a wrong word there is
+/// indistinguishable from a working feature.
+///
+/// `Err` earns [`RowOutcome::ReviveFailed`], and the row is still cleared. That
+/// is not a contradiction: the revive reports the interruption itself before
+/// returning (#1150), so the row is accounted for, and leaving it would replay
+/// the same doomed revive on every boot while keeping the reconcile pass
+/// holding the announcement it already made.
+pub fn revive_outcome(result: Result<(), String>) -> RowOutcome {
+    match result {
+        Ok(()) => RowOutcome::RevivedChild,
+        Err(_) => RowOutcome::ReviveFailed,
+    }
 }
 
 impl RowOutcome {
@@ -392,6 +430,7 @@ impl RowOutcome {
             Self::Superseded => "superseded",
             Self::NotDispatched => "not_dispatched",
             Self::RevivedChild => "revived_child",
+            Self::ReviveFailed => "revive_failed",
         }
     }
 }

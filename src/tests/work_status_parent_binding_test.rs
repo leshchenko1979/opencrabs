@@ -7,10 +7,15 @@
 use crate::brain::agent::service::work_status::{
     CommandPaths, WorkKind, WorkState, WorkStatus, install_agent_index,
 };
+use crate::brain::tools::subagent::reconcile::reconcile;
 use std::collections::HashMap;
 use uuid::Uuid;
 
 fn temp_status_dir(tag: &str) -> std::path::PathBuf {
+    // The host must be installed before anything touches `status_dir()`: it is
+    // what `host().home()` resolves against, and the reconcile pass below walks
+    // it directly rather than through `test_override`.
+    super::install_test_host();
     let dir = std::env::temp_dir().join(format!(
         "oc-ws-parent-test-{tag}-{}-{}",
         std::process::id(),
@@ -202,6 +207,115 @@ fn a_resumed_session_resolves_its_run_without_a_second_directory_walk() {
         WorkStatus::find_agent_by_session(&stranger).is_none(),
         "the index answered and does not know this session"
     );
+
+    drop_status_dir(dir);
+}
+
+// ── #1158: the index must cover the state the lookup exists to find ──────
+
+/// A record that is already `Interrupted` when the boot pass runs must still
+/// be found by the revive's reverse lookup.
+///
+/// This is the ordering that was measured live on 2026-12-01, and it is not an
+/// exotic one — it is what EVERY boot after a clean shutdown sees:
+///
+/// 1. `16:46:43` — the shutting-down process stamps the child's record
+///    `Interrupted` (`spawn.rs`'s drain: "cut off by daemon shutdown; recorded
+///    interrupted").
+/// 2. `16:48:27` — the next boot's reconcile pass walks the dir and reports
+///    `398 scanned, 0 removed, 0 interrupted`, because an `Interrupted` record
+///    is already terminal and the pass only interrupts non-terminal ones.
+/// 3. same instant — `install_agent_index` runs, built from those 0 orphans.
+/// 4. `16:48:28` — the revive looks the child up and is told
+///    "no sub-agent record for session e47882ce-…", for a file on disk.
+///
+/// The two sets are disjoint on exactly the state revive exists for:
+/// `is_terminal()` counts `Interrupted`, and so the orphan pass excludes it,
+/// while `find_agent_by_session` deliberately accepts it.
+///
+/// The test drives the REAL pass rather than hand-building an index, because
+/// the defect was in what the pass put in the map — a test that installed its
+/// own complete index would assert the fix's shape instead of the behaviour.
+#[test]
+fn an_already_interrupted_record_survives_the_boot_index() {
+    let dir = temp_status_dir("already-interrupted");
+    let child = Uuid::new_v4().to_string();
+
+    // Step 1: the shutdown drain's write. `mark_interrupted` is the same writer
+    // `spawn.rs` uses, so this is the live record's shape, not an approximation.
+    let mut status = WorkStatus::new_agent(
+        "agent-cut-off",
+        "smoke-hold-notice",
+        &child,
+        "task",
+        None,
+        None,
+    )
+    .expect("write agent status");
+    status.mark_running().expect("mark running");
+    status.mark_interrupted().expect("stamp interrupted");
+    assert_eq!(status.state, WorkState::Interrupted);
+
+    // A DECIDED record in the same directory, so the negative control is
+    // exercised by the same pass rather than by an index that never heard of it.
+    let decided_session = Uuid::new_v4().to_string();
+    let mut done = WorkStatus::new_agent(
+        "agent-done",
+        "finished lens",
+        &decided_session,
+        "task",
+        None,
+        None,
+    )
+    .expect("write agent status");
+    done.mark_completed("done".to_string()).expect("finalize");
+
+    // Steps 2-3: the boot pass walks and installs its index. It has nothing to
+    // interrupt — that is the whole point of the reproduction.
+    let orphans = reconcile();
+    assert!(
+        orphans.is_empty(),
+        "an already-`Interrupted` record is terminal, so the orphan pass must \
+         not re-interrupt it — if this ever fails, the reproduction no longer \
+         models the live boot"
+    );
+
+    // Step 4: the revive's lookup, against the index the pass just installed.
+    // Before #1158 this returned `None`: the index answered for the dir, did
+    // not know the session, and a miss is final.
+    let found = WorkStatus::find_agent_by_session(&child).expect(
+        "a record the pass scanned must be findable by the revive lookup — \
+         this is the state boot revive exists to pick up",
+    );
+    assert_eq!(found.id, "agent-cut-off");
+    assert_eq!(found.session_id, child);
+    assert!(
+        found.is_revivable_agent(),
+        "the lookup's own predicate must accept what the index admitted"
+    );
+
+    // DISCRIMINATION. What makes the assertion above a statement about the
+    // INDEX, rather than about "some lookup found something", is pinned
+    // deterministically in
+    // `the_boot_index_admits_exactly_what_the_revive_lookup_accepts`
+    // (`brain_tools_subagent_reconcile_test`), which asserts the exact index
+    // entry each state produces. It cannot be pinned HERE: a lookup that fell
+    // back to a directory walk would find this record too, and that fallback is
+    // precisely the repair rejected on cost — 2.99 s for the 397 agent files on
+    // this host, and `list_all` does not filter by name, so a full walk did not
+    // finish inside a 120 s cap. This test is therefore the integration half:
+    // the real pass ran, and the real lookup over the index it installed
+    // answered.
+
+    // The negative control: the fix must not have widened the set it accepts.
+    // `agent-done` was in the directory while the pass walked and reached
+    // `Completed`, a DECIDED outcome — reviving it would replay work that
+    // already produced its result.
+    assert!(
+        WorkStatus::find_agent_by_session(&decided_session).is_none(),
+        "a completed child must never look revivable, indexed or not"
+    );
+    assert!(!done.is_revivable_agent());
 
     drop_status_dir(dir);
 }

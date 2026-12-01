@@ -1486,7 +1486,7 @@ type AgentIndex = (PathBuf, HashMap<String, String>);
 /// keeps a process-global map safe beside the thread-local test override.
 static AGENT_INDEX: RwLock<Option<AgentIndex>> = RwLock::new(None);
 
-/// Record the session→run map the boot orphan pass built (#848).
+/// Record the session→run map the boot pass built (#848).
 ///
 /// Called once, by `reconcile_orphaned_agents`,
 /// which has just read every agent file anyway — so the map costs nothing
@@ -1497,10 +1497,18 @@ static AGENT_INDEX: RwLock<Option<AgentIndex>> = RwLock::new(None);
 /// **The map must be COMPLETE for the status dir, not merely the files the
 /// caller touched.** A miss is final once an index describes the current dir,
 /// so an index built from a subset silently reports "no such run" for every
-/// session outside it. `reconcile_orphaned_agents`
-/// satisfies this because its orphan pass collects every non-terminal agent
-/// file, which is exactly the set [`WorkStatus::find_agent_by_session`] can
-/// match.
+/// session outside it.
+///
+/// The caller's obligation is therefore exact, and the earlier wording of this
+/// comment got it wrong (#1158): the map must hold every record for which
+/// [`WorkStatus::is_revivable_agent`] is true — NOT the set of records the
+/// orphan pass interrupted. Those two sets are not the same. A record the
+/// previous process stamped `Interrupted` on its way down (the shutdown drain
+/// does exactly this) is already terminal, so the orphan pass never collects
+/// it; it is nonetheless precisely what [`WorkStatus::find_agent_by_session`]
+/// exists to return. An index built from the orphan list alone was empty on
+/// every boot that followed a clean shutdown, and "a miss is final" turned that
+/// into a missed revive.
 pub fn install_agent_index(index: HashMap<String, String>) {
     let mut slot = AGENT_INDEX.write().unwrap_or_else(|e| e.into_inner());
     *slot = Some((status_dir(), index));
@@ -1537,34 +1545,56 @@ impl WorkStatus {
     /// no-index path: it is what answers before boot recovery has run, and in
     /// tests that point the status dir at a throwaway directory.
     ///
-    /// A miss is FINAL while an index describes this dir — no walk — which is
-    /// sound for the only callers (`cli::ui`'s boot resume path, after
-    /// `reconcile_orphaned_agents`): every file
-    /// such a row can name was written before the restart, so the boot pass saw it. A caller
-    /// that runs after agents were created in this same process must re-install
-    /// the index rather than read a miss as absence.
+    /// A miss is FINAL while an index describes this dir — no walk. That is
+    /// only sound if the index covers **every record this function could
+    /// match**, and [#1158] measured a case where it did not: the index used to
+    /// be built from the reconcile pass's *orphans* (`!state.is_terminal()`),
+    /// which EXCLUDES `Interrupted`, while this lookup ACCEPTS `Interrupted` —
+    /// the very state revive exists to find. A clean shutdown stamps
+    /// `Interrupted` itself (`spawn.rs`'s drain), so the next boot's pass found
+    /// nothing to interrupt, installed an empty index, and answered "no such
+    /// run" for a record sitting on disk. The two predicates are now one
+    /// ([`Self::is_revivable_agent`]) so they cannot drift apart again.
+    ///
+    /// A caller that runs after agents were created in this same process must
+    /// re-install the index rather than read a miss as absence.
     pub fn find_agent_by_session(session_id: &str) -> Option<WorkStatus> {
         if let Some(indexed) = indexed_agent_id(session_id) {
             let status = Self::read(&indexed?)?;
             // Re-checked, never trusted: the file may have reached a terminal
             // state after the index was built.
-            return (matches!(status.kind, WorkKind::Agent)
-                && status.session_id == session_id
-                && !matches!(
-                    status.state,
-                    WorkState::Completed | WorkState::Failed | WorkState::Cancelled
-                ))
-            .then_some(status);
+            return (status.session_id == session_id && status.is_revivable_agent())
+                .then_some(status);
         }
         let ids = Self::list_all().ok()?;
-        ids.into_iter().filter_map(|id| Self::read(&id)).find(|s| {
-            matches!(s.kind, WorkKind::Agent)
-                && s.session_id == session_id
-                && !matches!(
-                    s.state,
-                    WorkState::Completed | WorkState::Failed | WorkState::Cancelled
-                )
-        })
+        ids.into_iter()
+            .filter_map(|id| Self::read(&id))
+            .find(|s| s.session_id == session_id && s.is_revivable_agent())
+    }
+
+    /// Whether this record is one [`Self::find_agent_by_session`] can return at
+    /// all, ignoring which session is being asked about.
+    ///
+    /// This is the SINGLE definition of that set, and it has two callers that
+    /// must agree: the lookup itself, and the boot index build in `reconcile`
+    /// (#1158). They disagreed once — the index was built from the reconcile
+    /// pass's orphans (`!state.is_terminal()`), while the lookup accepted
+    /// `Interrupted`, which `is_terminal()` includes. On any boot after a clean
+    /// shutdown the two sets were disjoint on exactly the state that matters,
+    /// and the index's "a miss is final" rule turned that into a miss.
+    ///
+    /// `Interrupted` qualifies on purpose. It is terminal in the sense that
+    /// nothing is executing the work any more, but it is NOT a decided
+    /// outcome: it is the state a restart leaves behind and the state a revive
+    /// picks up. `Completed`/`Failed`/`Cancelled` are decided, and a decided
+    /// record must never be revived — that is why they are the exclusion,
+    /// rather than [`WorkState::is_terminal`].
+    pub fn is_revivable_agent(&self) -> bool {
+        matches!(self.kind, WorkKind::Agent)
+            && !matches!(
+                self.state,
+                WorkState::Completed | WorkState::Failed | WorkState::Cancelled
+            )
     }
 
     /// Finalize the detached-COMMAND status files a restart left `Running`
