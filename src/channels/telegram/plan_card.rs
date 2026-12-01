@@ -1084,11 +1084,17 @@ pub(crate) async fn render_plan_card_markdown_bounded(
     checklist: Option<&[String]>,
     prose: Option<&[ProseSection]>,
     goal: Option<&GoalSection>,
+    reserve: usize,
 ) -> BoundedRichCard {
+    // The caller reserves the bytes its assembly ADDS after this function
+    // returns (media substitution + the #155 footer). Sizing against the full
+    // ceiling measured 1,024 chars short on a 42-section design, so the caller
+    // re-measured the real body and skipped the rich send (#649).
+    let ceiling = RICH_CARD_CEILING.saturating_sub(reserve);
     // Bound ONCE so the truncation loop below can re-plan against a shrinking
     // budget without re-deriving the slice. `Option<&[T]>` is `Copy`.
     let sections = prose.filter(|s| !s.is_empty());
-    let plan = sections.map(|s| plan_bounded_rich_prose(s, RICH_CARD_CEILING));
+    let plan = sections.map(|s| plan_bounded_rich_prose(s, ceiling));
     if plan.as_ref().is_some_and(|p| p.required_truncated) {
         // The required pair could not be shown whole. The owner's directive
         // (#649 follow-up): *"We need to send a rich card with smart
@@ -1107,12 +1113,12 @@ pub(crate) async fn render_plan_card_markdown_bounded(
         // overflow — while the assembled card was 30,083 chars and fit with
         // 2,685 to spare. Every plan in that band degraded to the plain card.
         if let Some(card) = render_plan_card_markdown_with_plan(title, checklist, prose, goal, None)
-            && card.chars().count() <= RICH_CARD_CEILING
+            && card.chars().count() <= ceiling
         {
             tracing::debug!(
                 "Telegram plan card: required sections exceed the ESTIMATED \
                  reserve but the assembled card is {} chars, inside the \
-                 {RICH_CARD_CEILING}-char ceiling — rendering it whole (#649)",
+                 {ceiling}-char ceiling — rendering it whole (#649)",
                 card.chars().count()
             );
             return BoundedRichCard::Card(card);
@@ -1133,7 +1139,7 @@ pub(crate) async fn render_plan_card_markdown_bounded(
         let Some(sections) = sections else {
             return BoundedRichCard::Empty;
         };
-        let mut budget = RICH_CARD_CEILING;
+        let mut budget = ceiling;
         let mut best_fit: Option<(usize, BoundedRichPlan, String)> = None;
         for _ in 0..4 {
             let planned = plan_bounded_rich_prose(sections, budget);
@@ -1143,8 +1149,8 @@ pub(crate) async fn render_plan_card_markdown_bounded(
                 break;
             };
             let len = card.chars().count();
-            if len <= RICH_CARD_CEILING {
-                let headroom = RICH_CARD_CEILING - len;
+            if len <= ceiling {
+                let headroom = ceiling - len;
                 let improved = best_fit.as_ref().is_none_or(|(best, _, _)| len > *best);
                 if improved {
                     best_fit = Some((len, planned, card));
@@ -1161,13 +1167,13 @@ pub(crate) async fn render_plan_card_markdown_bounded(
             }
             // Over by `len - ceiling`; the marker of each newly-cut section
             // grows too, so take the overage plus a margin off the budget.
-            budget = budget.saturating_sub((len - RICH_CARD_CEILING) + 256);
+            budget = budget.saturating_sub((len - ceiling) + 256);
         }
         if let Some((len, planned, card)) = best_fit {
             for cut in &planned.cuts {
                 tracing::warn!(
                     "Telegram plan card: required section '{}' truncated by {} chars — \
-                     the design is longer than the {RICH_CARD_CEILING}-char rich \
+                     the design is longer than the {ceiling}-char rich \
                      ceiling, so the card carries a proportional summary (#649)",
                     cut.heading,
                     cut.dropped
@@ -1175,7 +1181,7 @@ pub(crate) async fn render_plan_card_markdown_bounded(
             }
             tracing::debug!(
                 "Telegram plan card: required sections exceed the \
-                 {RICH_CARD_CEILING}-char rich ceiling — shipping the \
+                 {ceiling}-char rich ceiling — shipping the \
                  SMART-TRUNCATED rich card ({len} chars) rather than degrading to \
                  the classic arm (#649)"
             );
@@ -1187,7 +1193,7 @@ pub(crate) async fn render_plan_card_markdown_bounded(
         // arm carry the trim notice.
         tracing::warn!(
             "Telegram plan card: truncated rich card did not converge inside \
-             {RICH_CARD_CEILING} chars after 4 passes — falling back to the \
+             {ceiling} chars after 4 passes — falling back to the \
              classic arm (#649)"
         );
         return BoundedRichCard::Overflow;
@@ -2215,59 +2221,88 @@ pub(crate) async fn refresh_plan_card(
     // every cut marked (#649 follow-up). Before that, such a design was
     // assembled in full and thrown away by the verdict, so a 338,887-char design
     // (measured) always lost the rich arm entirely.
-    let rich_card = if use_rich {
-        render_plan_card_markdown_bounded(
-            title.as_deref(),
-            checklist.as_deref(),
-            prose.as_deref(),
-            goal.as_ref(),
-        )
-        .await
-    } else {
-        BoundedRichCard::Empty
-    };
-    if matches!(&rich_card, BoundedRichCard::Overflow) {
-        // RETAINED for an arm that no longer produces it: the bounded renderer
-        // now ships a smart-truncated RICH card for an over-long design instead
-        // of handing it to the classic fallback (#649 follow-up). Kept so a
-        // future arm that genuinely has no body to send still lands on the
-        // card-that-says-it-was-trimmed path rather than silently vanishing.
-        rich_card_skipped = true;
-    }
-    if let BoundedRichCard::Card(md) = rich_card {
+    // #649: measure-and-shrink at the ONLY place the true body exists.
+    // The bounded planner sizes prose against the RAW markdown it renders, but
+    // the assembled body the API receives is that markdown AFTER media
+    // substitution and the #155 footer. Measured on a 42-section design: the
+    // planner converged at 32,512 chars (inside the ceiling) while the
+    // assembled body measured 33,536 — so the verdict below refused a card the
+    // planner had sized to fit and fell back to the classic arm. That is
+    // exactly the degradation #649 exists to remove, so re-render with the
+    // measured overage reserved until the assembled body fits.
+    let mut rich_reserve = 0usize;
+    let mut rich_assembled = None;
+    let mut saw_card = false;
+    for pass in 0..4 {
+        let rich_card = if use_rich {
+            render_plan_card_markdown_bounded(
+                title.as_deref(),
+                checklist.as_deref(),
+                prose.as_deref(),
+                goal.as_ref(),
+                rich_reserve,
+            )
+            .await
+        } else {
+            BoundedRichCard::Empty
+        };
+        let md = match rich_card {
+            BoundedRichCard::Card(md) => md,
+            BoundedRichCard::Overflow => {
+                rich_card_skipped = true;
+                break;
+            }
+            BoundedRichCard::Empty => break,
+        };
+        saw_card = true;
         let (rich_md, media) = super::rich::mermaid::resolve_markdown_media(&md).await;
         // Route through the SHARED media-aware entry (#334): it runs the image
         // shield against THIS card's resolved media, so the `tg://photo?id=diagN`
         // refs the resolver just created keep resolving while genuine orphans are
-        // neutralized. The hand-rolled neutralize+normalize pair that used to sit
-        // here collapsed into the shared entry (single implementation).
+        // neutralized.
         let rich_md = super::rich::normalize_rich_markdown_with_media(&rich_md, &media);
         // #155 footer rides the body, so it lands inside the signature below —
         // a footer-only change (review started, or a new delta) must re-render.
         let rich_md = plan_card_with_footer(rich_md, footer_note.as_deref(), true);
-        // #1110 step 4: measure the ASSEMBLED card — footer included — against
-        // the documented ceiling. This used to be a comment-only number, so an
-        // oversized card was discovered as an API rejection that fell through
-        // to the 4,096-char classic arm and lost prose with no explanation.
-        let rich_len = rich_md.chars().count();
-        tracing::debug!(
-            "Telegram plan card: rich body {rich_len} chars vs {RICH_CARD_CEILING} ceiling \
-             (delta {} chars, session {session_id})",
-            RICH_CARD_CEILING as isize - rich_len as isize
-        );
-        let verdict = rich_card_verdict(&rich_md);
-        if let RichCardVerdict::TooLong { overage } = verdict {
-            // Skip the rich send entirely rather than let Telegram refuse it:
-            // the classic arm below ships a card that SAYS it was trimmed.
-            tracing::warn!(
-                "Telegram plan card: rich body {rich_len} chars exceeds the \
-                 {RICH_CARD_CEILING}-char ceiling by {overage} chars (session {session_id}) — \
-                 skipping the rich send and rendering the trimmed classic card"
-            );
-            rich_card_skipped = true;
+        // The SAME verdict the send path trusts, so the loop and the send can
+        // never disagree about what "fits" means.
+        match rich_card_verdict(&rich_md) {
+            RichCardVerdict::Fits => {
+                tracing::debug!(
+                    "Telegram plan card: assembled rich body {} chars fits the \
+                     {RICH_CARD_CEILING} ceiling (pass {pass}, reserve {rich_reserve})",
+                    rich_md.chars().count()
+                );
+                rich_assembled = Some((rich_md, media));
+                break;
+            }
+            RichCardVerdict::TooLong { overage } => {
+                // The omission markers grow with each cut, so take the measured
+                // overage plus a margin off the next budget.
+                tracing::debug!(
+                    "Telegram plan card: assembled rich body is {overage} chars over \
+                     the {RICH_CARD_CEILING} ceiling (pass {pass}) — re-rendering \
+                     with {rich_reserve} chars reserved"
+                );
+                rich_reserve = rich_reserve.saturating_add(overage + 256);
+            }
         }
-        // Only a card inside the documented ceiling is sent. When it is
-        // not, the classic arm below ships the degraded card (#1110).
+    }
+    if saw_card && rich_assembled.is_none() {
+        // Every pass overshot even after reserving. The classic arm must ADMIT
+        // the trim rather than silently shipping a plain card (#1110 step 4).
+        tracing::warn!(
+            "Telegram plan card: assembled rich body still over the \
+             {RICH_CARD_CEILING} ceiling after 4 reserve passes (reserve \
+             {rich_reserve}) — falling back to the trimmed classic card"
+        );
+        rich_card_skipped = true;
+    }
+    if let Some((rich_md, media)) = rich_assembled {
+        // `rich_assembled` is only ever set on a `Fits` verdict above, so this
+        // guard is belt-and-braces: it keeps the classic arm reachable if a
+        // future arm stores a body the verdict has not blessed (#649).
+        let verdict = rich_card_verdict(&rich_md);
         if verdict == RichCardVerdict::Fits {
             let kb_val = plan_kb
                 .keyboard()
@@ -2404,6 +2439,16 @@ pub(crate) async fn refresh_plan_card(
                     tracing::warn!("Rich plan card create failed: {e} — falling back to HTML");
                 }
             }
+        } else {
+            // Unreachable today (`rich_assembled` is only set on a `Fits`
+            // verdict). If a future arm ever stores a body the verdict has not
+            // blessed, the classic arm must ADMIT the trim rather than ship a
+            // plain card silently (#1110 step 4).
+            tracing::warn!(
+                "Telegram plan card: assembled rich body failed its own verdict \
+                 guard — falling back to the trimmed classic card (#649)"
+            );
+            rich_card_skipped = true;
         }
     }
 

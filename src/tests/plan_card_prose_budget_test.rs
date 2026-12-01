@@ -416,9 +416,14 @@ async fn short_plan_bounded_render_is_byte_identical() {
         render_plan_card_markdown(Some("Short plan"), Some(&rows), Some(&sections), None)
             .await
             .expect("a plan with prose renders a card");
-    let bounded =
-        render_plan_card_markdown_bounded(Some("Short plan"), Some(&rows), Some(&sections), None)
-            .await;
+    let bounded = render_plan_card_markdown_bounded(
+        Some("Short plan"),
+        Some(&rows),
+        Some(&sections),
+        None,
+        0,
+    )
+    .await;
     let BoundedRichCard::Card(bounded) = bounded else {
         panic!("a 1,600-char plan fits the 32,768 ceiling and must render a card");
     };
@@ -489,9 +494,14 @@ async fn required_alone_over_ceiling_ships_a_truncated_rich_card() {
 
     // And the RENDERER ships that card — a rich body inside the ceiling — rather
     // than degrading to the classic arm.
-    let card =
-        render_plan_card_markdown_bounded(Some("Fix CI Ship Process"), None, Some(&sections), None)
-            .await;
+    let card = render_plan_card_markdown_bounded(
+        Some("Fix CI Ship Process"),
+        None,
+        Some(&sections),
+        None,
+        0,
+    )
+    .await;
     let BoundedRichCard::Card(md) = card else {
         panic!(
             "an over-long design must still ship a RICH card with smart \
@@ -560,6 +570,7 @@ async fn required_pair_inside_the_ceiling_is_not_refused_by_the_estimate() {
         None,
         Some(&sections),
         None,
+        0,
     )
     .await;
     let BoundedRichCard::Card(md) = card else {
@@ -597,6 +608,7 @@ async fn required_pair_inside_the_ceiling_is_not_refused_by_the_estimate() {
         None,
         Some(&oversized),
         None,
+        0,
     )
     .await;
     let BoundedRichCard::Card(md) = card else {
@@ -793,4 +805,83 @@ fn short_body_is_returned_verbatim() {
     let (out, dropped) = truncate_markup_tail_preserving(body, 4_000);
     assert_eq!(out, body, "under budget the body must be untouched");
     assert_eq!(dropped, 0);
+}
+
+/// REGRESSION (#649, measured live 2026-12-01): the bounded planner sized prose
+/// against the RAW markdown it renders, but the body the API receives is that
+/// markdown AFTER media substitution and the `#155` footer. On a 42-section
+/// design the planner converged at 32,512 chars — inside `RICH_CARD_CEILING` —
+/// while the assembled body measured 33,536, so the caller's verdict refused a
+/// card the planner had sized to fit and the plain classic card shipped anyway.
+///
+/// The caller therefore passes the bytes its own assembly adds as `reserve`,
+/// and the renderer must hold the card inside `ceiling - reserve`.
+///
+/// DISCRIMINATING PAIR: the same fixture rendered with and without a reserve
+/// must differ. A renderer that ignored `reserve` would return the identical
+/// card for both calls and pass a "fits the ceiling" assert on its own, so the
+/// strict inequality is what proves the parameter is actually threaded.
+#[tokio::test]
+async fn reserve_shrinks_the_bounded_card_by_the_caller_overhead() {
+    let oversized = vec![
+        ProseSection {
+            heading: Some("Context".to_string()),
+            body: body_of("Context", 18_439),
+        },
+        ProseSection {
+            heading: Some("Implementation steps".to_string()),
+            body: body_of("Implementation steps", 66_861),
+        },
+    ];
+
+    let unreserved = render_plan_card_markdown_bounded(
+        Some("Push-triggered gates"),
+        None,
+        Some(&oversized),
+        None,
+        0,
+    )
+    .await;
+    let BoundedRichCard::Card(unreserved) = unreserved else {
+        panic!("the truncated fixture must ship a rich card without a reserve");
+    };
+
+    // The measured live overage was 1,024 chars; 4,096 is well inside the
+    // ceiling for this fixture and large enough that a shrink is unmistakable.
+    const RESERVE: usize = 4_096;
+    let reserved = render_plan_card_markdown_bounded(
+        Some("Push-triggered gates"),
+        None,
+        Some(&oversized),
+        None,
+        RESERVE,
+    )
+    .await;
+    let BoundedRichCard::Card(reserved) = reserved else {
+        panic!("the truncated fixture must still ship a rich card WITH a reserve");
+    };
+
+    let unreserved_len = unreserved.chars().count();
+    let reserved_len = reserved.chars().count();
+    assert!(
+        reserved_len <= RICH_CARD_CEILING - RESERVE,
+        "a reserved render must fit the shrunk ceiling: {reserved_len} chars \
+         against {} (ceiling {} - reserve {RESERVE})",
+        RICH_CARD_CEILING - RESERVE,
+        RICH_CARD_CEILING
+    );
+    assert!(
+        reserved_len < unreserved_len,
+        "the reserve must actually shrink the card — got {reserved_len} reserved \
+         vs {unreserved_len} unreserved. Equal lengths mean `reserve` is not \
+         threaded into the planner and the caller's overhead is still unaccounted."
+    );
+    // Both arms keep the smart-truncation contract: a rich card that says what
+    // it dropped, never a silent cut.
+    for (label, card) in [("reserved", &reserved), ("unreserved", &unreserved)] {
+        assert!(
+            card.contains("… (truncated "),
+            "the {label} card must state what it dropped"
+        );
+    }
 }
