@@ -1197,3 +1197,69 @@ fn bash_flow_row_names_the_work_not_the_preamble() {
         _ => unreachable!(),
     }
 }
+
+/// `run_code` is a Python sandbox, not a shell command. Before this it fell
+/// through to `ToolClass::Other` and rendered the same ⛏️ as any unclassified
+/// tool, so a roll could not distinguish "a program drove ten tool calls" from
+/// "something unknown happened".
+#[test]
+fn run_code_gets_its_own_icon_and_a_meaningful_hint() {
+    use crate::channels::telegram::flow::{ToolClass, clean_tool_entry, tool_entry_icon};
+
+    assert_eq!(ToolClass::from_tool_name("run_code").class_icon(), "🧩");
+    assert_eq!(tool_entry_icon("run_code", None), "🧩");
+    assert_eq!(tool_entry_icon("run_code", Some(true)), "🧩");
+    // Failure still wins over the class icon.
+    assert_eq!(tool_entry_icon("run_code", Some(false)), "❌");
+
+    // bash keeps 💻: the two surfaces must stay tellable apart, because one is
+    // a shell command and the other is a program that calls our own tools.
+    assert_eq!(ToolClass::from_tool_name("bash").class_icon(), "💻");
+    assert_ne!(
+        ToolClass::from_tool_name("run_code").class_icon(),
+        ToolClass::from_tool_name("bash").class_icon(),
+        "run_code must not collapse into the bash icon"
+    );
+    // `execute_code` stays on Shell: it is a throwaway snippet, not a sandbox
+    // that can chain tools, and it is no longer advertised.
+    assert_eq!(ToolClass::from_tool_name("execute_code").class_icon(), "💻");
+
+    // The row renders `🧩 <hint>`, not `🧩 run_code <hint>` — `run_code` is in
+    // the icon+context arm, so the tool name is not repeated beside the work.
+    let (label, context) = clean_tool_entry(
+        "run_code",
+        Some(true),
+        "rows = db.execute('select 1')",
+        false,
+    );
+    assert_eq!(label, "🧩");
+    assert_eq!(context, "rows = db.execute('select 1')");
+
+    // A program's only string field is its whole source, so the generic
+    // fallback dumped source into the row and middle-truncated it mid-statement.
+    // The hint is the first line that actually does something.
+    let program = serde_json::json!({
+        "code": "\n# fetch the rows\nimport json\nfrom pathlib import Path\n\nrows = db.execute(\"select 1\")\nprint(rows)\n",
+        "timeout_secs": 30
+    });
+    assert_eq!(
+        crate::utils::tool_context_hint("run_code", &program),
+        "rows = db.execute(\"select 1\")",
+        "the hint must be the first meaningful line, not the raw source"
+    );
+
+    // A program of nothing but scaffolding must still name something rather
+    // than render an empty context.
+    let scaffolding_only = serde_json::json!({ "code": "# nothing here\nimport os\n" });
+    assert_eq!(
+        crate::utils::tool_context_hint("run_code", &scaffolding_only),
+        "2 line(s)"
+    );
+
+    // Missing `code` entirely must not panic and must not leak the tool name
+    // into the context slot.
+    assert_eq!(
+        crate::utils::tool_context_hint("run_code", &serde_json::json!({})),
+        ""
+    );
+}

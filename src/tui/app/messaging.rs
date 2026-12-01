@@ -1681,6 +1681,31 @@ impl App {
                     .unwrap_or("agent task");
                 format!("Agent: {}", desc)
             }
+            "run_code" => {
+                // The program's whole source is the only string field, so show
+                // its first meaningful line rather than the bare tool name.
+                // Same skip set as the channel hint: blanks, comments, imports.
+                let code = tool_input
+                    .get("code")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let first = code.lines().find_map(|line| {
+                    let t = line.trim();
+                    if t.is_empty()
+                        || t.starts_with('#')
+                        || t.starts_with("import ")
+                        || t.starts_with("from ")
+                    {
+                        None
+                    } else {
+                        Some(t.trim_end_matches(':').trim())
+                    }
+                });
+                match first {
+                    Some(t) => format!("Code: {}", t),
+                    None => "Code: program".to_string(),
+                }
+            }
             other => other.to_string(),
         };
         // Redact any inline secrets (Bearer tokens, api_key=, URL passwords)

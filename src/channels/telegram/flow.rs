@@ -164,6 +164,7 @@ pub(crate) fn clean_tool_entry(
         | "grep_docs"
         | "bash"
         | "execute_code"
+        | "run_code"
         | "http_request"
         | "web_scrape"
         | "browser_navigate"
@@ -2152,6 +2153,10 @@ pub enum ToolClass {
     FileEdit,
     Search,
     Shell,
+    /// A sandboxed program (`run_code`) rather than a shell command: it runs a
+    /// Python subset that calls our own tools, so reusing `Shell`'s 💻 would
+    /// conflate two different kinds of work on the same roll.
+    Code,
     Plan,
     Comms,
     Config,
@@ -2180,6 +2185,7 @@ impl ToolClass {
             | "browser_content" | "browser_screenshot" | "browser_wait" | "browser_find"
             | "browser_close" | "pg_query" | "n8n_api" => ToolClass::Web,
             "bash" | "execute_code" => ToolClass::Shell,
+            "run_code" => ToolClass::Code,
             "plan" | "goal_manage" | "session_context" | "tasks_list" => ToolClass::Plan,
             "session_notify" | "telegram_send" | "a2a_send" | "discord_send" | "slack_send"
             | "whatsapp_send" | "tg_send_message" | "tg_send_to_phone" => ToolClass::Comms,
@@ -2200,6 +2206,7 @@ impl ToolClass {
             ToolClass::FileEdit => "📝",
             ToolClass::Search => "🔍",
             ToolClass::Shell => "💻",
+            ToolClass::Code => "🧩",
             ToolClass::Plan => "📋",
             ToolClass::Comms => "✉️",
             ToolClass::Config => "⚙️",

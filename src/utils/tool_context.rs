@@ -44,6 +44,28 @@ pub fn tool_context_hint(name: &str, input: &serde_json::Value) -> String {
             .and_then(|v| v.as_str())
             .map(String::from),
         "ls" => safe.get("path").and_then(|v| v.as_str()).map(String::from),
+        // `run_code`'s only string field is the whole Python program, so the
+        // generic fallback below dumped raw source into the flow row, truncated
+        // mid-statement. Show the first line that actually does something:
+        // blanks, comments and imports are scaffolding, not the work.
+        "run_code" => safe.get("code").and_then(|v| v.as_str()).map(|code| {
+            let meaningful = code.lines().find_map(|line| {
+                let t = line.trim();
+                if t.is_empty()
+                    || t.starts_with('#')
+                    || t.starts_with("import ")
+                    || t.starts_with("from ")
+                {
+                    None
+                } else {
+                    Some(t.trim_end_matches(':').trim())
+                }
+            });
+            match meaningful {
+                Some(first) => first.split_whitespace().collect::<Vec<_>>().join(" "),
+                None => format!("{} line(s)", code.lines().count()),
+            }
+        }),
         "http_request" | "web_fetch" => safe.get("url").and_then(|v| v.as_str()).map(String::from),
         "brave_search" | "exa_search" | "web_search" | "memory_search" => {
             safe.get("query").and_then(|v| v.as_str()).map(String::from)
