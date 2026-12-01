@@ -700,10 +700,28 @@ fn cut_never_lands_inside_a_fenced_block() {
         dropped > 0,
         "fixture must exceed the budget: {total} vs {budget}"
     );
+    // The reported loss is the omitted MIDDLE: out is head + marker + tail, and
+    // a straddled fence is REPAIRED at each cut (a closing delimiter appended to
+    // the head, an opening one prepended to the tail). So strip the repair
+    // delimiters first, then the invariant is head + tail + dropped == total.
+    let (head_part, rest) = out
+        .split_once("\n… (truncated")
+        .expect("output must carry the omission marker");
+    let tail_part = rest.split_once(" …\n").expect("marker must be closed").1;
+    let head_raw = head_part.strip_suffix("\n```").unwrap_or(head_part);
+    let tail_raw = tail_part.strip_prefix("```\n").unwrap_or(tail_part);
     assert_eq!(
-        out.chars().count() - dropped,
+        head_raw.chars().count() + tail_raw.chars().count() + dropped,
         total,
-        "dropped must equal the true loss"
+        "head + tail + dropped must reconstruct the original body"
+    );
+    assert!(
+        body.starts_with(head_raw),
+        "the kept head must be a verbatim prefix of the body"
+    );
+    assert!(
+        body.ends_with(tail_raw),
+        "the kept tail must be a verbatim suffix of the body"
     );
 
     // The guarantee: the head ends at the fence's OPENING delimiter, so the

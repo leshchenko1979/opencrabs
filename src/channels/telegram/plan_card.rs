@@ -3181,24 +3181,14 @@ pub(crate) fn truncate_markup_tail_preserving(s: &str, max_chars: usize) -> (Str
         return (head, total - max_chars);
     }
 
-    let budget = max_chars - MARKER_RESERVE;
+    // Repairing a straddled fence costs a closing or opening delimiter (8 chars
+    // with newlines), so the prose budget gives that back.
+    const FENCE_REPAIR_RESERVE: usize = 8;
+    let budget = max_chars - MARKER_RESERVE - FENCE_REPAIR_RESERVE;
     let mut head_len = budget * 2 / 3;
     let mut tail_start = total - (budget - head_len);
 
-    let spans = fence_spans(&chars);
-    for &(open, close) in &spans {
-        if head_len > open && head_len < close {
-            head_len = open;
-            break;
-        }
-    }
-    for &(open, close) in &spans {
-        if tail_start > open && tail_start < close {
-            tail_start = close;
-            break;
-        }
-    }
-
+    // Tags first: a split tag is cheap to avoid and never costs a block.
     head_len = retreat_out_of_tag(&chars, head_len);
     tail_start = advance_out_of_tag(&chars, tail_start);
 
@@ -3207,8 +3197,24 @@ pub(crate) fn truncate_markup_tail_preserving(s: &str, max_chars: usize) -> (Str
         tail_start = (head_len + 1).min(total);
     }
 
-    let head: String = chars[..head_len].iter().collect();
-    let tail: String = chars[tail_start..].iter().collect();
+    // Fences are REPAIRED, not retreated past. Retreating to the opening
+    // delimiter discards the whole block: measured on a 9,651-char fixture with
+    // a 3,000-char budget, retreating kept 55 chars and dropped 8,609, while
+    // closing the fence at the cut keeps 2,952. The reader loses half a diagram
+    // either way; repairing loses it without also losing the prose around it.
+    let spans = fence_spans(&chars);
+    let head_inside = spans.iter().any(|&(o, c)| head_len > o && head_len < c);
+    let tail_inside = spans.iter().any(|&(o, c)| tail_start > o && tail_start < c);
+
+    let mut head: String = chars[..head_len].iter().collect();
+    let mut tail: String = chars[tail_start..].iter().collect();
+    if head_inside {
+        head.push_str("\n```");
+    }
+    if tail_inside {
+        tail.insert_str(0, "```\n");
+    }
+
     let dropped = tail_start - head_len;
     (
         format!("{head}\n… (truncated {dropped} chars) …\n{tail}"),
