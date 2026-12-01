@@ -1806,7 +1806,7 @@ mod tests {
 
         let m = Arc::new(SubAgentManager::new());
         let mut child = SubAgent::new("dig1", "builder", Uuid::new_v4(), parent);
-        child.spawned_at = (Utc::now() - chrono::Duration::seconds(900));
+        child.spawned_at = Utc::now() - chrono::Duration::seconds(900);
         m.insert(child);
         let roster = roster(std::slice::from_ref(&m));
         let run = live_run("fires", parent, std::time::Instant::now());
@@ -1871,7 +1871,7 @@ mod tests {
 
         let m = Arc::new(SubAgentManager::new());
         let mut child = SubAgent::new("dig2", "builder", Uuid::new_v4(), parent);
-        child.spawned_at = (Utc::now() - chrono::Duration::seconds(9000));
+        child.spawned_at = Utc::now() - chrono::Duration::seconds(9000);
         m.insert(child);
         let roster = roster(std::slice::from_ref(&m));
 
@@ -1908,7 +1908,7 @@ mod tests {
 
         let m = Arc::new(SubAgentManager::new());
         let mut child = SubAgent::new("dig3", "headless worker", Uuid::new_v4(), parent);
-        child.spawned_at = (Utc::now() - chrono::Duration::seconds(900));
+        child.spawned_at = Utc::now() - chrono::Duration::seconds(900);
         m.insert(child);
         let roster = roster(std::slice::from_ref(&m));
 
@@ -1950,7 +1950,7 @@ mod tests {
         let mut child = SubAgent::new("dig4", "quiet worker", Uuid::new_v4(), parent);
         // Old enough to be far past BOTH thresholds: this child is one the
         // silence pass would happily notice on its own.
-        child.spawned_at = (Utc::now() - chrono::Duration::seconds(7200));
+        child.spawned_at = Utc::now() - chrono::Duration::seconds(7200);
         m.insert(child);
         let roster = roster(std::slice::from_ref(&m));
 
@@ -2025,7 +2025,7 @@ mod tests {
         let m = Arc::new(SubAgentManager::new());
         let mut done = SubAgent::new("dig5", "finished", Uuid::new_v4(), parent);
         done.state = SubAgentState::Completed;
-        done.spawned_at = (Utc::now() - chrono::Duration::seconds(9000));
+        done.spawned_at = Utc::now() - chrono::Duration::seconds(9000);
         m.insert(done);
         let roster = roster(std::slice::from_ref(&m));
 
@@ -2067,7 +2067,7 @@ mod tests {
 
         let m = Arc::new(SubAgentManager::new());
         let mut child = SubAgent::new("dig6", "worker", Uuid::new_v4(), parent);
-        child.spawned_at = (Utc::now() - chrono::Duration::seconds(900));
+        child.spawned_at = Utc::now() - chrono::Duration::seconds(900);
         m.insert(child);
         let roster = roster(std::slice::from_ref(&m));
 
@@ -2127,7 +2127,7 @@ mod tests {
 
         let m = Arc::new(SubAgentManager::new());
         let mut child = SubAgent::new("dig7", "worker", Uuid::new_v4(), parent);
-        child.spawned_at = (Utc::now() - chrono::Duration::seconds(900));
+        child.spawned_at = Utc::now() - chrono::Duration::seconds(900);
         m.insert(child);
         let roster = roster(std::slice::from_ref(&m));
         append_at("dig7", Utc::now(), "one step");
