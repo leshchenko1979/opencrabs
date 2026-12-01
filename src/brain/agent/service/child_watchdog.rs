@@ -26,6 +26,33 @@
 //! "what died while the process was down", which memory cannot. Memory answers
 //! "what is quiet while it is up".
 //!
+//! # Why there is ONE loop and it reads EVERY manager (#1155)
+//!
+//! This module used to keep a single process-global `STATE` map and spawn one
+//! loop per `SubAgentManager`. Both halves were wrong together, and the pair
+//! produced silence rather than noise:
+//!
+//! * `register_core_agent_tools` mints a FRESH, empty manager on every call, so
+//!   a multi-profile daemon held several — five were emitting passes on
+//!   2026-12-01.
+//! * `resolved_all()` reads that manager's own map and nothing else, so each
+//!   loop could only ever see the children ITS manager happened to spawn.
+//! * `pass` ended with `retain(|id| seen.contains(id))`, where `seen` was that
+//!   one loop's roster — so every loop erased the other loops' entries once a
+//!   minute, destroying their `last_notice_at` and `orphan_warned` too.
+//!
+//! Measured symptom: child `8e945f95` sat `Running` and silent for 16 minutes
+//! with zero `status` calls and was never noticed once, while a sibling child
+//! was noticed within 88 seconds. The loop was alive the whole time — the
+//! roster it looked at simply did not contain the child.
+//!
+//! So: the managers are REGISTERED in a process-wide list
+//! ([`register_manager`]), the roster is the UNION across all of them
+//! ([`roster`]), and `STATE` belongs to the single loop rather than to the
+//! process. That also makes the loop idempotent — a second [`spawn`] returns
+//! instead of starting a competing ticker — and makes `pass` take its state as
+//! a parameter, so two profiles cannot corrupt each other's bookkeeping.
+//!
 //! # What the clock measures (#1145)
 //!
 //! The silence interval means **time since the child last DID something**, and
@@ -69,13 +96,18 @@
 //! still read as a contradiction, so the source is named without a duration.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::Weak;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 
+use crate::brain::tools::subagent::ResolvedAgent;
 use crate::brain::tools::subagent::SubAgentManager;
 use crate::brain::tools::subagent::SubAgentState;
 use crate::brain::tools::subagent::activity_of;
@@ -90,9 +122,8 @@ use super::session_routes::{Delivery, deliver_to_session};
 /// parent is told.
 const TICK: Duration = Duration::from_secs(60);
 
-/// Per-child bookkeeping. Lives here, not on `WorkStatus` or `SubAgent`:
-/// neither type carries a "last output change" instant, so this map is the
-/// whole of the watchdog's state.
+/// Per-child bookkeeping, keyed by child id. Lives in [`State`] below, which
+/// the LOOP owns — never a process global (#1155).
 #[derive(Debug, Default, Clone)]
 struct WatchState {
     /// Fingerprint of the child's last observed ROUND output, so a round
@@ -114,15 +145,75 @@ struct WatchState {
     orphan_warned: bool,
 }
 
-static STATE: Mutex<Option<HashMap<String, WatchState>>> = Mutex::new(None);
+/// The watchdog's whole state, owned by the ONE loop (#1155).
+///
+/// This was a process-global `static Mutex<Option<HashMap<..>>>` until #1155,
+/// and that was the defect: `spawn` runs once per `SubAgentManager` while the
+/// map was shared by all of them, so each loop's end-of-pass prune erased the
+/// other loops' entries — including `last_notice_at`, which re-opened the repeat
+/// gate. As a value owned by the single loop there is no lock, no poisoning
+/// posture, and no cross-loop pruning.
+#[derive(Debug, Default)]
+pub(crate) struct State {
+    children: HashMap<String, WatchState>,
+}
 
-fn with_state<T>(f: impl FnOnce(&mut HashMap<String, WatchState>) -> T) -> T {
-    // Recover from poisoning rather than `expect`: a panic anywhere that held
-    // this lock would otherwise fail every subsequent test in the binary, and
-    // the map itself is still structurally valid data. Same posture as
-    // `Config::current`.
-    let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    f(guard.get_or_insert_with(HashMap::new))
+/// Every live `SubAgentManager` in this process (#1155).
+///
+/// `Weak`, so a manager dropped with a finished one-shot run leaves no strong
+/// reference behind; dead entries are swept on every read. A child lives in the
+/// manager that spawned it, so the UNION of `resolved_all()` across these is the
+/// process-wide roster — which is the entire point: one loop must see children
+/// it did not itself spawn.
+static MANAGERS: Mutex<Vec<Weak<SubAgentManager>>> = Mutex::new(Vec::new());
+
+/// Guards the single loop (#1155).
+///
+/// `spawn` is called once per manager and `register_core_agent_tools` mints a
+/// manager per call, so without this a multi-profile daemon starts several
+/// competing tickers over the same children and delivers each notice once per
+/// loop. Set before the runtime probe and cleared again if there is no runtime,
+/// so a no-runtime caller cannot consume the only chance to start the loop.
+static LOOP_STARTED: AtomicBool = AtomicBool::new(false);
+
+/// Register `manager` for the process-wide roster, sweeping dead entries.
+fn register_manager(manager: &Arc<SubAgentManager>) {
+    let mut guard = MANAGERS.lock().unwrap_or_else(|e| e.into_inner());
+    guard.retain(|w| w.strong_count() > 0);
+    let weak = Arc::downgrade(manager);
+    if !guard.iter().any(|w| w.ptr_eq(&weak)) {
+        guard.push(weak);
+    }
+}
+
+/// The live managers, with dead entries dropped. One lock, no I/O.
+fn live_managers() -> Vec<Arc<SubAgentManager>> {
+    let mut guard = MANAGERS.lock().unwrap_or_else(|e| e.into_inner());
+    guard.retain(|w| w.strong_count() > 0);
+    guard.iter().filter_map(Weak::upgrade).collect()
+}
+
+/// The process-wide roster: every child across every live manager, each paired
+/// with the manager that OWNS it (#1155).
+///
+/// The pairing is load-bearing. `task_finished`, `waiter_count` and
+/// `get_output` read a live handle that only the owning manager holds, so a
+/// child handed to the pass without its owner would render as "this process
+/// holds no handle for it" — the exact wrong answer for a child that is running
+/// perfectly well in another profile.
+fn roster(managers: &[Arc<SubAgentManager>]) -> Vec<(Arc<SubAgentManager>, ResolvedAgent)> {
+    let mut out: Vec<(Arc<SubAgentManager>, ResolvedAgent)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for manager in managers {
+        for agent in manager.resolved_all() {
+            // A child lives in exactly one manager; the guard only covers a
+            // duplicate registration of the same manager.
+            if seen.insert(agent.id.clone()) {
+                out.push((manager.clone(), agent));
+            }
+        }
+    }
+    out
 }
 
 /// Fingerprint a child's ROUND output. `None` (no round has returned yet)
@@ -194,24 +285,37 @@ fn next_verb(state: &SubAgentState) -> &'static str {
 /// `now` is injectable so the ladder's timing can be tested without sleeping.
 /// Every error inside is logged and swallowed: one unreadable child must never
 /// stop the pass for the others.
-pub(crate) fn pass(manager: &SubAgentManager, now: DateTime<Utc>, silence: u64, repeat: u64) {
+pub(crate) fn pass(
+    state: &mut State,
+    managers: &[Arc<SubAgentManager>],
+    now: DateTime<Utc>,
+    silence: u64,
+    repeat: u64,
+) {
     if silence == 0 {
         return;
     }
 
-    let roster = manager.resolved_all();
+    let roster = roster(managers);
+    // Built ONCE per pass, not per child: it is the same list for every notice
+    // this tick produces, and cloning it inside the loop was O(n^2) on a
+    // process-wide roster.
+    let agents: Vec<ResolvedAgent> = roster.iter().map(|(_, a)| a.clone()).collect();
     let mut seen: Vec<String> = Vec::with_capacity(roster.len());
 
     // Iterate by REFERENCE: the roster is borrowed again below to name this
-    // child's live siblings, and moving it here would end that borrow.
-    for agent in &roster {
+    // child's live siblings, and moving it here would end that borrow. Each
+    // entry carries its OWNER, because the liveness reads below
+    // (`task_finished`, `waiter_count`, `get_output`) go through a live handle
+    // that only the spawning manager holds (#1155).
+    for (owner, agent) in &roster {
         seen.push(agent.id.clone());
 
-        if let Some(skip) = skip_reason(&agent.state, manager.waiter_count(&agent.id)) {
+        if let Some(skip) = skip_reason(&agent.state, owner.waiter_count(&agent.id)) {
             // A terminal or awaited child leaves the map entirely, so a later
             // respawn of the same id starts clean.
             if matches!(skip, Skip::Terminal) {
-                with_state(|s| s.remove(&agent.id));
+                state.children.remove(&agent.id);
             }
             continue;
         }
@@ -229,36 +333,38 @@ pub(crate) fn pass(manager: &SubAgentManager, now: DateTime<Utc>, silence: u64, 
             .map(|d| d.with_timezone(&Utc))
             .unwrap_or_else(|_| recorded_at.unwrap_or(now));
 
-        let fp = fingerprint_of(manager.get_output(&agent.id).as_deref());
+        let fp = fingerprint_of(owner.get_output(&agent.id).as_deref());
 
-        let (quiet_since, last_notice) = with_state(|s| {
-            let entry = s.entry(agent.id.clone()).or_insert_with(|| WatchState {
+        let entry = state
+            .children
+            .entry(agent.id.clone())
+            .or_insert_with(|| WatchState {
                 output_fingerprint: fp,
                 // Seed from the child's OWN birth, not from this observation.
                 quiet_since: spawned_at,
                 last_notice_at: None,
                 orphan_warned: false,
             });
-            // Monotonic, and for a reason: every source here is EVIDENCE, and
-            // evidence can only move the clock forward. A status file rewritten
-            // by a later writer, or a ledger re-read after the sweep, must not
-            // resurrect a silence the parent was already told about.
-            if let Some(at) = recorded_at
-                && at > entry.quiet_since
-            {
-                entry.quiet_since = at;
+        // Monotonic, and for a reason: every source here is EVIDENCE, and
+        // evidence can only move the clock forward. A status file rewritten
+        // by a later writer, or a ledger re-read after the sweep, must not
+        // resurrect a silence the parent was already told about.
+        if let Some(at) = recorded_at
+            && at > entry.quiet_since
+        {
+            entry.quiet_since = at;
+        }
+        if entry.output_fingerprint != fp {
+            // A round boundary. It carries no event instant, so the clock
+            // restarts at this observation — the second trigger, and never
+            // the only one.
+            entry.output_fingerprint = fp;
+            if now > entry.quiet_since {
+                entry.quiet_since = now;
             }
-            if entry.output_fingerprint != fp {
-                // A round boundary. It carries no event instant, so the clock
-                // restarts at this observation — the second trigger, and never
-                // the only one.
-                entry.output_fingerprint = fp;
-                if now > entry.quiet_since {
-                    entry.quiet_since = now;
-                }
-            }
-            (entry.quiet_since, entry.last_notice_at)
-        });
+        }
+        let quiet_since = entry.quiet_since;
+        let last_notice = entry.last_notice_at;
 
         let quiet_for = (now - quiet_since).num_seconds().max(0) as u64;
         if quiet_for < silence {
@@ -276,15 +382,13 @@ pub(crate) fn pass(manager: &SubAgentManager, now: DateTime<Utc>, silence: u64, 
         }
 
         let quiet = quiet_label(quiet_for);
-        let msg = silence_message(agent, &quiet, &activity, &roster, now, manager);
+        let msg = silence_message(agent, &quiet, &activity, &agents, now, owner);
 
         match deliver_to_session(agent.parent_session_id, msg, true) {
             Delivery::Delivered => {
-                with_state(|s| {
-                    if let Some(e) = s.get_mut(&agent.id) {
-                        e.last_notice_at = Some(now);
-                    }
-                });
+                if let Some(e) = state.children.get_mut(&agent.id) {
+                    e.last_notice_at = Some(now);
+                }
                 tracing::info!(
                     "child watchdog: told session {} about quiet child {} ({})",
                     agent.parent_session_id,
@@ -296,11 +400,9 @@ pub(crate) fn pass(manager: &SubAgentManager, now: DateTime<Utc>, silence: u64, 
                 // Durable: the parking route persisted a notify_queue row, so
                 // this leaves when the channel claims the session. Record the
                 // notice anyway — otherwise the next tick re-parks a duplicate.
-                with_state(|s| {
-                    if let Some(e) = s.get_mut(&agent.id) {
-                        e.last_notice_at = Some(now);
-                    }
-                });
+                if let Some(e) = state.children.get_mut(&agent.id) {
+                    e.last_notice_at = Some(now);
+                }
                 tracing::info!(
                     "child watchdog: notice for {} parked for session {}",
                     agent.id,
@@ -311,12 +413,9 @@ pub(crate) fn pass(manager: &SubAgentManager, now: DateTime<Utc>, silence: u64, 
                 // Nobody to tell. The child keeps running (nothing here kills),
                 // and repeating the attempt every tick would be noise about a
                 // condition that cannot change.
-                let first = with_state(|s| {
-                    let e = s.entry(agent.id.clone()).or_default();
-                    let first = !e.orphan_warned;
-                    e.orphan_warned = true;
-                    first
-                });
+                let entry = state.children.entry(agent.id.clone()).or_default();
+                let first = !entry.orphan_warned;
+                entry.orphan_warned = true;
                 if first {
                     tracing::warn!(
                         "child watchdog: child {} ({}) has no route to its parent session {} \
@@ -338,8 +437,11 @@ pub(crate) fn pass(manager: &SubAgentManager, now: DateTime<Utc>, silence: u64, 
     }
 
     // Prune anything that left the roster, so the map cannot grow without
-    // bound across a long-lived daemon.
-    with_state(|s| s.retain(|id, _| seen.iter().any(|s| s == id)));
+    // bound across a long-lived daemon. SAFE because the roster is the union
+    // across every live manager (#1155): a per-manager roster here is what let
+    // one loop erase another loop's entries every minute.
+    let seen: HashSet<&str> = seen.iter().map(|s| s.as_str()).collect();
+    state.children.retain(|id, _| seen.contains(id.as_str()));
 }
 
 /// Human-scale quiet duration, in the same units the progress renderer uses.
@@ -518,13 +620,29 @@ fn task_preview(task: &str) -> String {
 /// cannot overlap itself and no flight guard is needed. The `await` on the
 /// `JoinHandle` also turns a panic inside `pass` into a logged `JoinError`
 /// instead of a silently dead loop.
-pub(crate) fn spawn(manager: std::sync::Arc<SubAgentManager>) {
+pub(crate) fn spawn(manager: Arc<SubAgentManager>) {
+    // #1155: every manager joins ONE process-wide roster, and every call
+    // registers — including the ones that arrive after the loop is already
+    // running, because `register_core_agent_tools` mints a fresh manager per
+    // call and a late manager's children would otherwise be invisible.
+    register_manager(&manager);
+
+    // One loop per process. `spawn` is called once per manager, so without this
+    // a multi-profile daemon would run several tickers over the same children
+    // and deliver every notice once per loop.
+    if LOOP_STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
-        // No runtime (a test, or a sync entry point): start nothing.
+        // No runtime (a test, or a sync entry point): start nothing, and give
+        // the flag back so the first real caller can still start the loop.
+        LOOP_STARTED.store(false, Ordering::SeqCst);
         return;
     };
 
     handle.spawn(async move {
+        // The state belongs to THIS loop, not to the process (#1155).
+        let mut state = State::default();
         loop {
             tokio::time::sleep(TICK).await;
 
@@ -536,17 +654,30 @@ pub(crate) fn spawn(manager: std::sync::Arc<SubAgentManager>) {
             let silence = cfg.agent.child_silence_secs;
             let repeat = cfg.agent.child_repeat_secs;
 
-            let mgr = manager.clone();
+            // Re-read the manager list every tick: a one-shot run's manager
+            // drops when it ends, and a later session's manager appears.
+            let managers = live_managers();
             let now = Utc::now();
-            if let Err(e) = tokio::spawn(async move {
-                pass(&mgr, now, silence, repeat);
+            let st = std::mem::take(&mut state);
+            match tokio::task::spawn_blocking(move || {
+                let mut st = st;
+                pass(&mut st, &managers, now, silence, repeat);
+                st
             })
             .await
             {
-                tracing::error!("child watchdog pass panicked: {e}");
+                Ok(st) => state = st,
+                Err(e) => tracing::error!("child watchdog pass panicked: {e}"),
             }
         }
     });
+}
+
+/// Test-side view of [`State`]: the same ergonomics the old process-global
+/// helper gave, but over a state the caller OWNS (#1155).
+#[cfg(test)]
+fn with_state<T>(st: &mut State, f: impl FnOnce(&mut HashMap<String, WatchState>) -> T) -> T {
+    f(&mut st.children)
 }
 
 #[cfg(test)]
@@ -557,18 +688,6 @@ mod tests {
     // `-D warnings` build.
     use crate::brain::tools::subagent::SubAgent;
     use uuid::Uuid;
-
-    /// Serializes the tests that touch the process-global `STATE`.
-    ///
-    /// `pass()` prunes every id absent from the roster it is handed, so a test
-    /// that runs it against an EMPTY roster would clear a parallel test's
-    /// fixture between that test's insert and its assertion. Only the four
-    /// state-touching tests take this; the pure helpers need no lock.
-    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    fn lock_tests() -> std::sync::MutexGuard<'static, ()> {
-        TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
-    }
 
     #[test]
     fn fingerprint_is_stable_for_none_and_moves_with_output() {
@@ -639,10 +758,10 @@ mod tests {
 
     #[test]
     fn silence_disabled_does_nothing() {
-        let _guard = lock_tests();
         // silence == 0 is the off switch: the pass returns before it reads the
         // roster, so state left by a previous run is untouched.
-        with_state(|s| {
+        let mut st = State::default();
+        with_state(&mut st, |s| {
             s.insert(
                 "kept".to_string(),
                 WatchState {
@@ -653,14 +772,97 @@ mod tests {
                 },
             );
         });
-        let m = SubAgentManager::new();
-        pass(&m, Utc::now(), 0, 600);
-        // Assert on THIS id, not on the map's length: the map is process-global
-        // and `cargo test` runs these in parallel, so a length assertion would
-        // race a sibling test's insert and fail intermittently.
-        let kept = with_state(|s| s.contains_key("kept"));
+        let m = Arc::new(SubAgentManager::new());
+        pass(&mut st, &[m.clone()], Utc::now(), 0, 600);
+        // Assert on THIS id, not on the map's length: a length assertion would
+        // depend on every other key the pass happened to write.
+        let kept = with_state(&mut st, |s| s.contains_key("kept"));
         assert!(kept, "a disabled watchdog must not prune");
-        with_state(|s| s.remove("kept"));
+        with_state(&mut st, |s| s.remove("kept"));
+    }
+
+    // ---------------------------------------------------------------------
+    // #1155 — the roster is the UNION across managers, not one manager's map
+    // ---------------------------------------------------------------------
+
+    /// THE REGRESSION (#1155).
+    ///
+    /// A child lives in the manager that spawned it, and a multi-profile daemon
+    /// holds several managers. The pass used to read ONE manager's roster and
+    /// then prune every id absent from it, so a child spawned by a different
+    /// profile was invisible to the watchdog — and, worse, each loop erased the
+    /// other loops' bookkeeping once a minute.
+    ///
+    /// Measured live 2026-12-01: child `8e945f95` sat `Running` and silent for
+    /// 16 minutes, had no `status` waiter, and was never noticed, while a
+    /// sibling child was noticed within 88 seconds.
+    ///
+    /// This asserts the union directly: a child inserted into the SECOND
+    /// manager is tracked by a pass handed both.
+    #[test]
+    fn a_child_in_another_manager_is_still_on_the_roster() {
+        let mine = Arc::new(SubAgentManager::new());
+        let theirs = Arc::new(SubAgentManager::new());
+        let mut st = State::default();
+
+        // Spawned by a manager that is NOT the one the loop was started for.
+        let mut elsewhere =
+            SubAgent::new("elsewhere", "other profile", Uuid::new_v4(), Uuid::new_v4());
+        elsewhere.spawned_at = Utc::now() - chrono::Duration::seconds(3600);
+        theirs.insert(elsewhere);
+
+        // Threshold above the child's age so the pass records the seed without
+        // attempting a delivery it has no route for.
+        pass(
+            &mut st,
+            &[mine.clone(), theirs.clone()],
+            Utc::now(),
+            7200,
+            600,
+        );
+
+        let tracked = with_state(&mut st, |s| s.contains_key("elsewhere"));
+        assert!(
+            tracked,
+            "a child spawned by ANOTHER manager must still be tracked — that is \
+             the whole of #1155"
+        );
+    }
+
+    /// And the prune must not erase a child that a SIBLING manager holds.
+    ///
+    /// This is the second half of the same defect: the old prune ran
+    /// `retain(|id| seen.contains(id))` where `seen` was one manager's roster,
+    /// so a loop watching an empty manager wiped every other loop's entries
+    /// every 60 seconds — taking `last_notice_at` with them, which re-opened the
+    /// repeat gate and made a child eligible for a fresh notice each tick.
+    #[test]
+    fn a_pass_over_one_manager_does_not_prune_anothers_children() {
+        let mine = Arc::new(SubAgentManager::new());
+        let theirs = Arc::new(SubAgentManager::new());
+        let mut st = State::default();
+
+        let mut elsewhere = SubAgent::new("kept", "other profile", Uuid::new_v4(), Uuid::new_v4());
+        elsewhere.spawned_at = Utc::now() - chrono::Duration::seconds(3600);
+        theirs.insert(elsewhere);
+
+        // Seed the entry through a union pass.
+        pass(
+            &mut st,
+            &[mine.clone(), theirs.clone()],
+            Utc::now(),
+            7200,
+            600,
+        );
+        assert!(with_state(&mut st, |s| s.contains_key("kept")));
+
+        // Now a pass that sees only the OTHER manager. The union still covers
+        // `theirs`, so the entry survives — the pre-#1155 prune dropped it.
+        pass(&mut st, &[mine], Utc::now(), 7200, 600);
+        assert!(
+            with_state(&mut st, |s| s.contains_key("kept")),
+            "a sibling manager's child must survive another manager's pass"
+        );
     }
 
     /// The selection rule, end to end: a child born moments ago is NOT
@@ -670,8 +872,8 @@ mod tests {
     /// it teaches the parent to ignore the notice.
     #[test]
     fn a_fresh_child_is_not_noticed() {
-        let _guard = lock_tests();
-        let m = SubAgentManager::new();
+        let m = Arc::new(SubAgentManager::new());
+        let mut st = State::default();
         let parent = Uuid::new_v4();
         m.insert(SubAgent::new(
             "fresh",
@@ -680,9 +882,9 @@ mod tests {
             parent,
         ));
 
-        pass(&m, Utc::now(), 600, 600);
+        pass(&mut st, &[m.clone()], Utc::now(), 600, 600);
 
-        let noticed = with_state(|s| {
+        let noticed = with_state(&mut st, |s| {
             s.get("fresh")
                 .map(|e| e.last_notice_at.is_some())
                 .unwrap_or(false)
@@ -691,7 +893,7 @@ mod tests {
             !noticed,
             "a child inside its first silence window is not reported"
         );
-        with_state(|s| s.clear());
+        with_state(&mut st, |s| s.clear());
     }
 
     /// The clock is seeded from the child's OWN birth, not from the watchdog's
@@ -701,8 +903,8 @@ mod tests {
     /// full silence window.
     #[test]
     fn the_clock_seeds_from_the_childs_own_birth() {
-        let _guard = lock_tests();
-        let m = SubAgentManager::new();
+        let m = Arc::new(SubAgentManager::new());
+        let mut st = State::default();
         let parent = Uuid::new_v4();
         let mut old = SubAgent::new("old", "wedged long ago", Uuid::new_v4(), parent);
         old.spawned_at = Utc::now() - chrono::Duration::seconds(3600);
@@ -712,16 +914,16 @@ mod tests {
         // `silence` is set ABOVE the child's age on purpose: this test asserts
         // the SEED, and a threshold it does not cross keeps the pass from
         // attempting a delivery it has no route for.
-        pass(&m, now, 7200, 600);
+        pass(&mut st, &[m.clone()], now, 7200, 600);
 
-        let quiet_at = with_state(|s| s.get("old").map(|e| e.quiet_since));
+        let quiet_at = with_state(&mut st, |s| s.get("old").map(|e| e.quiet_since));
         let quiet_at = quiet_at.expect("the child is tracked");
         let age = (now - quiet_at).num_seconds();
         assert!(
             age >= 3600,
             "the seed is the child's birth, not this observation: age {age}s"
         );
-        with_state(|s| s.clear());
+        with_state(&mut st, |s| s.clear());
     }
 
     // ---------------------------------------------------------------------
@@ -766,9 +968,9 @@ mod tests {
     /// append while the child's age keeps growing.
     #[test]
     fn the_clock_restarts_at_each_recorded_activity_instead_of_at_birth() {
-        let _guard = lock_tests();
         isolate("clock_restarts");
-        let m = SubAgentManager::new();
+        let m = Arc::new(SubAgentManager::new());
+        let mut st = State::default();
         let born = Utc::now() - chrono::Duration::seconds(3600);
         let mut child = SubAgent::new("busy", "working", Uuid::new_v4(), Uuid::new_v4());
         child.spawned_at = born;
@@ -776,8 +978,15 @@ mod tests {
 
         // Nothing recorded yet: counting from birth is CORRECT here, and it is
         // the one case the old behaviour got right.
-        pass(&m, born + chrono::Duration::seconds(30), 7200, 600);
-        let seeded = with_state(|s| s.get("busy").map(|e| e.quiet_since)).expect("tracked");
+        pass(
+            &mut st,
+            &[m.clone()],
+            born + chrono::Duration::seconds(30),
+            7200,
+            600,
+        );
+        let seeded =
+            with_state(&mut st, |s| s.get("busy").map(|e| e.quiet_since)).expect("tracked");
         assert_eq!(
             (born + chrono::Duration::seconds(30) - seeded).num_seconds(),
             30,
@@ -788,10 +997,10 @@ mod tests {
             let at = born + chrono::Duration::seconds(i64::from(step) * 900);
             append_at("busy", at, &format!("step {step}"));
             let tick = at + chrono::Duration::seconds(30);
-            pass(&m, tick, 7200, 600);
+            pass(&mut st, &[m.clone()], tick, 7200, 600);
 
             let quiet_since =
-                with_state(|s| s.get("busy").map(|e| e.quiet_since)).expect("tracked");
+                with_state(&mut st, |s| s.get("busy").map(|e| e.quiet_since)).expect("tracked");
             let quiet_for = (tick - quiet_since).num_seconds();
             let age = (tick - born).num_seconds();
             assert!(
@@ -806,7 +1015,7 @@ mod tests {
                  above proves nothing (age {age}s)"
             );
         }
-        with_state(|s| s.clear());
+        with_state(&mut st, |s| s.clear());
     }
 
     /// The ledger is the ONLY per-call signal a resumed child leaves — the
@@ -814,9 +1023,9 @@ mod tests {
     /// alone, with no status snapshot to help it (#1145).
     #[test]
     fn a_ledger_entry_alone_restarts_the_clock() {
-        let _guard = lock_tests();
         isolate("ledger_only");
-        let m = SubAgentManager::new();
+        let m = Arc::new(SubAgentManager::new());
+        let mut st = State::default();
         let born = Utc::now() - chrono::Duration::seconds(7200);
         let mut child = SubAgent::new("resumed", "worker", Uuid::new_v4(), Uuid::new_v4());
         child.spawned_at = born;
@@ -825,15 +1034,16 @@ mod tests {
         let at = born + chrono::Duration::seconds(7100);
         append_at("resumed", at, "still working");
         let tick = at + chrono::Duration::seconds(20);
-        pass(&m, tick, 7200, 600);
+        pass(&mut st, &[m.clone()], tick, 7200, 600);
 
-        let quiet_since = with_state(|s| s.get("resumed").map(|e| e.quiet_since)).expect("tracked");
+        let quiet_since =
+            with_state(&mut st, |s| s.get("resumed").map(|e| e.quiet_since)).expect("tracked");
         assert_eq!(
             (tick - quiet_since).num_seconds(),
             20,
             "a ledger append alone must restart the clock"
         );
-        with_state(|s| s.clear());
+        with_state(&mut st, |s| s.clear());
     }
 
     /// Evidence moves the clock FORWARD only. A rewound stamp — an older ledger
@@ -841,9 +1051,9 @@ mod tests {
     /// silence the parent has already been told about.
     #[test]
     fn an_older_stamp_never_moves_the_clock_backwards() {
-        let _guard = lock_tests();
         isolate("monotonic");
-        let m = SubAgentManager::new();
+        let m = Arc::new(SubAgentManager::new());
+        let mut st = State::default();
         let born = Utc::now() - chrono::Duration::seconds(3600);
         let mut child = SubAgent::new("mono", "worker", Uuid::new_v4(), Uuid::new_v4());
         child.spawned_at = born;
@@ -852,19 +1062,27 @@ mod tests {
         let recent = born + chrono::Duration::seconds(3000);
         append_at("mono", recent, "recent");
         let tick = recent + chrono::Duration::seconds(10);
-        pass(&m, tick, 7200, 600);
-        let after_recent = with_state(|s| s.get("mono").map(|e| e.quiet_since)).expect("tracked");
+        pass(&mut st, &[m.clone()], tick, 7200, 600);
+        let after_recent =
+            with_state(&mut st, |s| s.get("mono").map(|e| e.quiet_since)).expect("tracked");
         assert_eq!((tick - after_recent).num_seconds(), 10);
 
         // A later tick that observes an EARLIER instant (the tail re-read after a
         // sweep, say) must not pull the clock back.
-        pass(&m, tick + chrono::Duration::seconds(1), 7200, 600);
-        let after_second = with_state(|s| s.get("mono").map(|e| e.quiet_since)).expect("tracked");
+        pass(
+            &mut st,
+            &[m.clone()],
+            tick + chrono::Duration::seconds(1),
+            7200,
+            600,
+        );
+        let after_second =
+            with_state(&mut st, |s| s.get("mono").map(|e| e.quiet_since)).expect("tracked");
         assert!(
             after_second >= after_recent,
             "the clock must be monotonic: {after_second} < {after_recent}"
         );
-        with_state(|s| s.clear());
+        with_state(&mut st, |s| s.clear());
     }
 
     /// #1145, second face: the notice must not claim liveness it never checked.
@@ -874,9 +1092,9 @@ mod tests {
     /// With no task handle in this process, the notice must SAY so.
     #[test]
     fn a_child_with_no_task_handle_is_not_reported_as_running() {
-        let _guard = lock_tests();
         isolate("no_handle");
-        let m = SubAgentManager::new();
+        let m = Arc::new(SubAgentManager::new());
+        let mut st = State::default();
         let mut child = SubAgent::new("nohandle", "rehydrated", Uuid::new_v4(), Uuid::new_v4());
         child.spawned_at = Utc::now() - chrono::Duration::seconds(5000);
         m.insert(child);
@@ -907,7 +1125,7 @@ mod tests {
             "and must not assert the very thing it did not measure:\n{}",
             msg.context_text
         );
-        with_state(|s| s.clear());
+        with_state(&mut st, |s| s.clear());
     }
 
     /// The notice states ONE duration (#1145, third face).
@@ -922,7 +1140,7 @@ mod tests {
     #[test]
     fn the_notice_carries_one_duration_not_two() {
         isolate("one_duration");
-        let m = SubAgentManager::new();
+        let m = Arc::new(SubAgentManager::new());
         let mut child = SubAgent::new("onedur", "worker", Uuid::new_v4(), Uuid::new_v4());
         let born = Utc::now() - chrono::Duration::seconds(5000);
         child.spawned_at = born;
@@ -965,22 +1183,19 @@ mod tests {
             !body.contains("ago, from its"),
             "the old two-duration phrasing must be gone:\n{body}"
         );
-        // No `lock_tests()` and no `with_state(|s| s.clear())`: this test never
-        // touches the process-global map, and clearing it unlocked would race a
-        // sibling test that holds the lock.
+        // No lock and no cleanup: `State` is local to each test now (#1155), so
+        // there is no shared map to clear and nothing to race a sibling over.
     }
 
     /// And when the process CAN tell, it tells: a finished task is reported as
     /// ENDED, and the steer sentence stops promising a mid-round reach it cannot
     /// make — `tell` starts such a child again instead (#1137, #1145).
-    /// No `lock_tests()` here on purpose: this test touches no process-global
-    /// `STATE` (`silence_message` reads only the manager and the isolated disk
-    /// dir), and holding a `std::sync::MutexGuard` across an `.await` is
-    /// `clippy::await_holding_lock` under the clippy leg's `-D warnings`.
+    /// No test lock: `silence_message` reads only the manager and the isolated
+    /// disk dir, and `State` is local (#1155) so there is no shared map.
     #[tokio::test]
     async fn a_child_whose_task_ended_is_reported_as_ended() {
         isolate("task_ended");
-        let m = SubAgentManager::new();
+        let m = Arc::new(SubAgentManager::new());
         let mut child = SubAgent::new("ended", "gone", Uuid::new_v4(), Uuid::new_v4());
         child.spawned_at = Utc::now() - chrono::Duration::seconds(5000);
         m.insert(child);
@@ -1018,9 +1233,9 @@ mod tests {
 
     #[test]
     fn state_prunes_when_the_child_leaves_the_roster() {
-        let _guard = lock_tests();
         // An empty roster must clear the map rather than leaving stale ids.
-        with_state(|s| {
+        let mut st = State::default();
+        with_state(&mut st, |s| {
             s.insert(
                 "gone".to_string(),
                 WatchState {
@@ -1031,12 +1246,12 @@ mod tests {
                 },
             );
         });
-        let m = SubAgentManager::new();
-        pass(&m, Utc::now(), 600, 600);
-        // Assert on THIS id rather than the map's length: the map is
-        // process-global and `cargo test` runs these in parallel, so a length
-        // assertion would race a sibling test's insert.
-        let pruned = !with_state(|s| s.contains_key("gone"));
+        let m = Arc::new(SubAgentManager::new());
+        pass(&mut st, &[m.clone()], Utc::now(), 600, 600);
+        // Assert on THIS id rather than the map's length: `State` is per-loop
+        // (#1155) but a length assertion would still depend on every other key
+        // the pass happened to write.
+        let pruned = !with_state(&mut st, |s| s.contains_key("gone"));
         assert!(pruned, "a child that left the roster must be pruned");
     }
 }

@@ -228,11 +228,12 @@ pub(crate) fn register_core_agent_tools(
     tracing::info!("Registered 3 recursive self-improvement tools");
 
     // #1056: the silence watchdog starts here because this is the ONE place a
-    // manager is built. It watches exactly the children this process holds, and
-    // `deliver_to_session` routes by session id process-wide, so the notice
-    // still reaches the right session. Guarded internally on
-    // `Handle::try_current()`, so a test that calls this function starts
-    // nothing.
+    // manager is built. #1155 changed what that means: this call REGISTERS the
+    // manager in a process-wide roster and starts the loop only once, so the
+    // tick sees the children of every manager this process holds — not just the
+    // ones this call spawned. A manager built later registers too and joins the
+    // same roster. Guarded internally on `Handle::try_current()`, so a test that
+    // calls this function starts nothing.
     crate::brain::agent::service::child_watchdog::spawn(subagent_manager.clone());
 
     subagent_manager
