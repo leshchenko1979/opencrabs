@@ -26,7 +26,8 @@
 use crate::brain::agent::QueuedUserMessage;
 use crate::brain::agent::service::MessageEnqueueCallback;
 use crate::brain::agent::service::restart_recovery::{
-    queue_shutdown_interruption_to, redeliver_tombstones_with, test_guard,
+    queue_shutdown_interruption_to, queue_shutdown_interruption_with, redeliver_tombstones_with,
+    test_guard,
 };
 use crate::brain::agent::service::session_routes::register_session_route;
 use crate::brain::agent::service::work_status::{WorkState, WorkStatus, test_override};
@@ -339,4 +340,89 @@ async fn a_child_that_completed_before_the_shutdown_is_not_reported() {
         "a completed child produces no interruption report"
     );
     assert!(seen.lock().unwrap().is_empty());
+}
+
+/// #1154 — a child whose revive is OWED is not announced as interrupted at
+/// shutdown, because the revive is the leg that reports what actually happened.
+///
+/// Measured on this box 2026-12-01 (`smoke-revive-v2`, b865c73b). The child was
+/// killed at 08:52:02 and the shutdown leg queued an interruption notice; boot
+/// re-offered it at 08:53:51 — "[SUB-AGENT INTERRUPTED] … whether it finished is
+/// NOT KNOWN … decide whether to resume it" — and then the boot arm revived the
+/// same child at 08:58:20 and it completed at 09:03:26. The parent got two
+/// notifications for one child, and the first one was false: it invited a
+/// decision about a child the boot arm had already taken over.
+///
+/// The boot reconcile pass already holds for this reason (#1150); the shutdown
+/// queue path is the same decision one layer earlier, and by the time boot runs
+/// the row has already been redelivered, so the hold cannot be applied there.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn a_child_whose_revive_is_owed_is_not_announced_at_shutdown() {
+    let _guard = test_guard();
+    isolate("revive_owed");
+    let (repo, _db) = repo().await;
+    let parent = Uuid::new_v4();
+
+    let status = shutdown_cut_child("feed1154", parent);
+
+    // A journalled `subagent` turn means the boot arm WILL revive this child and
+    // report the real outcome, so the shutdown leg must stay silent.
+    assert!(
+        !queue_shutdown_interruption_with(&repo, &status, true).await,
+        "a child whose revive is owed must not also get an interruption notice"
+    );
+    assert!(
+        repo.all().await.expect("rows").is_empty(),
+        "no durable row: a queued notice would be delivered BEFORE the revive \
+         finishes, telling the parent the fate is unknown for a child that is \
+         about to be revived — the exact double-report measured on b865c73b"
+    );
+
+    let (cb, seen) = recorder();
+    register_session_route(parent, cb);
+    assert_eq!(
+        redeliver_tombstones_with(&repo).await,
+        0,
+        "nothing to re-offer, so the parent is not woken with a false alarm"
+    );
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "the parent hears nothing here; the revive's own report is the one that \
+         speaks, and it carries the real outcome"
+    );
+}
+
+/// The hold is CONDITIONAL, not a blanket silence: with no revive owed, the
+/// shutdown leg still queues the notice exactly as #1141 requires.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn a_child_with_no_revive_owed_is_still_announced() {
+    let _guard = test_guard();
+    isolate("no_revive_owed");
+    let (repo, _db) = repo().await;
+    let parent = Uuid::new_v4();
+
+    let status = shutdown_cut_child("feed1155", parent);
+
+    assert!(
+        queue_shutdown_interruption_with(&repo, &status, false).await,
+        "with no revive owed, the interruption notice is the ONLY thing that \
+         tells the parent its child died — suppressing it is #1141 all over again"
+    );
+    assert_eq!(
+        repo.all().await.expect("rows").len(),
+        1,
+        "one durable notice"
+    );
+
+    let (cb, seen) = recorder();
+    register_session_route(parent, cb);
+    assert_eq!(redeliver_tombstones_with(&repo).await, 1);
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        1,
+        "the parent is told once, and that is the whole point of the hold being \
+         conditional rather than unconditional"
+    );
 }

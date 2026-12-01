@@ -1386,6 +1386,22 @@ pub(crate) async fn queue_shutdown_interruption_to(
     repo: &crate::db::PendingTombstoneRepository,
     status: &crate::brain::agent::service::work_status::WorkStatus,
 ) -> bool {
+    let revive_owed = has_pending_subagent_row(&status.session_id).await;
+    queue_shutdown_interruption_with(repo, status, revive_owed).await
+}
+
+/// The queueing decision with the revive question ANSWERED BY THE CALLER.
+///
+/// Split out so the hold can be pinned by a test: the predicate it needs
+/// (`has_pending_subagent_row`) reads the process-wide pool, which a unit test
+/// cannot install, and a hold that is only ever exercised by the boot path is a
+/// hold nothing verifies. The production entry point resolves the predicate and
+/// delegates here; the test states the answer directly.
+pub(crate) async fn queue_shutdown_interruption_with(
+    repo: &crate::db::PendingTombstoneRepository,
+    status: &crate::brain::agent::service::work_status::WorkStatus,
+    revive_owed: bool,
+) -> bool {
     let Some(session_id) = interrupted_report_target(status) else {
         tracing::error!(
             target: "background_task",
@@ -1396,6 +1412,33 @@ pub(crate) async fn queue_shutdown_interruption_to(
         );
         return false;
     };
+    // #1154: the SAME hold the boot reconcile pass applies (#1150), applied one
+    // layer earlier. A child whose turn is journalled with a `subagent` origin
+    // row WILL be revived at boot, and the revive reports the real outcome. If
+    // this path also queues the interrupted notice, the parent gets two
+    // notifications for one child — the first telling it the fate is unknown and
+    // to decide whether to resume, for a child the boot arm has already revived.
+    //
+    // Measured on this box 2026-12-01 (`smoke-revive-v2`, b865c73b): queued at
+    // 08:52:02, re-offered at 08:53:51 as "[SUB-AGENT INTERRUPTED] … NOT KNOWN",
+    // then revived at 08:58:20 and completed at 09:03:26. Two reports, and the
+    // first was false. The boot pass could not suppress it because by then the
+    // row had already been redelivered from the tombstone table — the hold has
+    // to be here, where the row is written.
+    //
+    // Bounded exactly like the boot-side hold: `get_interrupted` purges the row
+    // after 24 h of inactivity, and the next boot then queues and announces
+    // normally.
+    if revive_owed {
+        tracing::info!(
+            target: "subagent",
+            "Sub-agent '{}' ({}) has a journalled turn, so its revive owns the report; not \
+             queueing an interruption notice at shutdown",
+            status.label,
+            status.id,
+        );
+        return false;
+    }
     let msg = subagent_interrupted_message(status);
     let queued = record_shutdown_report(repo, session_id, status, &msg).await;
     if queued {
