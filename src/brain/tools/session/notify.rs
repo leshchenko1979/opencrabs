@@ -12,7 +12,9 @@ use crate::brain::agent::service::notify_policy::{
     CONFIRM_CAP, DeliveryMode, URGENT_FRAME, confirm_route, resolve_mode,
 };
 use crate::brain::tools::error::{Result, ToolError};
-use crate::brain::tools::r#trait::{Tool, ToolCapability, ToolExecutionContext, ToolResult};
+use crate::brain::tools::r#trait::{
+    Tool, ToolCapability, ToolExecutionContext, ToolHints, ToolResult,
+};
 use crate::db::{SessionBindingRepository, SessionRepository};
 use async_trait::async_trait;
 use serde_json::Value;
@@ -204,10 +206,35 @@ impl Tool for SessionNotifyTool {
     }
 
     fn capabilities(&self) -> Vec<ToolCapability> {
-        vec![]
+        // A queue push MUTATES another session's state, so it must never be
+        // filed as a pure read. `from_capabilities` derives `read_only` from
+        // this set, and `plan_gate` trusts that flag as its SOLE signal — with
+        // an empty vec it derived `read_only: true`, which exempted an
+        // Editing lane from the mutator block while it pushed into a peer's
+        // queue. Declaring SystemModification is the load-bearing fix; the
+        // explicit `hints()` below pins the remaining axes.
+        vec![ToolCapability::SystemModification]
+    }
+
+    fn hints(&self) -> ToolHints {
+        ToolHints {
+            // Writes: appends a message to another session's queue.
+            read_only: false,
+            // Additive, not destructive: a notify removes and overwrites
+            // nothing. This is what keeps it out of the approval prompt.
+            destructive: false,
+            // Two sends with the same args deliver two messages.
+            idempotent: false,
+            // Same-process routing only — a2a_send is the cross-instance path.
+            open_world: false,
+        }
     }
 
     fn requires_approval(&self) -> bool {
+        // Deliberate, and now consistent with `destructive: false` above: a
+        // bound notify runs inside a `run_code` program that has no way to
+        // answer an approval prompt, so an approval gate here would deadlock
+        // the program rather than protect it.
         false
     }
 
