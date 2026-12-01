@@ -763,9 +763,8 @@ fn cut_never_splits_an_html_tag() {
         "head must not end mid-tag; ended with {:?}",
         &head[head.len().saturating_sub(12)..]
     );
-    assert_eq!(
+    assert!(
         head.matches('<').count() >= head.matches('>').count(),
-        true,
         "head must not leave a tag opened and unclosed"
     );
 }
