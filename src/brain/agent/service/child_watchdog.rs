@@ -773,7 +773,7 @@ mod tests {
             );
         });
         let m = Arc::new(SubAgentManager::new());
-        pass(&mut st, &[m.clone()], Utc::now(), 0, 600);
+        pass(&mut st, std::slice::from_ref(&m), Utc::now(), 0, 600);
         // Assert on THIS id, not on the map's length: a length assertion would
         // depend on every other key the pass happened to write.
         let kept = with_state(&mut st, |s| s.contains_key("kept"));
@@ -898,7 +898,7 @@ mod tests {
             parent,
         ));
 
-        pass(&mut st, &[m.clone()], Utc::now(), 600, 600);
+        pass(&mut st, std::slice::from_ref(&m), Utc::now(), 600, 600);
 
         let noticed = with_state(&mut st, |s| {
             s.get("fresh")
@@ -930,7 +930,7 @@ mod tests {
         // `silence` is set ABOVE the child's age on purpose: this test asserts
         // the SEED, and a threshold it does not cross keeps the pass from
         // attempting a delivery it has no route for.
-        pass(&mut st, &[m.clone()], now, 7200, 600);
+        pass(&mut st, std::slice::from_ref(&m), now, 7200, 600);
 
         let quiet_at = with_state(&mut st, |s| s.get("old").map(|e| e.quiet_since));
         let quiet_at = quiet_at.expect("the child is tracked");
@@ -996,7 +996,7 @@ mod tests {
         // the one case the old behaviour got right.
         pass(
             &mut st,
-            &[m.clone()],
+            std::slice::from_ref(&m),
             born + chrono::Duration::seconds(30),
             7200,
             600,
@@ -1013,7 +1013,7 @@ mod tests {
             let at = born + chrono::Duration::seconds(i64::from(step) * 900);
             append_at("busy", at, &format!("step {step}"));
             let tick = at + chrono::Duration::seconds(30);
-            pass(&mut st, &[m.clone()], tick, 7200, 600);
+            pass(&mut st, std::slice::from_ref(&m), tick, 7200, 600);
 
             let quiet_since =
                 with_state(&mut st, |s| s.get("busy").map(|e| e.quiet_since)).expect("tracked");
@@ -1050,7 +1050,7 @@ mod tests {
         let at = born + chrono::Duration::seconds(7100);
         append_at("resumed", at, "still working");
         let tick = at + chrono::Duration::seconds(20);
-        pass(&mut st, &[m.clone()], tick, 7200, 600);
+        pass(&mut st, std::slice::from_ref(&m), tick, 7200, 600);
 
         let quiet_since =
             with_state(&mut st, |s| s.get("resumed").map(|e| e.quiet_since)).expect("tracked");
@@ -1078,7 +1078,7 @@ mod tests {
         let recent = born + chrono::Duration::seconds(3000);
         append_at("mono", recent, "recent");
         let tick = recent + chrono::Duration::seconds(10);
-        pass(&mut st, &[m.clone()], tick, 7200, 600);
+        pass(&mut st, std::slice::from_ref(&m), tick, 7200, 600);
         let after_recent =
             with_state(&mut st, |s| s.get("mono").map(|e| e.quiet_since)).expect("tracked");
         assert_eq!((tick - after_recent).num_seconds(), 10);
@@ -1087,7 +1087,7 @@ mod tests {
         // sweep, say) must not pull the clock back.
         pass(
             &mut st,
-            &[m.clone()],
+            std::slice::from_ref(&m),
             tick + chrono::Duration::seconds(1),
             7200,
             600,
@@ -1263,7 +1263,7 @@ mod tests {
             );
         });
         let m = Arc::new(SubAgentManager::new());
-        pass(&mut st, &[m.clone()], Utc::now(), 600, 600);
+        pass(&mut st, std::slice::from_ref(&m), Utc::now(), 600, 600);
         // Assert on THIS id rather than the map's length: `State` is per-loop
         // (#1155) but a length assertion would still depend on every other key
         // the pass happened to write.
