@@ -829,24 +829,40 @@ mod tests {
         );
     }
 
-    /// And the prune must not erase a child that a SIBLING manager holds.
+    /// And the prune drops only children that NO manager on the roster holds.
     ///
-    /// This is the second half of the same defect: the old prune ran
-    /// `retain(|id| seen.contains(id))` where `seen` was one manager's roster,
-    /// so a loop watching an empty manager wiped every other loop's entries
-    /// every 60 seconds — taking `last_notice_at` with them, which re-opened the
-    /// repeat gate and made a child eligible for a fresh notice each tick.
+    /// The old prune ran `retain(|id| seen.contains(id))` where `seen` was ONE
+    /// manager's roster, so a loop watching an empty manager wiped every other
+    /// loop's entries every 60 seconds — taking `last_notice_at` with them,
+    /// which re-opened the repeat gate and made a child eligible for a fresh
+    /// notice on every tick.
+    ///
+    /// The prune is still roster-driven, which is correct BECAUSE the roster is
+    /// now the union of every registered manager: a child held by a sibling is
+    /// always in `seen`. What must go is a child that no manager holds at all,
+    /// so the map cannot grow without bound as children finish.
     #[test]
-    fn a_pass_over_one_manager_does_not_prune_anothers_children() {
+    fn the_prune_drops_only_children_no_manager_holds() {
         let mine = Arc::new(SubAgentManager::new());
         let theirs = Arc::new(SubAgentManager::new());
         let mut st = State::default();
 
-        let mut elsewhere = SubAgent::new("kept", "other profile", Uuid::new_v4(), Uuid::new_v4());
-        elsewhere.spawned_at = Utc::now() - chrono::Duration::seconds(3600);
-        theirs.insert(elsewhere);
+        let mut sibling = SubAgent::new("kept", "other profile", Uuid::new_v4(), Uuid::new_v4());
+        sibling.spawned_at = Utc::now() - chrono::Duration::seconds(3600);
+        theirs.insert(sibling);
 
-        // Seed the entry through a union pass.
+        // A stale entry for a child NO manager holds — the shape a finished
+        // child leaves behind once its manager has already dropped it.
+        st.children.insert(
+            "doomed".to_string(),
+            WatchState {
+                quiet_since: Utc::now() - chrono::Duration::seconds(3600),
+                ..Default::default()
+            },
+        );
+
+        // The pass is handed the UNION, which is what the loop always does: it
+        // reads every registered manager, never just its own.
         pass(
             &mut st,
             &[mine.clone(), theirs.clone()],
@@ -854,14 +870,14 @@ mod tests {
             7200,
             600,
         );
-        assert!(with_state(&mut st, |s| s.contains_key("kept")));
 
-        // Now a pass that sees only the OTHER manager. The union still covers
-        // `theirs`, so the entry survives — the pre-#1155 prune dropped it.
-        pass(&mut st, &[mine], Utc::now(), 7200, 600);
         assert!(
             with_state(&mut st, |s| s.contains_key("kept")),
-            "a sibling manager's child must survive another manager's pass"
+            "a sibling manager's child must survive the prune — that is #1155"
+        );
+        assert!(
+            !with_state(&mut st, |s| s.contains_key("doomed")),
+            "a child no manager holds must be pruned, or the map grows forever"
         );
     }
 
