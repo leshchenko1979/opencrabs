@@ -1,51 +1,120 @@
-//! The read-only tool whitelist a CodeMode program may call.
+//! The tool whitelist a CodeMode program may call.
 //!
 //! # Why a whitelist, and why this one
 //!
 //! A CodeMode program is untrusted code. Every capability it has is a host
-//! function we chose to expose, so the set is the security boundary. The owner
-//! ruling on #1127 is explicit: **read-only / structured tools only**.
+//! function we chose to expose, so the set is the security boundary.
 //!
-//! `bash` is deliberately absent even though the design doc's step 4 listed it.
-//! Binding `bash` re-imports the entire host surface the sandbox exists to
-//! remove, and the model already has `bash` as a first-class tool outside
-//! CodeMode — inside a program it buys nothing and costs the whole sandbox.
+//! The boundary has two tiers, and the difference is WHERE the instance comes
+//! from rather than what it does:
 //!
-//! Writers, `spawn_agent`, channel sends and `run_code` itself (no recursion)
-//! are absent **by construction**: they are not in [`BOUND_TOOL_NAMES`], so the
-//! drive loop's lookup returns `NotFound` and the sandbox raises `NameError`.
-//! There is no runtime check to get wrong — a name that is not in the table
-//! cannot be called, and there is no path that consults the wider registry.
+//! - **Always bound** ([`ALWAYS_BOUND_TOOL_NAMES`]): six read-only or
+//!   structured tools built from unit structs with no dependencies. They bind in
+//!   every context, including the ones with no live tool registry (tests, cron
+//!   turns), so a program always has *something* to call.
+//! - **Bound when the session holds them** ([`REGISTRY_BOUND_TOOL_NAMES`]): the
+//!   agent and task verbs — `session_notify`, `await`, `tasks_list`,
+//!   `task_output`, `spawn_agent`, `tell`, `cancel`, `status`. They are resolved
+//!   from the live registry in [`ToolExecutionContext::parent_tool_registry`],
+//!   never constructed here, because they need wiring this module cannot supply
+//!   (`AwaitTool` holds a `SessionBindingRepository`, the sub-agent verbs hold a
+//!   `SubAgentManager`).
+//!
+//! # The no-grandchildren guard
+//!
+//! Resolving from the live registry is also the security property, and it is
+//! the ONLY one needed: `spawn_agent`, `tell`, `cancel`, `status` and
+//! `session_notify` are all in
+//! [`ALWAYS_EXCLUDED`](crate::brain::tools::subagent::agent_type::ALWAYS_EXCLUDED),
+//! which strips them from every CHILD registry
+//! ([`build_child_registry`](crate::brain::tools::subagent_host::build_child_registry)).
+//! `run_code` itself is NOT excluded, so a child does hold it — but that child's
+//! registry resolves none of those five names, so its `run_code` binds none of
+//! them and a program cannot spawn a grandchild. A tool the context does not
+//! hold is not bound, full stop, whatever the reason it is missing.
+//!
+//! `await`, `tasks_list` and `task_output` are NOT in `ALWAYS_EXCLUDED`, so a
+//! child does bind those three. That is deliberate and harmless: all three are
+//! monitoring surfaces scoped to the caller's own session, so a child reading
+//! its own detached runs and its own children sees nothing it does not already
+//! own.
+//!
+//! `bash` is deliberately absent. Binding `bash` re-imports the entire host
+//! surface the sandbox exists to remove, and the model already has `bash` as a
+//! first-class tool outside CodeMode — inside a program it buys nothing and
+//! costs the whole sandbox. `write_file`, `edit_file` and the other writers are
+//! absent for the same reason, and `run_code` itself is never bound (no
+//! recursion).
 //!
 //! One bound tool is narrowed further, because its unrestricted form is not
 //! read-only:
 //! - `http_request` is **GET only** — POST/PUT/PATCH/DELETE mutate remote state.
 //!
-//! Nothing in this set writes session or plan state. `plan` and
-//! `session_context` were removed on the owner's ruling (2026-11-30): both are
-//! writers, and a writer in the set forces `run_code` to declare
-//! `read_only: false`, which is the flag `plan_gate.rs` trusts to decide whether
-//! to skip its session-`.md` write check. With the writers gone the hint can say
-//! `read_only: true` and be telling the truth.
+//! # Three consequences worth stating plainly
 //!
-//! One consequence worth stating plainly: `http_request` also declares
-//! `requires_approval() == true` for itself, so a GET inside a program is
-//! refused unless the run is already approved (`ToolExecutionContext::auto_approve`).
-//! That is the intended outcome — the alternative is a prompt the model cannot
-//! answer from inside a program — and the refusal text tells the model to call
-//! the tool directly, where a prompt is possible.
+//! `http_request` also declares `requires_approval() == true` for itself, so a
+//! GET inside a program is refused unless the run is already approved
+//! (`ToolExecutionContext::auto_approve`). `spawn_agent` and `tell` do the same,
+//! for the same reason. That is the intended outcome — the alternative is a
+//! prompt the model cannot answer from inside a program — and the refusal text
+//! tells the model to call the tool directly, where a prompt is possible.
+//!
+//! `await`'s PARK path ends the caller's turn by returning a result carrying
+//! `end_turn` metadata. A bound call discards metadata (the program receives
+//! text), so only `await`'s blocking form — `subject='run'` with `wait_secs` —
+//! is meaningful inside a program. A program that parks gets the receipt text
+//! and keeps running; the record is still written, so nothing is lost, but the
+//! turn does not end here. Prefer calling `await` directly.
+//!
+//! A READ-ONLY child loses `run_code` entirely. `run_code` now declares
+//! `read_only: false` (it can notify, spawn, tell and await), and
+//! [`restrict_registry_to_read_only`](crate::brain::tools::plan_gate::restrict_registry_to_read_only)
+//! strips every tool whose hint is not `read_only` — so a child spawned under an
+//! Editing parent, or with an explicit read-only grant, does not hold `run_code`
+//! at all. That is the correct direction (a read-only child must not act), and
+//! it costs nothing the child could otherwise do: every tool `run_code` would
+//! bind for it is itself read-only, and the child can call those directly.
 
 use crate::brain::tools::error::ToolError;
 use crate::brain::tools::r#trait::{Tool, ToolExecutionContext, ToolResult};
 use serde_json::Value;
 use std::sync::Arc;
 
-/// The exact set of tool names a CodeMode program may call.
+/// The MAXIMUM set of tool names a CodeMode program may call.
 ///
-/// This constant IS the whitelist. Tests assert the bound registry matches it
-/// one-for-one, so widening the boundary is always a visible, reviewed edit
-/// here rather than an accident elsewhere.
+/// This is the superset, not the actual bound set. [`bound_tools`] always binds
+/// [`ALWAYS_BOUND_TOOL_NAMES`] and binds a [`REGISTRY_BOUND_TOOL_NAMES`] entry
+/// only when the execution context's live registry resolves it — so the real
+/// bound set is a SUBSET of this list, and it is empty-of-the-second-tier in
+/// contexts with no registry stamped (tests, cron turns).
+///
+/// Keep this list the union of the two tiers: it is what tests and docs reason
+/// about, and widening the boundary stays a visible, reviewed edit here rather
+/// than an accident elsewhere.
 pub const BOUND_TOOL_NAMES: &[&str] = &[
+    // ── always bound ───────────────────────────────────────────────────────
+    "read_file",
+    "ls",
+    "glob",
+    "grep",
+    "memory_search",
+    "http_request",
+    // ── bound when the live registry holds them ────────────────────────────
+    "session_notify",
+    "await",
+    "tasks_list",
+    "task_output",
+    "spawn_agent",
+    "tell",
+    "cancel",
+    "status",
+];
+
+/// The tools bound in EVERY context, registry or not.
+///
+/// All six are unit structs with no dependencies, so binding them cannot fail
+/// and cannot drag in state a test or a cron turn does not have.
+pub const ALWAYS_BOUND_TOOL_NAMES: &[&str] = &[
     "read_file",
     "ls",
     "glob",
@@ -54,10 +123,33 @@ pub const BOUND_TOOL_NAMES: &[&str] = &[
     "http_request",
 ];
 
+/// The agent and task verbs, bound only when the live registry resolves them.
+///
+/// Five of the eight (`session_notify`, `spawn_agent`, `tell`, `cancel`,
+/// `status`) are in
+/// [`ALWAYS_EXCLUDED`](crate::brain::tools::subagent::agent_type::ALWAYS_EXCLUDED),
+/// so they never bind in a child — which is what stops a program from spawning
+/// grandchildren. `await`, `tasks_list` and `task_output` are not excluded and
+/// are harmless for a child: each is scoped to the caller's own session.
+pub const REGISTRY_BOUND_TOOL_NAMES: &[&str] = &[
+    "session_notify",
+    "await",
+    "tasks_list",
+    "task_output",
+    "spawn_agent",
+    "tell",
+    "cancel",
+    "status",
+];
+
 /// A narrowing applied on top of a tool's own behaviour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Restriction {
-    /// The tool is read-only as bound.
+    /// No extra narrowing: the tool runs exactly as it does outside CodeMode.
+    ///
+    /// NOT a read-only claim — several tools bound with `None` modify session
+    /// state (`session_notify`, `spawn_agent`, `tell`, `await`). What keeps a
+    /// program from writing FILES is the whitelist itself, not this variant.
     None,
     /// `http_request`: only `method = "GET"` is allowed.
     GetOnly,
@@ -99,59 +191,98 @@ pub struct BoundTool {
     pub restriction: Restriction,
 }
 
-/// Builds the bound registry.
+/// Builds the bound registry for THIS execution context.
 ///
-/// Fresh instances each call: every tool in the set is a unit struct with no
-/// shared state, so construction is free and there is nothing to keep in sync.
+/// Two tiers (see the module docs): the six always-bound tools are constructed
+/// fresh (unit structs, free), and each registry-bound name is RESOLVED from
+/// [`ToolExecutionContext::parent_tool_registry`] rather than constructed —
+/// which both supplies the wiring these tools need and enforces
+/// `ALWAYS_EXCLUDED` for free, because a child's registry has those names
+/// stripped.
+///
+/// A registry-bound name the context does not resolve is skipped entirely: it
+/// is not bound, and [`preamble`] does not advertise it. That is the whole
+/// no-grandchildren guard.
 #[must_use]
-pub fn bound_tools() -> Vec<BoundTool> {
+pub fn bound_tools(context: &ToolExecutionContext) -> Vec<BoundTool> {
+    let mut bound = always_bound_tools();
+
+    // Resolve from the LIVE registry rather than constructing a fresh instance.
+    // This buys two things at once: the tool arrives fully wired (`AwaitTool`
+    // holds a `SessionBindingRepository`, the sub-agent verbs hold a
+    // `SubAgentManager`), and `ALWAYS_EXCLUDED` is honoured for free — a child's
+    // registry has these names stripped, so a child's `run_code` binds nothing
+    // it does not already hold and cannot spawn grandchildren.
+    if let Some(registry) = context.parent_tool_registry.as_ref() {
+        for &name in REGISTRY_BOUND_TOOL_NAMES {
+            let Some(tool) = registry.get(name) else {
+                continue;
+            };
+            bound.push(BoundTool {
+                name,
+                tool,
+                restriction: Restriction::None,
+            });
+        }
+    }
+
+    bound
+}
+
+/// The six tools bound in every context, registry or not.
+///
+/// Driven by [`ALWAYS_BOUND_TOOL_NAMES`] so the list and the constructed set
+/// cannot drift: a name added to the constant without a constructor arm is
+/// silently skipped here, and `always_bound_names_match_the_constructed_set`
+/// in `codemode_test.rs` fails on it.
+#[must_use]
+fn always_bound_tools() -> Vec<BoundTool> {
     use crate::brain::tools::{
         glob::GlobTool, grep::GrepTool, http::HttpClientTool, ls::LsTool,
         memory_search::MemorySearchTool, read::ReadTool,
     };
 
-    vec![
-        BoundTool {
-            name: "read_file",
-            tool: Arc::new(ReadTool),
-            restriction: Restriction::None,
-        },
-        BoundTool {
-            name: "ls",
-            tool: Arc::new(LsTool),
-            restriction: Restriction::None,
-        },
-        BoundTool {
-            name: "glob",
-            tool: Arc::new(GlobTool),
-            restriction: Restriction::None,
-        },
-        BoundTool {
-            name: "grep",
-            tool: Arc::new(GrepTool),
-            restriction: Restriction::None,
-        },
-        BoundTool {
-            name: "memory_search",
-            tool: Arc::new(MemorySearchTool),
-            restriction: Restriction::None,
-        },
-        BoundTool {
-            name: "http_request",
-            tool: Arc::new(HttpClientTool),
-            restriction: Restriction::GetOnly,
-        },
-    ]
+    ALWAYS_BOUND_TOOL_NAMES
+        .iter()
+        .filter_map(|&name| {
+            // The tool and its narrowing are matched separately, and the tool
+            // match carries an explicit `Arc<dyn Tool>` annotation: that is what
+            // makes each arm coerce from its concrete type, rather than relying
+            // on tuple-element coercion (which is not a coercion site).
+            let tool: Arc<dyn Tool> = match name {
+                "read_file" => Arc::new(ReadTool),
+                "ls" => Arc::new(LsTool),
+                "glob" => Arc::new(GlobTool),
+                "grep" => Arc::new(GrepTool),
+                "memory_search" => Arc::new(MemorySearchTool),
+                "http_request" => Arc::new(HttpClientTool),
+                // A declared name with no arm here is SKIPPED, not a panic: a
+                // test or cron turn must still get the tools that do resolve.
+                // `always_bound_names_match_the_constructed_set` fails on the
+                // resulting length mismatch, so the skip cannot go unnoticed.
+                _ => return None,
+            };
+            let restriction = match name {
+                "http_request" => Restriction::GetOnly,
+                _ => Restriction::None,
+            };
+            Some(BoundTool {
+                name,
+                tool,
+                restriction,
+            })
+        })
+        .collect()
 }
 
-/// Looks a bound tool up by the name the sandbox called.
+/// Looks a bound tool up by the name the sandbox called, for this context.
 ///
-/// `None` is the whole security model: an unbound name — `bash`, `write_file`,
-/// `spawn_agent`, `run_code` — simply is not here, so the drive loop answers
-/// `NotFound` and the sandbox raises `NameError`.
+/// `None` is the security model: an unbound name — `bash`, `write_file`,
+/// `spawn_agent` in a child, `run_code` — is not in the table, so the drive loop
+/// answers `NotFound` and the sandbox raises `NameError`.
 #[must_use]
-pub fn find(name: &str) -> Option<BoundTool> {
-    bound_tools().into_iter().find(|b| b.name == name)
+pub fn find(name: &str, context: &ToolExecutionContext) -> Option<BoundTool> {
+    bound_tools(context).into_iter().find(|b| b.name == name)
 }
 
 /// The preamble the model sees: bound signatures plus the Monty subset rules.
@@ -160,39 +291,16 @@ pub fn find(name: &str) -> Option<BoundTool> {
 /// preamble cannot drift from what the tool actually accepts. Keyword-only is
 /// stated because the drive loop rejects positional arguments (we do not know a
 /// tool's parameter order, and guessing would silently swap arguments).
+///
+/// Generated from `context` so it advertises exactly what [`bound_tools`] would
+/// bind here: a registry-bound name this session does not hold is absent from
+/// the preamble too, never advertised-but-missing.
 #[must_use]
-pub fn preamble() -> String {
+pub fn preamble(context: &ToolExecutionContext) -> String {
     let mut out =
         String::from("Bound functions (keyword arguments only — call `name(param=value)`):\n");
-    for bound in bound_tools() {
-        let schema = bound.tool.input_schema();
-        let required: Vec<&str> = schema
-            .get("required")
-            .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(Value::as_str).collect())
-            .unwrap_or_default();
-        let params: Vec<String> = schema
-            .get("properties")
-            .and_then(Value::as_object)
-            .map(|props| {
-                props
-                    .keys()
-                    .map(|k| {
-                        if required.contains(&k.as_str()) {
-                            format!("{k}=")
-                        } else {
-                            format!("{k}=None")
-                        }
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        out.push_str(&format!(
-            "  {}({}) -> str\n    {}\n",
-            bound.name,
-            params.join(", "),
-            bound.tool.description()
-        ));
+    for bound in bound_tools(context) {
+        out.push_str(&signature_line(&bound));
     }
     out.push_str(
         "\nSandbox rules:\n\
@@ -206,6 +314,82 @@ pub fn preamble() -> String {
          - A bound call that fails raises a Python exception you can catch and handle.\n",
     );
     out
+}
+
+/// The signature block baked into `run_code`'s static `description()`.
+///
+/// [`preamble`] needs an execution context, and `Tool::description` has none: it
+/// returns `&str` from a field built at construction, and
+/// `build_child_registry` copies the same `Arc<dyn Tool>` into every child, so
+/// one string is shared by the parent and all its children. A per-context
+/// signature list therefore cannot live in the description.
+///
+/// What the description CAN say honestly is both tiers at once: the six
+/// always-bound signatures in full, then the agent and task verbs named as
+/// conditional. That is the truth on every surface — a parent holds them and a
+/// child does not — and it never promises a function that will raise
+/// `NameError`. The verbs are named without parameters because seven of the
+/// eight are CORE tools whose schemas already ship in the same request, so the
+/// model can read their parameters there; `session_notify` is the exception
+/// (extended, and absent from headless surfaces entirely), which is exactly why
+/// it is listed as conditional rather than as a signature.
+#[must_use]
+pub fn description_preamble() -> String {
+    let mut out =
+        String::from("Bound functions (keyword arguments only — call `name(param=value)`):\n");
+    for bound in always_bound_tools() {
+        out.push_str(&signature_line(&bound));
+    }
+    out.push_str(&format!(
+        "\nAlso bound when THIS session holds them (a parent session does; a sub-agent \
+         session holds none of the spawn/tell/cancel/status/notify verbs and only its own \
+         run/task records): {}.\n",
+        REGISTRY_BOUND_TOOL_NAMES.join(", ")
+    ));
+    out.push_str(
+        "\nSandbox rules:\n\
+         - A Python subset only: no third-party packages, no filesystem, no network, no subprocess.\n\
+         - Not supported: `enum`, `logging`, and other stdlib modules outside the subset.\n\
+         - Each call starts a CLEAN interpreter: variables, imports and open files from an earlier\n\
+           call do NOT exist. Rebuild state, or pass it in as a literal — do not assume a name you\n\
+           bound last call still resolves.\n\
+         - Each bound call is a REAL tool execution with real cost — loop over results, do not \
+         re-run the same search.\n\
+         - A bound call that fails raises a Python exception you can catch and handle.\n",
+    );
+    out
+}
+
+/// One advertised signature, generated from the tool's own schema.
+fn signature_line(bound: &BoundTool) -> String {
+    let schema = bound.tool.input_schema();
+    let required: Vec<&str> = schema
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let params: Vec<String> = schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .map(|props| {
+            props
+                .keys()
+                .map(|k| {
+                    if required.contains(&k.as_str()) {
+                        format!("{k}=")
+                    } else {
+                        format!("{k}=None")
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    format!(
+        "  {}({}) -> str\n    {}\n",
+        bound.name,
+        params.join(", "),
+        bound.tool.description()
+    )
 }
 
 /// Converts a suspension's keyword arguments into a tool input object.

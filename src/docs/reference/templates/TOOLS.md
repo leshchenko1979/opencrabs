@@ -10,9 +10,10 @@ schemas). When the flag is off, all tools are always available and `tool_search`
 convenience.
 
 **Core (always available):** `read_file`, `write_file`, `edit_file`, `hashline_edit`, `bash`,
-`ls`, `glob`, `grep`, `web_search`, `exa_search`, `memory_search`, `task`, `context`, `plan`,
-`http_client`, `load_brain_file`, `write_opencrabs_file`, `config_tool`, `slash_command`,
-`rename_session`, `follow_up_question`, `tool_search`.
+`ls`, `glob`, `grep`, `web_search`, `exa_search`, `memory_search`, `session_context`, `plan`,
+`http_request`, `load_brain_file`, `write_opencrabs_file`, `config_manager`, `slash_command`,
+`rename_session`, `suggest_options`, `spawn_agent`/`tell`/`cancel`/`status`, `tool_search`,
+`run_code` (only when `[agent] codemode_enabled = true`).
 
 **Extended (call `tool_search("…")` to discover + activate):**
 
@@ -20,14 +21,13 @@ convenience.
 |----------|----------------|---------------|
 | `browser` | navigate / click / type / screenshot / eval on live pages | "click a button on a web page" |
 | `channels` | Telegram / Discord / Slack / WhatsApp / Trello — send + connect | "send a telegram photo" |
-| `agents` | spawn / wait / send-input / close / resume sub-agents | "spawn a sub-agent" |
+| `agents` | cross-session push (`session_notify`) — the sub-agent verbs `spawn_agent`/`tell`/`cancel`/`status` are CORE | "notify another session" |
 | `media` | generate / analyze images, analyze video, provider vision | "generate an image" |
 | `documents` | generate XLSX (live formulas) / DOCX / PDF / PPTX with branding, parse documents, PDF to images | "create a spreadsheet with formulas" |
 | `system` | feedback_record/analyze, self_improve, evolve, tool_manage, rsi_proposals | "upgrade to the latest release" |
 | `utility` | cron_manage, session_search, channel_search, mission_control_report, a2a_send | "create a cron job" |
 
-Rule: if a task needs a non-core tool, call `tool_search` with a plain-words description FIRST —
-never assume the capability is missing before searching.
+Rule: if a task needs a non-core tool, `tool_search` with a plain-words description FIRST — never assume it is missing.
 
 ## What belongs here
 

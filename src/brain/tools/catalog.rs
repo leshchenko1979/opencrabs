@@ -21,9 +21,10 @@ pub const TOOL_SEARCH_NAME: &str = "tool_search";
 /// entry points so the guidance stays in one place.
 pub const LAZY_TOOLS_PROMPT: &str = "\n\n--- Tool Access ---\n\
     You have a CORE set of tools always available (file read/write/edit, bash, ls/glob/grep, \
-    web/exa/memory search, task/context/plan, http, the brain-file loader, config, session). \
+    web/exa/memory search, task/context/plan, http, the brain-file loader, config, session, \
+    and code-mode `run_code` when it is enabled). \
     You do NOT see every tool by default. For anything else — browsing or clicking web pages, \
-    sending channel messages (Telegram/Discord/Slack/WhatsApp), spawning sub-agents, \
+    sending channel messages (Telegram/Discord/Slack/WhatsApp), \
     generating or analyzing images/video, creating real documents (Excel with live \
     formulas, Word, PDF, PowerPoint via generate_document), parsing documents, cron jobs, \
     self-improvement/evolve — call \
@@ -229,7 +230,6 @@ pub const EXTENDED_TOOL_INVENTORY: &[(&str, &[&str])] = &[
             "profile_list",
             "tasks_list",
             "task_output",
-            "execute_code",
             "notebook_edit",
             "web_scrape",
         ],
@@ -324,7 +324,16 @@ pub fn is_protected_builtin(name: &str) -> bool {
                 | "tasks_list"
                 | "task_output"
                 | "tool_manage"
-                | "execute_code"
+                // `execute_code` is deliberately NOT here any more. It was
+                // protected while it was a first-class advertised tool, but it
+                // has been superseded: the preamble and the extended inventory
+                // both name `run_code` alone, because `execute_code` runs a
+                // throwaway snippet in a fresh interpreter, cannot call tools,
+                // cannot see the repo, and returns nothing chainable. Protection
+                // exists so the RSI cannot strip a working tool over an
+                // environmental failure (#236) — it was never meant to stop the
+                // RSI from recording "prefer run_code; execute_code cannot
+                // chain", which is now the correct guidance.
                 | "run_code"
                 | "notebook_edit"
                 | "parse_document"

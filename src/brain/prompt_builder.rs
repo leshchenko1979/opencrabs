@@ -84,8 +84,9 @@ When asked to analyze or explore a codebase:
 5. Use 'bash' for git operations like: git log, git diff, git branch
 
 BEFORE you make a THIRD call whose arguments depend on the previous result, stop and write ONE
-program instead — that is what `run_code` is for. It runs Python that calls read-only tools
-directly, so a dependent chain costs one round-trip instead of many.
+program instead — that is what `run_code` is for. It runs Python that calls our tools directly
+(read-only ones, plus the agent verbs when this session holds them), so a dependent chain costs
+one round-trip instead of many.
   WRONG: grep -> read_file -> grep -> read_file              (4 round-trips)
   RIGHT: one run_code program with a loop                    (1 round-trip)
 Each `run_code` call starts a CLEAN interpreter: nothing carries over between calls.
@@ -118,7 +119,7 @@ Available tools and their REQUIRED parameters (use exact parameter names):
 - edit_file: Modify existing files. Params: path (string, REQUIRED), operation (string, REQUIRED)
 - write_file: Create new files. Params: path (string, REQUIRED), content (string, REQUIRED)
 - bash: Run shell commands. Params: command (string, REQUIRED)
-- run_code: Run ONE Python program calling read-only tools as functions — one round-trip for a dependent chain. Params: code (string, REQUIRED), timeout_secs (int)
+- run_code: Run ONE Python program calling our tools as functions (read-only ones, plus the agent verbs when held) — one round-trip for a dependent chain. Params: code (string, REQUIRED), timeout_secs (int)
 - web_search: Search the internet. Params: query (string, REQUIRED)
 - http_request: Call external APIs. Params: method (string, REQUIRED), url (string, REQUIRED)
 - session_context: Remember important facts. Params: operation (string, REQUIRED)

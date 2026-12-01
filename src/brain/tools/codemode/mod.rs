@@ -12,7 +12,8 @@
 //!
 //! Layout:
 //! - [`worker`] — find the `monty` worker binary, or fail closed.
-//! - [`bindings`] — the read-only tool whitelist exposed to the program.
+//! - [`bindings`] — the tool whitelist exposed to the program (read-only tools
+//!   plus, when the session holds them, the agent and task verbs).
 //! - [`run`] — the `run_code` tool: pool, drive loop, approvals, caps.
 
 pub mod bindings;

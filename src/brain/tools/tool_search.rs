@@ -1,8 +1,8 @@
 //! `tool_search` — the agent's on-demand tool discovery.
 //!
 //! In lazy-tools mode the request carries only the CORE schemas plus this
-//! tool. When the agent needs anything else (browser, channels, sub-agents,
-//! media, system, …) it calls `tool_search("what I need")`; the matching
+//! tool. When the agent needs anything else (browser, channels, media,
+//! system, …) it calls `tool_search("what I need")`; the matching
 //! tools are activated for the session (so their schemas ride on subsequent
 //! requests) and their full schemas are returned immediately so the agent can
 //! act right away. Mirrors `load_brain_file` for contextual brain files.
@@ -54,8 +54,9 @@ impl Tool for ToolSearchTool {
     fn description(&self) -> &str {
         "Discover and activate tools beyond your always-available core set. You start each turn \
          with core tools (file I/O, shell, search, task/plan/context, http, the brain-file loader, \
-         config/session basics). For ANYTHING else — browsing/clicking web pages, sending channel \
-         messages (Telegram/Discord/Slack/WhatsApp), spawning sub-agents, generating or \
+         config/session basics, and the sub-agent verbs spawn_agent/tell/cancel/status). For \
+         ANYTHING else — browsing/clicking web pages, sending channel \
+         messages (Telegram/Discord/Slack/WhatsApp), generating or \
          analyzing images/video, cron jobs, self-improvement/evolve — call this FIRST with \
          a short description of what you need. It returns the matching tools' exact schemas and \
          makes them callable for the rest of this session. If a task needs a tool you don't see, \
@@ -68,7 +69,7 @@ impl Tool for ToolSearchTool {
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": "Plain-words description of what you need to do (e.g. 'send a telegram photo', 'click a button on a web page', 'spawn a sub-agent', 'generate an image', 'create a cron job'). May also be a category: browser, channels, agents, media, system, utility."
+                    "description": "Plain-words description of what you need to do (e.g. 'send a telegram photo', 'click a button on a web page', 'generate an image', 'create a cron job'). May also be a category: browser, channels, agents, media, system, utility."
                 }
             },
             "required": ["query"]

@@ -50,18 +50,22 @@ pub const DEFAULT_CODEMODE_TIMEOUT_SECS: u64 = 60;
 pub const MAX_CODEMODE_TIMEOUT_SECS: u64 = 300;
 
 /// The fixed half of the tool description. The bound signatures are appended
-/// from [`bindings::preamble`] at construction; this part states the WHEN (a
-/// dependent chain) and the boundaries (read-only, Python subset).
+/// from [`bindings::description_preamble`] at construction; this part states the
+/// WHEN (a dependent chain) and the boundaries (what the sandbox cannot do
+/// itself).
 const RUN_CODE_LEAD: &str = "\
-Run ONE Python program that calls our read-only tools as ordinary functions, so a chain of \
+Run ONE Python program that calls our tools as ordinary functions, so a chain of \
 dependent calls (grep -> read -> grep) costs one round-trip instead of many. Each call starts \
 from a CLEAN interpreter — variables, imports and open files from an earlier call do NOT exist, \
 so rebuild state or pass it in as a literal. Use it when the ARGUMENTS of later calls depend on \
-earlier RESULTS: loop over search hits, filter with conditionals, gather what survives. It cannot \
-touch the filesystem directly, import third-party packages, spawn processes, or use \
-`enum`/`logging` (Python subset only). Every bound call is a REAL tool execution with real cost, \
-so loop over results rather than re-running the same search. Each bound function returns text; a \
-call that fails raises a Python exception you can catch.";
+earlier RESULTS: loop over search hits, filter with conditionals, gather what survives. The \
+sandbox itself cannot touch the filesystem, import third-party packages, spawn processes, or use \
+`enum`/`logging` (Python subset only) — every capability it has is a bound host function, and the \
+set includes agent verbs that DO write session state (`session_notify`, `spawn_agent`, `tell`, \
+`await`) alongside read-only ones (`cancel`, `status`, `tasks_list`, `task_output`), so a program \
+can act, not only read. Each bound function returns text; a call that fails raises a Python \
+exception you can catch. Every bound call is a REAL tool execution with real cost, so loop over \
+results rather than re-running the same search.";
 
 /// Extra time the POOL's own per-turn backstop allows past our deadline, so our
 /// deadline is the one that normally fires and we keep ownership of the worker
@@ -117,13 +121,19 @@ pub struct RunCodeTool {
 
 impl RunCodeTool {
     /// Builds the tool from the configured budget.
+    ///
+    /// The advertised signature block comes from
+    /// [`bindings::description_preamble`], not [`bindings::preamble`]: a
+    /// description is a `&str` fixed at construction and shared with every
+    /// child registry, so it cannot be regenerated per execution context. See
+    /// that function for how it stays honest on both a parent and a child.
     #[must_use]
     pub fn new(timeout_secs: u64) -> Self {
         Self {
             timeout_secs: clamp_timeout_secs(timeout_secs),
             description: format!(
                 "{RUN_CODE_LEAD}\n\n{preamble}",
-                preamble = bindings::preamble()
+                preamble = bindings::description_preamble()
             ),
         }
     }
@@ -197,28 +207,30 @@ impl Tool for RunCodeTool {
     }
 
     fn hints(&self) -> ToolHints {
-        // `read_only: true` — and it is TRUE only because nothing bound writes.
-        // `plan` and `session_context` were removed from the whitelist on the
-        // owner's ruling (2026-11-30), so every bound tool is genuinely
-        // read-only. `no_bound_tool_declares_additive_write_capabilities` in
-        // `codemode_test.rs` is the guard: if a writer is ever bound again, that
-        // test fails, and this flag must be flipped back with it.
+        // `read_only: false` — because writers ARE bound now. `session_notify`
+        // pushes into another session's queue, `spawn_agent` creates a child,
+        // `tell` starts one again, and `await` records scheduling state. A
+        // program can therefore change session state, so this is a mutator.
         //
-        // The flag is load-bearing: `plan_gate.rs` exempts `read_only` tools
-        // from its session-`.md` write check. A false claim here would silently
-        // disable that gate — which is exactly why the binding and this hint
-        // must change together, never separately.
+        // The flag is load-bearing in the other direction from before:
+        // `plan_gate.rs` exempts `read_only` tools from its session-`.md` write
+        // check and lets them through an Editing window untouched. Claiming
+        // `read_only: true` now would be the false claim that silently disables
+        // that gate — which is exactly why the binding and this hint change
+        // together, and why `run_code_is_not_read_only_and_agrees_with_its_bindings`
+        // in `codemode_test.rs` fails if either side drifts.
         //
         // `destructive: false` is accurate — nothing reachable here removes or
-        // overwrites workspace content — and it is what keeps
-        // `classify::is_destructive_hints` false, so this tool is not gated as
-        // a whole. Approval belongs at the per-call suspension point, where the
-        // runtime arguments are visible; each bound tool applies its OWN policy
-        // there.
+        // overwrites workspace content (`session_notify` is additive, a spawn
+        // creates rather than deletes, and no bound tool touches the plan .md)
+        // — and it is what keeps `classify::is_destructive_hints` false, so the
+        // tool is not gated as a whole. Approval belongs at the per-call
+        // suspension point, where the runtime arguments are visible; each bound
+        // tool applies its OWN policy there.
         //
         // `open_world` because a bound GET reaches the network.
         ToolHints {
-            read_only: true,
+            read_only: false,
             destructive: false,
             idempotent: false,
             open_world: true,
@@ -526,9 +538,11 @@ async fn resolve_call(
     context: &ToolExecutionContext,
     stats: &mut DriveStats,
 ) -> ResumeValue {
-    let Some(bound) = bindings::find(name) else {
-        // Not in the whitelist — by construction this covers every writer,
-        // `spawn_agent`, channel sends and `run_code` itself.
+    let Some(bound) = bindings::find(name, context) else {
+        // Not bound for THIS context — by construction this covers every writer
+        // (`bash`, `write_file`), `run_code` itself, and any agent verb this
+        // session's registry does not hold (a child holds none of the
+        // spawn/tell/cancel/status/notify verbs).
         stats.unbound += 1;
         return ResumeValue::NotFound;
     };
