@@ -1018,6 +1018,32 @@ pub(crate) async fn render_plan_card_markdown_bounded(
         .filter(|s| !s.is_empty())
         .map(|sections| plan_bounded_rich_prose(sections, RICH_CARD_CEILING));
     if plan.as_ref().is_some_and(|p| p.required_overflow) {
+        // The reserve above is an ESTIMATE with headroom, and an estimate must
+        // never be the authority on whether a card is renderable. Before
+        // declaring the design unrenderable, measure the card we would actually
+        // send: if the WHOLE design fits the ceiling, ship it verbatim.
+        //
+        // Measured regression this fixes (#649 follow-up): a 28,696-char
+        // required pair plus the 4,288 estimate read as 32,984 > 32,768, so the
+        // planner reported overflow — while the assembled card was 30,083 chars
+        // and fit with 2,685 to spare. Every plan in that band degraded to the
+        // plain classic card despite fitting the rich one.
+        //
+        // Being optimistic here is safe: the caller measures the assembled body
+        // again (`rich_card_verdict`, footer and media included) and skips the
+        // rich send if it really is too long, so this can only ever rescue a
+        // card that fits — never smuggle an over-ceiling body past the guard.
+        if let Some(card) = render_plan_card_markdown_with_plan(title, checklist, prose, goal, None)
+            && card.chars().count() <= RICH_CARD_CEILING
+        {
+            tracing::debug!(
+                "Telegram plan card: required sections exceed the ESTIMATED \
+                 reserve but the assembled card is {} chars, inside the \
+                 {RICH_CARD_CEILING}-char ceiling — rendering it whole (#649)",
+                card.chars().count()
+            );
+            return BoundedRichCard::Card(card);
+        }
         tracing::warn!(
             "Telegram plan card: required sections alone exceed the \
              {RICH_CARD_CEILING}-char rich ceiling — no bounded body can carry them; \

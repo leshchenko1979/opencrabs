@@ -475,3 +475,90 @@ async fn required_alone_over_ceiling_reports_overflow() {
          honest degraded classic card"
     );
 }
+
+/// REGRESSION (#649 follow-up): a design whose required pair is close to — but
+/// still inside — the ceiling must NOT degrade to the plain classic card.
+///
+/// The planner decides overflow from an ESTIMATE (`bounded_card_reserve`), and
+/// that estimate is deliberately generous: 4,096 chrome where the measured
+/// non-prose cost is 2,496, plus 96 per section. A design landing in the band
+/// between "required + estimate" and the true assembled size was therefore
+/// declared unrenderable while it fit with thousands of chars to spare.
+///
+/// Measured live: required 28,696 + estimate 4,288 = 32,984 > 32,768 reported
+/// overflow, while the assembled card was 30,083 chars — the owner saw a plain
+/// card for a plan that fit the rich one.
+#[tokio::test]
+async fn required_pair_inside_the_ceiling_is_not_refused_by_the_estimate() {
+    // 14,510 + 14,186 = 28,696 required chars: the exact live measurement.
+    // Plus the 4,288 estimate this sums to 32,984, over the 32,768 ceiling —
+    // so the ESTIMATE says overflow. The assembled card does not.
+    let sections = vec![
+        ProseSection {
+            heading: Some("Context".to_string()),
+            body: body_of("Context", 14_510),
+        },
+        ProseSection {
+            heading: Some("Implementation steps".to_string()),
+            body: body_of("Implementation steps", 14_186),
+        },
+    ];
+    let plan = plan_bounded_rich_prose(&sections, RICH_CARD_CEILING);
+    assert!(
+        plan.required_overflow,
+        "the ESTIMATE must still report overflow here — that is the condition \
+         this test exercises: the estimate is pessimistic"
+    );
+
+    // The renderer must MEASURE before believing the estimate, and rescue the
+    // card that actually fits.
+    let card = render_plan_card_markdown_bounded(
+        Some("Push-triggered gates"),
+        None,
+        Some(&sections),
+        None,
+    )
+    .await;
+    let BoundedRichCard::Card(md) = card else {
+        panic!(
+            "a 28,696-char required pair assembles to well under the 32,768 \
+             ceiling and must render a rich card, not degrade to the classic one"
+        );
+    };
+    assert!(
+        md.chars().count() <= RICH_CARD_CEILING,
+        "the rescued card must itself fit the ceiling: {} chars",
+        md.chars().count()
+    );
+    // And it carries both required sections WHOLE — the point of the rescue.
+    assert!(
+        md.contains("Implementation steps"),
+        "the rescued card must still carry the required sections"
+    );
+
+    // NEGATIVE CONTROL: the same measure-before-refuse logic must NOT rescue a
+    // design that genuinely cannot fit. Without this, the test above would pass
+    // on a renderer that simply never reports overflow.
+    let oversized = vec![
+        ProseSection {
+            heading: Some("Context".to_string()),
+            body: body_of("Context", 18_439),
+        },
+        ProseSection {
+            heading: Some("Implementation steps".to_string()),
+            body: body_of("Implementation steps", 66_861),
+        },
+    ];
+    let card = render_plan_card_markdown_bounded(
+        Some("Push-triggered gates"),
+        None,
+        Some(&oversized),
+        None,
+    )
+    .await;
+    assert!(
+        matches!(card, BoundedRichCard::Overflow),
+        "an 85,300-char required pair cannot fit 32,768 and must still report \
+         Overflow — the rescue must not swallow the real case"
+    );
+}
