@@ -56,6 +56,14 @@ fn catalog_splits_core_from_extended() {
     assert!(!catalog::is_core("telegram_send"));
     // #861: delegation is core, not discovery-gated.
     assert!(catalog::is_core("spawn_agent"));
+    // `run_code` is core whenever it is registered: a tool whose whole value is
+    // cutting round-trips must not cost a `tool_search` round-trip to discover.
+    // This pins the registry half; `the_lazy_prompt_names_run_code_as_core`
+    // below pins the prose half, because a tool in `CORE_TOOLS` that the
+    // plain-English sentence never mentions is still undiscoverable to a model
+    // that reads the sentence and not the schema list.
+    assert!(catalog::is_core("run_code"));
+    assert_eq!(catalog::tool_category("run_code"), "core");
 
     assert_eq!(catalog::tool_category("bash"), "core");
     assert_eq!(catalog::tool_category("analyze_image"), "core");
@@ -316,5 +324,40 @@ fn vision_tools_are_core_when_registered() {
     assert!(
         !names.contains("browser_navigate"),
         "browser_navigate is extended, should not be in core set"
+    );
+}
+
+/// The plain-English core-set sentence must NAME `run_code`.
+///
+/// The registry half is pinned by `catalog_splits_core_from_extended`, but that
+/// is only half the surface: `LAZY_TOOLS_PROMPT` is the sentence the model
+/// actually reads on every request, and it listed the core set as "file
+/// read/write/edit, bash, ls/glob/grep, …" while `run_code` sat in `CORE_TOOLS`
+/// unmentioned. A tool whose entire value is cutting round-trips cost a
+/// `tool_search` round-trip to discover — the exact self-defeating shape the
+/// `CORE_TOOLS` comment at the `run_code` entry warns about.
+///
+/// The mutant this kills: `run_code` present in `CORE_TOOLS` (schema ships) but
+/// absent from the prose, which reads as "not core" to a model that trusts the
+/// sentence.
+#[test]
+fn the_lazy_prompt_names_run_code_as_core() {
+    let prompt = catalog::LAZY_TOOLS_PROMPT;
+
+    assert!(
+        prompt.contains("run_code"),
+        "LAZY_TOOLS_PROMPT advertises the core set but never names `run_code`, which is in \
+         CORE_TOOLS. The model reads this sentence, not the schema list, so the omission reads \
+         as 'not core' and costs a discovery round-trip. Prompt was:\n{prompt}"
+    );
+
+    // The negative half: the deprecated `execute_code` must NOT be promised as a
+    // core tool. It is registered but deliberately unadvertised (its `language:
+    // "rust"` path shells out to `rustc` locally, which rule 15 forbids), so a
+    // prompt naming it would send sessions at a tool they must not use.
+    assert!(
+        !prompt.contains("execute_code"),
+        "LAZY_TOOLS_PROMPT names `execute_code`, which is deprecated and unadvertised on \
+         purpose. Prompt was:\n{prompt}"
     );
 }
