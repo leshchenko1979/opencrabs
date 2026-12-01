@@ -374,15 +374,6 @@ pub enum RowOutcome {
     /// the only evidence that session was ever interrupted, and erasing a row no
     /// boot can resume would hide the one fact worth keeping.
     NotDispatched,
-    /// The row was understood and deliberately NOT dispatched, and is LEFT IN
-    /// PLACE (#1150).
-    ///
-    /// Distinct from [`NotDispatched`](Self::NotDispatched), which means "could
-    /// not even parse the target": here the target is known and correct, and the
-    /// refusal is a policy decision — a sub-agent row whose child-aware revive
-    /// does not exist yet. Reporting it as a parse failure would send the next
-    /// reader hunting a malformed UUID that was never malformed.
-    Deferred,
     /// A sub-agent row whose child was handed to the child-aware revive
     /// (#1150) and the row was cleared.
     ///
@@ -400,7 +391,6 @@ impl RowOutcome {
             Self::HandedOff => "handed_off",
             Self::Superseded => "superseded",
             Self::NotDispatched => "not_dispatched",
-            Self::Deferred => "deferred",
             Self::RevivedChild => "revived_child",
         }
     }
@@ -451,22 +441,6 @@ pub async fn dispose_pending_row(
             origin = %log_field(&row.origin),
             outcome = outcome.as_str(),
             "boot recovery could not dispatch this row — session_id is not a UUID; left in place"
-        );
-        return false;
-    }
-
-    if outcome == RowOutcome::Deferred {
-        // The row parsed fine and the refusal was deliberate (#1150): a
-        // sub-agent row whose child-aware revive owns it. Left in place for the
-        // same reason as the arm above — it is the only record of the
-        // interruption — but the wording must not accuse the UUID.
-        tracing::warn!(
-            target: "restart_recovery",
-            row_id = %log_field(&row.id),
-            session_id = %log_field(&row.session_id),
-            origin = %log_field(&row.origin),
-            outcome = outcome.as_str(),
-            "boot recovery deliberately did not dispatch this row; left in place"
         );
         return false;
     }
@@ -980,41 +954,52 @@ pub async fn recover(local: Option<MessageEnqueueCallback>) -> usize {
         };
 
         let mut reported = 0usize;
+        let mut held = 0usize;
         for mut orphan in orphans {
-            match interrupted_report_target(&orphan) {
-                Some(session_id) => {
-                    let msg = subagent_interrupted_message(&orphan);
-                    // Clone: the parked branch still needs the message content
-                    // for the durable copy below.
-                    if deliver_or_park(session_id, msg.clone()) {
-                        // Delivered to a live route; nothing durable to keep.
-                    } else {
-                        // Parked in memory only — persist it so the restart that
-                        // killed the agent cannot also kill its report (#73).
-                        persist_tombstone(session_id, &msg).await;
-                    }
-                    reported += 1;
-                }
-                None => {
-                    // Nothing to route to. Say so rather than dropping it, since
-                    // the agent's parent is waiting on a result either way.
-                    tracing::error!(
-                        target: "background_task",
-                        "Sub-agent '{}' has an unparseable parent session '{}', its \
-                         interruption cannot be reported",
-                        orphan.label,
-                        orphan.parent_session_id.as_deref().unwrap_or(&orphan.session_id),
-                    );
-                    // Still finalize the file so it cannot zombie.
-                    orphan.mark_interrupted().ok();
-                }
+            // #1150: one killed child must produce ONE notification, and it
+            // must describe what actually happened. Two legs act on this
+            // orphan — this pass, which announces it, and the resume path,
+            // which revives it and delivers the real outcome. They run
+            // concurrently (this task is spawned, the resume walk runs after
+            // `recover` returns), so which one fires first is the scheduler's
+            // choice, not a design.
+            //
+            // The durable table settles it: a surviving `subagent` row means
+            // that leg WILL act, so announcing here would give the parent a
+            // false alarm followed by a correction. Hold, and let the revive
+            // speak — it emits the real outcome on success and the
+            // interrupted report on failure, which is the only place that
+            // knows which of the two it is.
+            //
+            // This is a hold, not a drop, and it is bounded: the row is
+            // purged after 24 h of inactivity by `get_interrupted`, and the
+            // next boot's pass then finds no row and announces normally.
+            if has_pending_subagent_row(&orphan.session_id).await {
+                held += 1;
+                tracing::info!(
+                    target: "subagent",
+                    "Sub-agent '{}' ({}) has a journalled turn, so its revive owns the report; \
+                     not announcing it here",
+                    orphan.label,
+                    orphan.id
+                );
+                continue;
+            }
+            // One report path for both legs (#1150), so a parent cannot get
+            // two differently-worded accounts of one death.
+            if interrupted_report_target(&orphan).is_some() {
+                report_interrupted_subagent(&orphan).await;
+                reported += 1;
+            } else {
+                // Still finalize the file so it cannot zombie.
+                orphan.mark_interrupted().ok();
             }
         }
-        if reported > 0 {
+        if reported > 0 || held > 0 {
             tracing::info!(
                 target: "background_task",
-                "Reported {reported} interrupted sub-agent(s) from a previous run, {} waiting \
-                 for a session route",
+                "Reported {reported} interrupted sub-agent(s) from a previous run, {held} held \
+                 for the revive path to report, {} waiting for a session route",
                 parked_count()
             );
         }
@@ -1109,6 +1094,69 @@ pub async fn recover(local: Option<MessageEnqueueCallback>) -> usize {
 /// here. `None` before the DB is initialized (early startup, tests), which
 /// simply means durable parking is skipped and the report rides the
 /// in-memory queue alone.
+/// Announce ONE interrupted sub-agent to the session that spawned it.
+///
+/// The single reporting path for a child killed by a restart, so the two legs
+/// that can own the announcement — the reconciliation pass and the revive's
+/// failure branch — cannot word it differently or double it (#1150). They are
+/// mutually exclusive by construction: the pass holds whenever a revive is
+/// owed, and the revive reports only when it could not run.
+///
+/// Delivered to a live route when one exists, otherwise parked AND persisted,
+/// the same discipline as the rest of this module: the failure direction is a
+/// duplicate report, never a lost one.
+pub(crate) async fn report_interrupted_subagent(status: &super::work_status::WorkStatus) {
+    let Some(session_id) = interrupted_report_target(status) else {
+        tracing::error!(
+            target: "background_task",
+            "Sub-agent '{}' has an unparseable parent session '{}', its interruption cannot be \
+             reported",
+            status.label,
+            status.parent_session_id.as_deref().unwrap_or(&status.session_id),
+        );
+        return;
+    };
+    let msg = subagent_interrupted_message(status);
+    if deliver_or_park(session_id, msg.clone()) {
+        return;
+    }
+    // Parked in memory only — persist it so the restart that killed the agent
+    // cannot also kill its report (#73).
+    persist_tombstone(session_id, &msg).await;
+}
+
+/// Does this session still have a journalled `subagent` turn?
+///
+/// The durable predicate behind #1150's one-notification rule. Reads the same
+/// table the resume path disposes of, so "a revive is owed" and "the revive
+/// ran" cannot disagree about whether the child was accounted for.
+///
+/// `false` on any failure, deliberately: an unreadable table means the revive
+/// leg is the one that will speak, and a spurious `true` would silence a
+/// report that nothing else was going to send.
+async fn has_pending_subagent_row(session_id: &str) -> bool {
+    let Some(pool) = crate::db::global_pool() else {
+        return false;
+    };
+    match crate::db::PendingRequestRepository::new(pool)
+        .has_origin(
+            session_id,
+            crate::brain::agent::service::types::PendingOrigin::SubAgent.as_db_str(),
+        )
+        .await
+    {
+        Ok(found) => found,
+        Err(e) => {
+            tracing::warn!(
+                target: "background_task",
+                "Could not tell whether session {session_id} has a journalled sub-agent turn, \
+                 so its interruption is announced here: {e}"
+            );
+            false
+        }
+    }
+}
+
 fn tombstone_repo() -> Option<crate::db::PendingTombstoneRepository> {
     crate::db::global_pool().map(|p| crate::db::PendingTombstoneRepository::new(p.clone()))
 }

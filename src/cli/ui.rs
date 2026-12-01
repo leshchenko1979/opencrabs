@@ -1523,19 +1523,19 @@ async fn cmd_chat_inner(
                                     crate::brain::agent::service::restart_recovery::RowOutcome::RevivedChild
                                 }
                                 Err(reason) => {
-                                    // The row stays for the next boot: nothing
-                                    // was revived, so clearing it would erase the
-                                    // only record that this child was
-                                    // interrupted. `Deferred` is the honest
-                                    // outcome — the refusal is ours, not a
-                                    // malformed row.
+                                    // The revive reported the interruption
+                                    // itself before returning (#1150), so the
+                                    // row is now accounted for and is cleared —
+                                    // leaving it would replay the same revive on
+                                    // every boot AND keep the reconcile pass
+                                    // holding the announcement it already made.
                                     tracing::warn!(
                                         target: "restart_recovery",
                                         session_id = %req.session_id,
                                         reason = %reason,
-                                        "could not revive a sub-agent row; left in place"
+                                        "could not revive a sub-agent row; reported as interrupted"
                                     );
-                                    crate::brain::agent::service::restart_recovery::RowOutcome::Deferred
+                                    crate::brain::agent::service::restart_recovery::RowOutcome::RevivedChild
                                 }
                             };
                             crate::brain::agent::service::restart_recovery::dispose_pending_row(

@@ -292,6 +292,38 @@ impl PendingRequestRepository {
             .context("Failed to get interrupted requests for channel")
     }
 
+    /// Is there ANY surviving row for `session_id` with `origin`?
+    ///
+    /// Boot recovery has two legs that act on one killed child — the
+    /// reconciliation pass that announces it, and the resume path that revives
+    /// it — and they race. This lets the announcing leg ask the durable table
+    /// which one owns the report instead of depending on which task the
+    /// scheduler ran first (#1150).
+    ///
+    /// A row exists only while its request is PROCESSING and is deleted when
+    /// the turn ends, so a `true` here means the session's turn really was cut
+    /// off mid-loop — the same guarantee [`get_interrupted`] relies on.
+    ///
+    /// [`get_interrupted`]: Self::get_interrupted
+    pub async fn has_origin(&self, session_id: &str, origin: &str) -> Result<bool> {
+        let sid = session_id.to_string();
+        let org = origin.to_string();
+        self.pool
+            .get()
+            .await
+            .context("Failed to get connection")?
+            .interact(move |conn| {
+                conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pending_requests WHERE session_id = ?1 AND origin = ?2)",
+                    params![sid, org],
+                    |row| row.get::<_, bool>(0),
+                )
+            })
+            .await
+            .map_err(interact_err)?
+            .context("Failed to test pending request origin")
+    }
+
     /// Delete specific requests by ID
     pub async fn delete_ids(&self, ids: Vec<String>) -> Result<()> {
         if ids.is_empty() {

@@ -95,6 +95,8 @@ pub(crate) async fn revive_subagent_row(
         status.worktree_path.as_deref(),
         working_directory,
     );
+    // Kept for the failure path, which reports on the child's behalf (#1150).
+    let reportable = status.clone();
 
     let mut context = ToolExecutionContext::new(parent_session).with_working_directory(child_dir);
     // Assigned to the field rather than through a builder: there is no
@@ -104,7 +106,19 @@ pub(crate) async fn revive_subagent_row(
 
     let prompt = crate::brain::agent::service::restart_recovery::resumed_turn_prompt(child_session);
 
-    resume_child(
+    // The revive is what SPEAKS for this child (#1150). The reconcile pass
+    // holds its announcement whenever a row survives, precisely so the parent
+    // hears one report from the leg that knows the outcome. That makes this
+    // function's failure path load-bearing: if it returns an error without
+    // reporting, the hold silences the only message the parent was going to
+    // get.
+    //
+    // `resume_child` answers with `Ok(ToolResult { success: false })` for a
+    // refusal — a child in a non-resumable state, an id that no longer
+    // resolves — so the outcome is read from the flag, not from whether the
+    // call returned. Treating a refusal as success is how a dead child would
+    // be reported as revived.
+    let outcome = match resume_child(
         manager,
         parent_registry,
         &agent_id,
@@ -114,6 +128,21 @@ pub(crate) async fn revive_subagent_row(
         &context,
     )
     .await
-    .map(|_| ())
-    .map_err(|e| format!("revive of sub-agent {agent_id} failed: {e}"))
+    {
+        Ok(result) if result.success => return Ok(()),
+        Ok(result) => result
+            .error
+            .or_else(|| (!result.output.is_empty()).then_some(result.output))
+            .unwrap_or_else(|| "the child refused the resume".to_string()),
+        Err(e) => format!("revive of sub-agent {agent_id} failed: {e}"),
+    };
+
+    // Report before returning the error. The interrupted text is the honest
+    // one here: nothing was revived, so the child is still in the state the
+    // restart left it in, and `tell` continues it. Sending the interruption
+    // report on this path is exactly what the reconcile pass would have sent
+    // had it not held — so the parent gets one message either way.
+    crate::brain::agent::service::restart_recovery::report_interrupted_subagent(&reportable).await;
+
+    Err(outcome)
 }
