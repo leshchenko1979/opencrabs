@@ -102,9 +102,11 @@ does not fail on yanked crates, so it had been passing silently.
 which was deleted on 2026-12-01 (the workflow had been `disabled_manually` since
 v0.4.312 and had 0 successes in its last 300 runs). Nothing scans the RustSec DB
 automatically until a replacement lands; restoring it is a ~40-line weekly
-`audit.yml` carrying the same nine `--ignore` flags, tracked as a parked owner
-decision. The list above is the authority in the meantime — it is why deleting
-that workflow lost no reasoning.
+`audit.yml` carrying the same nine `--ignore` flags. That restore is parked as
+open question **q79** in the `opencrabs-dev` register
+(<https://questions.l1979.ru/all/>), recommended option: add it now. The list
+above is the authority in the meantime — it is why deleting that workflow lost
+no reasoning.
 
 Before reporting a dependency advisory, please check this list and
 [#1402](https://github.com/adolfousier/opencrabs/issues/1402). A report that one
