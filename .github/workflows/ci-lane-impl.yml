@@ -312,6 +312,54 @@ jobs:
           [ -n "$FEATURES" ] \
             || { echo "FEATURE SET EMPTY: pass -f features=<set>, or omit it to take the default declared in .github/workflows/quick-build-linux.yml (the single source of truth)"; exit 1; }
 
+      - name: "Resolve binary identity (fork_version)"
+        # #865 / task 15. The built binary must report the SAME string its
+        # release is named, because `evolve` compares the two and re-downloads
+        # whenever the release's cycle is strictly greater
+        # (is_newer_release). A ONE-cycle drift is an infinite re-download
+        # loop, so this value cannot be allowed to diverge.
+        #
+        # THE HOST FORMULA reads state a runner cannot see: `ver(sha) +
+        # fork.(baseline.json .cycle + 1)`. A push event carries no `-f`, so
+        # the counter has to come from the CHECKED-OUT TREE instead. The
+        # committed `fork-cycle` file carries it: the last PUBLISHED cycle,
+        # bumped by the publish leg only after a publish actually succeeds.
+        #
+        # Why a file and not "latest release + 1": a FAILED publish leaves no
+        # release, so latest-release+1 would re-use a number while
+        # baseline.cycle kept climbing, and the two would drift apart for good.
+        # A file bumped only on success cannot drift — a failed publish leaves
+        # it alone and the next build legitimately re-uses the same number.
+        #
+        # `+1` because the build runs BEFORE the seal, exactly as the host's
+        # offset-1 dispatch does.
+        #
+        # FALLBACKS, both deliberate: an explicit non-sentinel input wins (a
+        # caller naming a version is asserting it), and a tree with no
+        # `fork-cycle` resolves to EMPTY, which src/lib.rs reads as "report
+        # plain CARGO_PKG_VERSION" — the upstream/contributor case, unchanged
+        # from before this step existed.
+        env:
+          IN_FORK_VERSION: ${{ inputs.fork_version }}
+        run: |
+          set -euo pipefail
+          if [ -n "$IN_FORK_VERSION" ] && [ "$IN_FORK_VERSION" != "derive" ]; then
+            echo "fork_version: using explicit input '$IN_FORK_VERSION'"
+            printf 'OPENCRABS_FORK_VERSION=%s\n' "$IN_FORK_VERSION" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          if [ ! -f fork-cycle ]; then
+            echo "fork_version: no fork-cycle in this tree -> plain CARGO_PKG_VERSION (upstream/contributor build)"
+            exit 0
+          fi
+          VER="$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.toml | head -1)"
+          CYC="$(tr -dc '0-9' < fork-cycle)"
+          [ -n "$VER" ] || { echo "::error::cannot read version from Cargo.toml at this ref"; exit 1; }
+          [ -n "$CYC" ] || { echo "::error::fork-cycle carries no integer"; exit 1; }
+          FV="${VER}+fork.$((CYC + 1))"
+          echo "fork_version: '$FV' (derived — Cargo.toml '$VER' + fork-cycle '$CYC' + 1)"
+          printf 'OPENCRABS_FORK_VERSION=%s\n' "$FV" >> "$GITHUB_ENV"
+
       - name: Build ([profile.ci], no tests)
         # Sized against THIS step, never the job wall: six consecutive green
         # runs measured 7.0/8.5/18.8/9.4/15.8/7.2 min (max 18.8m), so 35m is
@@ -320,10 +368,13 @@ jobs:
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
-          # Compile-time identity (#865). Empty is handled in src/lib.rs as
-          # "unset", so a gate call (fork_version default "") still builds the
-          # plain upstream version.
-          OPENCRABS_FORK_VERSION: ${{ inputs.fork_version }}
+          # Compile-time identity (#865) — NOT set here. A step-level `env:`
+          # BEATS a value written to $GITHUB_ENV by an earlier step, so the old
+          # `OPENCRABS_FORK_VERSION: ${{ inputs.fork_version }}` line would have
+          # silently overridden the derived identity with an empty string on
+          # every push build. The `Resolve binary identity` step above is the
+          # single writer; when it resolves nothing (no fork-cycle in the tree)
+          # it exports nothing and src/lib.rs reports plain CARGO_PKG_VERSION.
           # inputs.* is never interpolated INSIDE a run: block (file header rule);
           # it reaches the shell as an env var, so it cannot inject syntax.
           FEATURES: ${{ inputs.features }}
