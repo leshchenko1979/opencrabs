@@ -626,7 +626,7 @@ pub(crate) fn plan_bounded_rich_prose_with(
     // notice. So the required pair shares the whole ceiling and each loses
     // text with its own inline omission marker.
     if required_total + reserve > ceiling {
-        return plan_required_truncated(&sections, &lens, &required, ceiling, reserve);
+        return plan_required_truncated(sections, &lens, &required, ceiling, reserve);
     }
 
     // Step 4: required at FULL length, optional water-filled across the rest.
