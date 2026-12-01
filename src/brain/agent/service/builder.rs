@@ -1349,6 +1349,13 @@ impl AgentService {
         self.background_manager = callback
             .clone()
             .map(|_cb| std::sync::Arc::new(super::background_tasks::BackgroundTaskManager::new()));
+        // #1157: the turn-end digest reads detached runs through a process-wide
+        // `Weak` list (D6), so every manager has to register itself where it is
+        // minted. Done here rather than at `spawn_command` so a manager with a
+        // run reserved before its first spawn is still visible.
+        if let Some(manager) = &self.background_manager {
+            super::child_watchdog::register_run_manager(manager);
+        }
         self.message_enqueue_callback = callback;
         self
     }
@@ -1369,6 +1376,12 @@ impl AgentService {
         enqueue: Option<super::types::MessageEnqueueCallback>,
     ) -> Self {
         self.background_manager = manager;
+        // #1157: re-register, not re-create — `register_run_manager` is
+        // idempotent by pointer identity, so a rebuilt service carrying the
+        // SAME `Arc` does not append a second copy.
+        if let Some(manager) = &self.background_manager {
+            super::child_watchdog::register_run_manager(manager);
+        }
         self.message_enqueue_callback = enqueue;
         self
     }
