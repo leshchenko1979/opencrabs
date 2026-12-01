@@ -8,7 +8,7 @@
 //! alive?".
 //!
 //! The two TOOLS built on this — `report_progress` (child writes a ledger line)
-//! and `agent_progress` (parent reads the ledger back) — live one level up, in
+//! and `status` (parent reads the ledger back) — live one level up, in
 //! [`subagent_host::progress`](super::super::subagent_host::progress), because
 //! they implement the `Tool` trait and render model-facing text (#1111).
 //! Before this split, a parent's only view was `WorkStatus.progress` — one
@@ -39,7 +39,7 @@ pub(crate) fn elapsed_label(spawned_at: &str) -> String {
 /// call(s)`, plus the last tool and event when the child recorded them.
 ///
 /// Deliberately free of any LEDGER commentary. What an absent ledger means is
-/// the caller's business — `agent_progress` reads a populated ledger and a
+/// the caller's business — `status` reads a populated ledger and a
 /// snapshot side by side (#1066), while the empty-ledger path says the ledger is
 /// empty because that is the only thing it has to say. Baking one caller's
 /// framing into the shared text is what made #1066 a trap: the liveness line was
@@ -86,7 +86,7 @@ pub(crate) fn render_snapshot(agent_id: &str) -> Option<String> {
 }
 
 /// One bounded line describing what a child is doing, for a reader that is not
-/// `agent_progress` (#1056).
+/// `status` (#1056).
 ///
 /// The silence notice needs the "is it working or wedged" signal without
 /// dragging the whole progress render into a message. Ledger entries win when

@@ -3,24 +3,25 @@
 //! This replaces the retired `task_wait` and `await_external` tools, which were
 //! the same verb on two substrates under two names. `task_wait`'s own docstring conceded it: *"the
 //! difference is the substrate rather than the verb."* A third substrate — a
-//! child agent — was split across `wait_agent`'s bounded read and nothing at all.
+//! child agent — was split across a separate bounded-read tool and nothing at all.
 //!
 //! The 2×3 matrix this tool serves:
 //!
 //! | subject | peek (no block) | block in-turn | park durably |
 //! |---|---|---|---|
 //! | detached run | `task_output` | **`await`** | **`await`** |
-//! | child agent | `agent_progress` | `wait_agent` | **`await`** |
+//! | child agent | `status` (no `wait_secs`) | `status` (`wait_secs`) | **`await`** |
 //! | external | — | — | **`await`** |
 //!
-//! `await` owns run-block and all three park cells. `agent_progress` keeps child
-//! peek and `wait_agent` keeps child block: a second blocking read for the same
-//! subject is exactly the duplication this merge exists to delete.
+//! `await` owns run-block and all three park cells. `status` keeps child peek
+//! (call it without `wait_secs`) and child block (call it with `wait_secs`): a
+//! second blocking read for the same subject is exactly the duplication this
+//! merge exists to delete.
 //!
-//! The names here follow **main's** surface (`wait_agent`, `agent_progress`), not
-//! the post-collapse verbs on the subagent-redesign branch. That is deliberate:
-//! a reviewer diffing this against main must find names that exist on main. Flip
-//! them back once the collapse lands.
+//! The names here follow the **2026-11-30 surface collapse** (`tell`, `cancel`,
+//! `status`), which retired `wait_agent`, `send_input`, `resume_agent`,
+//! `stop_agent` and `agent_progress`. That is deliberate: the model must never be
+//! pointed at a tool the registry no longer holds.
 //!
 //! **There is no `mode` parameter, and that is deliberate.** The tool picks
 //! block-or-park from state it can observe. A caller choosing `block` while
@@ -32,7 +33,7 @@
 //!
 //! - **Block** registers its waiter BEFORE its first state check, so a child
 //!   finishing in that window sees the waiter and skips its push
-//!   (`wait_agent`'s in-turn wait).
+//!   (`status`'s in-turn wait).
 //! - **Park** writes its record BEFORE its state read, because the record and
 //!   the child state live in two stores under two locks — atomicity is not
 //!   available, so order is the whole remedy. Check-then-park strands a lane:
@@ -40,7 +41,7 @@
 //!   written against a finished child, and no wake ever comes. Park-then-check
 //!   degrades to a duplicate wake, which is survivable.
 //!
-//! `await` registers NO waiter on any path: `wait_agent`'s waiter guard suppresses a
+//! `await` registers NO waiter on any path: `status`'s waiter guard suppresses a
 //! sub-agent's completion push (#1036) and is keyed on a `SubAgentManager` agent
 //! id. `await` blocks only on `subject: run` — a detached command, which has no
 //! sub-agent push to suppress — and its child path is park, whose entire
@@ -281,7 +282,7 @@ impl AwaitTool {
 
         // `wait_secs` and the run-only shaping fields are refused where they
         // would mean nothing. A `stream` on a park shapes a return value the
-        // caller never receives; a `wait_secs` on a child duplicates `wait_agent`.
+        // caller never receives; a `wait_secs` on a child duplicates `status`.
         let wait_secs = input.get("wait_secs").and_then(Value::as_u64);
         if subject == "child" && wait_secs.is_some() {
             return Ok(ToolResult::error(

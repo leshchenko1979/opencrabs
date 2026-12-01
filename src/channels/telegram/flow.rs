@@ -1797,7 +1797,7 @@ impl FlowOutcome {
 /// round boundary whose output is ready to collect (`AwaitingInput`). The
 /// settle card distinguishes the two because they need different things from
 /// the user: working agents just need time, parked ones need a
-/// `wait_agent`/`send_input`/`stop_agent` decision.
+/// `status`/`tell`/`cancel` decision.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SubagentCounts {
     pub(crate) working: usize,

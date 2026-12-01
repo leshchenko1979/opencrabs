@@ -128,7 +128,7 @@ pub fn start_resume(manager: Arc<SubAgentManager>, run: ResumeRun) {
     // task owns its own. Before this, `resume_agent` wrote no `WorkStatus` at
     // all — `grep -c WorkStatus resume.rs` was 0 — so a resumed child kept the
     // PREVIOUS round's `state: Completed` and its `output_full`, and every
-    // disk-based surface (`task_output`, `tasks_list`, `agent_progress`)
+    // disk-based surface (`task_output`, `tasks_list`, `status`)
     // reported the last round's report as this round's result. That is a silent
     // wrong answer, not a crash, and it is the class this step removes.
     let mut resume_status = WorkStatus::read(&agent_id);
@@ -273,7 +273,7 @@ pub fn start_resume(manager: Arc<SubAgentManager>, run: ResumeRun) {
         // #924/#1080: a deliberate stop ends the WORK, not the agent, and it
         // must not be recorded as a completion — the parent asked for it and is
         // not waiting on a report. The file records `Cancelled` (the same
-        // terminal state `stop_agent` writes) and nothing is pushed. Without
+        // terminal state `cancel` writes) and nothing is pushed. Without
         // this the resumed child's exit wrote `Completed` over the stop, both
         // in memory and now on disk.
         if super::spawn::is_deliberate_stop(&cancel_clone) {

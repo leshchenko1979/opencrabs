@@ -2866,7 +2866,7 @@ async fn execute_plan_review_subagent(
             }
             // #1080: a restart killed the review mid-flight. Not a failure and
             // not a verdict on the plan — the owner is told what happened and
-            // that continuing it is one `resume_agent` away, so a review that
+            // that continuing it is one `tell` away, so a review that
             // survived the restart is not silently thrown away.
             Some(crate::brain::tools::subagent::SubAgentState::Interrupted) => {
                 crate::channels::telegram::plan_card::PlanReviewReport::simple(

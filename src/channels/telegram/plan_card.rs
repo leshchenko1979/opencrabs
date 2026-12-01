@@ -1430,7 +1430,7 @@ pub(crate) fn plan_review_was_cancelled(
 
 /// Cap on the one-line review delta rendered into the card footer. The delta
 /// is a card line, not a report: the review worker is collected through
-/// `wait_agent`, so its full report is deliberately NOT echoed into the
+/// `status`, so its full report is deliberately NOT echoed into the
 /// session — the delta is the only thing the owner is shown.
 const PLAN_REVIEW_DELTA_CAP: usize = 200;
 

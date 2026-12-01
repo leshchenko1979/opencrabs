@@ -23,7 +23,7 @@ const ATTENTION_FLOOR: Duration = Duration::from_secs(30);
 /// State of a spawned sub-agent.
 ///
 /// `AwaitingInput` is the "round complete, paused for follow-up" state.
-/// Without it, `wait_agent` couldn't distinguish "still working" from
+/// Without it, a bounded read couldn't distinguish "still working" from
 /// "done with this round, output ready" — both looked like `Running`,
 /// so `handle.await` always timed out (sub-agent task only terminates
 /// on input channel close or cancel, never on round boundary).
@@ -47,7 +47,7 @@ pub enum SubAgentState {
     /// re-spawned for work that had already been done.
     ///
     /// Not terminal for resume purposes: the child's session, transcript and
-    /// grant all survive, so `resume_agent` continues it exactly as it
+    /// grant all survive, so `tell` continues it exactly as it
     /// continues a `Completed` child.
     Interrupted,
 }
@@ -65,7 +65,7 @@ impl SubAgentState {
         )
     }
 
-    /// Whether `resume_agent` accepts this state.
+    /// Whether `tell` accepts this state.
     ///
     /// One predicate instead of a match repeated at the gate and at
     /// [`SubAgentManager::prepare_resume`] (#1080): two copies of this list is
@@ -85,7 +85,7 @@ impl SubAgentState {
     /// carry their own copy of this match, so a state added to one was silently
     /// rendered as a lie by the others. `Interrupted` is where that mattered —
     /// rendered as "failed" it tells a parent its work was destroyed when the
-    /// transcript is usually intact and one `resume_agent` away.
+    /// transcript is usually intact and one `tell` away.
     ///
     /// For `Interrupted` the word is the whole sentence on purpose: unlike
     /// every other state it is not a verdict but a gap in knowledge, and a
@@ -132,7 +132,7 @@ pub struct SubAgent {
     /// Carried on the AGENT and not only on the view so the rehydrate path can
     /// restore it from `WorkStatus.task` (#960): a parent that lost its context
     /// to compaction is exactly the caller that needs to read back what it
-    /// asked for, and `agent_progress` is the only surface it has.
+    /// asked for, and `status` is the only surface it has.
     pub(crate) task: String,
 
     /// Branch of the private worktree cut for this child (#960). `None` when
@@ -206,7 +206,7 @@ pub struct SubAgent {
     /// Timestamp when spawned
     pub(crate) spawned_at: chrono::DateTime<chrono::Utc>,
 
-    /// How many `wait_agent` calls are currently blocked on this agent.
+    /// How many bounded `status` reads are currently blocked on this agent.
     ///
     /// Decides whether a finished agent pushes its result into the parent
     /// session. A waiter already receives the output as its own tool result,
@@ -642,7 +642,7 @@ impl SubAgentManager {
         let state = match &status.state {
             WorkState::Completed => SubAgentState::Completed,
             // #924: a stopped agent rehydrates as STOPPED, not failed. The
-            // distinction is the whole point of the state — `resume_agent`
+            // distinction is the whole point of the state — `tell`
             // accepts both, but a caller reading the state would otherwise be
             // told its own deliberate stop was a crash.
             WorkState::Cancelled => SubAgentState::Cancelled,
@@ -652,7 +652,7 @@ impl SubAgentManager {
             // work: `Interrupted` means "the process died, how far it got is
             // unknown", and rendering it as `Failed` asserts the work broke.
             // The transcript usually survived — 4.3 MB of it, on the box that
-            // filed the issue — and `resume_agent` continues it.
+            // filed the issue — and `tell` continues it.
             WorkState::Interrupted => SubAgentState::Interrupted,
             _ => SubAgentState::Failed("stale after restart".into()),
         };
@@ -756,7 +756,7 @@ impl SubAgentManager {
     ///
     /// 1. **Cancel** every live child's token, under one write lock, and take
     ///    its handle in the same pass. One lock is what makes this
-    ///    single-collector: a `wait_agent` cannot take the same handle, and a
+    ///    single-collector: a `status` read cannot take the same handle, and a
     ///    child that finishes concurrently cannot be counted twice.
     /// 2. **Wait**, against an ABSOLUTE deadline. A tool call can be wedged on
     ///    a socket, a subprocess or a lock, so shutdown must not hang; and the
@@ -822,7 +822,7 @@ impl SubAgentManager {
         let deadline_at = tokio::time::Instant::now() + deadline;
         for (_, handle) in drained.iter_mut() {
             let Some(handle) = handle.take() else {
-                // No handle to await: already collected by a `wait_agent`, or
+                // No handle to await: already collected by a `status` read, or
                 // never installed. Nothing observable to wait on; the record
                 // pass below still settles it.
                 continue;
@@ -956,7 +956,7 @@ impl SubAgentManager {
     /// Returns whether the result should be pushed into the parent session:
     /// true when nobody is waiting on this agent, since then no tool result
     /// will ever carry the output and it would simply be dropped. The check
-    /// happens under the same write lock as the transition, so a `wait_agent`
+    /// happens under the same write lock as the transition, so a `status` read
     /// arriving concurrently either registers first (and we do not push) or
     /// arrives after and reads the finished state directly.
     pub fn mark_completed(&self, id: &str, output: String) -> bool {
@@ -975,14 +975,14 @@ impl SubAgentManager {
     /// Mark the child completed AND deliver its final output to the spawning
     /// session in one step - the single completion path for every spawner
     /// (#1197 review DRY). Delivery fires only when nobody is collecting via
-    /// `wait_agent` ([`Self::mark_completed`]'s bool): a waiter reads the
+    /// `status` ([`Self::mark_completed`]'s bool): a waiter reads the
     /// result inline, and pushing anyway would duplicate it in the parent
     /// chat. Returns whether the result was delivered.
     ///
     /// #1080: the terminal state reaches DISK here too. Before this the
     /// transition existed only in the in-memory map, so a child that finished
     /// after a resume read `Interrupted` to every disk-based surface
-    /// (`task_output`, `tasks_list`, `agent_progress`) while it had in fact
+    /// (`task_output`, `tasks_list`, `status`) while it had in fact
     /// succeeded — the parent's transcript said one thing and the record it
     /// could re-read said another. The disk half is
     /// `super::record::mark_completed_on_disk`, the same writer every other
@@ -1169,7 +1169,7 @@ impl SubAgentManager {
             .map(|h| h.is_finished())
     }
 
-    /// How many callers are blocked in [`Self::wait_agent`] on `id` (#1056).
+    /// How many callers are blocked in a bounded `status` read on `id` (#1056).
     ///
     /// Deliberately NOT a field on [`ResolvedAgent`]: that view is also built
     /// from a rehydrated file record, which has no waiters, so a field there
@@ -1214,7 +1214,7 @@ impl SubAgentManager {
     ///
     /// Scoped per parent rather than process-wide for the same reason the
     /// refusal can only be honest per parent: the two verbs that free a slot,
-    /// `wait_agent` and `stop_agent`, resolve ids through
+    /// `status` and `cancel`, resolve ids through
     /// [`Self::resolve`], which refuses an id whose parent differs. A
     /// process-wide count would refuse a parent for slots it cannot free.
     pub fn live_count_for(&self, parent_session_id: Uuid) -> usize {
@@ -1263,8 +1263,7 @@ impl SubAgentManager {
     ///
     /// Returns `None` when there are no non-terminal agents. The block is
     /// appended to the compaction summary so the post-compaction agent can
-    /// still call `wait_agent`, `send_input`, `resume_agent`, and
-    /// `stop_agent` on them (#936).
+    /// still call `status`, `tell`, and `cancel` on them (#936).
     pub fn format_running_for_compaction(&self) -> Option<String> {
         let active: Vec<(String, String, SubAgentState, Uuid)> = {
             let agents = self.agents.read().expect("subagent manager lock poisoned");
