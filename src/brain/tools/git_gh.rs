@@ -120,6 +120,12 @@ const GIT_CONDITIONAL: &[&str] = &[
 
 /// `gh` group/action pairs refused: each creates, edits, closes, merges,
 /// deletes, or otherwise writes something.
+///
+/// Kept SORTED by `(group, action)` with no duplicate pairs, which is not
+/// cosmetic: a sorted table is one where a missing entry is visible (the reader
+/// sees the gap in the run of similar verbs) and a duplicated one is not, and
+/// `git_gh_test.rs` asserts both properties so a hand-added entry lands in the
+/// right place instead of at the bottom.
 const GH_BLOCKED_PAIRS: &[(&str, &str)] = &[
     ("alias", "delete"),
     ("alias", "set"),
@@ -131,8 +137,8 @@ const GH_BLOCKED_PAIRS: &[(&str, &str)] = &[
     // Printing a credential into program output is exfiltration, not inspection.
     ("auth", "token"),
     ("cache", "delete"),
-    ("codespace", "create"),
     ("codespace", "cp"),
+    ("codespace", "create"),
     ("codespace", "delete"),
     ("codespace", "rebuild"),
     ("codespace", "ssh"),
@@ -174,8 +180,8 @@ const GH_BLOCKED_PAIRS: &[(&str, &str)] = &[
     ("pr", "merge"),
     ("pr", "ready"),
     ("pr", "reopen"),
-    ("pr", "review"),
     ("pr", "revert"),
+    ("pr", "review"),
     ("pr", "unlock"),
     ("pr", "update-branch"),
     ("project", "close"),
