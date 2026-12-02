@@ -404,36 +404,3 @@ pub fn truncate_at_line(text: &str, cap: usize) -> String {
     };
     format!("{} …", kept.trim_end())
 }
-
-/// Truncate to at most `cap` CHARACTERS, cutting at the last LINE boundary, and
-/// mark the cut (#1180).
-///
-/// [`truncate_chars`] cuts at an arbitrary character, so a brain rule or any
-/// other prose is cut mid-word: the result reads as complete while it is not,
-/// which is the defect this exists for. A brain file is a set of rules and half
-/// a rule is worse than none — it reads as complete while dropping the qualifier
-/// that made it correct.
-///
-/// The marker is appended rather than woven in, so the caller can tell a cut
-/// from a short section. A single-line input with no newline to cut at falls
-/// back to the character cut; brain sections are multi-line, so the path that
-/// matters never reaches that.
-pub fn truncate_at_line(text: &str, cap: usize) -> String {
-    if text.chars().count() <= cap {
-        return text.to_string();
-    }
-    let byte_end = text
-        .char_indices()
-        .nth(cap)
-        .map(|(i, _)| i)
-        .unwrap_or(text.len());
-    let head = &text[..byte_end];
-    // Prefer the last complete line, but only when something survives it —
-    // a head that is blank before its final newline keeps the character cut
-    // rather than returning nothing.
-    let kept = match head.rfind('\n') {
-        Some(pos) if !head[..pos].trim().is_empty() => &head[..pos],
-        _ => head,
-    };
-    format!("{} …", kept.trim_end())
-}

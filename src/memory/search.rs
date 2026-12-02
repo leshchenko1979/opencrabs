@@ -919,12 +919,16 @@ pub(crate) fn fts_with_or_fallback<T>(
     Ok(hits)
 }
 
-/// Extract a snippet from body text around the first query term match.
-pub(crate) fn extract_snippet(body: &str, query: &str, max_len: usize) -> String {
+/// Byte offset of the first query term that occurs in `body`, or `0`.
+///
+/// The MATCH POLICY half of snippet extraction, kept separate from the window
+/// arithmetic (#1180) because it is the part that differs between callers:
+/// session search centres on the whole query and falls back to the earliest
+/// single term, while this one skips FTS operator words.
+pub(crate) fn first_match_pos(body: &str, query: &str) -> usize {
     let query_lower = query.to_lowercase();
     let body_lower = body.to_lowercase();
 
-    let mut best_pos = 0;
     // Skip FTS operator words: `"in-flight" OR "guard"` would otherwise match
     // the literal `or` that `sanitize_fts_query_or` joins terms with, and the
     // snippet would centre on an arbitrary "or" in the body (#1129).
@@ -934,12 +938,15 @@ pub(crate) fn extract_snippet(body: &str, query: &str, max_len: usize) -> String
             && clean != "or"
             && let Some(pos) = body_lower.find(&clean)
         {
-            best_pos = pos;
-            break;
+            return pos;
         }
     }
+    0
+}
 
-    crate::utils::string::window_around(body, best_pos, max_len)
+/// Extract a snippet from body text around the first query term match.
+pub(crate) fn extract_snippet(body: &str, query: &str, max_len: usize) -> String {
+    crate::utils::string::window_around(body, first_match_pos(body, query), max_len)
 }
 
 /// Budget for the brain snippet: one whole section, heading included (#1180).
@@ -949,7 +956,7 @@ pub(crate) fn extract_snippet(body: &str, query: &str, max_len: usize) -> String
 /// section is chosen WHOLE and then capped, so the failure mode degrades to "a
 /// shorter rule, cut at a line boundary and marked" rather than "a fragment of
 /// one cut mid-word", which is what the 200-character window produced.
-const BRAIN_SNIPPET_CHARS: usize = 500;
+pub(crate) const BRAIN_SNIPPET_CHARS: usize = 500;
 
 /// The snippet for one brain-file hit: the COMPLETE section that matched.
 ///
@@ -966,12 +973,14 @@ const BRAIN_SNIPPET_CHARS: usize = 500;
 /// again would be a second opinion nobody asked for, and a stricter one than the
 /// decision it is second-guessing.
 ///
-/// Falls back to the character window in two cases, and both are deliberate:
-/// a file with no heading at all yields ONE section spanning the whole file,
-/// which is the document rather than a passage; and a query whose terms survive
-/// in no section is a document-level FTS match with nothing to quote. Falling
-/// back keeps the old behaviour exactly where the new one has nothing better to
-/// say, so this can never return less than it used to.
+/// A heading-less file is not special-cased: `split_sections` yields one section
+/// spanning the whole body, so it is capped like any other and can never hand
+/// back the entire document.
+///
+/// The one fallback is a document-level FTS match with NO section containing a
+/// query term — a short token, or a term split across a section boundary. There
+/// is no whole section to quote there, so it centres the shared window on the
+/// first match instead of inventing one.
 pub(crate) fn brain_snippet(body: &str, query: &str) -> String {
     if let Some(section) =
         crate::brain::brain_sections::find_sections_with(body, query, 1, BRAIN_SNIPPET_CHARS, 1)
@@ -979,13 +988,18 @@ pub(crate) fn brain_snippet(body: &str, query: &str) -> String {
             .first()
     {
         let rendered = section.render();
-        // A heading-less file is one section covering everything; quoting it
-        // whole would hand back the entire document as a "snippet".
-        if !section.heading.is_empty() && !rendered.trim().is_empty() {
+        // A heading-less file is ONE section covering the whole body; it still
+        // goes through the same line-boundary cap, so it can never hand back
+        // the entire document.
+        if !rendered.trim().is_empty() {
             return crate::utils::string::truncate_at_line(&rendered, BRAIN_SNIPPET_CHARS);
         }
     }
-    extract_snippet(body, query, BRAIN_SNIPPET_CHARS)
+    // Degenerate case: FTS matched the document but no section contains a query
+    // term (short tokens, or terms that only appear across section boundaries).
+    // There is no whole section to quote, so this centres the shared window on
+    // the first match rather than inventing a section that does not exist.
+    crate::utils::string::window_around(body, first_match_pos(body, query), BRAIN_SNIPPET_CHARS)
 }
 
 // ---------------------------------------------------------------------------

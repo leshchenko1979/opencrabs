@@ -7862,7 +7862,7 @@ impl AgentService {
                             if let Some(hints) = crate::brain::hints::hints_for(
                                 &tool_name,
                                 crate::brain::hints::HintTrigger::Miss,
-                                &format!("{tool_name} tool not found"),
+                                &crate::brain::hints::query_for_error(&tool_name, "tool not found"),
                             )
                             .await
                             {
@@ -8240,7 +8240,9 @@ impl AgentService {
                                         if let Some(hints) = crate::brain::hints::hints_for(
                                             &tool_name,
                                             crate::brain::hints::HintTrigger::Miss,
-                                            &format!("{tool_name} {content}"),
+                                            &crate::brain::hints::query_for_error(
+                                                &tool_name, &content,
+                                            ),
                                         )
                                         .await
                                         {
@@ -8585,7 +8587,7 @@ impl AgentService {
                         if let Some(hints) = crate::brain::hints::hints_for(
                             &tool_name,
                             crate::brain::hints::HintTrigger::Miss,
-                            &format!("{tool_name} {content}"),
+                            &crate::brain::hints::query_for_error(&tool_name, &content),
                         )
                         .await
                         {

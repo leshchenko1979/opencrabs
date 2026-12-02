@@ -322,6 +322,9 @@ impl ToolUseHintWindows {
 /// subcommand. Anything longer is a base64 blob, a URL or a hash, and matching
 /// on it is worthless to BM25 while making the query unreadable in the log.
 const MAX_QUERY_WORD_LEN: usize = 32;
+/// Hard character cap on a query built from call text, use path and miss path
+/// alike, so neither can hand FTS an unbounded string.
+const MAX_QUERY_LEN: usize = 64;
 /// `bash` keeps at most this many command words — enough to say what the command
 /// IS (`git rebase`, `cargo test`), short of describing its arguments.
 const MAX_BASH_QUERY_WORDS: usize = 3;
@@ -416,6 +419,41 @@ pub(crate) fn argument_words(args: &serde_json::Value) -> Vec<String> {
     words
 }
 
+/// Word-shaped tokens of a free-text string, capped at `max`.
+///
+/// Unlike [`bash_words`], a non-word token is SKIPPED rather than ending the
+/// walk. A command line has structure worth respecting — a flag ends the command
+/// words — but an error message is prose, and stopping at its first colon would
+/// throw away everything informative after it.
+pub(crate) fn text_words(text: &str, max: usize) -> Vec<String> {
+    text.split(|c: char| c.is_whitespace() || SHELL_SEPARATORS.contains(&c))
+        .filter(|token| is_query_word(token))
+        .take(max)
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The query a tool MISS earns (#1180): the tool name plus the first few
+/// word-shaped tokens of the error, redacted.
+///
+/// The miss path used to pass the whole error string into FTS. An error can run
+/// to kilobytes — a JSON schema dump, a full command line — and none of that
+/// belongs in a search query: BM25 weights every token, so the payload drowned
+/// the signal and the query line in the log became unreadable.
+///
+/// The cap trades a little specificity for a bounded query. The tool name always
+/// leads, so the tool's own routing notes still fire even when the error text
+/// contributes nothing.
+pub(crate) fn query_for_error(tool: &str, error: &str) -> String {
+    let mut words = vec![tool.to_owned()];
+    words.extend(text_words(error, MAX_BASH_QUERY_WORDS));
+    let query = words.join(" ");
+    let redacted = crate::utils::sanitize::redact_secrets_for_logs(&query).into_owned();
+    // Hard length cap, same 64 as the use path. Redaction can only shorten, but
+    // the cap is applied after it so the bound holds whatever it returns.
+    crate::utils::string::truncate_chars(&redacted, MAX_QUERY_LEN).to_string()
+}
+
 /// The search query a tool call earns (#1180): the tool name plus the words the
 /// CALL itself used, redacted, ending in `usage`.
 ///
@@ -445,5 +483,6 @@ pub(crate) fn query_words(tool: &str, args: &serde_json::Value) -> String {
     }
     words.push("usage".to_owned());
     let query = words.join(" ");
-    crate::utils::sanitize::redact_secrets_for_logs(&query).into_owned()
+    let redacted = crate::utils::sanitize::redact_secrets_for_logs(&query).into_owned();
+    crate::utils::string::truncate_chars(&redacted, MAX_QUERY_LEN).to_string()
 }

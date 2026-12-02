@@ -15,9 +15,17 @@ fn result(path: &str, snippet: &str, rank: f64) -> MemoryResult {
     }
 }
 
+/// `format_hints` now needs the query, because the snippet is a whole section
+/// chosen by it rather than a pre-sliced window (#1180). The tests below pass a
+/// term the fixture snippets contain, so the section pick keeps whatever they
+/// already asserted.
+fn hints(results: &[MemoryResult]) -> Option<String> {
+    format_hints(results, "telegram_send")
+}
+
 #[test]
 fn empty_results_yield_none() {
-    assert_eq!(format_hints(&[]), None);
+    assert_eq!(hints(&[]), None);
 }
 
 #[test]
@@ -26,13 +34,13 @@ fn all_below_threshold_yield_none() {
         result("TOOLS.md", "telegram_send routing", 0.05),
         result("AGENTS.md", "github rules", 0.01),
     ];
-    assert_eq!(format_hints(&results), None);
+    assert_eq!(hints(&results), None);
 }
 
 #[test]
 fn relevant_results_yield_block() {
     let results = vec![result("TOOLS.md", "telegram_send is canonical", 0.9)];
-    let block = format_hints(&results).expect("expected a hint block");
+    let block = hints(&results).expect("expected a hint block");
     assert!(block.contains("relevant brain notes"));
     assert!(block.contains("TOOLS.md"));
     assert!(block.contains("telegram_send is canonical"));
@@ -44,7 +52,7 @@ fn low_rank_results_are_filtered() {
         result("TOOLS.md", "good match", 0.8),
         result("AGENTS.md", "noise", 0.02),
     ];
-    let block = format_hints(&results).expect("expected a hint block");
+    let block = hints(&results).expect("expected a hint block");
     assert!(block.contains("TOOLS.md"));
     assert!(!block.contains("AGENTS.md"));
 }
@@ -56,7 +64,7 @@ fn caps_at_max_snippets() {
         result("AGENTS.md", "two", 0.8),
         result("CODE.md", "three", 0.7),
     ];
-    let block = format_hints(&results).expect("expected a hint block");
+    let block = hints(&results).expect("expected a hint block");
     assert!(block.contains("TOOLS.md"));
     assert!(block.contains("AGENTS.md"));
     assert!(!block.contains("CODE.md"));
@@ -64,11 +72,26 @@ fn caps_at_max_snippets() {
 
 #[test]
 fn truncates_long_snippets() {
-    let long = "y".repeat(600);
+    // A snippet that overruns the per-section cap is cut and MARKED (#1180).
+    // The cut is at a line boundary, so the fixture is multi-line: a single
+    // unbroken run has no line to cut at and would fall back to a character
+    // cut, which is not the path this asserts.
+    let mut long = String::new();
+    for i in 0..200 {
+        long.push_str(&format!("y{i}\n"));
+    }
     let results = vec![result("TOOLS.md", &long, 0.9)];
-    let block = format_hints(&results).expect("expected a hint block");
-    let ys: usize = block.chars().filter(|c| *c == 'y').count();
-    assert_eq!(ys, SNIPPET_CHARS);
+    let block = hints(&results).expect("expected a hint block");
+    assert!(
+        block.trim_end().ends_with('…'),
+        "a truncated snippet is marked as truncated"
+    );
+    let body = block.split("**TOOLS.md**: ").nth(1).unwrap_or_default();
+    assert!(
+        body.chars().count() <= SNIPPET_CHARS + 2,
+        "the per-section cap holds: {} chars",
+        body.chars().count()
+    );
 }
 
 #[test]
@@ -77,15 +100,25 @@ fn caps_whole_block() {
         result("TOOLS.md", &"a".repeat(500), 0.9),
         result("AGENTS.md", &"b".repeat(500), 0.8),
     ];
-    let block = format_hints(&results).expect("expected a hint block");
-    // Whole-block cap: MAX_HINT_CHARS plus the trailing ellipsis.
-    assert!(block.chars().count() <= MAX_HINT_CHARS + 1);
+    let block = hints(&results).expect("expected a hint block");
+    // Whole-block cap: MAX_HINT_CHARS plus the cut marker ` …` (2 chars). The
+    // marker is what distinguishes a capped block from one that simply ended,
+    // so it is part of the contract and not slack (#1180).
+    assert!(
+        block.chars().count() <= MAX_HINT_CHARS + 2,
+        "block of {} chars exceeds the cap",
+        block.chars().count()
+    );
+    assert!(
+        block.trim_end().ends_with('…'),
+        "a capped block says it was capped"
+    );
 }
 
 #[test]
 fn uses_file_name_not_full_path() {
     let results = vec![result("/home/u/.opencrabs/TOOLS.md", "routing", 0.9)];
-    let block = format_hints(&results).expect("expected a hint block");
+    let block = hints(&results).expect("expected a hint block");
     assert!(block.contains("TOOLS.md"));
     assert!(!block.contains("/home/u"));
 }
@@ -100,7 +133,7 @@ fn no_match_query_appends_no_block() {
         result("TOOLS.md", "unrelated", 0.0),
         result("AGENTS.md", "also unrelated", 0.05),
     ];
-    assert_eq!(format_hints(&results), None);
+    assert_eq!(hints(&results), None);
 }
 
 // ── #1170: hints on tool USE, once per distinct tool per window ──
@@ -426,14 +459,38 @@ fn brain_snippet_caps_at_a_line_boundary() {
 }
 
 #[test]
-fn a_heading_less_file_falls_back_to_the_window() {
-    // No heading means one section spanning the whole document: quoting it
-    // whole would hand back the entire file as a "snippet".
-    let body = "Plain text with no headings at all. ".repeat(40);
+fn a_heading_less_file_is_capped_not_dumped_whole() {
+    // No heading means ONE section spanning the whole document. It must still
+    // be capped, or a "snippet" hands back the entire file.
+    let body = "Plain text with no headings at all. ".repeat(400);
     let snippet = crate::memory::search::brain_snippet(&body, "\"plain\"");
     assert!(
-        snippet.chars().count() <= crate::memory::search::BRAIN_SNIPPET_CHARS + 8,
-        "the fallback still respects the cap: {} chars",
+        snippet.chars().count() <= crate::memory::search::BRAIN_SNIPPET_CHARS + 2,
+        "the cap applies to a heading-less file too: {} chars",
         snippet.chars().count()
+    );
+}
+
+#[test]
+fn a_miss_query_is_capped_and_redacted() {
+    // The miss path used to pass the whole error string into FTS. An error can
+    // run to kilobytes, and none of that belongs in a search query (#1180).
+    let long_error = "Error: schema validation failed ".repeat(200);
+    let q = query_for_error("telegram_send", &long_error);
+    assert!(
+        q.chars().count() < 80,
+        "the miss query stays bounded, got {} chars: {q}",
+        q.chars().count()
+    );
+    assert!(
+        q.starts_with("telegram_send"),
+        "the tool name always leads: {q}"
+    );
+
+    let leaky = "Error: request failed with sk-proj-abcdefghijklmnopqrstuvwxyz0123 rejected";
+    let q2 = query_for_error("http_request", &leaky);
+    assert!(
+        !q2.contains("sk-proj-abcdefghijklmnopqrstuvwxyz0123"),
+        "a secret in an error must never reach the query: {q2}"
     );
 }
