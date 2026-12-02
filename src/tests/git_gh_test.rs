@@ -651,8 +651,4 @@ fn the_timeout_is_its_own_per_invocation_budget() {
         "one git/gh invocation is capped at 30s; this is separate from \
          `[agent] codemode_timeout_secs`, which budgets the whole program"
     );
-    assert!(
-        GIT_GH_TIMEOUT_SECS > 0,
-        "a zero timeout would make every call fail immediately"
-    );
 }
