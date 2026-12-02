@@ -566,6 +566,16 @@ struct RunEvidence {
     /// The exit code the child was reaped with, when it finished before the
     /// restart — an exit status measured, not inferred.
     exit_code: Option<i32>,
+    /// Why the run ended, from the status file's finish block (#1173).
+    ///
+    /// This is the field that lets boot say what actually happened instead of
+    /// inferring it from a dead pid. A daemon stop now takes its detached runs
+    /// down itself and stamps `Signalled { origin: Restart }` on the way out,
+    /// so the next boot can name the restart as the cause rather than leaving
+    /// the reader to guess between a crash, an OOM kill and an operator's
+    /// `kill`. `None` is every record written before this field was read, and
+    /// every record whose writer did not know.
+    cause: Option<crate::brain::agent::service::work_status::RunCause>,
 }
 
 impl RunEvidence {
@@ -599,6 +609,13 @@ impl RunEvidence {
                 .as_ref()
                 .and_then(|s| s.finish.as_ref())
                 .and_then(|f| f.code),
+            // #1173: the finish block's cause is what tells a restart kill from
+            // an ordinary death. Read here rather than inferred later, so the
+            // report and the file cannot disagree.
+            cause: status
+                .as_ref()
+                .and_then(|s| s.finish.as_ref())
+                .and_then(|f| f.cause),
         }
     }
 
@@ -613,6 +630,7 @@ impl RunEvidence {
     fn is_empty(&self) -> bool {
         self.pid.is_none()
             && self.exit_code.is_none()
+            && self.cause.is_none()
             && self.output_out.is_none()
             && self.output_err.is_none()
     }
@@ -847,6 +865,15 @@ pub(crate) fn interrupted_message(row: &crate::db::BackgroundTaskRow) -> QueuedU
     if evidence.is_empty() {
         return unknown_outcome_message(row);
     }
+    // #1173: when the shutdown kill recorded a restart signal, the cause is
+    // KNOWN and the report says so in its first sentence. Everything below —
+    // the referenced subjects, the watcher caveat, the capture clause — is the
+    // "we cannot tell" wording for a run nothing observed the end of, and
+    // printing it beside a recorded cause would bury the one fact the reader
+    // needs under four paragraphs about uncertainty.
+    if let Some(message) = restart_kill_message(row, &evidence) {
+        return message;
+    }
     let subjects = referenced_subjects(&row.command);
     let mut context_text = format!(
         "[BACKGROUND TASK INTERRUPTED] `{}` was in flight when OpenCrabs restarted. The command \
@@ -883,6 +910,92 @@ pub(crate) fn interrupted_message(row: &crate::db::BackgroundTaskRow) -> QueuedU
         bg_meta: None,
         history_text: None,
     }
+}
+
+/// The report for a run the shutdown kill took down on the way out (#1173).
+///
+/// `None` means the record does not say a restart signalled this run, and the
+/// caller falls through to the liveness wording it has always used.
+///
+/// This is the arm #966 left open. `SignalOrigin::Restart` was an enum variant
+/// with no write site, because a restart killed the writer along with the
+/// group: nothing in-process survived to stamp it, and boot could say only that
+/// the run was in flight. Now the drain writes the record before the process
+/// exits, so boot reads a measured cause instead of inferring one — and the
+/// message can name the signal and the output path instead of asking the reader
+/// to go and check whether the work is still alive.
+fn restart_kill_message(
+    row: &crate::db::BackgroundTaskRow,
+    evidence: &RunEvidence,
+) -> Option<QueuedUserMessage> {
+    use crate::brain::agent::service::work_status::{GroupState, RunCause, SignalOrigin};
+
+    let RunCause::Signalled {
+        signal,
+        origin: SignalOrigin::Restart,
+        group,
+    } = evidence.cause?
+    else {
+        return None;
+    };
+
+    let output = evidence
+        .output_out
+        .as_deref()
+        .or(evidence.output_err.as_deref())
+        .unwrap_or("(no capture path was recorded)");
+    // The signal name comes from the record's own number, so the text cannot
+    // disagree with the file. `SIGTERM` is the normal case; `SIGKILL` means the
+    // run ignored the request and was escalated.
+    let name = match signal {
+        15 => "SIGTERM",
+        9 => "SIGKILL",
+        _ => "a signal",
+    };
+
+    // The group probe is the difference between "we stopped it" and "we tried
+    // and it may still be running" (#977). Saying the first when the second is
+    // true is the lie this whole file exists to avoid.
+    let (opening, alive_note) = match group {
+        GroupState::Survived { pgid, procs } => {
+            let members = match procs {
+                Some(n) => format!("{n} process(es)"),
+                None => "at least one process".to_string(),
+            };
+            (
+                format!(
+                    "was stopped by the daemon restart ({name}), but its process group {pgid} \
+                     still held {members} when the daemon probed it"
+                ),
+                "\n\nSomething in that group outlived the kill. Check it before assuming the work \
+                 ended — `ps -g <pgid>` or the stop command the run notice named.",
+            )
+        }
+        GroupState::Exited | GroupState::Unknown => {
+            (format!("was stopped by the daemon restart ({name})"), "")
+        }
+    };
+
+    let context_text = format!(
+        "[BACKGROUND TASK STOPPED BY RESTART] `{}` {opening}, output at {output}. The command \
+         was:\n\n```\n{}\n```{alive_note}\n\nThis cause was RECORDED by the shutdown path, not \
+         inferred: the run was still in this daemon's roster when it stopped, so the daemon \
+         signalled it and wrote this terminal record before exiting. Its exit code {} encodes \
+         that signal.",
+        row.label,
+        row.command,
+        128 + signal
+    );
+    Some(QueuedUserMessage {
+        context_text,
+        display_text: format!(
+            "⚠️ Background task stopped by the daemon restart ({name}): {}",
+            row.label
+        ),
+        origin: PushOrigin::Recovery,
+        bg_meta: None,
+        history_text: None,
+    })
 }
 
 /// The report for a run the restart left no evidence about (#913).

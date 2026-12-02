@@ -17,13 +17,14 @@
 //! **before** cancelling (a cancellation that arrives with the flag still clear
 //! is indistinguishable from a user stop, and the tool loop deletes the
 //! recovery row of a turn it believes was abandoned — #481), then cancel, then
-//! wait within a bound, then record, then release the profile locks **last** so
-//! a replacement process cannot claim the profile while this one still has
-//! children unwinding.
+//! wait within a bound, then record, then take the detached runs down, then
+//! release the profile locks **last** so a replacement process cannot claim the
+//! profile while this one still has children unwinding.
 
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::brain::agent::service::background_tasks::{BackgroundTaskManager, KillOutcome};
 use crate::brain::tools::subagent::{DrainOutcome, SubAgentManager};
 
 /// Which signal asked this process to stop.
@@ -120,24 +121,36 @@ pub async fn wait_for_stop_signal() -> StopSignal {
 /// 2. **Drain the children** — cancel, bounded wait, terminal records. See
 ///    [`SubAgentManager::drain_for_shutdown`]. With no live children this is a
 ///    single lock read and an immediate return: no sleep, no log line, no disk.
-/// 3. **Release the profile locks** — last, because a replacement process that
+/// 3. **Take the detached runs down** (#1173) — SIGTERM each run's `setsid`
+///    group, one bounded wait against a single absolute deadline, SIGKILL the
+///    survivors, and a terminal record per run through the same
+///    `write_finish` path the completion uses. This step is HERE, after the
+///    sub-agents and before the locks, for two reasons: a detached run is a
+///    sibling of this unit in its own transient scope, so nothing in systemd
+///    will ever reap it once the process exits (`KillMode=process` reaches only
+///    the main process); and a run still in the roster is a run this process
+///    owns, which stops being true the moment the profile is released.
+/// 4. **Release the profile locks** — last, because a replacement process that
 ///    claims the profile while children are still unwinding would start a
 ///    second set of children over the same session rows.
 ///
 /// Returns the drain outcome for callers that want the counts. The drain logs
 /// its own single-line summary when it had live children, so a caller that
 /// ignores this return value loses nothing and duplicates nothing; with an
-/// empty roster it logs nothing at all.
+/// empty roster it logs nothing at all. The run kill logs its own line under
+/// the same rule, and its counts are returned in [`KillOutcome`].
 pub async fn drain_and_release(
     manager: Option<&Arc<SubAgentManager>>,
-    deadline: Duration,
-) -> DrainOutcome {
+    background: Option<&Arc<BackgroundTaskManager>>,
+    drain_deadline: Duration,
+    kill_grace: Duration,
+) -> (DrainOutcome, KillOutcome) {
     // Step 1.
     crate::brain::agent::service::shutdown::mark_shutting_down();
 
     // Step 2.
     let outcome = match manager {
-        Some(mgr) => mgr.drain_for_shutdown(deadline).await,
+        Some(mgr) => mgr.drain_for_shutdown(drain_deadline).await,
         // No manager was wired (a very early failure, or a build path that
         // never registers sub-agent tools). Nothing to drain; the flag is
         // still raised, which is what the tool loop and the child exit block
@@ -145,8 +158,16 @@ pub async fn drain_and_release(
         None => DrainOutcome::default(),
     };
 
-    // Step 3.
+    // Step 3 (#1173). `None` here is a build path with no background manager —
+    // a daemon whose surface never wired an enqueue route — and it means no
+    // run was ever handed over, so there is nothing to take down.
+    let kill = match background {
+        Some(mgr) => mgr.drain_for_shutdown(kill_grace).await,
+        None => KillOutcome::default(),
+    };
+
+    // Step 4.
     crate::config::profile::release_all_locks();
 
-    outcome
+    (outcome, kill)
 }

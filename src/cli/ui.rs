@@ -2528,15 +2528,46 @@ async fn cmd_chat_inner(
         );
 
         // Ordered drain: raise the flag, cancel the children, wait within the
-        // configured bound, record whatever did not settle, THEN release the
-        // profile locks. Locks last, so a replacement process cannot start a
-        // second set of children over the same session rows while this one is
-        // still unwinding.
+        // configured bound, record whatever did not settle, THEN take the
+        // detached runs down, THEN release the profile locks. Locks last, so a
+        // replacement process cannot start a second set of children over the
+        // same session rows while this one is still unwinding.
         let drain_deadline =
             std::time::Duration::from_secs(config.daemon.shutdown_drain_secs.max(1));
-        // The drain logs its own one-line summary when it had anything to
-        // drain, so nothing is duplicated here.
-        crate::cli::shutdown::drain_and_release(Some(&subagent_manager), drain_deadline).await;
+        // #1173: a detached run is a sibling of this unit in its own transient
+        // scope, so nothing in systemd reaps it once this process exits. The
+        // manager is taken off the service rather than rebuilt: it is the one
+        // that holds the roster, and a fresh one would have nothing to kill.
+        let kill_grace = std::time::Duration::from_secs(config.daemon.shutdown_kill_secs.max(1));
+        // `app.agent_service()`, not the local: `set_agent_service` moved the
+        // Arc into the app above, and the service is where the manager lives.
+        let background = if config.daemon.kill_detached_on_shutdown {
+            app.agent_service().background_manager()
+        } else {
+            // The operator opted out: a job is allowed to outlive the restart.
+            // Said out loud, because the run it leaves behind will never be
+            // watched again and the log is the only place that shows why.
+            if let Some(mgr) = app.agent_service().background_manager() {
+                let live = mgr.all_handles().len();
+                if live > 0 {
+                    tracing::warn!(
+                        target: "background_task",
+                        "kill_detached_on_shutdown = false: leaving {live} detached run(s) \
+                         running across this restart; they will not be watched or reaped"
+                    );
+                }
+            }
+            None
+        };
+        // The drain and the kill each log their own one-line summary when they
+        // had anything to do, so nothing is duplicated here.
+        crate::cli::shutdown::drain_and_release(
+            Some(&subagent_manager),
+            background.as_ref(),
+            drain_deadline,
+            kill_grace,
+        )
+        .await;
         return Ok(());
     }
     // Capture provider/model/tools/skills for the banner; we need these again on

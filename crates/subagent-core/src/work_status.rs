@@ -709,18 +709,27 @@ pub enum RunCause {
 ///   a shell command the lane runs; the harness sees it as an ordinary signal
 ///   from outside this process and keeps no record of having watched the lane
 ///   issue one, so it cannot be told from an operator's kill or an OOM kill.
-/// * [`Restart`](SignalOrigin::Restart) — no write site today. A restart kills
-///   the writer along with the group, so nothing in-process can stamp it, and
-///   the boot-time reader (`restart_recovery::report_interrupted`) can say only
-///   that the run was in flight, not who ended it.
-/// * [`External`](SignalOrigin::External) — stamped at the one construction
-///   site, `background_tasks::cmd_result_from`. Substantiable there, and
-///   STRONGER since #1056: the harness used to have exactly one sender to a
-///   detached run's process group, reached from the ceiling arm — and that
-///   sender, along with the ceiling itself, no longer exists. The harness now
-///   has NO sender to a detached run group at all, so every signal observed at
-///   that site necessarily came from outside this process — exactly what the
-///   variant claims, and no more.
+/// * [`Restart`](SignalOrigin::Restart) — stamped by the daemon's own shutdown
+///   kill (#1173), `background_tasks::BackgroundTaskManager::drain_for_shutdown`.
+///   The objection this variant used to carry — that a restart kills the writer
+///   along with the group, so nothing in-process can stamp it — was true only
+///   while the daemon had no shutdown path at all. It now has one: the drain
+///   signals each run's `setsid` group, writes the terminal record through the
+///   same `write_finish` path the completion uses, and only then exits. So the
+///   record is written by the SENDER, before it goes, and the boot-time reader
+///   (`restart_recovery::interrupted_message`) can name the cause instead of
+///   inferring it. The claim is exact: the process going down sent this signal,
+///   on purpose.
+/// * [`External`](SignalOrigin::External) — stamped at `background_tasks::cmd_result_from`.
+///   Substantiable there, and STRONGER since #1056: the harness used to have
+///   exactly one sender to a detached run's process group, reached from the
+///   ceiling arm — and that sender, along with the ceiling itself, no longer
+///   exists. The one remaining in-process sender is the #1173 shutdown kill,
+///   which stamps its own signal BEFORE it sends it, so the continuation that
+///   later observes that death re-derives `Restart` rather than claiming
+///   `External`. Every signal observed at `cmd_result_from` that is not one of
+///   those therefore came from outside this process — exactly what the variant
+///   claims, and no more.
 /// * [`Unknown`](SignalOrigin::Unknown) — the `Default`, so an absent origin
 ///   (every record written before #966) and any site that cannot tell read as
 ///   it. It renders #786's string byte-for-byte: a record that does not say who
@@ -736,11 +745,11 @@ pub enum SignalOrigin {
     /// the type doc).
     #[serde(rename = "self")]
     Self_,
-    /// A daemon restart took the process group down. No write site today (see
-    /// the type doc).
+    /// A daemon restart took the process group down. Stamped by the shutdown
+    /// kill (#1173) before it signals — see the type doc.
     Restart,
-    /// A sender outside this process — the only origin the harness can
-    /// substantiate, and the one it stamps.
+    /// A sender outside this process — the origin `cmd_result_from` stamps for
+    /// a signal the harness did not send.
     External,
 }
 

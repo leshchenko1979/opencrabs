@@ -240,6 +240,16 @@ pub struct BackgroundTaskManager {
     /// turn idle, so without this the TUI has nothing at all to draw while a
     /// long build runs and the wait looks like a hang (#762).
     runs: Mutex<HashMap<String, RunHandle>>,
+
+    /// Signals this process sent to a run's group on the shutdown path
+    /// (#1173), keyed by run id.
+    ///
+    /// A second map rather than a field on [`RunHandle`] for one reason: the
+    /// roster is read by surfaces that clone whole handles out (`handles_for`,
+    /// `all_handles`), and a kill marker has no meaning to them. It is also
+    /// taken and released on its own, so the drain's snapshot lock is still
+    /// exactly one lock.
+    shutdown_signals: Mutex<HashMap<String, i32>>,
 }
 
 use super::work_status::{
@@ -250,6 +260,7 @@ impl BackgroundTaskManager {
     pub fn new() -> Self {
         Self {
             runs: Mutex::new(HashMap::new()),
+            shutdown_signals: Mutex::new(HashMap::new()),
         }
     }
 
@@ -350,6 +361,288 @@ impl BackgroundTaskManager {
         if let Ok(mut m) = self.runs.lock() {
             m.remove(id);
         }
+        // The shutdown marker is per-run state with the same lifetime as the
+        // roster entry it describes, so it goes with it — otherwise a daemon
+        // that lives for weeks accumulates one entry per run it ever killed.
+        //
+        // Clearing it here is safe because the continuation does not depend on
+        // it: `restart_signal_from_record` reads the same claim back off the
+        // status file the drain wrote (#1173), so a continuation that wakes
+        // after this point still derives `Restart` rather than `External`.
+        // Taken under its OWN lock, never nested inside the roster's: two locks
+        // in a fixed order is a deadlock waiting for a third caller.
+        if let Ok(mut signals) = self.shutdown_signals.lock() {
+            signals.remove(id);
+        }
+    }
+
+    /// Record the signal this process sent to a run's group on the shutdown
+    /// path (#1173).
+    ///
+    /// The drain writes the run's terminal record itself, because the process
+    /// may exit before the continuation task is polled again. But the
+    /// continuation is a second writer of the same record: when it does run it
+    /// derives the cause from the exit status, and a SIGTERM it did not send
+    /// reads there as [`SignalOrigin::External`]. Left alone, the two writers
+    /// would disagree — the drain saying "the restart did this", the
+    /// continuation saying "something outside did this" — and whichever wrote
+    /// last would win. So the drain stamps the signal here first, and
+    /// `continue_detached` re-derives the SAME cause from it: two writers that
+    /// agree by construction rather than by timing.
+    fn mark_shutdown_signal(&self, id: &str, signal: i32) {
+        if let Ok(mut m) = self.shutdown_signals.lock() {
+            m.insert(id.to_string(), signal);
+        }
+    }
+
+    /// The signal the shutdown kill sent to `id`'s group, if it sent one.
+    ///
+    /// Live state only: set by the drain before it signals, cleared with the
+    /// roster entry. [`Self::restart_signal`] is the reader the continuation
+    /// uses, because it also consults the record the drain already wrote.
+    fn shutdown_signal(&self, id: &str) -> Option<i32> {
+        self.shutdown_signals.lock().ok()?.get(id).copied()
+    }
+
+    /// The signal a daemon restart sent to `id`'s group, from either surface
+    /// the shutdown kill writes (#1173).
+    ///
+    /// Two sources, in this order, because the two can be seen in either
+    /// order:
+    ///
+    /// * the live marker, set before the signal goes out — present whenever the
+    ///   continuation runs while the drain is still holding the run;
+    /// * the status file the drain wrote, whose `finish.cause` already says
+    ///   `Signalled { origin: Restart }` — present whenever the drain finished
+    ///   first, which is the common case, since the drain is what woke this
+    ///   task by killing its child.
+    ///
+    /// Without the second source the continuation would see a SIGTERM it did
+    /// not send, derive [`SignalOrigin::External`], and overwrite the drain's
+    /// honest record with a wrong one. This is the read that stops that.
+    fn restart_signal(&self, id: &str) -> Option<i32> {
+        if let Some(signal) = self.shutdown_signal(id) {
+            return Some(signal);
+        }
+        let finish = WorkStatus::read(id)?.finish?;
+        match finish.cause {
+            Some(RunCause::Signalled {
+                signal,
+                origin: SignalOrigin::Restart,
+                ..
+            }) => Some(signal),
+            _ => None,
+        }
+    }
+
+    /// Take this daemon's detached runs down with it, bounded by ONE absolute
+    /// deadline (#1173).
+    ///
+    /// A detached run is spawned under `setsid` inside its own transient scope,
+    /// which makes it a SIBLING of the daemon's unit: the unit's
+    /// `KillMode=process` never reaches it, and the in-memory roster that could
+    /// address it dies with the process. Every restart therefore orphaned its
+    /// runs — still burning the slice's budget, still unwatchable, reaped by
+    /// nobody. This is the reaper, and its authority is the roster: a run still
+    /// in the roster is a run this process owns.
+    ///
+    /// Nothing here matches a NAME or a SLICE. A slice-wide sweep on a shared
+    /// box kills peer lanes; the only handles used are the run ids and the
+    /// `setsid` pgid recorded beside each one.
+    ///
+    /// The shape, and why each part is the way it is:
+    ///
+    /// 1. **One lock, then drop it.** The roster is copied out under a single
+    ///    acquisition and the lock is released BEFORE any probe, signal or
+    ///    sleep. A drain that held the map while signalling would block every
+    ///    surface read for the length of the grace window.
+    /// 2. **Decide purely, then act.** [`kill_plan`] maps the snapshot to
+    ///    steps with no I/O at all, so the decision (unsignalled / already
+    ///    exited / SIGTERM) is testable without spawning anything.
+    /// 3. **One absolute deadline, computed at entry.** The wait is a shared
+    ///    poll loop, never a per-run sleep: N runs must not multiply the grace,
+    ///    because the whole thing has to fit inside the unit's
+    ///    `TimeoutStopUSec`.
+    /// 4. **SIGKILL the survivors, then probe once more.** SIGTERM is a
+    ///    request; a group that traps or ignores it still has to die before the
+    ///    process exits.
+    /// 5. **A terminal record per touched run, through [`write_finish`].**
+    ///    That is the one path that writes the status file AND the
+    ///    `tool_executions` row, so the two cannot disagree. The cause is
+    ///    [`RunCause::Signalled`] with [`SignalOrigin::Restart`] — the signal
+    ///    is ours, on purpose, because the daemon is going down — and `group`
+    ///    is the POST-kill probe, which is the only honest answer to "did the
+    ///    work end".
+    ///
+    /// Free and silent when the roster is empty: one lock acquisition and a
+    /// return, no timer, no log line. A restart with nothing detached is the
+    /// common case and must not look like an event.
+    pub async fn drain_for_shutdown(&self, grace: std::time::Duration) -> KillOutcome {
+        // Step 1: ONE lock, copy, drop.
+        let targets: Vec<RunHandle> = match self.runs.lock() {
+            Ok(m) => m
+                .values()
+                // A mirrored external row (#1776) is a label-only shadow with
+                // no pid: there is nothing to signal, and counting it as
+                // "unsignalled" would report a failure that never existed.
+                .filter(|r| !r.id.starts_with(MIRROR_ID_PREFIX))
+                .cloned()
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+        if targets.is_empty() {
+            return KillOutcome::default();
+        }
+
+        // Computed ONCE, at entry, before a single signal goes out.
+        let deadline = std::time::Instant::now() + grace;
+        let mut outcome = KillOutcome {
+            live: targets.len(),
+            ..KillOutcome::default()
+        };
+
+        // Step 2: probe, then decide. The probe is the same one the record
+        // path uses, so "already exited" here means exactly what it means
+        // there.
+        let probed: Vec<(String, Option<u32>, GroupState)> = targets
+            .iter()
+            .map(|r| (r.id.clone(), r.pid, probe_group(r.pid)))
+            .collect();
+        let plan = kill_plan(&probed);
+
+        // Step 3: SIGTERM, and mark the run first so the continuation — the
+        // other writer of this run's record — derives the same cause.
+        let mut signalled: Vec<(String, u32)> = Vec::new();
+        for step in &plan {
+            match step {
+                KillStep::Unsignalled { .. } => outcome.unsignalled += 1,
+                KillStep::AlreadyExited { .. } => outcome.already_exited += 1,
+                KillStep::Terminate { id, pgid } => {
+                    self.mark_shutdown_signal(id, SIGTERM);
+                    if signal_group(*pgid, SIGTERM) {
+                        signalled.push((id.clone(), *pgid));
+                    } else {
+                        // The group went away between the probe and the
+                        // signal: it is already gone, which is the outcome
+                        // this step wanted. Not an error.
+                        outcome.already_exited += 1;
+                    }
+                }
+                // Escalation steps are never planned in the first pass; the
+                // arm exists so a future change to `kill_plan` cannot silently
+                // SIGKILL something here.
+                KillStep::Kill { .. } => {}
+            }
+        }
+
+        // Step 3b: wait for the whole set against the ONE deadline, re-probing
+        // every 25 ms. A per-run sleep would let ten runs take ten graces.
+        if !signalled.is_empty() {
+            while std::time::Instant::now() < deadline {
+                let alive = signalled
+                    .iter()
+                    .any(|(_, pgid)| !matches!(probe_group(Some(*pgid)), GroupState::Exited));
+                if !alive {
+                    break;
+                }
+                tokio::time::sleep(SHUTDOWN_POLL).await;
+            }
+        }
+
+        // Step 4: anything still standing gets SIGKILL, then one final probe.
+        //
+        // The Kill steps come from the SAME plan (a group that was `Survived`
+        // at entry is planned for escalation), but they are honoured only
+        // against a FRESH probe: a group that exited during the grace window
+        // must not be sent a SIGKILL, and the plan cannot know that on its own.
+        let mut killed: Vec<String> = Vec::new();
+        for step in &plan {
+            let KillStep::Kill { id, pgid } = step else {
+                continue;
+            };
+            if !signalled.iter().any(|(sid, _)| sid == id) {
+                continue;
+            }
+            if matches!(probe_group(Some(*pgid)), GroupState::Exited) {
+                continue;
+            }
+            self.mark_shutdown_signal(id, SIGKILL);
+            signal_group(*pgid, SIGKILL);
+            killed.push(id.clone());
+        }
+        if !killed.is_empty() {
+            // A SIGKILL is not instantaneous on a group: give the kernel one
+            // poll interval to reap before the record states the outcome.
+            tokio::time::sleep(SHUTDOWN_POLL).await;
+        }
+
+        // Step 5: one terminal record per run this drain actually signalled,
+        // and its roster entry dropped. A run that was never signalled keeps
+        // its own record: claiming a signal nobody sent is the lie #966 and
+        // #977 exist to prevent.
+        for run in &targets {
+            let Some(pgid) = run.pid.filter(|p| *p != 0) else {
+                continue;
+            };
+            if !signalled.iter().any(|(id, _)| *id == run.id) {
+                continue;
+            }
+            let signal = if killed.contains(&run.id) {
+                SIGKILL
+            } else {
+                SIGTERM
+            };
+            let group = probe_group(Some(pgid));
+            match group {
+                GroupState::Survived { .. } => outcome.survived += 1,
+                GroupState::Exited | GroupState::Unknown => {
+                    if killed.contains(&run.id) {
+                        outcome.killed += 1;
+                    } else {
+                        outcome.terminated += 1;
+                    }
+                }
+            }
+            let result = CmdResult {
+                // A signalled run did not succeed, and its `code` is the
+                // shell encoding of the signal rather than any code the
+                // command produced.
+                success: false,
+                code: 128 + signal,
+                cause: RunCause::Signalled {
+                    signal,
+                    origin: SignalOrigin::Restart,
+                    group,
+                },
+                output: capture_snapshot(&run.id),
+            };
+            write_finish(
+                &run.id,
+                &run.session_id,
+                &run.label,
+                &run.command,
+                run.started.elapsed().as_secs_f32(),
+                &result,
+            );
+            self.finish_run(&run.id);
+        }
+
+        // One line, and only when there was something to say. The counts are
+        // the whole report: a survived group is the one number an operator
+        // must see, because it means the process is about to exit with work
+        // still alive.
+        tracing::warn!(
+            target: "background_task",
+            "Shutdown kill: {} run(s) on the roster, {} terminated, {} SIGKILLed, {} still \
+             alive after the {:?} grace, {} with no recorded pid, {} already gone",
+            outcome.live,
+            outcome.terminated,
+            outcome.killed,
+            outcome.survived,
+            outcome.unsignalled,
+            outcome.already_exited
+        );
+        outcome
     }
 
     /// Record the pid on a run reserved before it had one (#692).
@@ -1492,6 +1785,180 @@ fn probe_group_on(_pgid: u32) -> GroupState {
     GroupState::Unknown
 }
 
+// ── #1173: the shutdown kill ────────────────────────────────────────────────
+
+/// `SIGTERM`, spelled once so the record and the signal cannot disagree.
+#[cfg(unix)]
+const SIGTERM: i32 = libc::SIGTERM;
+#[cfg(not(unix))]
+const SIGTERM: i32 = 15;
+
+/// `SIGKILL`, the escalation for a group that ignores SIGTERM.
+#[cfg(unix)]
+const SIGKILL: i32 = libc::SIGKILL;
+#[cfg(not(unix))]
+const SIGKILL: i32 = 9;
+
+/// How often the shutdown kill re-probes while waiting for a group to go.
+///
+/// 25 ms is short enough that a run which exits promptly is recorded as
+/// terminated rather than waited out, and long enough that a hundred runs cost
+/// 40 `/proc` scans a second rather than thousands.
+const SHUTDOWN_POLL: std::time::Duration = std::time::Duration::from_millis(25);
+
+/// One run as the drain saw it: its id, the pid recorded for it, and what the
+/// probe said about its group.
+///
+/// The probe result is carried IN rather than taken by [`kill_plan`], which is
+/// what makes the planner pure: it decides from a snapshot and touches no
+/// process, so its cases run without spawning anything.
+pub(crate) type ProbedRun = (String, Option<u32>, GroupState);
+
+/// One step the shutdown kill will take for one run (#1173).
+///
+/// The three kinds are the whole decision, and keeping them distinct is the
+/// point: "we never had a pid" is not "it was already gone", and neither is
+/// "we signalled it".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KillStep {
+    /// No usable pid was recorded, so nothing can be signalled. The run is
+    /// counted, never claimed as killed — an absent handle must not read as a
+    /// successful one.
+    Unsignalled {
+        /// The run this step is about.
+        id: String,
+    },
+    /// The probe found the group already empty: the work ended on its own, and
+    /// a signal would be a fiction. Nothing is sent.
+    AlreadyExited {
+        /// The run this step is about.
+        id: String,
+    },
+    /// Send `SIGTERM` to the process group. The recorded pid IS the pgid —
+    /// the child was spawned under `setsid` — so the group form reaches the
+    /// whole tree, including a descendant that re-parented to init.
+    Terminate {
+        /// The run this step is about.
+        id: String,
+        /// The process group to signal.
+        pgid: u32,
+    },
+    /// Escalate to `SIGKILL`: the group was still standing when the grace
+    /// expired. Planned up front beside its [`KillStep::Terminate`] so the
+    /// escalation is visible in the plan, and honoured at runtime only against
+    /// a FRESH probe — a group that exited during the grace is never killed.
+    Kill {
+        /// The run this step is about.
+        id: String,
+        /// The process group to signal.
+        pgid: u32,
+    },
+}
+
+/// Decide what the shutdown kill will do, from a roster snapshot (#1173).
+///
+/// Pure: no I/O, no clock, no process. That is what lets the three cases —
+/// no pid, already exited, SIGTERM-ignoring — be pinned without spawning
+/// anything, which matters because the runtime path needs a real process tree
+/// to exercise and the decision is where the mistakes live.
+///
+/// A surviving group is planned TWICE, `Terminate` then `Kill`, in that order:
+/// the first pass asks, the second (honoured only if a re-probe still finds
+/// the group) insists.
+pub(crate) fn kill_plan(runs: &[ProbedRun]) -> Vec<KillStep> {
+    let mut plan = Vec::with_capacity(runs.len() * 2);
+    for (id, pid, state) in runs {
+        let Some(pgid) = pid.filter(|p| *p != 0) else {
+            plan.push(KillStep::Unsignalled { id: id.clone() });
+            continue;
+        };
+        match state {
+            GroupState::Exited => plan.push(KillStep::AlreadyExited { id: id.clone() }),
+            // `Unknown` is NOT `Exited`: the platform could not look, so the
+            // group may well be alive. Signalling it is the safe direction —
+            // a SIGTERM to a group that is already gone is a no-op, and the
+            // alternative leaves work running that we own.
+            GroupState::Survived { .. } | GroupState::Unknown => {
+                plan.push(KillStep::Terminate {
+                    id: id.clone(),
+                    pgid,
+                });
+                plan.push(KillStep::Kill {
+                    id: id.clone(),
+                    pgid,
+                });
+            }
+        }
+    }
+    plan
+}
+
+/// What the shutdown kill found and did (#1173).
+///
+/// Every field is exact, and `survived` is the one an operator must see: it
+/// counts groups still holding members AFTER the escalation, i.e. work this
+/// process is about to exit behind.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct KillOutcome {
+    /// Runs on the roster when the kill began.
+    pub live: usize,
+    /// Groups that ended after `SIGTERM`.
+    pub terminated: usize,
+    /// Groups that needed `SIGKILL`.
+    pub killed: usize,
+    /// Groups still holding members after the escalation.
+    pub survived: usize,
+    /// Runs with no recorded pid, which could not be signalled at all.
+    pub unsignalled: usize,
+    /// Runs whose group had already gone when it was probed.
+    pub already_exited: usize,
+}
+
+/// Send `signal` to a process group, reporting whether it was delivered.
+///
+/// `false` means the group no longer exists (`ESRCH`) — the outcome the caller
+/// wanted anyway, and never an error. Any other failure (`EPERM` on a group we
+/// may not signal, most likely) is also `false`: the group is still there, and
+/// the caller's final probe will say so, which is the honest record.
+#[cfg(unix)]
+fn signal_group(pgid: u32, signal: i32) -> bool {
+    // SAFETY: kill(2) with a negative pid names the process group; it touches
+    // no memory this program owns.
+    unsafe { libc::kill(-(pgid as libc::pid_t), signal) == 0 }
+}
+
+/// No POSIX process groups on this platform: nothing can be signalled, so the
+/// kill reports every group as undelivered and the record keeps the truth that
+/// no signal was sent.
+#[cfg(not(unix))]
+fn signal_group(_pgid: u32, _signal: i32) -> bool {
+    false
+}
+
+/// What a run's captures hold right now, for the terminal record (#1173).
+///
+/// The record's `output_bytes` is the only size the completion path reports,
+/// and the drain writes that record before the process exits — so it reads the
+/// files rather than reporting `0`, which would claim the run produced nothing
+/// when it may have produced megabytes. A missing file reads as empty: the run
+/// was signalled before it wrote anything, which is a real state.
+fn capture_snapshot(id: &str) -> String {
+    use crate::brain::agent::service::work_status::command_output_path;
+    let mut out = String::new();
+    for stderr in [false, true] {
+        if let Ok(bytes) = std::fs::read(command_output_path(id, stderr)) {
+            if bytes.is_empty() {
+                continue;
+            }
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(&String::from_utf8_lossy(&bytes));
+        }
+    }
+    out
+}
+
 /// Join a run's two captures into one body: stdout first, stderr appended only
 /// when it carries anything.
 ///
@@ -2015,7 +2482,7 @@ async fn continue_detached(
         Ok(status) => {
             let stdout = collect_capture(out_reader, &out_path).await;
             let stderr = collect_capture(err_reader, &err_path).await;
-            cmd_result_from(
+            let mut result = cmd_result_from(
                 &std::process::Output {
                     status,
                     stdout,
@@ -2024,7 +2491,25 @@ async fn continue_detached(
                 // The pid doubles as the pgid (`setsid` spawn), so the probe
                 // has a real group to look at (#977).
                 pid,
-            )
+            );
+            // #1173: this run's record has TWO writers. The shutdown kill
+            // stamps the terminal record itself, because this task may never be
+            // polled again before the process exits — and when it IS polled, the
+            // wait sees a SIGTERM this process sent and would derive
+            // `External` from it, which is the opposite claim. So the claim is
+            // read back (live marker first, then the record the drain already
+            // wrote) and the cause re-derived from it: two writers that agree,
+            // instead of two that race.
+            if let Some(signal) = this.restart_signal(&id) {
+                result.cause = RunCause::Signalled {
+                    signal,
+                    origin: SignalOrigin::Restart,
+                    group: probe_group(pid),
+                };
+                result.code = 128 + signal;
+                result.success = false;
+            }
+            result
         }
         Err(e) => {
             // Distinct from a command that ran and failed: nothing executed at

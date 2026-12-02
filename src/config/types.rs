@@ -373,11 +373,57 @@ pub struct DaemonConfig {
     /// `TimeoutStopSec=90`, so a restart still looks prompt to the operator.
     #[serde(default = "default_shutdown_drain_secs")]
     pub shutdown_drain_secs: u64,
+
+    /// How long the shutdown kill may spend taking detached runs down before
+    /// it SIGKILLs whatever is left (#1173).
+    ///
+    /// A detached run is spawned under `setsid` inside its own transient scope
+    /// (`systemd-run --user --scope --slice=oc-tasks.slice`), which makes it a
+    /// **sibling** of this unit rather than a child: the unit's
+    /// `KillMode=process` signals only the main process, so nothing in systemd
+    /// ever reaps a run once the daemon exits. Without this the runs
+    /// accumulate — measured at 46 tasks / 640 MB across two weeks of
+    /// restarts — and each one is unwatchable, because the roster that could
+    /// address it dies with the process.
+    ///
+    /// Five seconds is a grace for a process to close its own sockets and
+    /// files, not a budget for finishing work: a run still alive at the
+    /// deadline gets `SIGKILL`. It is deliberately SHORT and separate from
+    /// [`Self::shutdown_drain_secs`] because the two bound different things —
+    /// a sub-agent may be mid-tool-call and worth waiting for, while a detached
+    /// run has already been told to stop and has no reason to linger.
+    ///
+    /// Both budgets are spent inside the unit's `TimeoutStopUSec=1min 30s`;
+    /// `shutdown_budget_fits_stop_timeout` pins the sum so a raised default
+    /// cannot silently outlive the stop timeout and get SIGKILLed by systemd
+    /// mid-shutdown.
+    #[serde(default = "default_shutdown_kill_secs")]
+    pub shutdown_kill_secs: u64,
+
+    /// Whether a daemon stop takes its detached runs down with it (#1173).
+    ///
+    /// `true` is the default because a run still in the roster is a run this
+    /// process owns, and leaving it behind orphans it: no reaper, no watcher,
+    /// and its slice budget spent forever. `false` is for the operator who
+    /// deliberately wants a job to survive the restart.
+    ///
+    /// The escape for a job that must outlive a restart is NOT this flag — it
+    /// is to arm the job as its own `systemd-run` scope or unit, so it never
+    /// enters this roster at all. Everything the harness ships that must
+    /// survive (the ship chain, the swap handoff, the evolve restart timer)
+    /// already does exactly that.
+    #[serde(default = "default_true")]
+    pub kill_detached_on_shutdown: bool,
 }
 
 /// Default for [`DaemonConfig::shutdown_drain_secs`] (#1086).
 fn default_shutdown_drain_secs() -> u64 {
     8
+}
+
+/// Default for [`DaemonConfig::shutdown_kill_secs`] (#1173).
+fn default_shutdown_kill_secs() -> u64 {
+    5
 }
 
 impl Default for DaemonConfig {
@@ -386,6 +432,8 @@ impl Default for DaemonConfig {
             health_port: None,
             adopt_profiles: true,
             shutdown_drain_secs: default_shutdown_drain_secs(),
+            shutdown_kill_secs: default_shutdown_kill_secs(),
+            kill_detached_on_shutdown: true,
         }
     }
 }
