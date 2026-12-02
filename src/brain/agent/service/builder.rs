@@ -447,6 +447,25 @@ pub struct AgentService {
     pub(super) tool_health_cache:
         std::sync::Arc<std::sync::RwLock<super::feedback::ToolHealthCache>>,
 
+    /// Per-session tool-USE hint windows (#1170).
+    ///
+    /// The miss-path hints (#767) are unlimited: a tool call that fails gets
+    /// guidance every time, because that is the moment it is needed. Guidance
+    /// on a call that SUCCEEDED has no such claim, so it is windowed: one
+    /// block per distinct tool, at most `MAX_TOOL_USE_HINTS` (3) tools per
+    /// window, and the window restarts at every compaction. That bounds hint
+    /// context at ≈2.7 KB per window regardless of session length.
+    ///
+    /// Keyed per session so two concurrent sessions never consume each
+    /// other's slots. The window lives here rather than in the per-turn
+    /// context because the context is reloaded from the DB each turn while
+    /// the window must span turns up to the compaction boundary.
+    ///
+    /// The guard inside is synchronous and never held across an await — see
+    /// `crate::brain::hints::ToolUseHintWindows`, which matches the
+    /// `std::sync::RwLock<HashMap<..>>` convention of its siblings above.
+    pub(super) tool_use_hint_windows: crate::brain::hints::ToolUseHintWindows,
+
     /// Service context for database operations
     pub(super) context: ServiceContext,
 
@@ -819,6 +838,7 @@ impl AgentService {
             tool_health_cache: std::sync::Arc::new(std::sync::RwLock::new(
                 super::feedback::ToolHealthCache::default(),
             )),
+            tool_use_hint_windows: crate::brain::hints::ToolUseHintWindows::default(),
             context,
             tool_registry: {
                 let mut registry = ToolRegistry::new();

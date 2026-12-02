@@ -739,6 +739,39 @@ pub(crate) fn refuse_aux_discards_of_active_skills(manifest: &ContextManifest) -
 }
 
 impl AgentService {
+    /// Hint block for a tool call that SUCCEEDED (#1170), or `None` when this
+    /// call gets none.
+    ///
+    /// Claims a slot in the session's tool-use window first, then — only on a
+    /// claim — pays for the FTS read. That order matters: a repeat use, a
+    /// failure, or a window already at `MAX_TOOL_USE_HINTS` costs one set
+    /// lookup and no query at all. The window guard is dropped before the
+    /// await, so no lock is ever held across a point where the task can be
+    /// suspended.
+    ///
+    /// A failed call returns `None` without touching the window: it already
+    /// gets its own unlimited miss-path hint, and it must not burn one of the
+    /// three use-path slots.
+    pub(super) async fn tool_use_hint(
+        &self,
+        session_id: Uuid,
+        tool_name: &str,
+        success: bool,
+    ) -> Option<String> {
+        if !self
+            .tool_use_hint_windows
+            .claim(session_id, tool_name, success)
+        {
+            return None;
+        }
+        crate::brain::hints::hints_for(
+            tool_name,
+            crate::brain::hints::HintTrigger::Success,
+            &format!("{tool_name} usage"),
+        )
+        .await
+    }
+
     /// Build the post-compaction continuation prompt for `kind` — the single
     /// construction path shared by all five compaction sites (Regular,
     /// MidLoop, Emergency, PostTool, Manual): continuation body + plan
@@ -817,6 +850,15 @@ impl AgentService {
         marker_suffix: &str,
         persist: bool,
     ) -> Result<()> {
+        // #1170: a compaction is the window boundary for tool-USE hints. All
+        // eight compaction paths route through this helper, so clearing here
+        // cannot be missed by a new site — the same reason the continuation
+        // and its skill stamp live here. After a compaction the model is
+        // working from a summary and may legitimately reach for a tool whose
+        // routing notes were dropped with the messages they rode in on, so
+        // the same tool may surface its guidance again.
+        self.tool_use_hint_windows.reset(session_id);
+
         let marker_content = outcome.marker(marker_suffix);
         message_service
             .create_message(session_id, "user".to_string(), marker_content.clone())
@@ -7911,7 +7953,7 @@ impl AgentService {
                                         // Same reason it must be taken before `images` moves out.
                                         let detached = result.detached_handover();
                                         let images = result.images;
-                                        let content = build_tool_result_content(
+                                        let mut content = build_tool_result_content(
                                             result.success,
                                             result.error,
                                             &result.output,
@@ -8058,6 +8100,19 @@ impl AgentService {
                                                     detached,
                                                 },
                                             );
+                                        }
+                                        // #1170: guidance on USE, not only on failure. The
+                                        // first successful call of each distinct tool in this
+                                        // window carries its routing notes — the moment a tool
+                                        // is first used is when its rules matter, whereas the
+                                        // miss path only ever reaches a session that already got
+                                        // it wrong. Injected into the model-facing content only,
+                                        // same shape as the miss-path sites.
+                                        if let Some(hints) = self
+                                            .tool_use_hint(session_id, &tool_name, success)
+                                            .await
+                                        {
+                                            content.push_str(&hints);
                                         }
                                         tool_results.push(ContentBlock::ToolResult {
                                             tool_use_id: tool_id,
@@ -8298,7 +8353,7 @@ impl AgentService {
                         let detached = result.detached_handover();
                         let images = result.images;
                         let result_output_for_evidence = result.output.clone();
-                        let content =
+                        let mut content =
                             build_tool_result_content(result.success, result.error, &result.output);
 
                         // GRANULAR LOG: Direct tool execution result
@@ -8400,6 +8455,16 @@ impl AgentService {
                                     detached,
                                 },
                             );
+                        }
+                        // #1170: guidance on USE, not only on failure — the
+                        // first successful call of each distinct tool in this
+                        // window carries its routing notes. Same shape as the
+                        // approval-branch site above and the miss-path sites
+                        // below: only the model-facing content is touched.
+                        if let Some(hints) =
+                            self.tool_use_hint(session_id, &tool_name, success).await
+                        {
+                            content.push_str(&hints);
                         }
                         tool_results.push(ContentBlock::ToolResult {
                             tool_use_id: tool_id,

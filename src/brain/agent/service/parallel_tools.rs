@@ -412,9 +412,23 @@ impl super::AgentService {
             }
             let output_summary: String = strip_ansi_output(&o.content).chars().take(2000).collect();
             out.outputs.push((o.success, output_summary));
+            // #1170: the same guidance-on-use injection the sequential
+            // success path performs. This branch is not optional for the
+            // feature: a multi-tool batch of auto-approved tools runs HERE
+            // and the sequential loop never sees it, so omitting this would
+            // mean hints fired only on single-tool turns. The window is
+            // shared with the sequential path, so a tool cannot consume two
+            // slots by appearing in both.
+            let mut content = o.content;
+            if let Some(hints) = self
+                .tool_use_hint(session_id, &o.tool_name, o.success)
+                .await
+            {
+                content.push_str(&hints);
+            }
             out.results.push(ContentBlock::ToolResult {
                 tool_use_id: o.tool_id,
-                content: o.content,
+                content,
                 is_error: Some(!o.success),
             });
             for (media_type, data) in o.images {

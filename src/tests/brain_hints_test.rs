@@ -102,3 +102,103 @@ fn no_match_query_appends_no_block() {
     ];
     assert_eq!(format_hints(&results), None);
 }
+
+// ── #1170: hints on tool USE, once per distinct tool per window ──
+
+#[test]
+fn first_successful_use_emits_and_repeat_does_not() {
+    let mut window = ToolUseHintWindow::default();
+    assert!(
+        window.claim("telegram_send", true),
+        "the first successful use of a tool must claim a slot and emit a hint"
+    );
+    assert!(
+        !window.claim("telegram_send", true),
+        "a second use of the SAME tool must emit nothing"
+    );
+    assert_eq!(window.slots_used(), 1);
+}
+
+#[test]
+fn failed_call_does_not_consume_a_slot() {
+    let mut window = ToolUseHintWindow::default();
+    assert!(
+        !window.claim("bash", false),
+        "a failed call gets its own miss-path hint, never a use-path one"
+    );
+    assert_eq!(window.slots_used(), 0, "a failure must claim no slot");
+    // …and the failure must not have blocked the eventual successful use.
+    assert!(window.claim("bash", true), "the later success still emits");
+}
+
+#[test]
+fn three_tool_cap_holds() {
+    let mut window = ToolUseHintWindow::default();
+    assert!(window.claim("bash", true));
+    assert!(window.claim("read_file", true));
+    assert!(window.claim("github", true));
+    assert_eq!(window.slots_used(), MAX_TOOL_USE_HINTS);
+    assert!(
+        !window.claim("telegram_send", true),
+        "a fourth distinct tool must emit nothing once the window is full"
+    );
+    assert_eq!(
+        window.slots_used(),
+        MAX_TOOL_USE_HINTS,
+        "the cap never grows"
+    );
+}
+
+#[test]
+fn reset_rearms_the_same_tool() {
+    let mut window = ToolUseHintWindow::default();
+    assert!(window.claim("telegram_send", true));
+    assert!(!window.claim("telegram_send", true));
+    window.reset();
+    assert_eq!(window.slots_used(), 0);
+    assert!(
+        window.claim("telegram_send", true),
+        "after the compaction reset the same tool fires again"
+    );
+}
+
+#[test]
+fn sessions_do_not_share_a_window() {
+    let windows = ToolUseHintWindows::default();
+    let a = uuid::Uuid::new_v4();
+    let b = uuid::Uuid::new_v4();
+    assert!(windows.claim(a, "telegram_send", true));
+    assert!(
+        windows.claim(b, "telegram_send", true),
+        "another session has its own window and its own slots"
+    );
+    assert_eq!(windows.slots_used(a), 1);
+    assert_eq!(windows.slots_used(b), 1);
+    // A reset of one session must leave the other untouched.
+    windows.reset(a);
+    assert_eq!(windows.slots_used(a), 0);
+    assert_eq!(windows.slots_used(b), 1);
+}
+
+#[test]
+fn per_session_cap_is_independent() {
+    let windows = ToolUseHintWindows::default();
+    let a = uuid::Uuid::new_v4();
+    let b = uuid::Uuid::new_v4();
+    for tool in ["bash", "read_file", "github"] {
+        assert!(windows.claim(a, tool, true));
+    }
+    assert!(!windows.claim(a, "telegram_send", true), "a is full");
+    assert!(
+        windows.claim(b, "telegram_send", true),
+        "b's window is untouched by a having filled up"
+    );
+}
+
+#[test]
+fn failed_call_never_creates_a_session_entry() {
+    let windows = ToolUseHintWindows::default();
+    let a = uuid::Uuid::new_v4();
+    assert!(!windows.claim(a, "bash", false));
+    assert_eq!(windows.slots_used(a), 0);
+}

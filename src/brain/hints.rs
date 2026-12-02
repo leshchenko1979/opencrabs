@@ -12,11 +12,19 @@
 //! of the result it already gets: no new rule to remember, no extra
 //! `load_brain_file` round-trip.
 //!
+//! #1170 extends the same mechanism to tool USE: the first successful call of
+//! each distinct tool in a window also carries its routing notes, because the
+//! moment a tool is first used is exactly when its rules matter. That path is
+//! windowed (`ToolUseHintWindows`) so a long session cannot accumulate
+//! unbounded hint context; the miss path stays unlimited.
+//!
 //! FTS-only on purpose. Hints ride the critical path of every tool miss, so
 //! they must be sub-millisecond; we skip vector embeddings and RRF entirely.
 
 use crate::memory::{self, MemoryResult};
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
+use uuid::Uuid;
 
 /// Max snippets injected per hint block. Keeps tool results lean.
 const MAX_SNIPPETS: usize = 2;
@@ -28,9 +36,15 @@ pub(crate) const SNIPPET_CHARS: usize = 500;
 pub(crate) const MAX_HINT_CHARS: usize = 900;
 /// Minimum BM25 rank to trust a match. Below this a hit is noise.
 const MIN_RANK: f64 = 0.1;
+/// #1170: how many DISTINCT tools may each emit one hint block per window.
+/// Worst case 3 × `MAX_HINT_CHARS` ≈ 2.7 KB per window, once — a constant, so
+/// hint context cannot grow with session length.
+pub(crate) const MAX_TOOL_USE_HINTS: usize = 3;
 
 /// Guard: once we learn the FTS store is unavailable, stop retrying on every
-/// tool miss. Set once, read many, no lock on the hot path.
+/// tool miss. Set once, read many, no lock on the hot path. Also the single
+/// availability gate for the tool-use path (#1170) — there is deliberately no
+/// second one.
 static STORE_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
 
 /// Which path asked for a hint block.
@@ -146,4 +160,102 @@ pub(crate) fn format_hints(results: &[MemoryResult]) -> Option<String> {
         return Some(capped);
     }
     Some(block)
+}
+
+/// One session's tool-use hint window: the distinct tool names that have
+/// already consumed a hint slot since the last compaction.
+///
+/// Pure state — no IO, no async — so the windowing rules (once per distinct
+/// tool, capped, failures free) are unit-testable without a live provider.
+#[derive(Debug, Default)]
+pub(crate) struct ToolUseHintWindow {
+    tools: HashSet<String>,
+}
+
+impl ToolUseHintWindow {
+    /// Claim a slot for `tool_name`. Returns `true` when this call should
+    /// carry a hint block: the first SUCCESSFUL use of a tool not yet in the
+    /// window, while the window still has room.
+    ///
+    /// A failed call claims nothing — it already gets its own unlimited
+    /// miss-path hint, so it must not burn one of the three use-path slots.
+    pub(crate) fn claim(&mut self, tool_name: &str, success: bool) -> bool {
+        if !success || self.tools.contains(tool_name) || self.tools.len() >= MAX_TOOL_USE_HINTS {
+            return false;
+        }
+        self.tools.insert(tool_name.to_owned());
+        true
+    }
+
+    /// How many slots this window has consumed. Test-only: production reads
+    /// the window through `claim`, never by inspecting its size.
+    #[cfg(test)]
+    pub(crate) fn slots_used(&self) -> usize {
+        self.tools.len()
+    }
+
+    /// Drop every claimed slot — the window restarts at the compaction
+    /// boundary, so the next window can surface the same tools again.
+    pub(crate) fn reset(&mut self) {
+        self.tools.clear();
+    }
+}
+
+/// Per-session [`ToolUseHintWindow`]s (#1170).
+///
+/// Keyed by session so concurrent sessions never consume each other's slots.
+/// Synchronous `RwLock`, matching the sibling per-session maps on
+/// `AgentService`: every operation is a short set lookup/insert and the guard
+/// is never held across an await (the caller claims, drops the guard, then
+/// awaits the FTS read).
+#[derive(Debug, Default)]
+pub(crate) struct ToolUseHintWindows {
+    windows: std::sync::RwLock<HashMap<Uuid, ToolUseHintWindow>>,
+}
+
+impl ToolUseHintWindows {
+    /// Claim a slot for `tool_name` in `session_id`'s window. `false` means
+    /// the caller injects nothing — a repeat, a failure, or a full window. A
+    /// failed call does not even create the session's entry.
+    pub(crate) fn claim(&self, session_id: Uuid, tool_name: &str, success: bool) -> bool {
+        if !success {
+            return false;
+        }
+        let mut windows = self
+            .windows
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        windows
+            .entry(session_id)
+            .or_default()
+            .claim(tool_name, success)
+    }
+
+    /// Restart `session_id`'s window. Called from the single compaction choke
+    /// point (`apply_compaction_continuation`), which every compaction path
+    /// routes through, so a reset cannot be missed by a new site.
+    ///
+    /// The entry is cleared in place rather than removed: a session that just
+    /// compacted is about to run more turns, so re-creating the entry on the
+    /// very next tool call would be the common case, not the rare one.
+    pub(crate) fn reset(&self, session_id: Uuid) {
+        let mut windows = self
+            .windows
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(window) = windows.get_mut(&session_id) {
+            window.reset();
+        }
+    }
+
+    /// Slots `session_id` has consumed — test-only introspection.
+    #[cfg(test)]
+    pub(crate) fn slots_used(&self, session_id: Uuid) -> usize {
+        self.windows
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&session_id)
+            .map(|w| w.slots_used())
+            .unwrap_or(0)
+    }
 }
