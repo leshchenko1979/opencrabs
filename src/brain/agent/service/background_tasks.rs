@@ -1743,14 +1743,26 @@ fn probe_group_on(pgid: u32) -> GroupState {
         let Some((_, after_comm)) = stat.rsplit_once(')') else {
             continue;
         };
-        // After the last ')': state, ppid, pgrp, ... — pgrp is index 2.
-        let Some(pgrp) = after_comm
-            .split_whitespace()
-            .nth(2)
-            .and_then(|field| field.parse::<u32>().ok())
-        else {
+        // After the last ')': state, ppid, pgrp, ... — state is index 0,
+        // pgrp is index 2.
+        let mut fields = after_comm.split_whitespace();
+        let state = fields.next().unwrap_or("");
+        let Some(pgrp) = fields.nth(1).and_then(|field| field.parse::<u32>().ok()) else {
             continue;
         };
+        // A ZOMBIE IS NOT A LIVING MEMBER (#1173). Its work has ENDED; it is
+        // only waiting for a parent to reap it, and `/proc/<pid>/stat` still
+        // reports the group it died in. Counting it makes a group whose every
+        // process has finished read as `Survived`, which on the shutdown path
+        // means the drain's one log line tells an operator "still alive" about
+        // work that is already over — and the SIGKILL escalation is aimed at a
+        // process that cannot receive it. `Z` is the ordinary zombie; `X`/`x`
+        // are the transient dead states. The doc on `GroupState::Survived`
+        // promises "at least one member" and `procs` promises "LIVING members
+        // found", so this is the contract the field already claimed.
+        if matches!(state, "Z" | "X" | "x") {
+            continue;
+        }
         if pgrp == pgid {
             members += 1;
         }

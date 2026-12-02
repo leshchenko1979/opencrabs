@@ -1101,6 +1101,70 @@ fn probing_a_reaped_group_finds_nothing() {
     );
 }
 
+/// #1173 — a group whose processes have all DIED but not been reaped reads
+/// `Exited`, not `Survived`.
+///
+/// This is the case the shutdown drain runs into every time: it signals a run's
+/// group, the work ends, and the awaiting task that would `wait()` the child is
+/// on a runtime that is about to stop — so the child is still a ZOMBIE when the
+/// drain probes it. A zombie keeps its pgrp in `/proc/<pid>/stat`, so a naive
+/// member count reports the group as standing.
+///
+/// The consequence is not cosmetic. `survived` is the one number the drain's
+/// log line exists to carry, and it is what tells an operator "the process is
+/// about to exit with work still alive". Counting the dead makes that line lie
+/// on every single shutdown, and aims the SIGKILL escalation at a process that
+/// cannot receive it.
+///
+/// `GroupState::Survived` documents "at least one member" and `procs` documents
+/// "LIVING members found" — so the probe's own contract already excluded this.
+///
+/// The child is killed and deliberately NOT waited: waiting is what reaps it,
+/// and reaping is exactly what must not have happened for the case to exist.
+#[cfg(target_os = "linux")]
+#[test]
+fn probing_a_group_of_unreaped_dead_processes_finds_nothing() {
+    use std::os::unix::process::CommandExt as _;
+
+    let mut cmd = std::process::Command::new("/bin/sh");
+    cmd.arg("-c").arg("sleep 60");
+    cmd.process_group(0);
+    let mut child = cmd.spawn().expect("spawn sh");
+    let pgid = child.id();
+
+    // Alive first, or the assertion below could pass for the wrong reason.
+    assert!(
+        matches!(probe_group(Some(pgid)), GroupState::Survived { .. }),
+        "the fixture must start as a live group"
+    );
+
+    child.kill().expect("SIGKILL the fixture");
+    // Give the kernel a moment to make it a zombie. NOT `wait()`: reaping would
+    // remove the very /proc entry this test is about.
+    for _ in 0..200 {
+        let stat = std::fs::read_to_string(format!("/proc/{pgid}/stat")).unwrap_or_default();
+        let is_zombie = stat
+            .rsplit_once(')')
+            .and_then(|(_, after)| after.split_whitespace().next())
+            .map(|state| state == "Z")
+            .unwrap_or(false);
+        if is_zombie {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    assert_eq!(
+        probe_group(Some(pgid)),
+        GroupState::Exited,
+        "an unreaped dead group is not standing work: a zombie keeps its pgrp \
+         in /proc but has no living member"
+    );
+
+    // Now reap, so the fixture leaves nothing behind.
+    let _ = child.wait();
+}
+
 // ---- #1056: the deadline notice replaces the kill ----
 
 /// The notice's whole job is to be ACTIONABLE: it must name the run, state that

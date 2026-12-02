@@ -786,9 +786,21 @@ pub enum GroupState {
     Unknown,
     /// The probe found no living member in the recorded group.
     Exited,
-    /// The probe found the group still holding at least one member. `procs`
-    /// is the count when the platform reports one, `None` when it can only
-    /// say the group is reachable (`kill(-pgid, 0)` succeeded or said EPERM).
+    /// The probe found the group still holding at least one **living**
+    /// member. `procs` is the count when the platform reports one, `None` when
+    /// it can only say the group is reachable (`kill(-pgid, 0)` succeeded or
+    /// said EPERM).
+    ///
+    /// A ZOMBIE IS NOT A MEMBER (#1173). A process that has died and not yet
+    /// been reaped keeps its pgrp in `/proc/<pid>/stat`, but its work is over —
+    /// it is waiting for a parent, not running. Counting it would make a group
+    /// whose every process has finished read as `Survived`, which is the
+    /// opposite of what this variant is for: the shutdown kill reports
+    /// `survived` as the number of groups it is about to exit behind, and the
+    /// escalation arm aims a `SIGKILL` at what it finds here. Both are wrong
+    /// if the dead are counted, and both are wrong on EVERY shutdown, because
+    /// a signalled run's child is normally a zombie at probe time (the task
+    /// that would reap it is on a runtime that is stopping).
     Survived {
         /// The process group the probe looked at — the run's recorded pid,
         /// which doubles as the pgid because the child was spawned under
