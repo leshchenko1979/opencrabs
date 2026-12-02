@@ -62,8 +62,10 @@ earlier RESULTS: loop over search hits, filter with conditionals, gather what su
 sandbox itself cannot touch the filesystem, import third-party packages, spawn processes, or use \
 `enum`/`logging` (Python subset only) — every capability it has is a bound host function, and the \
 set includes agent verbs that DO write session state (`session_notify`, `spawn_agent`, `tell`, \
-`await`) alongside read-only ones (`cancel`, `status`, `tasks_list`, `task_output`), so a program \
-can act, not only read. Each bound function returns text; a call that fails raises a Python \
+`await`) alongside read-only ones (`cancel`, `status`, `tasks_list`, `task_output`), and the \
+three file writers (`write_file`, `edit_file`, `hashline_edit`) are bound too — each carries its \
+own approval gate, so a writer call is refused unless the run is already approved. A program can \
+act, not only read. Each bound function returns text; a call that fails raises a Python \
 exception you can catch. Every bound call is a REAL tool execution with real cost, so loop over \
 results rather than re-running the same search.";
 
@@ -207,10 +209,11 @@ impl Tool for RunCodeTool {
     }
 
     fn hints(&self) -> ToolHints {
-        // `read_only: false` — because writers ARE bound now. `session_notify`
-        // pushes into another session's queue, `spawn_agent` creates a child,
-        // `tell` starts one again, and `await` records scheduling state. A
-        // program can therefore change session state, so this is a mutator.
+        // `read_only: false` — because writers ARE bound now. `write_file`,
+        // `edit_file` and `hashline_edit` write files; `session_notify` pushes
+        // into another session's queue, `spawn_agent` creates a child, `tell`
+        // starts one again, and `await` records scheduling state. A program can
+        // therefore change files and session state, so this is a mutator.
         //
         // The flag is load-bearing in the other direction from before:
         // `plan_gate.rs` exempts `read_only` tools from its session-`.md` write
@@ -220,13 +223,15 @@ impl Tool for RunCodeTool {
         // together, and why `run_code_is_not_read_only_and_agrees_with_its_bindings`
         // in `codemode_test.rs` fails if either side drifts.
         //
-        // `destructive: false` is accurate — nothing reachable here removes or
-        // overwrites workspace content (`session_notify` is additive, a spawn
-        // creates rather than deletes, and no bound tool touches the plan .md)
-        // — and it is what keeps `classify::is_destructive_hints` false, so the
-        // tool is not gated as a whole. Approval belongs at the per-call
-        // suspension point, where the runtime arguments are visible; each bound
-        // tool applies its OWN policy there.
+        // `destructive: false` is a HINT about the whole tool, and it stays
+        // false deliberately: it is what keeps `classify::is_destructive_hints`
+        // false, so `run_code` itself is not gated as a whole at the call site.
+        // That is correct even though a bound writer CAN overwrite a file,
+        // because the tool does not decide what runs — the per-call suspension
+        // point does, and there each writer's OWN `requires_approval() == true`
+        // is enforced (`execute_bound`). A writer call is refused without
+        // approval; a read is not. Gating `run_code` wholesale here would refuse
+        // the read-only programs this tool exists for.
         //
         // `open_world` because a bound GET reaches the network.
         ToolHints {

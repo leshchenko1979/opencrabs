@@ -5,7 +5,7 @@
 //! A CodeMode program is untrusted code. Every capability it has is a host
 //! function we chose to expose, so the set is the security boundary.
 //!
-//! The boundary has two tiers, and the difference is WHERE the instance comes
+//! The boundary has three tiers, and the difference is WHERE the instance comes
 //! from rather than what it does:
 //!
 //! - **Always bound** ([`ALWAYS_BOUND_TOOL_NAMES`]): six read-only or
@@ -19,6 +19,15 @@
 //!   never constructed here, because they need wiring this module cannot supply
 //!   (`AwaitTool` holds a `SessionBindingRepository`, the sub-agent verbs hold a
 //!   `SubAgentManager`).
+//! - **Bound when the session holds them — the writers**
+//!   ([`WRITER_BOUND_TOOL_NAMES`]): `write_file`, `edit_file` and
+//!   `hashline_edit`. They are resolved from the SAME live registry, for the
+//!   same reason (that is where the real instances live), and they are what
+//!   lets a program finish an edit it discovered rather than hand its findings
+//!   back to the model for a second round-trip. They are NOT narrowed: what
+//!   keeps the gate honest is that each of the three declares
+//!   `requires_approval() == true`, so a bound writer call is refused unless
+//!   the run is already approved ([`execute_bound`]).
 //!
 //! # The no-grandchildren guard
 //!
@@ -42,9 +51,18 @@
 //! `bash` is deliberately absent. Binding `bash` re-imports the entire host
 //! surface the sandbox exists to remove, and the model already has `bash` as a
 //! first-class tool outside CodeMode — inside a program it buys nothing and
-//! costs the whole sandbox. `write_file`, `edit_file` and the other writers are
-//! absent for the same reason, and `run_code` itself is never bound (no
-//! recursion).
+//! costs the whole sandbox. `run_code` itself is never bound (no recursion).
+//!
+//! The three WRITERS (`write_file`, `edit_file`, `hashline_edit`) ARE bound.
+//! They used to be absent for the same reason as `bash`, and that reasoning no
+//! longer holds: a program that discovers what to change can finish the edit
+//! instead of handing its findings back to the model for a second round-trip.
+//! What keeps the boundary honest is not the whitelist keeping the program
+//! file-free — it does not, any more — but that all three declare
+//! `requires_approval() == true`. A bound writer call is therefore refused
+//! unless the run is already approved ([`execute_bound`]), and the refusal
+//! text tells the model to call the writer directly, where a prompt is
+//! possible. The approval gate, not the name list, is the guard.
 //!
 //! One bound tool is narrowed further, because its unrestricted form is not
 //! read-only:
@@ -54,10 +72,11 @@
 //!
 //! `http_request` also declares `requires_approval() == true` for itself, so a
 //! GET inside a program is refused unless the run is already approved
-//! (`ToolExecutionContext::auto_approve`). `spawn_agent` and `tell` do the same,
-//! for the same reason. That is the intended outcome — the alternative is a
-//! prompt the model cannot answer from inside a program — and the refusal text
-//! tells the model to call the tool directly, where a prompt is possible.
+//! (`ToolExecutionContext::auto_approve`). `spawn_agent`, `tell` and all three
+//! WRITERS do the same, for the same reason. That is the intended outcome — the
+//! alternative is a prompt the model cannot answer from inside a program — and
+//! the refusal text tells the model to call the tool directly, where a prompt is
+//! possible.
 //!
 //! `await`'s PARK path ends the caller's turn by returning a result carrying
 //! `end_turn` metadata. A bound call discards metadata (the program receives
@@ -67,13 +86,15 @@
 //! turn does not end here. Prefer calling `await` directly.
 //!
 //! A READ-ONLY child loses `run_code` entirely. `run_code` now declares
-//! `read_only: false` (it can notify, spawn, tell and await), and
+//! `read_only: false` (it can notify, spawn, tell, await — and write files), and
 //! [`restrict_registry_to_read_only`](crate::brain::tools::plan_gate::restrict_registry_to_read_only)
 //! strips every tool whose hint is not `read_only` — so a child spawned under an
 //! Editing parent, or with an explicit read-only grant, does not hold `run_code`
 //! at all. That is the correct direction (a read-only child must not act), and
-//! it costs nothing the child could otherwise do: every tool `run_code` would
-//! bind for it is itself read-only, and the child can call those directly.
+//! it costs nothing the child could otherwise do: every READ tool `run_code`
+//! would bind for it is itself read-only and callable directly, and the writers
+//! it would otherwise bind are exactly the ones the strip removes from the child
+//! registry too — so the two agree, and the strip is what keeps them agreeing.
 
 use crate::brain::tools::error::ToolError;
 use crate::brain::tools::r#trait::{Tool, ToolExecutionContext, ToolResult};
@@ -83,12 +104,13 @@ use std::sync::Arc;
 /// The MAXIMUM set of tool names a CodeMode program may call.
 ///
 /// This is the superset, not the actual bound set. [`bound_tools`] always binds
-/// [`ALWAYS_BOUND_TOOL_NAMES`] and binds a [`REGISTRY_BOUND_TOOL_NAMES`] entry
-/// only when the execution context's live registry resolves it — so the real
-/// bound set is a SUBSET of this list, and it is empty-of-the-second-tier in
-/// contexts with no registry stamped (tests, cron turns).
+/// [`ALWAYS_BOUND_TOOL_NAMES`] and binds a [`REGISTRY_BOUND_TOOL_NAMES`] or
+/// [`WRITER_BOUND_TOOL_NAMES`] entry only when the execution context's live
+/// registry resolves it — so the real bound set is a SUBSET of this list, and
+/// it is empty-of-the-registry-tiers in contexts with no registry stamped
+/// (tests, cron turns).
 ///
-/// Keep this list the union of the two tiers: it is what tests and docs reason
+/// Keep this list the union of its tiers: it is what tests and docs reason
 /// about, and widening the boundary stays a visible, reviewed edit here rather
 /// than an accident elsewhere.
 pub const BOUND_TOOL_NAMES: &[&str] = &[
@@ -108,12 +130,19 @@ pub const BOUND_TOOL_NAMES: &[&str] = &[
     "tell",
     "cancel",
     "status",
+    // ── bound when the live registry holds them: the writers ───────────────
+    "write_file",
+    "edit_file",
+    "hashline_edit",
 ];
 
 /// The tools bound in EVERY context, registry or not.
 ///
 /// All six are unit structs with no dependencies, so binding them cannot fail
-/// and cannot drag in state a test or a cron turn does not have.
+/// and cannot drag in state a test or a cron turn does not have. The three
+/// writers are NOT here: they are resolved from the live registry (see
+/// [`WRITER_BOUND_TOOL_NAMES`]), because a fresh instance would be a second
+/// copy of a tool whose real one already exists in that registry.
 pub const ALWAYS_BOUND_TOOL_NAMES: &[&str] = &[
     "read_file",
     "ls",
@@ -142,14 +171,35 @@ pub const REGISTRY_BOUND_TOOL_NAMES: &[&str] = &[
     "status",
 ];
 
+/// The file writers, bound only when the live registry resolves them.
+///
+/// Resolved from [`ToolExecutionContext::parent_tool_registry`] exactly like
+/// [`REGISTRY_BOUND_TOOL_NAMES`], and for the same structural reason: the
+/// production instances live in that registry (`src/cli/tool_setup.rs`), so
+/// taking the registry's own `Arc` is what keeps one instance authoritative
+/// rather than a second, differently-wired copy.
+///
+/// They are NOT narrowed, and that is deliberate: `write_file`, `edit_file` and
+/// `hashline_edit` each declare `requires_approval() == true`, so
+/// [`execute_bound`] refuses a writer call unless the run is already approved.
+/// The approval gate is the guard here — the whitelist no longer keeps a
+/// program file-free, so claiming it does would be the lie this tier replaces.
+///
+/// A READ-ONLY child does not hold these (they are not `read_only`), so
+/// `restrict_registry_to_read_only` strips them before its `run_code` could
+/// bind them — and the child loses `run_code` itself for the same reason.
+pub const WRITER_BOUND_TOOL_NAMES: &[&str] = &["write_file", "edit_file", "hashline_edit"];
+
 /// A narrowing applied on top of a tool's own behaviour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Restriction {
     /// No extra narrowing: the tool runs exactly as it does outside CodeMode.
     ///
-    /// NOT a read-only claim — several tools bound with `None` modify session
-    /// state (`session_notify`, `spawn_agent`, `tell`, `await`). What keeps a
-    /// program from writing FILES is the whitelist itself, not this variant.
+    /// NOT a read-only claim — several tools bound with `None` modify state
+    /// (`session_notify`, `spawn_agent`, `tell`, `await` write session state;
+    /// `write_file`/`edit_file`/`hashline_edit` write files). What keeps the
+    /// boundary honest is each tool's OWN `requires_approval_for_input`, checked
+    /// in [`execute_bound`] — not this variant, and no longer the name list.
     None,
     /// `http_request`: only `method = "GET"` is allowed.
     GetOnly,
@@ -193,16 +243,17 @@ pub struct BoundTool {
 
 /// Builds the bound registry for THIS execution context.
 ///
-/// Two tiers (see the module docs): the six always-bound tools are constructed
-/// fresh (unit structs, free), and each registry-bound name is RESOLVED from
-/// [`ToolExecutionContext::parent_tool_registry`] rather than constructed —
-/// which both supplies the wiring these tools need and enforces
-/// `ALWAYS_EXCLUDED` for free, because a child's registry has those names
-/// stripped.
+/// Three tiers (see the module docs): the six always-bound tools are constructed
+/// fresh (unit structs, free); each registry-bound agent/task name and each
+/// writer name is RESOLVED from [`ToolExecutionContext::parent_tool_registry`]
+/// rather than constructed — which both supplies the wiring these tools need and
+/// enforces `ALWAYS_EXCLUDED` and the read-only strip for free, because a child's
+/// registry has those names stripped.
 ///
 /// A registry-bound name the context does not resolve is skipped entirely: it
 /// is not bound, and [`preamble`] does not advertise it. That is the whole
-/// no-grandchildren guard.
+/// no-grandchildren guard, and it is also what keeps a read-only child from
+/// reaching a writer.
 #[must_use]
 pub fn bound_tools(context: &ToolExecutionContext) -> Vec<BoundTool> {
     let mut bound = always_bound_tools();
@@ -215,6 +266,20 @@ pub fn bound_tools(context: &ToolExecutionContext) -> Vec<BoundTool> {
     // it does not already hold and cannot spawn grandchildren.
     if let Some(registry) = context.parent_tool_registry.as_ref() {
         for &name in REGISTRY_BOUND_TOOL_NAMES {
+            let Some(tool) = registry.get(name) else {
+                continue;
+            };
+            bound.push(BoundTool {
+                name,
+                tool,
+                restriction: Restriction::None,
+            });
+        }
+        // The writers, resolved the same way and for the same reason: the live
+        // registry is where the real instances live. `Restriction::None` because
+        // the guard is each writer's own `requires_approval() == true`, enforced
+        // in `execute_bound` — not a narrowing here.
+        for &name in WRITER_BOUND_TOOL_NAMES {
             let Some(tool) = registry.get(name) else {
                 continue;
             };
@@ -277,9 +342,9 @@ fn always_bound_tools() -> Vec<BoundTool> {
 
 /// Looks a bound tool up by the name the sandbox called, for this context.
 ///
-/// `None` is the security model: an unbound name — `bash`, `write_file`,
-/// `spawn_agent` in a child, `run_code` — is not in the table, so the drive loop
-/// answers `NotFound` and the sandbox raises `NameError`.
+/// `None` is the security model: an unbound name — `bash`, `write_file` in a
+/// child, `spawn_agent` in a child, `run_code` — is not in the table, so the
+/// drive loop answers `NotFound` and the sandbox raises `NameError`.
 #[must_use]
 pub fn find(name: &str, context: &ToolExecutionContext) -> Option<BoundTool> {
     bound_tools(context).into_iter().find(|b| b.name == name)
@@ -324,15 +389,17 @@ pub fn preamble(context: &ToolExecutionContext) -> String {
 /// one string is shared by the parent and all its children. A per-context
 /// signature list therefore cannot live in the description.
 ///
-/// What the description CAN say honestly is both tiers at once: the six
-/// always-bound signatures in full, then the agent and task verbs named as
-/// conditional. That is the truth on every surface — a parent holds them and a
-/// child does not — and it never promises a function that will raise
+/// What the description CAN say honestly is every tier at once: the six
+/// always-bound signatures in full, then the agent/task verbs and the writers
+/// named as conditional. That is the truth on every surface — a parent holds
+/// them and a child does not — and it never promises a function that will raise
 /// `NameError`. The verbs are named without parameters because seven of the
 /// eight are CORE tools whose schemas already ship in the same request, so the
 /// model can read their parameters there; `session_notify` is the exception
 /// (extended, and absent from headless surfaces entirely), which is exactly why
-/// it is listed as conditional rather than as a signature.
+/// it is listed as conditional rather than as a signature. The writers are
+/// named the same way for the same reason: `write_file`, `edit_file` and
+/// `hashline_edit` are all CORE, so their schemas ride the same request.
 #[must_use]
 pub fn description_preamble() -> String {
     let mut out =
@@ -345,6 +412,12 @@ pub fn description_preamble() -> String {
          session holds none of the spawn/tell/cancel/status/notify verbs and only its own \
          run/task records): {}.\n",
         REGISTRY_BOUND_TOOL_NAMES.join(", ")
+    ));
+    out.push_str(&format!(
+        "\nAlso bound when THIS session holds them, and each REQUIRES APPROVAL per call (a \
+         bound call is refused unless the run is already approved — call the tool directly \
+         instead): {}.\n",
+        WRITER_BOUND_TOOL_NAMES.join(", ")
     ));
     out.push_str(
         "\nSandbox rules:\n\
