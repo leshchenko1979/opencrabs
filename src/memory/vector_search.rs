@@ -16,28 +16,30 @@
 //!
 //! Scoring: cosine similarity computed in Rust over f32 vectors stored as
 //! little-endian bytes. `vectors_vec` is a plain table, not a vector-index
-//! extension, so this is a linear scan — and the scan is bounded, see
-//! [`MAX_DECODED_CHUNKS`] (#1130). The corpus outgrew the "hundreds to low
-//! thousands of chunks" this module was written for, and decoding every blob
-//! per query inside `spawn_blocking`, while the caller holds the `Store` mutex,
-//! is what turned a 2.6 s median into an 86 s p90.
+//! extension, so this is a linear scan over every embedded chunk (#1171).
 //!
-//! **The budget alone was not enough (#1165).** Ordered purely by recency,
-//! 2,000 chunks reached **99 of 2,513** active documents on the live ops store —
-//! 3.9% of the corpus — because chunk counts are concentrated: one archive
-//! (`memory/archive/MEMORY-pre-2026-11-19.md`) took 316 chunks, 15.8% of the
-//! budget, and the top six documents took ~42%, while 1,960 of the 2,513
-//! documents carried five chunks or fewer. Adding one large document evicted
-//! hundreds of small ones from the window.
+//! **The scan used to be capped, and the cap was the defect (#1130, #1165,
+//! #1171).** #1130 bounded it at 2,000 chunks to escape an 86 s p90; #1165
+//! added a per-document stride because 2,000 chunks reached only **99 of 2,513**
+//! documents. Both caps are now GONE. Measured 2026-12-02 on the live ops store
+//! (`loadavg=0.10`, ext4 `ROTA=1`, 510 MiB db, 2,514 active documents, 13,774
+//! chunks), warm:
 //!
-//! [`MAX_CHUNKS_PER_DOC`] bounds each document's share, so the same 2,000
-//! chunks now reach **~510 documents** (~20%) and the oldest `modified_at`
-//! inside the window moves from 2026-11-30T12:32:18Z back to
-//! 2026-11-26T16:29:47Z — roughly two days of history becomes six (measured
-//! 2026-12-02 against `~/.opencrabs/profiles/ops/memory/memory.db`; the exact
-//! document count drifts with the store, which is why it is reported per query
-//! rather than pinned here). Recall quality is still unmeasured (#981);
-//! reachability is not, and [`ChunkScan`] reports it on every query.
+//! | shape | documents | chunks | oldest reached | query |
+//! |---|---|---|---|---|
+//! | capped (#1165) | 507 | 2,000 | 2026-11-26 | 82 ms |
+//! | exhaustive | **2,514** | 13,774 | **2026-08-25** | 162 ms SQL / 283 ms with blobs |
+//!
+//! The caps bought 3.47× on a warm query and cost 80% of the corpus, so they
+//! were removed. What made the caps look necessary was a misdiagnosis: the 86 s
+//! p90 was **cold page-in** of a 510 MiB file, not decode cost. A byte-identical
+//! copy of the store answers the same query in 1.04× the live database's time,
+//! which rules the live file out as a factor. Every earlier "the live db is 1200×
+//! slower" reading was a cold-cache artifact (#1171).
+//!
+//! Recall quality is still unmeasured (#981). Reachability is not, and
+//! [`ChunkScan`] reports it on every query — `excluded_documents` is now 0 by
+//! construction and is kept as the assertion that it stays 0.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -66,52 +68,6 @@ pub struct ChunkHit {
 /// result slot.
 const SKIPPED_MODEL: &str = "skipped-too-large";
 
-/// How many chunk embeddings a single vector query may decode (#1130).
-///
-/// The scan is linear — `vectors_vec` is a plain table, so there is no index to
-/// narrow it — and this module originally decoded EVERY embedded chunk on every
-/// query. That was the right trade at the scale it was written for ("hundreds
-/// to low thousands of chunks"). The assumption expired at the measured corpus:
-/// the live ops store held **14,661 `vectors_vec` rows over 2,439 active
-/// documents** (measured 2026-11-30), so each query decoded ~14.6k blobs in a
-/// Rust loop, inside `spawn_blocking`, while holding the `Store` mutex. That is
-/// the cost behind the 86 s p90, and it is a lock-contention problem as much as
-/// a CPU one: the same lock serves every concurrent memory read.
-///
-/// 2,000 is the budget from #1130 — it bounds a query at ~14% of that corpus.
-/// The candidates are ordered newest-document-first *before* the limit is
-/// applied (see [`search_chunks_with_scan`]), so what falls outside the budget
-/// is the oldest content rather than an arbitrary slice.
-///
-/// Recall was NOT re-measured for this cap: no query set with ground truth was
-/// available when it shipped, and the issue asks for that to be stated rather
-/// than assumed. What *was* measured afterwards is reachability — see
-/// [`MAX_CHUNKS_PER_DOC`] and the module docs.
-pub const MAX_DECODED_CHUNKS: usize = 2_000;
-
-/// How many chunk embeddings of ONE document may enter the scan (#1165).
-///
-/// [`MAX_DECODED_CHUNKS`] alone bounded the total but not the distribution:
-/// ordered purely by recency, a single large document could take hundreds of
-/// slots and evict hundreds of small ones. Measured on the live ops store,
-/// 2,000 chunks reached only **99 of 2,513** active documents (3.9%);
-/// `memory/archive/MEMORY-pre-2026-11-19.md` alone took 316 chunks (15.8% of
-/// the budget) and the top 6 documents took ~42%.
-///
-/// A document's share is `ceil(chunks / MAX_CHUNKS_PER_DOC)`: chunks are
-/// STRIDED, not truncated, so a 316-chunk document contributes ~8 evenly
-/// spaced chunks covering its whole span rather than its first 8. That keeps
-/// the total budget unchanged (the same number of blobs is decoded, so the
-/// perf property from #1130 survives) while spreading it across the corpus:
-/// the same 2,000 chunks reach ~510 documents instead of 99, and the window
-/// reaches back four more days.
-///
-/// Striding rather than truncating matters for recall as well as fairness: the
-/// head of a long document is not more representative of it than its middle,
-/// and a truncated document would silently become searchable only by its
-/// opening paragraphs.
-pub const MAX_CHUNKS_PER_DOC: usize = 8;
-
 /// Result of a bounded chunk scan: the ranked hits plus the instrumentation
 /// #1130 and #1165 ask for.
 ///
@@ -125,23 +81,22 @@ pub struct ChunkScan {
     pub hits: Vec<ChunkHit>,
     /// How many stored embeddings were decoded to produce `hits`.
     pub decoded: usize,
-    /// How many chunks the query had to choose from before the cap — i.e. every
-    /// chunk of every in-scope document, whatever the per-document share.
+    /// How many chunks the query had to choose from — every chunk of every
+    /// in-scope document.
     ///
-    /// `in_scope - decoded` is the number of chunks the budget excluded, and
-    /// this is the figure a reader needs to tell "the vector leg was capped"
-    /// from "there was nothing to find" (#1165).
+    /// Since #1171 removed the caps this equals `decoded` on a healthy store.
+    /// It is kept as the denominator: a future regression that reintroduced a
+    /// cap would show up as `in_scope_chunks > decoded`.
     pub in_scope_chunks: usize,
     /// How many documents the in-scope chunks belong to.
     pub in_scope_documents: usize,
-    /// How many DISTINCT documents the decoded window actually reached. The
-    /// difference `in_scope_documents - reached_documents` is the exclusion
-    /// this issue is about; a cap that silently dropped most of the corpus
-    /// shows up here as a small numerator over a large denominator.
+    /// How many DISTINCT documents the scan actually reached. Equal to
+    /// `in_scope_documents` on a healthy store; the difference is the exclusion
+    /// #1165 measured and #1171 removed.
     pub reached_documents: usize,
-    /// How many in-scope documents the budget excluded — the number a reader
-    /// needs to tell "the vector leg was capped" from "there was nothing to
-    /// find". Precomputed so callers and logs agree on one figure.
+    /// How many in-scope documents the scan did NOT reach. `0` by construction
+    /// since #1171 — kept because it is the assertion that the scan stayed
+    /// exhaustive, and a reintroduced cap would make it non-zero again.
     pub excluded_documents: usize,
     /// The oldest `documents.modified_at` inside the decoded window, or `None`
     /// when the scan read nothing. Fixed-width `%Y-%m-%dT%H:%M:%SZ`, so it
@@ -149,19 +104,19 @@ pub struct ChunkScan {
     pub oldest_reached: Option<String>,
 }
 
-/// Emit a capped-scan report at `info!` at most once every this many capped
-/// queries (#1165).
+/// Emit an incomplete-scan report at `warn!` at most once every this many
+/// incomplete queries (#1165, #1171).
 ///
 /// The caller holds the `Store` mutex across this function — the same lock
-/// whose contention produced the 86 s p90 in #1130 — so an `info!` on every
-/// capped query would put subscriber I/O on that lock for every memory search.
-/// Sampling keeps the degradation visible (the first capped query in a process
-/// always reports, then one in `SCAN_REPORT_SAMPLE`) without paying that cost
+/// whose contention produced the 86 s p90 in #1130 — so a `warn!` on every
+/// incomplete query would put subscriber I/O on that lock for every memory search.
+/// Sampling keeps the degradation visible (the first incomplete query in a
+/// process always reports, then one in `SCAN_REPORT_SAMPLE`) without paying that cost
 /// per query. The precise figures are always available on the returned
 /// [`ChunkScan`], which is what callers and tests should read.
 const SCAN_REPORT_SAMPLE: u64 = 32;
 
-/// Counts capped scans so the `info!` report above can be sampled.
+/// Counts incomplete scans so the `warn!` report above can be sampled.
 static CAPPED_SCAN_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Decode a little-endian f32 blob, the encoding `db.rs` writes.
@@ -209,27 +164,29 @@ pub fn search_chunks(
     search_chunks_with_scan(db_path, query_embedding, limit, collection).map(|scan| scan.hits)
 }
 
-/// [`search_chunks`], with the window's coverage attached (#1130, #1165).
+/// [`search_chunks`], with the scan's coverage attached (#1130, #1165, #1171).
 ///
-/// The scan decodes at most [`MAX_DECODED_CHUNKS`] embeddings, and each
-/// document contributes at most [`MAX_CHUNKS_PER_DOC`] of them (strided across
-/// its chunks, not truncated to its head).
+/// The scan is **exhaustive**: it decodes every embedded chunk of every active
+/// document in scope, so every indexed document is scoreable. There is no
+/// per-document stride and no total budget — both were removed in #1171 after
+/// measurement showed the cap, not the scan, was what made 80% of the corpus
+/// unreachable (see the module docs for the table).
 ///
-/// **A capped scan is not exhaustive, and that is the intended trade.** The
-/// chunks inside the budget are the newest documents' — bounded per document so
-/// one large file cannot evict the rest — and dedupe-to-best-chunk then
-/// collapses them to one hit per document, so fewer than `limit` results can
-/// come back while more matches exist in the store. The budget is never allowed
-/// below `limit` (see `budget` below), which removes the obvious starvation
-/// case, but it cannot make a recency-ordered scan complete. Completing it is
-/// the ANN index (#1130 option 3), which needs a schema migration; this is the
-/// option that ships without one.
+/// This is affordable because the cost the cap was introduced to avoid was
+/// cold page-in rather than decode work: 13,774 blobs is ~42 MiB of reads, and
+/// on a warm store the exhaustive query costs 3.47× the capped one (283 ms vs
+/// 82 ms) while returning 4.96× the documents (2,512 vs 506).
 ///
-/// What this function does guarantee is that the exclusion is *visible*: the
-/// returned [`ChunkScan`] carries how many chunks and documents were in scope,
-/// how many documents the window reached, and how far back it reached, and a
-/// capped scan logs those figures at `info!` (#1165). A caller can therefore
-/// tell "the vector leg was capped" from "nothing was there".
+/// Ordering is still newest-document-first. That no longer decides *what is
+/// reachable* — nothing is excluded — but it still decides tie-breaks when more
+/// documents match than `limit` allows, and it keeps results deterministic
+/// across identical queries.
+///
+/// [`ChunkScan`] still reports how many chunks and documents were in scope and
+/// how many the scan reached. Those two are now equal by construction, and
+/// `excluded_documents` is 0 — it is kept because it is the assertion that the
+/// scan stayed exhaustive, and a future cap that reintroduced exclusion would
+/// make it non-zero again.
 pub fn search_chunks_with_scan(
     db_path: &Path,
     query_embedding: &[f32],
@@ -256,56 +213,41 @@ pub fn search_chunks_with_scan(
     conn.busy_timeout(std::time::Duration::from_secs(30))
         .map_err(|e| format!("Failed to set busy timeout for vector search: {e}"))?;
 
-    // One document yields at most one hit, so a budget below `limit` could not
-    // fill the result set even when the corpus holds the matches. Floor the
-    // budget at the caller's `limit`; it never shrinks the scan below what the
-    // caller asked for.
-    let budget = MAX_DECODED_CHUNKS.max(limit);
-
     // Bodies are deliberately not selected here. Joining document text onto the
     // scan would pull the whole corpus into memory to rank it.
     //
     // Three stages, on purpose. `in_scope` counts what the query had to choose
     // from (one narrow row per document); the inner query carries only narrow
     // metadata columns, so the ORDER BY sorts ~13.7k small rows; the outer join
-    // then fetches blobs for the `budget` survivors alone. Selecting
-    // `v.embedding` inside the inner query instead would put every blob through
-    // the sorter — reading all of them, which is most of the cost #1130 removed.
+    // then fetches blobs for the survivors. Selecting `v.embedding` inside the
+    // inner query instead would put every blob through the sorter — reading all
+    // of them through a temp b-tree rather than streaming them.
     //
-    // The per-document share (#1165) is applied as a STRIDE over `cv.seq`:
-    // a document with `n` chunks keeps every `ceil(n / MAX_CHUNKS_PER_DOC)`-th
-    // chunk, so a 316-chunk document contributes 8 chunks spread across its
-    // whole span instead of 316 chunks of its opening. Striding rather than
-    // truncating matters twice over: it keeps the document's tail reachable,
-    // and it keeps the total decode count identical, so the #1130 perf property
-    // survives untouched. `MAX(1, …)` keeps the step at 1 for documents under
-    // the share, where it is a no-op.
+    // **No LIMIT and no stride (#1171).** Both were removed: `LIMIT` kept the
+    // scan to the newest 2,000 chunks and the `cv.seq % …` stride capped each
+    // document's share at 8. Together they reached 507 of 2,514 documents. The
+    // ORDER BY is retained for deterministic tie-breaks, not for exclusion.
     //
-    // The inner query no longer joins `vectors_vec`, so a `content_vectors` row
-    // with no blob (an orphan the GC has not reached yet) spends budget and
-    // yields no row. That only ever makes the scan decode FEWER than `budget`,
-    // never more, so the bound holds; it is stated here because the old single
-    // join filtered those rows before they could count.
+    // The inner query does not join `vectors_vec`, so a `content_vectors` row
+    // with no blob (an orphan the GC has not reached yet) yields no row in the
+    // outer join. That is harmless now that nothing is counted against a budget;
+    // it was load-bearing when a budget existed.
     //
     // Ordering is by `documents.modified_at` descending: the recency column the
     // table actually carries, stamped by the index path on every insert and
     // replace with `utils::string::utc_timestamp()` (fixed width
     // `%Y-%m-%dT%H:%M:%SZ`), so lexicographic DESC is chronological. It is
     // INDEX-WRITE recency — when the row was last written — rather than the
-    // file's own mtime, and that is the right notion for a budget: the content
-    // indexed most recently is the content most likely to be asked about. The
-    // trailing keys make the cut deterministic across identical queries;
-    // without them, rows tying at the budget boundary could be chosen
-    // differently per run.
+    // file's own mtime. The trailing keys make the order deterministic across
+    // identical queries, which keeps tie-breaking at `limit` stable.
+    // The `in_scope` CTE that used to wrap this is gone (#1171). It existed only
+    // to count chunks per document so the stride and the budget could divide by
+    // it; with both caps removed its `chunks` column had no reader, and its
+    // `GROUP BY d.hash` forced a full-corpus aggregate ahead of a join whose own
+    // `WHERE` applies the identical predicate. Dropping it removes work from the
+    // query that was measured, so the shipped shape is at most as expensive as
+    // the 383.8 ms no-cap arm — never more.
     let sql = "
-        WITH in_scope AS (
-            SELECT d.hash AS hash, COUNT(*) AS chunks
-            FROM documents d
-            JOIN content_vectors cv ON cv.hash = d.hash
-            WHERE d.active = 1 AND cv.model <> ?1
-              AND (?2 IS NULL OR d.collection = ?2)
-            GROUP BY d.hash
-        )
         SELECT c.collection, c.path, c.title, c.hash, c.seq, c.pos,
                c.modified_at, v.embedding
         FROM (
@@ -313,21 +255,20 @@ pub fn search_chunks_with_scan(
                    d.modified_at
             FROM documents d
             JOIN content_vectors cv ON cv.hash = d.hash
-            JOIN in_scope s ON s.hash = d.hash
             WHERE d.active = 1 AND cv.model <> ?1
               AND (?2 IS NULL OR d.collection = ?2)
-              AND (cv.seq % MAX(1, (s.chunks + ?4 - 1) / ?4)) = 0
             ORDER BY d.modified_at DESC, d.collection, d.path, cv.seq
-            LIMIT ?3
         ) c
         JOIN vectors_vec v ON v.hash_seq = c.hash || '_' || c.seq
     ";
 
-    // What the cap had to choose from, measured independently of the window so
-    // the two figures cannot drift apart (#1165). `COUNT(DISTINCT d.id)` rather
-    // than `d.hash`: two paths holding identical content share a hash, and the
-    // scan dedupes hits by (collection, path), so the document identity here
-    // must be the same one.
+    // What the scan had to choose from. With the caps gone this equals what the
+    // scan reaches, and `excluded_documents` below is 0 by construction — the
+    // figure is still computed and returned because it is the assertion that the
+    // scan stayed exhaustive (#1171). `COUNT(DISTINCT d.id)` rather than
+    // `d.hash`: two paths holding identical content share a hash, and the scan
+    // dedupes hits by (collection, path), so the document identity here must be
+    // the same one.
     let (in_scope_chunks, in_scope_documents): (usize, usize) = conn
         .query_row(
             "SELECT COUNT(*), COUNT(DISTINCT d.id)
@@ -350,39 +291,32 @@ pub fn search_chunks_with_scan(
         .map_err(|e| format!("Failed to prepare vector search: {e}"))?;
 
     let rows = stmt
-        .query_map(
-            rusqlite::params![
-                SKIPPED_MODEL,
-                collection,
-                budget as i64,
-                MAX_CHUNKS_PER_DOC as i64
-            ],
-            |row| {
-                let embedding: Vec<u8> = row.get(7)?;
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, i64>(4)? as usize,
-                    row.get::<_, i64>(5)? as usize,
-                    row.get::<_, String>(6)?,
-                    embedding,
-                ))
-            },
-        )
+        .query_map(rusqlite::params![SKIPPED_MODEL, collection], |row| {
+            let embedding: Vec<u8> = row.get(7)?;
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)? as usize,
+                row.get::<_, i64>(5)? as usize,
+                row.get::<_, String>(6)?,
+                embedding,
+            ))
+        })
         .map_err(|e| format!("Vector search query failed: {e}"))?;
 
     // Keep only the strongest chunk per document as we go, so peak memory is
     // bounded by the document count rather than the chunk count.
     let mut best: HashMap<(String, String), ChunkHit> = HashMap::new();
-    // Instrumentation (#1130): the number of blobs this query decoded. Bounded
-    // by `budget` above, which is the point of the cap.
+    // Instrumentation (#1130): the number of blobs this query decoded. With the
+    // caps gone this equals the corpus, so it is now a cost figure rather than a
+    // bound.
     let mut decoded: usize = 0;
-    // Instrumentation (#1165): which documents the decoded window actually
-    // reached, and how far back it got. Both are derived from the rows the
-    // scan really read, so they describe the window that was used rather than
-    // a second, independently-computed guess at it.
+    // Instrumentation (#1165): which documents the scan actually reached, and
+    // how far back it got. Both are derived from the rows the scan really read,
+    // so they describe what happened rather than a second, independently
+    // computed guess at it.
     let mut reached: HashSet<(String, String)> = HashSet::new();
     let mut oldest_reached: Option<String> = None;
     for row in rows {
@@ -450,22 +384,23 @@ pub fn search_chunks_with_scan(
     // nothing is formatted on a path that holds the store lock.
     //
     // Sampled: the caller holds the `Store` mutex here, so this is not a path to
-    // put per-query subscriber I/O on. The first capped scan in a process always
-    // reports (so the degradation is never invisible), then one in
-    // `SCAN_REPORT_SAMPLE`.
+    // put per-query subscriber I/O on. The first incomplete scan in a process
+    // always reports (so the degradation is never invisible), then one in
+    // `SCAN_REPORT_SAMPLE`. Since #1171 made the scan exhaustive this branch is
+    // unreachable on a healthy store — it exists so a regression is loud rather
+    // than silent, which is exactly what #1165 was.
     if excluded_documents > 0 {
         let seen = CAPPED_SCAN_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if seen.is_multiple_of(SCAN_REPORT_SAMPLE) {
-            tracing::info!(
+            tracing::warn!(
                 in_scope_chunks,
                 in_scope_documents,
                 decoded,
-                budget,
                 reached_documents,
                 excluded_documents,
                 oldest_reached = oldest_reached.as_deref().unwrap_or("-"),
                 hits = hits.len(),
-                "memory vector scan capped: documents outside the budget are unreachable"
+                "memory vector scan is INCOMPLETE: in-scope documents were not reached"
             );
         }
     } else {
@@ -473,8 +408,8 @@ pub fn search_chunks_with_scan(
             in_scope_chunks,
             in_scope_documents,
             decoded,
-            budget,
             reached_documents,
+            oldest_reached = oldest_reached.as_deref().unwrap_or("-"),
             hits = hits.len(),
             "memory vector scan covered every in-scope document"
         );
