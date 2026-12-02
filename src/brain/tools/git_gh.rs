@@ -636,7 +636,7 @@ impl Tool for GitGhTool {
          strings). Invokes exactly that binary with the argv, never a shell. Refuses mutating \
          subcommands (push, commit, checkout, pr merge, issue create, gh api POST, …) — those go \
          through `bash` with the owner's approval flow. Reads pass: git log/diff/show/status, \
-         gh pr view, gh issue list, gh api GET. Requires approval."
+         gh pr view, gh issue list, gh api GET. A read-only call still requires approval."
     }
 
     fn input_schema(&self) -> Value {
