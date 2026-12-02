@@ -654,6 +654,22 @@ impl Tool for BashTool {
             return Ok(ToolResult::error(hint.to_string()));
         }
 
+        // Heavy-command guard: a recursive grep / name-based find / `ls -R`
+        // walks the whole tree unbounded and can stall the turn for minutes on
+        // this box (measured: a bare `find /root -name "*.journal"` took 15m47s).
+        // The native grep/glob tools carry the same job with a 30s walk cap,
+        // 500k entry cap and target/node_modules/.git pruning. Refuse ONCE with
+        // a pointer to them; a byte-for-byte repeat is obeyed.
+        //
+        // Deliberately does NOT record into record_bash_outcome: see the warning
+        // in bash_guard.rs — doing so would make check_recent_failure swallow the
+        // repeat and the obey path would never run.
+        if let Some(hint) =
+            crate::brain::tools::bash_guard::check_heavy_bash(context.session_id, &input.command)
+        {
+            return Ok(ToolResult::error(hint));
+        }
+
         // Prepare command for the current platform (one shared source of
         // truth — the same pair every detached/child spawn uses)
         let (shell, shell_arg) = crate::utils::shell::shell_pair();
