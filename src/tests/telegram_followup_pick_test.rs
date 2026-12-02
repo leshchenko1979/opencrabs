@@ -461,3 +461,125 @@ fn go_tier_lines_markdown_renders_119_lines() {
     let single = go_tier_lines(&["первый".to_string()]);
     assert_eq!(single, "**Go: первый?**");
 }
+
+// ── #1175: the zombie keyboard across a restart ─────────────────────────────
+//
+// The #59 rescue kept the dead host shape in a process-local deque and the
+// #597 clear DELETED the durable row in the same call. A restart therefore
+// left every cleared bubble with no known shape, so the strip fell through to
+// the blind markup edit, which on a rich host answers "message is not
+// modified" — the buttons stay rendered and eat taps forever. These tests pin
+// the durable half: the shape must survive into a FRESH state over the same DB.
+
+use crate::db::Database;
+use crate::db::repository::PendingFollowupRepository;
+
+/// A migrated in-memory database. `connect_in_memory` builds NO schema, so a
+/// store-backed test that skips `run_migrations` writes into a missing table
+/// and every persist fails into a `tracing::warn` — the durable half silently
+/// becomes a no-op and the test proves nothing.
+async fn fresh_db() -> Database {
+    let db = Database::connect_in_memory().await.unwrap();
+    db.run_migrations().await.unwrap();
+    db
+}
+
+async fn state_with_store(db: &Database) -> Arc<TelegramState> {
+    let state = Arc::new(TelegramState::new());
+    let repo = PendingFollowupRepository::new(db.pool().clone());
+    state.set_followup_store(repo).await;
+    state
+}
+
+#[tokio::test]
+async fn cleared_keyboard_shape_survives_a_restart() {
+    let db = fresh_db().await;
+    let sid = uuid::Uuid::new_v4();
+
+    // First process: arm a keyboard, attach its merged host, then have the
+    // user send their own message (the #597 clear).
+    let first = state_with_store(&db).await;
+    let token = first
+        .register_pending_followups(sid, vec!["Go".to_string()])
+        .await;
+    first.attach_followup_host(&token, host(4242, true)).await;
+    first.clear_pending_followups(sid).await;
+
+    // Second process over the SAME database — the restart.
+    let second = state_with_store(&db).await;
+    let h = second
+        .peek_stale_host(&token)
+        .await
+        .expect("a cleared keyboard's host shape must survive the restart (#1175)");
+    assert!(h.rich, "the rich flag decides which strip runs");
+    assert_eq!(h.message_id.0, 4242);
+}
+
+#[tokio::test]
+async fn stale_rows_never_hydrate_as_live_buttons() {
+    let db = fresh_db().await;
+    let sid = uuid::Uuid::new_v4();
+
+    let first = state_with_store(&db).await;
+    let token = first
+        .register_pending_followups(sid, vec!["Go".to_string()])
+        .await;
+    first.attach_followup_host(&token, host(7, true)).await;
+    first.clear_pending_followups(sid).await;
+
+    // A restart must NOT bring the retired keyboard back as an armed stash —
+    // a tap would then inject a suggestion the user already moved past.
+    let second = state_with_store(&db).await;
+    assert!(
+        second.peek_followup_host(&token).await.is_none(),
+        "a cleared keyboard must not re-arm at boot (#1175)"
+    );
+    assert!(
+        second.take_pending_followup(&token, 0).await.is_none(),
+        "a cleared keyboard must not be tappable after a restart (#1175)"
+    );
+}
+
+#[tokio::test]
+async fn stripping_retires_the_row_so_the_zombie_stays_dead() {
+    let db = fresh_db().await;
+    let sid = uuid::Uuid::new_v4();
+
+    let first = state_with_store(&db).await;
+    let token = first
+        .register_pending_followups(sid, vec!["Go".to_string()])
+        .await;
+    first.attach_followup_host(&token, host(9, true)).await;
+    first.clear_pending_followups(sid).await;
+
+    // The strip lands, so the record is forgotten...
+    let second = state_with_store(&db).await;
+    assert!(second.peek_stale_host(&token).await.is_some());
+    second.forget_stale_host(&token).await;
+    assert!(second.peek_stale_host(&token).await.is_none());
+
+    // ...and a THIRD process must not resurrect it from disk.
+    let third = state_with_store(&db).await;
+    assert!(
+        third.peek_stale_host(&token).await.is_none(),
+        "a stripped keyboard must not come back on the next boot (#1175)"
+    );
+}
+
+#[tokio::test]
+async fn unmerged_keyboard_leaves_no_stale_row() {
+    let db = fresh_db().await;
+    let sid = uuid::Uuid::new_v4();
+    let state = state_with_store(&db).await;
+    // Armed but the merge never landed: no host, so nothing to strip later.
+    let token = state
+        .register_pending_followups(sid, vec!["Bare".to_string()])
+        .await;
+    state.clear_pending_followups(sid).await;
+
+    let repo = PendingFollowupRepository::new(db.pool().clone());
+    assert!(
+        repo.load_stale(&token).await.unwrap().is_none(),
+        "a keyboard with no merged host must not mint a stale row (#1175)"
+    );
+}

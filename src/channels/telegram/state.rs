@@ -1162,12 +1162,46 @@ impl TelegramState {
     /// strip is confirmed, so repeated taps on the same zombie stay
     /// log-attributable instead of silently degrading to the blind strip.
     pub(crate) async fn peek_stale_host(&self, token: &str) -> Option<MergedHost> {
-        self.stale_hosts
+        if let Some(h) = self
+            .stale_hosts
             .lock()
             .await
             .iter()
             .find(|(t, _)| t == token)
             .map(|(_, h)| h.clone())
+        {
+            return Some(h);
+        }
+        // #1175: the deque is process-local and bounded, so a restart (or an
+        // eviction past STALE_HOST_CAP) used to blind the strip entirely — the
+        // bubble then answered every tap with "message is not modified". The
+        // cleared row is kept on disk for exactly this read; a hit is hydrated
+        // back into the deque so repeat taps stay cheap.
+        let store = self.followup_store.lock().await.clone()?;
+        let host = match store.load_stale(token).await {
+            Ok(Some(h)) => h,
+            Ok(None) => return None,
+            Err(e) => {
+                tracing::warn!(
+                    "Telegram followups: stale-host store lookup failed for {token}: {e}"
+                );
+                return None;
+            }
+        };
+        let merged = MergedHost {
+            message_id: MessageId(host.message_id as i32),
+            html: host.html,
+            rich: host.rich,
+            markdown: host.markdown,
+        };
+        let mut stale = self.stale_hosts.lock().await;
+        if !stale.iter().any(|(t, _)| t == token) {
+            stale.push_back((token.to_string(), merged.clone()));
+            while stale.len() > STALE_HOST_CAP {
+                stale.pop_front();
+            }
+        }
+        Some(merged)
     }
 
     /// #59: current size of the stale-host map (bounded diagnostics).
@@ -1181,11 +1215,23 @@ impl TelegramState {
     /// stripped — repeated taps on the same zombie stay log-attributable and
     /// cannot loop on a record whose buttons are already gone.
     pub(crate) async fn forget_stale_host(&self, token: &str) {
-        let mut stale = self.stale_hosts.lock().await;
-        let before = stale.len();
-        stale.retain(|(t, _)| t != token);
-        if stale.len() < before {
+        let removed = {
+            let mut stale = self.stale_hosts.lock().await;
+            let before = stale.len();
+            stale.retain(|(t, _)| t != token);
+            stale.len() < before
+        };
+        if removed {
             tracing::info!("Telegram followups: forgot stripped stale-host record {token} (#59)");
+        }
+        // #1175: the durable row is exactly what a restart hydrates back into
+        // this deque, so a confirmed strip must retire it too — otherwise the
+        // zombie returns on the next boot.
+        let store = self.followup_store.lock().await.clone();
+        if let Some(store) = store
+            && let Err(e) = store.delete(token).await
+        {
+            tracing::warn!("Telegram followups: stale-host store delete failed for {token}: {e}");
         }
     }
 
@@ -1259,9 +1305,11 @@ impl TelegramState {
         }
         let guard = self.followup_store.lock().await;
         if let Some(store) = guard.as_ref()
-            && let Err(e) = store.delete_session(&session_id.to_string()).await
+            && let Err(e) = store
+                .retire_session(&session_id.to_string(), STALE_HOST_CAP)
+                .await
         {
-            tracing::warn!("Telegram followup store session-clear failed for {session_id}: {e}");
+            tracing::warn!("Telegram followup store session-retire failed for {session_id}: {e}");
         }
         drop(guard);
         if removed > 0 {
@@ -1527,6 +1575,39 @@ impl TelegramState {
                 );
             }
             Err(e) => tracing::warn!("Followup store hydration failed: {e}"),
+        }
+        // #1175: hydrate the STALE host records too. These are the bubbles
+        // whose keyboard was already cleared (#597) but whose buttons still
+        // render inside the body; without them a restart leaves every such
+        // bubble answering taps with "message is not modified" — the zombie.
+        match repo.load_all_stale().await {
+            Ok(rows) => {
+                let mut restored = 0usize;
+                let mut stale = self.stale_hosts.lock().await;
+                for (token, h) in rows {
+                    if stale.iter().any(|(t, _)| t == &token) {
+                        continue;
+                    }
+                    stale.push_back((
+                        token,
+                        MergedHost {
+                            message_id: MessageId(h.message_id as i32),
+                            html: h.html,
+                            rich: h.rich,
+                            markdown: h.markdown,
+                        },
+                    ));
+                    restored += 1;
+                }
+                while stale.len() > STALE_HOST_CAP {
+                    stale.pop_front();
+                }
+                tracing::info!(
+                    target: "telegram",
+                    "Stale-host store hydrated: {restored} zombie keyboard(s) known"
+                );
+            }
+            Err(e) => tracing::warn!("Stale-host store hydration failed: {e}"),
         }
         *self.followup_store.lock().await = Some(repo);
     }

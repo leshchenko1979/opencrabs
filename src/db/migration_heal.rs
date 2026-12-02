@@ -1020,6 +1020,35 @@ pub(crate) fn heal_messages_resolved_model(conn: &rusqlite::Connection) -> rusql
     Ok(true)
 }
 
+/// Create `pending_followups.stale_at` when it is absent (#1175).
+///
+/// `NULL` = the keyboard is still ARMED (hydrated back into the live map at
+/// boot). Non-NULL = the token was cleared by a #597 wipe but its merged-host
+/// bubble still renders buttons inside the body; the row is kept so the stale
+/// strip can find the host shape after a restart. Before this column the
+/// rescued shape lived only in the process-local `stale_hosts` deque (cap 32),
+/// so a restart blinded the strip and the bubble answered every tap with
+/// `message is not modified` — the zombie.
+///
+/// Supplied by a heal rather than a `MIGRATION_SQL` entry for the same reason
+/// as [`heal_messages_resolved_model`]: a new index re-arms the pre-migration
+/// `VACUUM INTO` on every profile (#1034). Historical rows read NULL, which is
+/// correct — a pre-existing row is either armed or already deleted.
+pub(crate) fn heal_pending_followups_stale_at(
+    conn: &rusqlite::Connection,
+) -> rusqlite::Result<bool> {
+    if !has_table(conn, "pending_followups")? || has_column(conn, "pending_followups", "stale_at")?
+    {
+        return Ok(false);
+    }
+    conn.execute_batch("ALTER TABLE pending_followups ADD COLUMN stale_at INTEGER;")?;
+    tracing::info!(
+        "Added pending_followups.stale_at (#1175): a cleared keyboard's host shape now \
+         survives a restart, so the stale strip can still find the bubble."
+    );
+    Ok(true)
+}
+
 /// Create `usage_ledger.resolved_model` when it is absent (#1046).
 ///
 /// The ledger's `model` column holds the REQUESTED id (normalised for `/usage`

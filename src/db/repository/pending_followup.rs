@@ -52,6 +52,12 @@ impl PendingFollowupRepository {
     }
 
     /// Every armed keyboard, for boot hydration.
+    ///
+    /// #1175: `stale_at IS NULL` is load-bearing. A cleared keyboard's row is
+    /// KEPT so its host shape survives a restart, and hydrating one of those
+    /// back into the live map would resurrect buttons that inject a suggestion
+    /// the user already moved past. Stale rows hydrate through
+    /// [`Self::load_all_stale`] instead.
     pub async fn load_all(&self) -> Result<Vec<PendingFollowup>> {
         self.pool
             .get()
@@ -60,7 +66,8 @@ impl PendingFollowupRepository {
             .interact(move |conn| -> Result<Vec<PendingFollowup>> {
                 let mut stmt = conn.prepare(
                     "SELECT token, session_id, options_json, host_message_id, host_html, \
-                     host_rich, host_markdown FROM pending_followups",
+                     host_rich, host_markdown FROM pending_followups \
+                     WHERE stale_at IS NULL",
                 )?;
                 let rows = stmt
                     .query_map([], |row| {
@@ -134,6 +141,7 @@ impl PendingFollowupRepository {
                        host_html = excluded.host_html, \
                        host_rich = excluded.host_rich, \
                        host_markdown = excluded.host_markdown, \
+                       stale_at = NULL, \
                        updated_at = excluded.updated_at",
                     params![token, session_id, options_json, mid, html, rich, markdown],
                 )
@@ -163,23 +171,125 @@ impl PendingFollowupRepository {
         Ok(())
     }
 
-    /// Forget every keyboard belonging to a session (the user sent their own
+    /// Retire every keyboard belonging to a session (the user sent their own
     /// message; all buttons for that session are stale).
-    pub async fn delete_session(&self, session_id: &str) -> Result<()> {
+    ///
+    /// #1175: a host-bearing row is MARKED stale, not deleted. Deleting it was
+    /// the second half of the zombie bug — `clear_pending_followups` rescued
+    /// the host shape into an in-memory deque and then destroyed the only
+    /// durable copy in the same call, so after a restart the strip had nothing
+    /// to match the bubble against. A row whose merge never landed has no host
+    /// and therefore nothing to strip later, so it is deleted outright.
+    pub async fn retire_session(&self, session_id: &str, cap: usize) -> Result<()> {
         let sid = session_id.to_string();
         self.pool
             .get()
             .await
             .context("Failed to get connection")?
-            .interact(move |conn| {
+            .interact(move |conn| -> Result<()> {
                 conn.execute(
-                    "DELETE FROM pending_followups WHERE session_id = ?1",
-                    params![sid],
-                )
+                    "UPDATE pending_followups SET stale_at = strftime('%s','now'), \
+                     updated_at = strftime('%s','now') \
+                     WHERE session_id = ?1 AND host_message_id IS NOT NULL",
+                    params![&sid],
+                )?;
+                conn.execute(
+                    "DELETE FROM pending_followups WHERE session_id = ?1 AND host_message_id IS NULL",
+                    params![&sid],
+                )?;
+                // Bound the stale set the same way the in-memory deque is
+                // bounded (STALE_HOST_CAP): a long-lived process that clears
+                // thousands of keyboards must not grow the table without limit.
+                conn.execute(
+                    "DELETE FROM pending_followups WHERE stale_at IS NOT NULL AND token NOT IN (\
+                       SELECT token FROM pending_followups WHERE stale_at IS NOT NULL \
+                       ORDER BY updated_at DESC, token DESC LIMIT ?1)",
+                    params![cap as i64],
+                )?;
+                Ok(())
             })
             .await
             .map_err(interact_err)?
-            .context("Failed to delete session pending followups")?;
+            .context("Failed to retire session pending followups")?;
         Ok(())
+    }
+
+    /// The host shape of one STALE row, if the dead bubble's keyboard is still
+    /// waiting to be stripped (#1175). `None` for an unknown token or one that
+    /// is still armed — an armed keyboard's shape is read from the live map.
+    pub async fn load_stale(&self, token: &str) -> Result<Option<FollowupHost>> {
+        let token = token.to_string();
+        self.pool
+            .get()
+            .await
+            .context("Failed to get connection")?
+            .interact(move |conn| -> Result<Option<FollowupHost>> {
+                let mut stmt = conn.prepare(
+                    "SELECT host_message_id, host_html, host_rich, host_markdown \
+                     FROM pending_followups WHERE token = ?1 AND stale_at IS NOT NULL",
+                )?;
+                let mut rows = stmt.query(params![token])?;
+                let Some(row) = rows.next()? else {
+                    return Ok(None);
+                };
+                let mid: Option<i64> = row.get(0)?;
+                let Some(message_id) = mid else {
+                    return Ok(None);
+                };
+                Ok(Some(FollowupHost {
+                    message_id,
+                    html: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                    rich: row.get::<_, i64>(2)? != 0,
+                    markdown: row.get(3)?,
+                }))
+            })
+            .await
+            .map_err(interact_err)?
+            .context("Failed to read stale followup host")
+    }
+
+    /// Every stale host record, for boot hydration of the strip cache (#1175).
+    pub async fn load_all_stale(&self) -> Result<Vec<(String, FollowupHost)>> {
+        self.pool
+            .get()
+            .await
+            .context("Failed to get connection")?
+            .interact(move |conn| -> Result<Vec<(String, FollowupHost)>> {
+                let mut stmt = conn.prepare(
+                    "SELECT token, host_message_id, host_html, host_rich, host_markdown \
+                     FROM pending_followups WHERE stale_at IS NOT NULL \
+                     ORDER BY updated_at DESC, token DESC",
+                )?;
+                let rows = stmt
+                    .query_map([], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, Option<i64>>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                            row.get::<_, i64>(3)?,
+                            row.get::<_, Option<String>>(4)?,
+                        ))
+                    })?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                Ok(rows
+                    .into_iter()
+                    .filter_map(|(token, mid, html, rich, markdown)| {
+                        mid.map(|message_id| {
+                            (
+                                token,
+                                FollowupHost {
+                                    message_id,
+                                    html: html.unwrap_or_default(),
+                                    rich: rich != 0,
+                                    markdown,
+                                },
+                            )
+                        })
+                    })
+                    .collect())
+            })
+            .await
+            .map_err(interact_err)?
+            .context("Failed to read stale followup hosts")
     }
 }

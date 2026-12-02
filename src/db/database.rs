@@ -1236,6 +1236,7 @@ impl Database {
                     crate::db::migration_heal::heal_notify_queue_history_text(conn)?;
                     crate::db::migration_heal::heal_pending_tombstones_history_text(conn)?;
                     crate::db::migration_heal::heal_messages_resolved_model(conn)?;
+                    crate::db::migration_heal::heal_pending_followups_stale_at(conn)?;
                     crate::db::migration_heal::heal_usage_ledger_resolved_model(conn)?;
                     // #1097: the mirror image — drop what the reverted
                     // usage_ledger create-index heal created. A DROP touches no
