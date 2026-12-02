@@ -140,3 +140,19 @@ pub mod whatsapp_send;
 pub use error::{Result, ToolError};
 pub use registry::ToolRegistry;
 pub use r#trait::{OriginTarget, Tool, ToolCapability, ToolExecutionContext, ToolResult};
+
+/// The one-line tally a walk appends when it skipped dot-entries because
+/// `include_hidden` was false.
+///
+/// `grep`, `glob` and `ls` all walk directories and all honour the same flag;
+/// they must report the same thing in the same words, or the "silent zero"
+/// defect (#1131) comes back in whichever tool drifts first. `grep` keeps its
+/// own inline copy of this wording (its output is assembled in several places);
+/// `glob` and `ls` call this.
+pub(crate) fn hidden_skip_notice(hidden_skipped: usize) -> String {
+    format!(
+        "\n({} hidden entr{} skipped — pass `include_hidden: true` to search them)",
+        hidden_skipped,
+        if hidden_skipped == 1 { "y" } else { "ies" }
+    )
+}

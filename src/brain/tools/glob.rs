@@ -14,6 +14,13 @@
 //! existing callers). The walk deliberately ignores `.gitignore` by default: a
 //! `*`-style ignore file in `~/.opencrabs` would hide the very files a
 //! file-find was asked for.
+//!
+//! Dot-directories are now pruned under `include_hidden: false`, matching
+//! `grep` and `ls`, and every withheld entry is COUNTED and reported
+//! ("N hidden entries skipped — pass `include_hidden: true`"). Previously the
+//! walk descended into dot-directories unconditionally while filtering dot
+//! files silently, so the three tools disagreed about what "hidden" meant and
+//! a short result could not be told from a complete one.
 
 use super::error::{Result, ToolError};
 use super::r#trait::{Tool, ToolCapability, ToolExecutionContext, ToolResult};
@@ -149,7 +156,8 @@ impl Tool for GlobTool {
     fn description(&self) -> &str {
         "Find files matching a glob pattern. Supports wildcards: * (any chars), ** (recursive \
          directories), ? (single char), [abc] (char class), and {a,b} alternation. Hidden (dot) \
-         files are excluded unless `include_hidden` is true."
+         files and directories are excluded unless `include_hidden` is true; when entries are \
+         skipped, the result says how many."
     }
 
     fn input_schema(&self) -> Value {
@@ -247,6 +255,14 @@ impl Tool for GlobTool {
         const MAX_ENTRIES: usize = 500_000;
         const WALK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+        // Pruned dot-directories are COUNTED, exactly as `grep` counts them.
+        // The defect this closes is the silent zero: `.github/workflows` is
+        // invisible by default, and without a tally a genuine "no files" is
+        // indistinguishable from "everything worth finding was skipped". A
+        // zero that skipped something must say so.
+        let hidden_pruned = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hidden_pruned_in_filter = std::sync::Arc::clone(&hidden_pruned);
+
         // The walk is blocking — run it off the async executor.
         let walk = tokio::task::spawn_blocking(move || {
             use ignore::WalkBuilder;
@@ -254,7 +270,9 @@ impl Tool for GlobTool {
             builder
                 // NEVER follow symlinks — this is the loop that hung for minutes.
                 .follow_links(false)
-                // Descend into dotdirs (the target may live under ~/.opencrabs).
+                // Descend into dot-directories; the prune below decides which,
+                // so the depth-0 root stays reachable even when it is itself a
+                // dot-directory (`base_dir: "~/.opencrabs"`).
                 .hidden(false)
                 // Gitignore handling is opt-in: a `.gitignore` (e.g. the `*` one
                 // in ~/.opencrabs) must not hide the very files we seek.
@@ -264,12 +282,38 @@ impl Tool for GlobTool {
                 .ignore(respect_gitignore)
                 .parents(false)
                 // Prune notorious heavyweight dirs that blow up walk time and are
-                // never what a file-find wants.
-                .filter_entry(|e| {
-                    !matches!(
-                        e.file_name().to_str(),
-                        Some("node_modules" | ".git" | "target" | ".cache")
-                    )
+                // never what a file-find wants — and, when they were not asked
+                // for, prune dot-DIRECTORIES too. `filter_entry` prunes the whole
+                // subtree, so a skipped directory costs one stat instead of a
+                // full descent.
+                //
+                // Pruned dot-directories are COUNTED (into the same counter the
+                // dot-FILE filter below feeds): a zero that skipped
+                // `.github/workflows` must be distinguishable from a genuine
+                // zero, which is the #1131 defect `grep` already fixed.
+                .filter_entry(move |e| {
+                    if e.depth() == 0 {
+                        return true;
+                    }
+                    // `to_str()` is `Option<&str>`; a non-UTF-8 name simply is
+                    // not one of the names we prune on.
+                    let Some(name) = e.file_name().to_str() else {
+                        return true;
+                    };
+                    if matches!(name, "node_modules" | ".git" | "target" | ".cache") {
+                        return false;
+                    }
+                    // Prune dot-DIRECTORIES here (the subtree is the expensive
+                    // part) and let dot-FILES fall through to the loop, which
+                    // counts them into the same tally.
+                    if !include_hidden
+                        && name.starts_with('.')
+                        && e.file_type().is_some_and(|t| t.is_dir())
+                    {
+                        hidden_pruned_in_filter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        return false;
+                    }
+                    true
                 });
 
             let mut matches: Vec<PathBuf> = Vec::new();
@@ -295,6 +339,10 @@ impl Tool for GlobTool {
                 }
                 // Preserve the original "skip dot-FILES unless include_hidden"
                 // behaviour (filters the final component only, not parent dirs).
+                // A withheld dot-file is counted into the same tally as the
+                // pruned dot-directories, so neither is silently dropped: the
+                // count is "results withheld", which is exactly what a caller
+                // needs in order to distrust a short answer.
                 if !include_hidden
                     && path
                         .file_name()
@@ -302,6 +350,7 @@ impl Tool for GlobTool {
                         .map(|s| s.starts_with('.'))
                         .unwrap_or(false)
                 {
+                    hidden_pruned.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     continue;
                 }
                 matches.push(path.to_path_buf());
@@ -311,10 +360,15 @@ impl Tool for GlobTool {
                     break;
                 }
             }
-            (matches, truncated)
+            (
+                matches,
+                truncated,
+                hidden_pruned.load(std::sync::atomic::Ordering::Relaxed),
+            )
         });
 
-        let (mut matches, truncated) = match tokio::time::timeout(WALK_TIMEOUT, walk).await {
+        let walk_result = tokio::time::timeout(WALK_TIMEOUT, walk).await;
+        let (mut matches, truncated, hidden_pruned) = match walk_result {
             Ok(Ok(result)) => result,
             Ok(Err(e)) => {
                 return Ok(ToolResult::error(format!("glob walk failed: {e}")));
@@ -330,10 +384,14 @@ impl Tool for GlobTool {
         };
 
         if matches.is_empty() {
-            return Ok(ToolResult::success(format!(
-                "No files found matching pattern: {}",
-                input.pattern
-            )));
+            // A zero that skipped something is not a clean zero (#1131): say
+            // what was pruned, so the caller can tell "nothing there" from
+            // "everything worth finding was hidden".
+            let mut message = format!("No files found matching pattern: {}", input.pattern);
+            if hidden_pruned > 0 {
+                message.push_str(&super::hidden_skip_notice(hidden_pruned));
+            }
+            return Ok(ToolResult::success(message));
         }
 
         // Sort matches for consistent output
@@ -367,6 +425,12 @@ impl Tool for GlobTool {
                 "\n(Stopped after scanning {MAX_ENTRIES} entries — tree too large; \
                  narrow the pattern or pass a more specific base_dir)"
             ));
+        }
+
+        // What the walk declined to look at. Always stated when non-zero: a
+        // partial answer that does not say so reads as a complete one.
+        if hidden_pruned > 0 {
+            output.push_str(&super::hidden_skip_notice(hidden_pruned));
         }
 
         Ok(ToolResult::success(output))
