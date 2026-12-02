@@ -8,10 +8,13 @@
 //! The boundary has three tiers, and the difference is WHERE the instance comes
 //! from rather than what it does:
 //!
-//! - **Always bound** ([`ALWAYS_BOUND_TOOL_NAMES`]): six read-only or
-//!   structured tools built from unit structs with no dependencies. They bind in
-//!   every context, including the ones with no live tool registry (tests, cron
-//!   turns), so a program always has *something* to call.
+//! - **Always bound** ([`ALWAYS_BOUND_TOOL_NAMES`]): seven tools built from unit
+//!   structs with no dependencies. They bind in every context, including the
+//!   ones with no live tool registry (tests, cron turns), so a program always
+//!   has *something* to call. Six are read-only or structured; the seventh,
+//!   `git_gh`, is read-only too but declares `requires_approval() == true`
+//!   (executing an external binary always asks), so a bound `git_gh` call is
+//!   refused unless the run is already approved — see the consequences below.
 //! - **Bound when the session holds them** ([`REGISTRY_BOUND_TOOL_NAMES`]): the
 //!   agent and task verbs — `session_notify`, `await`, `tasks_list`,
 //!   `task_output`, `spawn_agent`, `tell`, `cancel`, `status`. They are resolved
@@ -72,11 +75,13 @@
 //!
 //! `http_request` also declares `requires_approval() == true` for itself, so a
 //! GET inside a program is refused unless the run is already approved
-//! (`ToolExecutionContext::auto_approve`). `spawn_agent`, `tell` and all three
-//! WRITERS do the same, for the same reason. That is the intended outcome — the
-//! alternative is a prompt the model cannot answer from inside a program — and
-//! the refusal text tells the model to call the tool directly, where a prompt is
-//! possible.
+//! (`ToolExecutionContext::auto_approve`). `spawn_agent`, `tell`, `git_gh` and
+//! all three WRITERS do the same, for the same reason. That is the intended
+//! outcome — the alternative is a prompt the model cannot answer from inside a
+//! program — and the refusal text tells the model to call the tool directly,
+//! where a prompt is possible. `git_gh` is the one ALWAYS-BOUND member in this
+//! group: it is bound in every context because constructing it cannot fail, but
+//! a program still cannot use it without an approved run.
 //!
 //! `await`'s PARK path ends the caller's turn by returning a result carrying
 //! `end_turn` metadata. A bound call discards metadata (the program receives
@@ -121,6 +126,7 @@ pub const BOUND_TOOL_NAMES: &[&str] = &[
     "grep",
     "memory_search",
     "http_request",
+    "git_gh",
     // ── bound when the live registry holds them ────────────────────────────
     "session_notify",
     "await",
@@ -138,11 +144,18 @@ pub const BOUND_TOOL_NAMES: &[&str] = &[
 
 /// The tools bound in EVERY context, registry or not.
 ///
-/// All six are unit structs with no dependencies, so binding them cannot fail
+/// All seven are unit structs with no dependencies, so binding them cannot fail
 /// and cannot drag in state a test or a cron turn does not have. The three
 /// writers are NOT here: they are resolved from the live registry (see
 /// [`WRITER_BOUND_TOOL_NAMES`]), because a fresh instance would be a second
 /// copy of a tool whose real one already exists in that registry.
+///
+/// `git_gh` is the only member of this tier that declares
+/// `requires_approval() == true`. Being always-bound is about CONSTRUCTION (a
+/// unit struct cannot fail to build), not about permission: [`execute_bound`]
+/// still refuses a `git_gh` call unless the run is already approved. Binding it
+/// here is what lets a program inspect a repo at all in a context with no
+/// registry; the approval gate is what keeps it read-only in practice.
 pub const ALWAYS_BOUND_TOOL_NAMES: &[&str] = &[
     "read_file",
     "ls",
@@ -150,6 +163,7 @@ pub const ALWAYS_BOUND_TOOL_NAMES: &[&str] = &[
     "grep",
     "memory_search",
     "http_request",
+    "git_gh",
 ];
 
 /// The agent and task verbs, bound only when the live registry resolves them.
@@ -243,7 +257,7 @@ pub struct BoundTool {
 
 /// Builds the bound registry for THIS execution context.
 ///
-/// Three tiers (see the module docs): the six always-bound tools are constructed
+/// Three tiers (see the module docs): the seven always-bound tools are constructed
 /// fresh (unit structs, free); each registry-bound agent/task name and each
 /// writer name is RESOLVED from [`ToolExecutionContext::parent_tool_registry`]
 /// rather than constructed — which both supplies the wiring these tools need and
@@ -294,7 +308,7 @@ pub fn bound_tools(context: &ToolExecutionContext) -> Vec<BoundTool> {
     bound
 }
 
-/// The six tools bound in every context, registry or not.
+/// The seven tools bound in every context, registry or not.
 ///
 /// Driven by [`ALWAYS_BOUND_TOOL_NAMES`] so the list and the constructed set
 /// cannot drift: a name added to the constant without a constructor arm is
@@ -303,7 +317,7 @@ pub fn bound_tools(context: &ToolExecutionContext) -> Vec<BoundTool> {
 #[must_use]
 fn always_bound_tools() -> Vec<BoundTool> {
     use crate::brain::tools::{
-        glob::GlobTool, grep::GrepTool, http::HttpClientTool, ls::LsTool,
+        git_gh::GitGhTool, glob::GlobTool, grep::GrepTool, http::HttpClientTool, ls::LsTool,
         memory_search::MemorySearchTool, read::ReadTool,
     };
 
@@ -321,6 +335,7 @@ fn always_bound_tools() -> Vec<BoundTool> {
                 "grep" => Arc::new(GrepTool),
                 "memory_search" => Arc::new(MemorySearchTool),
                 "http_request" => Arc::new(HttpClientTool),
+                "git_gh" => Arc::new(GitGhTool),
                 // A declared name with no arm here is SKIPPED, not a panic: a
                 // test or cron turn must still get the tools that do resolve.
                 // `always_bound_names_match_the_constructed_set` fails on the
@@ -389,7 +404,7 @@ pub fn preamble(context: &ToolExecutionContext) -> String {
 /// one string is shared by the parent and all its children. A per-context
 /// signature list therefore cannot live in the description.
 ///
-/// What the description CAN say honestly is every tier at once: the six
+/// What the description CAN say honestly is every tier at once: the seven
 /// always-bound signatures in full, then the agent/task verbs and the writers
 /// named as conditional. That is the truth on every surface — a parent holds
 /// them and a child does not — and it never promises a function that will raise
@@ -416,7 +431,8 @@ pub fn description_preamble() -> String {
     out.push_str(&format!(
         "\nAlso bound when THIS session holds them, and each REQUIRES APPROVAL per call (a \
          bound call is refused unless the run is already approved — call the tool directly \
-         instead): {}.\n",
+         instead): {}. `git_gh` is always bound and requires approval on the same terms: a \
+         bound `git_gh` call is refused unless the run is already approved.\n",
         WRITER_BOUND_TOOL_NAMES.join(", ")
     ));
     out.push_str(
