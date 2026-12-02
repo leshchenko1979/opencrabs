@@ -173,8 +173,8 @@ fn a_find_the_glob_tool_cannot_express_is_never_heavy() {
 
 #[test]
 fn a_depth_bounded_find_is_never_heavy() {
-    // `-maxdepth` is exactly the bound this guard exists to supply, so a find
-    // that already carries one is a directory listing, not a tree scan.
+    // `-maxdepth` is the bound this guard exists to supply; a find that already
+    // carries a shallow one is a directory listing, not a tree scan.
     for cmd in [
         "find . -maxdepth 1 -type f",
         "find src -maxdepth 2 -name '*.rs'",
@@ -185,6 +185,14 @@ fn a_depth_bounded_find_is_never_heavy() {
             "already depth-bounded, must run: {cmd}"
         );
     }
+
+    // A depth that reaches the bottom of the tree is the unbounded walk wearing
+    // a bound's clothing; only a shallow one is a listing.
+    assert_eq!(
+        classify_heavy("find . -maxdepth 40 -name '*.rs'"),
+        Some(HeavyKind::FindByName),
+        "a deep -maxdepth does not bound anything"
+    );
 }
 
 #[test]

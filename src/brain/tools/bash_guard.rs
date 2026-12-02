@@ -161,10 +161,14 @@ pub(crate) fn classify_heavy(command: &str) -> Option<HeavyKind> {
                     .iter()
                     .any(|t| matches!(t.as_str(), "-name" | "-iname" | "-type"));
                 let filtered = args.iter().any(|t| is_unexpressible_find_filter(t));
-                // `-maxdepth N` bounds the walk to N levels, which is the whole
-                // problem this guard exists for — `find . -maxdepth 1 -type f`
-                // is a directory listing, not a tree scan.
-                let bounded = args.iter().any(|t| t.as_str() == "-maxdepth");
+                // A shallow `-maxdepth` is the bound this guard exists to
+                // supply, already supplied: `find . -maxdepth 1 -type f` is
+                // `ls` with extra words. A deep one (`-maxdepth 40`) is the
+                // unbounded walk again, so only 1-3 counts as bounded.
+                let bounded = args.windows(2).any(|pair| {
+                    pair[0].as_str() == "-maxdepth"
+                        && pair[1].parse::<u32>().is_ok_and(|depth| depth <= 3)
+                });
                 if searches_by_name && !filtered && !bounded {
                     return Some(HeavyKind::FindByName);
                 }
