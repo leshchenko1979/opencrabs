@@ -88,6 +88,7 @@ pub mod bash_blocklist_test;
 pub mod bash_exit_status_test;
 pub mod bash_failure_classification_test;
 pub mod bash_feedback_enrichment_test;
+pub mod bash_guard_test;
 pub mod bash_inline_test;
 pub mod bash_interactive_reject_test;
 pub mod bash_posix_quote_test;
