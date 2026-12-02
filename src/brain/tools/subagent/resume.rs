@@ -243,24 +243,19 @@ pub fn start_resume(manager: Arc<SubAgentManager>, run: ResumeRun) {
                             tracing::info!("Sub-agent {} received follow-up input", agent_id_clone);
                             current_prompt = text;
                         }
-                        // #1164: the select's cancel arm fires on a
-                        // deliberate stop AND on daemon shutdown, and the two
-                        // must not leave the same record behind. `spawn.rs` has
-                        // always converted this to `Err(Cancelled)` so its exit
-                        // block can classify it; the resume loop broke `Ok`
-                        // here, which sent a shutdown-killed parked round
-                        // straight to `complete_and_deliver` and wrote
-                        // `Completed` over a child that never finished. The
-                        // break now matches spawn: a fired token is an error
-                        // the exit block classifies, and a CLOSED channel —
-                        // `None` with the token clear — stays the real "finish
-                        // with what I have".
-                        None => {
-                            if cancel_clone.is_cancelled() {
-                                break Err(crate::brain::agent::error::AgentError::Cancelled);
-                            }
-                            break response.content;
-                        }
+                        // The select's cancel arm fires on a deliberate stop
+                        // AND on daemon shutdown, and the two must not leave
+                        // the same record behind — but this loop's value is
+                        // `String`, not `Result`, so the break cannot carry the
+                        // distinction the way `spawn.rs`'s `Err(Cancelled)`
+                        // does. It does not have to: the exit block below
+                        // classifies the TOKEN through the shared
+                        // `TurnExit` seam and settles `Stopped`/`CutOff` before
+                        // the completion write, so breaking the content here
+                        // cannot mark a cut-off child `Completed`. A CLOSED
+                        // channel — `None` with the token clear — stays the
+                        // real "finish with what I have" (#1164).
+                        None => break response.content,
                     }
                 }
                 Err(e) => {

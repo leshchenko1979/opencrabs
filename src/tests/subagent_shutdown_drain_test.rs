@@ -388,12 +388,24 @@ fn resume_exit_uses_the_shared_classifier() {
         );
     }
 
-    // The parked branch must convert a fired token into an error the exit block
-    // can classify. Breaking `Ok` there sends a cut-off parked round straight
-    // to `complete_and_deliver` and writes `Completed`.
+    // The parked branch breaks the round's CONTENT, not an error: this loop's
+    // value is `String`, so it cannot carry the `Stopped`/`CutOff` distinction
+    // the way `spawn.rs`'s `Result` can (a `break Err(..)` here does not
+    // compile — E0308). What keeps a cut-off parked round from being recorded
+    // `Completed` is ORDER: the exit block classifies the token and settles
+    // `Stopped`/`CutOff` BEFORE the completion write below it.
+    // The LAST classifier is the post-loop exit block — the one the parked
+    // branch falls through to. The earlier one is the mid-round error arm.
+    let classify_at = resume
+        .rfind("match super::exit::TurnExit::classify(&cancel_clone)")
+        .expect("the resume exit block must classify through the shared seam");
+    let complete_at = resume
+        .find("complete_and_deliver(&agent_id_clone")
+        .expect("the completion write is gone from resume.rs");
     assert!(
-        resume.contains("if cancel_clone.is_cancelled() {"),
-        "a parked resume whose token fired must break `Err(Cancelled)`, not \
-         `Ok(content)` — otherwise the shutdown kill is recorded `Completed`"
+        classify_at < complete_at,
+        "the exit block must classify BEFORE it completes the round: a parked \
+         resume breaks its content on a cancel, so a classifier placed after \
+         the completion write would let a shutdown kill be recorded `Completed`"
     );
 }
