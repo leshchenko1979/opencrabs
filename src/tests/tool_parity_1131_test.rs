@@ -675,6 +675,83 @@ async fn ls_accepts_show_hidden_as_a_back_compat_alias() {
     );
 }
 
+// ── ls: the skip is counted, not silent ──────────────────────────────────
+
+/// A directory holding one visible file plus a dot-dir and a dot-file.
+fn hidden_fixture() -> TempDir {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join(".hidden")).expect("mkdir .hidden");
+    std::fs::write(root.join(".hidden/inside.txt"), "x").expect("write inside");
+    std::fs::write(root.join(".dotfile"), "x").expect("write dotfile");
+    std::fs::write(root.join("visible.txt"), "x").expect("write visible");
+    tmp
+}
+
+#[tokio::test]
+async fn ls_non_recursive_reports_hidden_skip() {
+    let tmp = hidden_fixture();
+
+    let result = LsTool
+        .execute(
+            serde_json::json!({ "path": tmp.path().to_str().unwrap() }),
+            &ctx_in(tmp.path()),
+        )
+        .await
+        .expect("ls executes");
+
+    let out = result.output;
+    assert!(out.contains("visible.txt"), "{out}");
+    assert!(!out.contains(".dotfile"), "{out}");
+    assert!(
+        out.contains("hidden entr") && out.contains("include_hidden"),
+        "a non-recursive ls that withheld dot-entries must say so (#1131), got: {out}"
+    );
+}
+
+#[tokio::test]
+async fn ls_recursive_reports_hidden_skip() {
+    let tmp = hidden_fixture();
+
+    let result = LsTool
+        .execute(
+            serde_json::json!({ "path": tmp.path().to_str().unwrap(), "recursive": true }),
+            &ctx_in(tmp.path()),
+        )
+        .await
+        .expect("ls executes");
+
+    let out = result.output;
+    assert!(!out.contains(".dotfile"), "{out}");
+    assert!(
+        out.contains("hidden entr") && out.contains("include_hidden"),
+        "a recursive ls that withheld dot-entries must say so (#1131), got: {out}"
+    );
+}
+
+#[tokio::test]
+async fn ls_include_hidden_emits_no_skip_tally() {
+    let tmp = hidden_fixture();
+
+    let result = LsTool
+        .execute(
+            serde_json::json!({
+                "path": tmp.path().to_str().unwrap(),
+                "include_hidden": true
+            }),
+            &ctx_in(tmp.path()),
+        )
+        .await
+        .expect("ls executes");
+
+    let out = result.output;
+    assert!(out.contains(".dotfile"), "{out}");
+    assert!(
+        !out.contains("hidden entr"),
+        "nothing was skipped, so no tally may appear: {out}"
+    );
+}
+
 // ── schema contracts ──────────────────────────────────────────────────────
 
 #[test]
