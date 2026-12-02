@@ -588,7 +588,8 @@ fn executing_an_external_binary_requires_approval() {
 /// mutating verbs live instead.
 #[test]
 fn the_description_states_the_argv_contract_and_the_blocklist() {
-    let description = tool().description();
+    let tool = tool();
+    let description = tool.description();
     for needle in ["tool", "args", "git", "gh", "read-only", "approval"] {
         assert!(
             description.contains(needle),
