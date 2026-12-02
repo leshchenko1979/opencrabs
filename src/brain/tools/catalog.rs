@@ -89,6 +89,14 @@ pub const CORE_TOOLS: &[&str] = &[
     // `tool_search` round-trip to discover a tool whose whole value is cutting
     // round-trips would be self-defeating.
     "run_code",
+    // Read-only git/gh inspection (#1127) — the same "core when configured"
+    // shape as `run_code` and the vision pair: registered only under
+    // `codemode_enabled`, so an unset flag ships no schema. Its reason to exist
+    // is being callable from inside a `run_code` program, and a tool the model
+    // cannot see is one it will never reach for. Deliberately absent from
+    // `EXTENDED_TOOL_INVENTORY`: a core name appearing in the extended
+    // inventory is a contradiction the inventory test rejects.
+    "git_gh",
     // #852: a sub-agent's only channel back to its parent. Core because the
     // child registry gets it from `build_child_registry` with no `tool_search`
     // round-trip available in a headless one-shot turn; a name that is not in

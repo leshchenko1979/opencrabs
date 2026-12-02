@@ -85,6 +85,12 @@ pub(crate) fn register_core_agent_tools(
         tool_registry.register(Arc::new(crate::brain::tools::codemode::RunCodeTool::new(
             config.agent.codemode_timeout_secs,
         )));
+        // Read-only git/gh inspection, bound into `run_code` so a program can
+        // read a repo or a PR without the whole shell surface. Registered under
+        // the SAME gate as `run_code`: it is a CodeMode binding, and its whole
+        // value is being callable from a program without a `tool_search` round
+        // trip. A host with codemode off has no program to bind it into.
+        tool_registry.register(Arc::new(crate::brain::tools::git_gh::GitGhTool));
     }
     tool_registry.register(Arc::new(NotebookEditTool));
     tool_registry.register(Arc::new(DocParserTool));
