@@ -785,6 +785,30 @@ allowed_users = []                      # Trello member IDs allowed to @mention 
 # Useful for systemd watchdog, uptime monitors, and external health probes.
 # health_port = 8080
 
+# How long a shutdown may spend draining live sub-agents (#1086) and killing
+# detached runs (#1173) before the process exits. Both budgets are spent one
+# after the other inside the unit's TimeoutStopUSec (1min 30s), so the two must
+# stay well under it — a budget that outlives the timeout means systemd SIGKILLs
+# the daemon mid-shutdown, with no terminal record and no honest report.
+#
+# shutdown_drain_secs = 8   # sub-agents: cancel, wait, record
+# shutdown_kill_secs = 5    # detached runs: SIGTERM, wait, SIGKILL, record
+
+# Whether a daemon stop takes its own detached runs down with it (#1173).
+#
+# Detached runs are spawned under `setsid` in their own transient scope, which
+# makes them SIBLING units: stopping the daemon signals its own cgroup and leaves
+# them alone, and the in-memory roster that could address them dies with the
+# process. Left on (the default) a stop SIGTERMs each run's process group, waits
+# the grace above, SIGKILLs survivors, and writes each run's terminal record —
+# so nothing is orphaned and the next boot can name the restart as the cause.
+#
+# Set this to false only to let a job outlive a restart. The better escape for a
+# job that MUST survive is to arm it as its own `systemd-run` scope or unit, so
+# it never enters this roster at all — which is what the ship chain, the swap
+# handoff and the evolve restart timer already do.
+# kill_detached_on_shutdown = true
+
 # ========================================
 # Agent-to-Agent (A2A) Protocol
 # ========================================

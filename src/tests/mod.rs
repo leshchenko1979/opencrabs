@@ -78,6 +78,7 @@ pub mod await_tool_test;
 pub mod background_indicator_test;
 pub mod background_scope_test;
 pub mod background_session_test;
+pub mod background_shutdown_kill_test;
 pub mod background_task_outcome_test;
 pub mod background_task_persistence_test;
 pub mod background_task_route_test;

@@ -240,7 +240,15 @@ fn the_daemon_handles_sigterm() {
     );
 }
 
-/// The order is the fix: flag, then drain, then locks — never locks first.
+/// The order is the fix: flag, then the sub-agent drain, then the detached-run
+/// kill, then locks — never locks first.
+///
+/// The two drains are distinguished by their argument, because both are called
+/// `drain_for_shutdown` on different managers. Their ORDER is the #1173
+/// requirement: the run kill goes after the sub-agents (a run it kills may be
+/// one a sub-agent was waiting on) and before the locks, because a run still in
+/// the roster is a run this process owns and that stops being true the moment
+/// the profile is released.
 #[test]
 fn the_drain_raises_the_flag_before_cancelling_and_releases_locks_last() {
     let body = CLI_SHUTDOWN_SRC
@@ -253,8 +261,11 @@ fn the_drain_raises_the_flag_before_cancelling_and_releases_locks_last() {
         .find("mark_shutting_down()")
         .expect("the drain must raise the shutdown flag");
     let cancel_at = body
-        .find("drain_for_shutdown")
-        .expect("the drain must call the manager drain");
+        .find("drain_for_shutdown(drain_deadline)")
+        .expect("the drain must call the sub-agent manager drain");
+    let kill_at = body
+        .find("drain_for_shutdown(kill_grace)")
+        .expect("the drain must kill the detached runs (#1173)");
     let locks_at = body
         .find("release_all_locks()")
         .expect("the drain must release the profile locks");
@@ -267,9 +278,15 @@ fn the_drain_raises_the_flag_before_cancelling_and_releases_locks_last() {
          abandoned (#481)"
     );
     assert!(
-        cancel_at < locks_at,
-        "profile locks must be released LAST, or a replacement process claims \
-         the profile while children are still unwinding over the same rows"
+        cancel_at < kill_at,
+        "the detached-run kill must come AFTER the sub-agent drain: a run it \
+         ends may be one a sub-agent is still waiting on"
+    );
+    assert!(
+        kill_at < locks_at,
+        "the run kill must happen BEFORE the locks are released: the roster is \
+         this process's claim of ownership, and it stops meaning anything once \
+         a replacement can claim the profile"
     );
 }
 

@@ -503,3 +503,202 @@ fn the_command_scan_names_pids_patterns_and_units_in_order() {
         "order follows the command and the repeated pid is named once"
     );
 }
+
+// ---- #1173: the restart kill is a RECORDED cause, not an inference --------
+
+/// Write a finished status record whose cause is the one under test.
+///
+/// Goes through `WorkStatus::finish_command` — the same function the drain's
+/// `write_finish` calls — so the test reads the record back through the same
+/// path boot does, rather than through a hand-built JSON blob that could drift
+/// from the writer.
+fn seed_finished_run(
+    id: Uuid,
+    cause: crate::brain::agent::service::work_status::RunCause,
+    code: i32,
+) {
+    use crate::brain::agent::service::work_status::{CommandExit, WorkStatus};
+    WorkStatus::new_command(
+        &id.to_string(),
+        "sess-1",
+        "oc-deploy ship",
+        "oc-deploy ship --wait",
+        CommandPaths::none(),
+    )
+    .expect("write the spawn record");
+    WorkStatus::finish_command(
+        &id.to_string(),
+        "sess-1",
+        "oc-deploy ship",
+        "oc-deploy ship --wait",
+        CommandExit {
+            success: false,
+            code,
+            cause,
+            elapsed_secs: 1.5,
+            output_bytes: 0,
+        },
+    )
+    .expect("write the finish record");
+}
+
+/// A run the shutdown kill took down is reported as STOPPED BY THE RESTART.
+///
+/// This is the arm #966 left open: `SignalOrigin::Restart` had no write site
+/// because a restart killed the writer along with the group, so boot could only
+/// say the run was in flight. The drain now writes the record before the
+/// process exits, so the report names the signal instead of hedging.
+#[test]
+fn a_restart_kill_is_reported_as_the_recorded_cause() {
+    use crate::brain::agent::service::work_status::{GroupState, RunCause, SignalOrigin};
+
+    let _dirs = TempRunDirs::new();
+    let id = Uuid::new_v4();
+    seed_finished_run(
+        id,
+        RunCause::Signalled {
+            signal: 15,
+            origin: SignalOrigin::Restart,
+            group: GroupState::Exited,
+        },
+        128 + 15,
+    );
+
+    let msg = interrupted_message(&row_for(id));
+
+    assert!(
+        msg.context_text
+            .contains("BACKGROUND TASK STOPPED BY RESTART"),
+        "a recorded restart kill gets its own report; got: {}",
+        msg.context_text
+    );
+    assert!(
+        msg.context_text
+            .contains("stopped by the daemon restart (SIGTERM)"),
+        "the report must name the signal the record measured; got: {}",
+        msg.context_text
+    );
+    assert!(
+        msg.context_text.contains("output at "),
+        "and the capture path, so the reader does not have to go looking; got: {}",
+        msg.context_text
+    );
+    assert!(
+        msg.context_text.contains("RECORDED"),
+        "the report must say the cause was measured rather than inferred; got: {}",
+        msg.context_text
+    );
+    // The uncertainty wording belongs to the arm that has no measurement. Two
+    // reports for one run, one of them saying "we cannot tell", buries the fact
+    // the reader needs.
+    assert!(
+        !msg.context_text.contains("OUTCOME UNKNOWN"),
+        "a recorded cause must not also read as unknown; got: {}",
+        msg.context_text
+    );
+    assert!(
+        msg.display_text.contains("stopped by the daemon restart"),
+        "the surface line must carry the cause too; got: {}",
+        msg.display_text
+    );
+}
+
+/// A SIGKILL escalation says so, because "we asked" and "we insisted" are
+/// different reports and only the second means the run ignored the request.
+#[test]
+fn a_restart_escalation_names_sigkill() {
+    use crate::brain::agent::service::work_status::{GroupState, RunCause, SignalOrigin};
+
+    let _dirs = TempRunDirs::new();
+    let id = Uuid::new_v4();
+    seed_finished_run(
+        id,
+        RunCause::Signalled {
+            signal: 9,
+            origin: SignalOrigin::Restart,
+            group: GroupState::Exited,
+        },
+        128 + 9,
+    );
+
+    let msg = interrupted_message(&row_for(id));
+    assert!(
+        msg.context_text
+            .contains("stopped by the daemon restart (SIGKILL)"),
+        "an escalated kill must name SIGKILL; got: {}",
+        msg.context_text
+    );
+}
+
+/// A group that OUTLIVED the kill is not reported as stopped (#977).
+///
+/// The record's `group` is the post-kill probe, and a surviving group means the
+/// process is exiting behind live work. Saying "stopped" there is the lie this
+/// whole file exists to avoid, so the report says what is still standing and
+/// how to look at it.
+#[test]
+fn a_group_that_outlived_the_kill_is_reported_as_still_alive() {
+    use crate::brain::agent::service::work_status::{GroupState, RunCause, SignalOrigin};
+
+    let _dirs = TempRunDirs::new();
+    let id = Uuid::new_v4();
+    seed_finished_run(
+        id,
+        RunCause::Signalled {
+            signal: 15,
+            origin: SignalOrigin::Restart,
+            group: GroupState::Survived {
+                pgid: 987654,
+                procs: Some(2),
+            },
+        },
+        128 + 15,
+    );
+
+    let msg = interrupted_message(&row_for(id));
+    assert!(
+        msg.context_text.contains("still held 2 process(es)"),
+        "a surviving group must be counted, not glossed; got: {}",
+        msg.context_text
+    );
+    assert!(
+        msg.context_text.contains("outlived the kill"),
+        "and the reader must be told the work may still be running; got: {}",
+        msg.context_text
+    );
+}
+
+/// The discriminating half: a run with evidence but NO recorded cause keeps the
+/// interrupted wording. A build that always printed the restart-kill report
+/// would pass the test above and fail this one.
+#[test]
+fn an_ordinary_interruption_keeps_the_interrupted_wording() {
+    use crate::brain::agent::service::work_status::{GroupState, RunCause, SignalOrigin};
+
+    let _dirs = TempRunDirs::new();
+    let id = Uuid::new_v4();
+    // A signal from OUTSIDE this process: same shape, different origin, and the
+    // claim must not be made.
+    seed_finished_run(
+        id,
+        RunCause::Signalled {
+            signal: 15,
+            origin: SignalOrigin::External,
+            group: GroupState::Exited,
+        },
+        128 + 15,
+    );
+
+    let msg = interrupted_message(&row_for(id));
+    assert!(
+        !msg.context_text
+            .contains("BACKGROUND TASK STOPPED BY RESTART"),
+        "an external signal must not be blamed on the restart; got: {}",
+        msg.context_text
+    );
+    assert!(
+        msg.context_text.contains("BACKGROUND TASK INTERRUPTED"),
+        "it keeps the wording it has always had; got: {}",
+        msg.context_text
+    );
+}

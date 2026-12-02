@@ -126,10 +126,10 @@ pub async fn wait_for_stop_signal() -> StopSignal {
 ///    survivors, and a terminal record per run through the same
 ///    `write_finish` path the completion uses. This step is HERE, after the
 ///    sub-agents and before the locks, for two reasons: a detached run is a
-///    sibling of this unit in its own transient scope, so nothing in systemd
-///    will ever reap it once the process exits (`KillMode=process` reaches only
-///    the main process); and a run still in the roster is a run this process
-///    owns, which stops being true the moment the profile is released.
+///    sibling unit in its own transient scope, so no stop of this unit reaches
+///    it and nothing in systemd reaps it once the process exits; and a run
+///    still in the roster is a run this process owns, which stops being true
+///    the moment the profile is released.
 /// 4. **Release the profile locks** — last, because a replacement process that
 ///    claims the profile while children are still unwinding would start a
 ///    second set of children over the same session rows.

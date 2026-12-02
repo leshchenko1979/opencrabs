@@ -38,6 +38,90 @@ fn daemon_config_shutdown_drain_defaults_and_overrides() {
     );
 }
 
+/// The shutdown kill's budget (#1173) defaults without a config entry, exactly
+/// as the drain's does — a daemon upgrading from an older config has neither
+/// key.
+#[test]
+fn daemon_config_shutdown_kill_defaults_and_overrides() {
+    assert_eq!(
+        DaemonConfig::default().shutdown_kill_secs,
+        5,
+        "an unconfigured daemon still needs a bounded kill budget"
+    );
+
+    let with_key: Config = toml::from_str(
+        r#"
+        [daemon]
+        shutdown_kill_secs = 12
+    "#,
+    )
+    .unwrap();
+    assert_eq!(with_key.daemon.shutdown_kill_secs, 12);
+
+    let without_key: Config = toml::from_str("[daemon]\nadopt_profiles = true\n").unwrap();
+    assert_eq!(
+        without_key.daemon.shutdown_kill_secs, 5,
+        "a config written before #1173 must still deserialize"
+    );
+}
+
+/// The kill defaults ON, and only an explicit `false` turns it off.
+///
+/// The default is the whole point of the issue: a run still in the roster is a
+/// run this process owns, and leaving it behind orphans it. An operator who
+/// wants a job to outlive a restart has to say so.
+#[test]
+fn daemon_config_kill_detached_defaults_on_and_can_be_disabled() {
+    assert!(
+        DaemonConfig::default().kill_detached_on_shutdown,
+        "the kill must be the default — an orphaned run is the bug"
+    );
+
+    let off: Config = toml::from_str(
+        r#"
+        [daemon]
+        kill_detached_on_shutdown = false
+    "#,
+    )
+    .unwrap();
+    assert!(
+        !off.daemon.kill_detached_on_shutdown,
+        "an explicit opt-out must be honoured"
+    );
+
+    let without_key: Config = toml::from_str("[daemon]\n").unwrap();
+    assert!(
+        without_key.daemon.kill_detached_on_shutdown,
+        "a config written before #1173 must default to the safe answer"
+    );
+}
+
+/// Both shutdown budgets must fit inside the unit's stop timeout (#1086/#1173).
+///
+/// `TimeoutStopUSec` on the installed unit is 1 min 30 s. A budget that spends
+/// it all — or a raised default that quietly outlives it — means systemd sends
+/// SIGKILL mid-shutdown, which is the very thing this drain exists to avoid:
+/// no terminal record, no honest report, work killed by an accounting timeout
+/// instead of by a decision.
+///
+/// The assertion is on the SUM, not on either key alone: the two are spent one
+/// after the other inside the same window.
+#[test]
+fn shutdown_budget_fits_stop_timeout() {
+    /// The installed unit's `TimeoutStopUSec=1min 30s`, in seconds.
+    const UNIT_STOP_TIMEOUT_SECS: u64 = 90;
+
+    let cfg = DaemonConfig::default();
+    let budget = cfg.shutdown_drain_secs + cfg.shutdown_kill_secs;
+    assert!(
+        budget < UNIT_STOP_TIMEOUT_SECS,
+        "the drain ({}) plus the kill ({}) must leave room inside the unit's {UNIT_STOP_TIMEOUT_SECS}s \
+         stop timeout, got {budget}s",
+        cfg.shutdown_drain_secs,
+        cfg.shutdown_kill_secs
+    );
+}
+
 #[test]
 fn daemon_config_deserializes_health_port() {
     let toml_str = r#"

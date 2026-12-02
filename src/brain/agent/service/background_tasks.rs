@@ -439,9 +439,11 @@ impl BackgroundTaskManager {
     /// deadline (#1173).
     ///
     /// A detached run is spawned under `setsid` inside its own transient scope,
-    /// which makes it a SIBLING of the daemon's unit: the unit's
-    /// `KillMode=process` never reaches it, and the in-memory roster that could
-    /// address it dies with the process. Every restart therefore orphaned its
+    /// which makes it a SIBLING unit, not a child: stopping this unit signals
+    /// its own cgroup and leaves the scope alone whatever its `KillMode` says
+    /// (the installed unit measured `KillMode=process`, which would not reach a
+    /// child either). And the in-memory roster that could address the run dies
+    /// with the process, so nothing reaps it from this side either. Every restart therefore orphaned its
     /// runs — still burning the slice's budget, still unwatchable, reaped by
     /// nobody. This is the reaper, and its authority is the roster: a run still
     /// in the roster is a run this process owns.
@@ -639,6 +641,7 @@ impl BackgroundTaskManager {
             outcome.terminated,
             outcome.killed,
             outcome.survived,
+            grace,
             outcome.unsignalled,
             outcome.already_exited
         );

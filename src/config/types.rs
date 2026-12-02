@@ -379,9 +379,8 @@ pub struct DaemonConfig {
     ///
     /// A detached run is spawned under `setsid` inside its own transient scope
     /// (`systemd-run --user --scope --slice=oc-tasks.slice`), which makes it a
-    /// **sibling** of this unit rather than a child: the unit's
-    /// `KillMode=process` signals only the main process, so nothing in systemd
-    /// ever reaps a run once the daemon exits. Without this the runs
+    /// **sibling unit** rather than a child: stopping this unit signals its own
+    /// cgroup, so nothing in systemd ever reaps a run once the daemon exits. Without this the runs
     /// accumulate — measured at 46 tasks / 640 MB across two weeks of
     /// restarts — and each one is unwatchable, because the roster that could
     /// address it dies with the process.
