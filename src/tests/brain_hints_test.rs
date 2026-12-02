@@ -202,3 +202,98 @@ fn failed_call_never_creates_a_session_entry() {
     assert!(!windows.claim(a, "bash", false));
     assert_eq!(windows.slots_used(a), 0);
 }
+
+#[test]
+fn forget_removes_the_session_entry() {
+    let windows = ToolUseHintWindows::default();
+    let a = uuid::Uuid::new_v4();
+    assert!(windows.claim(a, "bash", true));
+    assert!(windows.holds(a), "claim creates the entry");
+
+    windows.forget(a);
+    assert!(
+        !windows.holds(a),
+        "teardown must REMOVE the entry, not clear it in place — otherwise \
+         the map grows with every session the daemon ever serves"
+    );
+    assert_eq!(windows.slots_used(a), 0);
+}
+
+#[test]
+fn forget_is_distinguishable_from_reset() {
+    let windows = ToolUseHintWindows::default();
+    let a = uuid::Uuid::new_v4();
+
+    // Fill the window, then reset: the entry SURVIVES with free slots.
+    for tool in ["bash", "read_file", "github"] {
+        assert!(windows.claim(a, tool, true));
+    }
+    windows.reset(a);
+    assert!(
+        windows.holds(a),
+        "reset keeps the entry for the next window"
+    );
+    assert!(
+        windows.claim(a, "telegram_send", true),
+        "reset freed the slots"
+    );
+
+    // Forget instead: the entry is GONE, and a later claim rebuilds it empty.
+    windows.forget(a);
+    assert!(!windows.holds(a));
+    assert!(
+        windows.claim(a, "telegram_send", true),
+        "a forgotten window behaves like a brand-new one"
+    );
+    assert_eq!(windows.slots_used(a), 1, "the rebuilt window has one slot");
+}
+
+#[test]
+fn forget_leaves_other_sessions_untouched() {
+    let windows = ToolUseHintWindows::default();
+    let a = uuid::Uuid::new_v4();
+    let b = uuid::Uuid::new_v4();
+    assert!(windows.claim(a, "bash", true));
+    assert!(windows.claim(b, "bash", true));
+
+    windows.forget(a);
+    assert!(!windows.holds(a));
+    assert!(
+        windows.holds(b),
+        "tearing down one session evicts only its own"
+    );
+    assert_eq!(windows.slots_used(b), 1);
+}
+
+#[test]
+fn window_map_is_bounded_when_teardown_never_runs() {
+    let windows = ToolUseHintWindows::default();
+    // Fill to the ceiling with sessions that are never torn down — exactly the
+    // daemon-runs-for-weeks case this bound exists for.
+    let sessions: Vec<uuid::Uuid> = (0..MAX_TOOL_USE_HINT_SESSIONS)
+        .map(|_| uuid::Uuid::new_v4())
+        .collect();
+    for sid in &sessions {
+        assert!(windows.claim(*sid, "bash", true));
+    }
+    assert_eq!(windows.entry_count(), MAX_TOOL_USE_HINT_SESSIONS);
+
+    // A session already holding a window does not trip the bound.
+    let existing = sessions[0];
+    windows.claim(existing, "read_file", true);
+    assert_eq!(
+        windows.entry_count(),
+        MAX_TOOL_USE_HINT_SESSIONS,
+        "an existing session must not clear the map"
+    );
+
+    // A brand-new session at the ceiling clears it wholesale instead of
+    // growing the map past the ceiling.
+    let fresh = uuid::Uuid::new_v4();
+    assert!(windows.claim(fresh, "bash", true));
+    assert_eq!(windows.entry_count(), 1, "cleared wholesale, not grown");
+    assert!(
+        windows.holds(fresh),
+        "the claiming session keeps its window"
+    );
+}

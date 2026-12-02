@@ -2196,6 +2196,12 @@ impl AgentService {
         // session no longer holds. The SEEN registry stays: a consumed skill
         // remains consumed for the stamp's inventory.
         crate::brain::tools::seen_skills::forget_session(session_id);
+        // #1170: the tool-use hint window is per-session state too. `reset`
+        // deliberately keeps its entry (a compacting session runs more turns),
+        // so teardown is the only place it can be removed by session id. This
+        // fn is reached only from tests today, so `claim` also clears the map
+        // wholesale at `MAX_TOOL_USE_HINT_SESSIONS` as the real safety net.
+        self.tool_use_hint_windows.forget(session_id);
     }
 
     /// Record one primary-provider failure that was rescued by a

@@ -40,6 +40,15 @@ const MIN_RANK: f64 = 0.1;
 /// Worst case 3 × `MAX_HINT_CHARS` ≈ 2.7 KB per window, once — a constant, so
 /// hint context cannot grow with session length.
 pub(crate) const MAX_TOOL_USE_HINTS: usize = 3;
+/// #1170: hard ceiling on how many sessions may hold a window entry at once.
+///
+/// The precise eviction is `ToolUseHintWindows::forget`, called from
+/// `AgentService::remove_session_provider`. That is the right home, but it is
+/// reached only from tests today — a daemon that runs for weeks never calls
+/// it. This bound is the safety net so the map cannot grow without limit
+/// regardless: a window is cheap to lose (worst case one tool re-emits its
+/// hints once), so a coarse wholesale clear is preferable to unbounded growth.
+pub(crate) const MAX_TOOL_USE_HINT_SESSIONS: usize = 256;
 
 /// Guard: once we learn the FTS store is unavailable, stop retrying on every
 /// tool miss. Set once, read many, no lock on the hot path. Also the single
@@ -225,6 +234,12 @@ impl ToolUseHintWindows {
             .windows
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // #1170: bound the map even if teardown is never reached. Only a NEW
+        // session can push it over, and losing every window costs at most one
+        // re-emitted hint per live tool — far cheaper than unbounded growth.
+        if windows.len() >= MAX_TOOL_USE_HINT_SESSIONS && !windows.contains_key(&session_id) {
+            windows.clear();
+        }
         windows
             .entry(session_id)
             .or_default()
@@ -246,6 +261,38 @@ impl ToolUseHintWindows {
         if let Some(window) = windows.get_mut(&session_id) {
             window.reset();
         }
+    }
+
+    /// Drop `session_id`'s entry outright. Distinct from `reset`, which keeps
+    /// the entry for the session's next window: this is session TEARDOWN, so
+    /// the map cannot grow with every session the daemon has ever served.
+    /// Losing a window is cheap — worst case one tool re-emits its hints once.
+    pub(crate) fn forget(&self, session_id: Uuid) {
+        self.windows
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&session_id);
+    }
+
+    /// How many sessions currently hold a window — test-only introspection for
+    /// the eviction and bound behaviour.
+    #[cfg(test)]
+    pub(crate) fn entry_count(&self) -> usize {
+        self.windows
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+    }
+
+    /// Whether `session_id` still has an entry — test-only introspection, and
+    /// the only way to tell `forget` (removed) from `reset` (cleared in place),
+    /// since both leave `slots_used` at zero.
+    #[cfg(test)]
+    pub(crate) fn holds(&self, session_id: Uuid) -> bool {
+        self.windows
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains_key(&session_id)
     }
 
     /// Slots `session_id` has consumed — test-only introspection.

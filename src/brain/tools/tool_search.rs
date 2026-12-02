@@ -163,6 +163,10 @@ impl Tool for ToolSearchTool {
         // routing rules (canonical names, gotchas) ride the discovery (#767).
         // This is the SUCCESS-path precedent #1170 generalises: the tool was
         // used correctly, and that is when its routing rules matter.
+        //
+        // NOTE: this call is deliberately NOT windowed. The #1170 rate limit
+        // lives in `tool_use_hint`, so only the post-tool-use path consumes a
+        // slot; a `tool_search` discovery keeps emitting its hints every call.
         if let Some(hints) = crate::brain::hints::hints_for(
             "tool_search",
             crate::brain::hints::HintTrigger::Success,
