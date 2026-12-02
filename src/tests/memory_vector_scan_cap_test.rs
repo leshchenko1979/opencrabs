@@ -80,6 +80,9 @@ fn store_with_corpus(dir: &TempDir, match_doc: usize) -> (PathBuf, usize) {
     let along: Vec<u8> = ALONG.iter().flat_map(|f| f.to_le_bytes()).collect();
     let away: Vec<u8> = AWAY.iter().flat_map(|f| f.to_le_bytes()).collect();
 
+    // One transaction: the fixture writes ~37k rows and an unbatched insert
+    // commits per statement, which makes the suite slow enough to matter.
+    conn.execute_batch("BEGIN").expect("begin");
     for doc in 0..DOCS {
         let hash = format!("h{doc:02}");
         let path = format!("doc-{doc:02}.md");
@@ -118,6 +121,7 @@ fn store_with_corpus(dir: &TempDir, match_doc: usize) -> (PathBuf, usize) {
             .expect("insert vec");
         }
     }
+    conn.execute_batch("COMMIT").expect("commit");
 
     (db, DOCS * CHUNKS_PER_DOC)
 }
@@ -287,7 +291,9 @@ fn store_with_one_huge_document(dir: &TempDir) -> (PathBuf, usize, usize) {
         }
     };
 
-    // Small documents first (older), the huge one last (newest).
+    // Small documents first (older), the huge one last (newest). One
+    // transaction for the same reason as `store_with_corpus`.
+    conn.execute_batch("BEGIN").expect("begin");
     for doc in 0..SMALL_DOCS {
         insert_doc(
             &format!("small-{doc:03}.md"),
@@ -297,6 +303,7 @@ fn store_with_one_huge_document(dir: &TempDir) -> (PathBuf, usize, usize) {
         );
     }
     insert_doc("huge.md", "huge", "2026-06-01T00:00:00Z", HUGE_CHUNKS);
+    conn.execute_batch("COMMIT").expect("commit");
 
     (db, SMALL_DOCS + HUGE_CHUNKS, SMALL_DOCS + 1)
 }
