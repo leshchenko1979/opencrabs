@@ -18,6 +18,10 @@
 //!   dot-directory's contents.
 //! * Build/vendor trees (`target`, `node_modules`, `.git`, …) are pruned from
 //!   the recursive walk at every depth, matching `grep` and `glob`.
+//! * Withheld dot-entries are counted, and the listing reports them
+//!   ("N hidden entries skipped — pass `include_hidden: true`"), so an empty or
+//!   short listing is never mistaken for a complete one — the silent-zero
+//!   defect `grep` fixed in #1131.
 
 use super::error::{Result, ToolError, resolve_tool_path};
 use super::r#trait::{Tool, ToolCapability, ToolExecutionContext, ToolResult};
@@ -89,6 +93,10 @@ struct Walk {
     hit_entry_cap: bool,
     hit_timeout: bool,
     hit_depth_cap: bool,
+    /// Dot-entries withheld because `include_hidden` was false. Counted so a
+    /// short (or empty) listing can say what it declined to show — the silent
+    /// zero `grep` already fixed in #1131.
+    hidden_skipped: usize,
 }
 
 impl Walk {
@@ -99,6 +107,7 @@ impl Walk {
             hit_entry_cap: false,
             hit_timeout: false,
             hit_depth_cap: false,
+            hidden_skipped: 0,
         }
     }
 
@@ -235,8 +244,18 @@ impl Tool for LsTool {
                     WALK_TIMEOUT.as_secs()
                 ));
             }
+            // A listing that withheld dot-entries is not a complete listing, so
+            // it says so in the same words `grep` and `glob` use.
+            if walk.hidden_skipped > 0 {
+                output.push_str(&super::hidden_skip_notice(walk.hidden_skipped));
+            }
         } else {
-            self.list_directory(&path, &input, &mut output).await?;
+            let mut hidden_skipped = 0usize;
+            self.list_directory(&path, &input, &mut output, &mut hidden_skipped)
+                .await?;
+            if hidden_skipped > 0 {
+                output.push_str(&super::hidden_skip_notice(hidden_skipped));
+            }
         }
 
         Ok(ToolResult::success(output))
@@ -249,6 +268,7 @@ impl LsTool {
         path: &Path,
         input: &LsInput,
         output: &mut String,
+        hidden_skipped: &mut usize,
     ) -> Result<()> {
         let mut read_dir = fs::read_dir(path).await.map_err(ToolError::Io)?;
 
@@ -266,8 +286,10 @@ impl LsTool {
         for entry in entries {
             let file_name = entry.file_name().into_string().unwrap_or_default();
 
-            // Skip hidden files if not requested
+            // Skip hidden entries if not requested — and count them, so an
+            // empty or short listing is distinguishable from a filtered one.
             if !input.include_hidden && file_name.starts_with('.') {
+                *hidden_skipped += 1;
                 continue;
             }
 
@@ -361,7 +383,10 @@ impl LsTool {
 
                 // Same flag governs both the entry and the descent, so a hidden
                 // directory's contents are no longer unreachable (#1131 D2).
+                // Withheld entries are counted for the same reason `grep` counts
+                // them: a silent skip is indistinguishable from an empty tree.
                 if !input.include_hidden && file_name.starts_with('.') {
+                    walk.hidden_skipped += 1;
                     continue;
                 }
 
