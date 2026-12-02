@@ -22,29 +22,22 @@
 //! per query inside `spawn_blocking`, while the caller holds the `Store` mutex,
 //! is what turned a 2.6 s median into an 86 s p90.
 //!
-//! The budget alone was not enough (#1165). Ordered purely by recency, 2,000
-//! chunks on the live ops store reached **99 of 2,513** active documents — 3.9%
-//! of the corpus — because chunk counts are concentrated: one archive alone
+//! **The budget alone was not enough (#1165).** Ordered purely by recency,
+//! 2,000 chunks reached **99 of 2,513** active documents on the live ops store —
+//! 3.9% of the corpus — because chunk counts are concentrated: one archive
 //! (`memory/archive/MEMORY-pre-2026-11-19.md`) took 316 chunks, 15.8% of the
-//! budget, and the top six documents took ~42%. [`MAX_CHUNKS_PER_DOC`] bounds
-//! each document's share, so the SAME 2,000 chunks now reach **510 documents**
-//! and the oldest `modified_at` inside the window moves from 2026-11-30T12:32:18Z
-//! back to 2026-11-26T16:29:47Z (measured 2026-12-02 against
-//! `~/.opencrabs/profiles/ops/memory/memory.db`). Recall quality is still
-//! unmeasured (#981); reachability is not, and [`ChunkScan`] reports it per
-//! query at `info!`.
+//! budget, and the top six documents took ~42%, while 1,960 of the 2,513
+//! documents carried five chunks or fewer. Adding one large document evicted
+//! hundreds of small ones from the window.
 //!
-//! **Measured coverage of the bounded window (#1165).** The budget alone was
-//! not enough: ordered purely by recency, 2,000 chunks on the live ops store
-//! reached **99 of 2,513** active documents (3.9%), because a handful of large
-//! documents consumed most of the budget — `memory/archive/MEMORY-pre-2026-11-19.md`
-//! alone took 316 chunks. [`MAX_CHUNKS_PER_DOC`] gives each document a bounded
-//! share of the window, so the same 2,000 chunks now reach **509 documents**
-//! (20.3%) and the oldest `modified_at` inside the window moves from
-//! 2026-11-30T12:32:18Z back to 2026-11-26T16:29:47Z (measured 2026-12-02
-//! against `~/.opencrabs/profiles/ops/memory/memory.db`). Recall quality is
-//! still unmeasured — see #981 — but *reachability* is not, and it is reported
-//! per query by [`ChunkScan`] at `info!`.
+//! [`MAX_CHUNKS_PER_DOC`] bounds each document's share, so the same 2,000
+//! chunks now reach **~510 documents** (~20%) and the oldest `modified_at`
+//! inside the window moves from 2026-11-30T12:32:18Z back to
+//! 2026-11-26T16:29:47Z — roughly two days of history becomes six (measured
+//! 2026-12-02 against `~/.opencrabs/profiles/ops/memory/memory.db`; the exact
+//! document count drifts with the store, which is why it is reported per query
+//! rather than pinned here). Recall quality is still unmeasured (#981);
+//! reachability is not, and [`ChunkScan`] reports it on every query.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -110,7 +103,7 @@ pub const MAX_DECODED_CHUNKS: usize = 2_000;
 /// spaced chunks covering its whole span rather than its first 8. That keeps
 /// the total budget unchanged (the same number of blobs is decoded, so the
 /// perf property from #1130 survives) while spreading it across the corpus:
-/// the same 2,000 chunks reach 509 documents instead of 99, and the window
+/// the same 2,000 chunks reach ~510 documents instead of 99, and the window
 /// reaches back four more days.
 ///
 /// Striding rather than truncating matters for recall as well as fairness: the
