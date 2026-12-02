@@ -286,7 +286,7 @@ async fn rich_card_prose_routes_code_fences_through_the_gated_converter() {
 // #134 family: the rich card rides the MARKDOWN+media dialect. The body is
 // raw markdown (details/summary inline — markdown mode parses them natively,
 // live Bot API probes J/K + P1/P2, 2026-09-10), mermaid fences resolve
-// through `resolve_markdown_media` into a media array instead of HTML
+// through `resolve_markdown_media_reporting` into a media array instead of HTML
 // conversion. Fence-free inputs only here — network-fencing shapes stay
 // pinned in telegram_mermaid_test.rs.
 // ---------------------------------------------------------------------------
@@ -337,8 +337,8 @@ async fn markdown_card_prose_uses_inline_details_and_keeps_body_raw() {
 #[tokio::test]
 async fn markdown_card_prose_keeps_the_mermaid_fence_for_the_media_pass() {
     // Regression guard (acb8e205): `markdown_to_html_mermaid_p` CONSUMED the
-    // fence, so the caller's `resolve_markdown_media` found nothing to turn
-    // into an image and the card shipped an EMPTY media array — the owner's
+    // fence, so the caller's `resolve_markdown_media_reporting` found nothing to
+    // turn into an image and the card shipped an EMPTY media array — the owner's
     // "the mermaid didn't render". The fence must survive this function.
     let prose = vec![ProseSection {
         heading: Some("Diagram".to_string()),

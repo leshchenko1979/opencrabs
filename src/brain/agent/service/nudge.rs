@@ -348,6 +348,31 @@ pub(crate) fn mermaid_delivery_failure_nudge(errors: &[String], source_hint: &st
     )
 }
 
+/// Post-delivery correction for a mermaid diagram that failed to RENDER inside
+/// a PLAN CARD (#1174).
+///
+/// Same reporting half as [`mermaid_delivery_failure_nudge`], different remedy:
+/// a plan card is rendered from STORED plan state on a refresh cadence, so
+/// re-emitting a fence in the next reply would fix nothing — the card would
+/// re-render the same broken fence from the document. The correction is to
+/// UPDATE THE PLAN DOCUMENT, whose fence the next card refresh resolves.
+///
+/// Shares [`crate::utils::mermaid::unified_mermaid_rules`] with the other
+/// mermaid nudges rather than restating the syntax rules — two copies drift.
+pub(crate) fn mermaid_plan_card_failure_nudge(errors: &[String]) -> String {
+    let quoted = errors.join("\n");
+    let rules = crate::utils::mermaid::unified_mermaid_rules();
+    format!(
+        "[System: The mermaid diagram in the plan card was NOT delivered as an image. The \
+         renderer rejected it while the card was being refreshed, so the user sees a ⚠️ \
+         failure block in the diagram's place — not the diagram:\n{quoted}\n\
+         {rules}\n\
+         The card is rendered from the stored plan document, so re-emitting the fence in a \
+         reply will NOT fix it. Update the plan document's fence so the next card refresh \
+         renders it — keep everything else in the document as it was.]"
+    )
+}
+
 // ── Shared variation directive (#32) ──
 //
 // Born from the 2026-08-29 incident: a ship call recurred through the

@@ -14,11 +14,17 @@
 //! into ONE synthetic correction turn.
 //!
 //! These pin the reporting half — the latch accounting and the wording that
-//! reaches the model. The transport half (that a failing fence produces a note
-//! at all) lives behind the renderer endpoint and is not scriptable from a
-//! test, so it is pinned by construction: `resolve_markdown_media_reporting`
-//! collects the note from the SAME `MermaidResult` that `replacement_for` turns
-//! into the failure block the user sees.
+//! reaches the model — and, since #1174, the resolver itself: `resolve`
+//! consults the render cache BEFORE it builds a client, so priming a
+//! deterministic `ParseError` drives the note out of
+//! `resolve_markdown_media_reporting` with no network. That note is collected
+//! from the SAME `MermaidResult` that `replacement_for` turns into the failure
+//! block the user sees, so the transport half is pinned by construction.
+//!
+//! #1174 extends the same reasoning to the PLAN CARD: it is rendered from
+//! STORED plan state on a refresh cadence, so its notes cannot ride a reply —
+//! they are queued through the same shared latch, and the nudge points at the
+//! plan DOCUMENT rather than at a re-emitted reply fence.
 
 use crate::channels::telegram::TelegramState;
 use crate::channels::telegram::delivery::report_rich_plane_sacrifices;
@@ -159,5 +165,127 @@ fn the_mermaid_latch_is_per_session() {
         state.drain_queued_items(fresh).len(),
         1,
         "a second session must get its own correction turn"
+    );
+}
+
+// ── #1174: the PLAN-CARD leg ────────────────────────────────────────────────
+//
+// The reasoning above extends to the plan card. A card is rendered from STORED
+// plan state on a refresh cadence, so `resolve_markdown_media_reporting` is
+// called with no reply in flight: the notes cannot be appended to anything.
+// The caller queues them through the SAME shared post-delivery latch, which is
+// per-session and re-armed on the user's next message — so a five-minute
+// refresh cadence still buys at most one nudge per user turn.
+//
+// Network-free by the render cache: `resolve` consults `cache_get` before it
+// ever builds a client, so priming a deterministic ParseError pins exactly the
+// branch that produces a failure note.
+
+use crate::channels::telegram::plan_card::report_plan_card_mermaid_failures;
+use crate::channels::telegram::rich::mermaid::{
+    MermaidResult, MermaidStyle, cache_put, resolve_markdown_media_reporting_with_style,
+};
+
+/// The degraded fence a plan document can carry: an unquoted `@` in a label is
+/// read as a LINK_ID by the lexer, so the renderer rejects it deterministically.
+const BROKEN_SOURCE: &str = "flowchart TD\n    A[mail me @host] --> B";
+const BROKEN_NOTE: &str = "Parse error on line 2: Lexical error on line 1. Unrecognized text.";
+
+/// AC: a plan card whose fence degraded buys EXACTLY ONE correction turn, and
+/// the nudge points at the PLAN DOCUMENT — not at re-emitting a reply fence,
+/// which the card would never read.
+#[tokio::test]
+async fn a_plan_card_failure_buys_exactly_one_correction_turn() {
+    let state = Arc::new(TelegramState::new());
+    let sid = Uuid::new_v4();
+
+    // An empty report is a no-op: it must neither nudge nor spend the latch.
+    report_plan_card_mermaid_failures(&state, sid, &[]);
+    assert!(
+        state.drain_queued_items(sid).is_empty(),
+        "a card with no degraded fence must not nudge"
+    );
+
+    report_plan_card_mermaid_failures(&state, sid, &note(BROKEN_NOTE));
+    let queued = state.drain_queued_items(sid);
+    assert_eq!(
+        queued.len(),
+        1,
+        "a card diagram that shipped as a failure block must reach the model once"
+    );
+    let nudge = &queued[0].msg.context_text;
+    assert!(
+        nudge.contains(BROKEN_NOTE),
+        "the correction must quote the renderer's own note: {nudge}"
+    );
+    assert!(
+        nudge.contains("plan card"),
+        "the correction must name the surface: {nudge}"
+    );
+    assert!(
+        nudge.contains("Update the plan document"),
+        "the remedy is a document update, not a re-emitted reply fence: {nudge}"
+    );
+    assert!(
+        queued[0].msg.display_text.contains("plan card"),
+        "the history tag must name the card: {:?}",
+        queued[0].msg.display_text
+    );
+
+    // The shared latch is spent: a second refresh of the same broken card must
+    // not queue a second synthetic turn (the card re-renders every few minutes).
+    report_plan_card_mermaid_failures(&state, sid, &note(BROKEN_NOTE));
+    assert!(
+        state.drain_queued_items(sid).is_empty(),
+        "the shared post-delivery latch must admit ONE correction per user turn"
+    );
+
+    // Re-armed by the user's next message, exactly like the other legs.
+    state.clear_image_reentry(sid);
+    report_plan_card_mermaid_failures(&state, sid, &note(BROKEN_NOTE));
+    assert_eq!(
+        state.drain_queued_items(sid).len(),
+        1,
+        "the next user turn re-arms the latch for the still-broken card"
+    );
+}
+
+/// #1174, the reporting half proven end to end: a fence the renderer rejects
+/// comes back as a NOTE out of `resolve_markdown_media_reporting`, and the body
+/// it returns carries the legible failure block the reader sees.
+///
+/// Network-free by the render cache: `resolve` consults `cache_get` BEFORE it
+/// builds a client, so priming a deterministic `ParseError` pins the exact
+/// branch that produces the note — no endpoint, no timeout, no flake.
+#[tokio::test]
+async fn a_degraded_fence_comes_back_as_a_note_from_the_resolver() {
+    let style = MermaidStyle::from_values("auto", "auto");
+    cache_put(
+        &style,
+        BROKEN_SOURCE,
+        &MermaidResult::ParseError(BROKEN_NOTE.to_string()),
+    );
+
+    // `find_mermaid_fences` keeps the fence body's trailing newline while
+    // `cache_key` strips it, so the primed entry matches the delivery lookup.
+    let md = format!("## Implementation steps\n\n```mermaid\n{BROKEN_SOURCE}\n```\n");
+    let (resolved, media, failures) = resolve_markdown_media_reporting_with_style(style, &md).await;
+
+    assert_eq!(
+        failures,
+        vec![BROKEN_NOTE.to_string()],
+        "the renderer's own note must ride out of the resolver"
+    );
+    assert!(
+        media.is_empty(),
+        "a rejected fence yields no media entry — the card carries the failure block"
+    );
+    assert!(
+        resolved.contains("Mermaid diagram could not be rendered"),
+        "the body must carry the legible failure block the reader sees: {resolved}"
+    );
+    assert!(
+        !resolved.contains("```mermaid"),
+        "the fence itself is replaced by the failure block: {resolved}"
     );
 }

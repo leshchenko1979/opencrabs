@@ -1054,8 +1054,9 @@ pub(crate) async fn render_plan_card_rich_html(
 /// line by a blank line; converting them to HTML first broke lists, tables
 /// and the mermaid fence (see the block comment inside). Mermaid fences
 /// in prose are NOT resolved here: the caller resolves the ASSEMBLED body
-/// once through `resolve_markdown_media`, so every card re-render reuses
-/// one diagN numbering per body instead of per-section (reviewer major #1).
+/// once through `resolve_markdown_media_reporting`, so every card re-render
+/// reuses one diagN numbering per body instead of per-section (reviewer major
+/// #1) — and a fence that degrades is REPORTED to the owning session (#1174).
 pub(crate) async fn render_plan_card_markdown(
     title: Option<&str>,
     checklist: Option<&[String]>,
@@ -1280,8 +1281,9 @@ fn render_plan_card_markdown_with_plan(
             //   * `render_key_value` joins table rows with bare newlines and
             //     no block wrapper, so the rows fuse;
             //   * `markdown_to_html_mermaid_p` CONSUMES the mermaid fence, so
-            //     the caller's `resolve_markdown_media` found nothing to turn
-            //     into an image and the card shipped an empty media array.
+            //     the caller's `resolve_markdown_media_reporting` found nothing
+            //     to turn into an image and the card shipped an empty media
+            //     array.
             // Raw markdown keeps lists, pipe tables and fences intact for the
             // markdown input dialect.
             //
@@ -2106,6 +2108,64 @@ fn clamp_review_delta(s: &str) -> String {
     }
 }
 
+/// #1174: report a plan card whose body carries a mermaid FAILURE block.
+///
+/// A reply's degraded fence already reaches the model through #982, but a plan
+/// card is rendered from STORED plan state on a refresh cadence — possibly
+/// outside any model turn — so the correction has to be a QUEUED turn rather
+/// than a nudge appended to a reply in flight.
+///
+/// The consumer is the ONE shared post-delivery latch
+/// ([`TelegramState::try_spend_image_reentry`]), the same one the image, file
+/// and mermaid-delivery legs spend: it is per-session and re-armed on the
+/// user's next message, so a ~5-minute card refresh cadence cannot spam — at
+/// most one nudge per user turn, however long a broken diagram survives on the
+/// card. The `warn!` fires regardless of the latch, so the event stays
+/// measurable in the log even when the turn's one correction was already spent
+/// elsewhere.
+///
+/// Called only when the card is about to be delivered with a CHANGED
+/// signature: a sig-skip stays a skip, so one distinct card body reports once.
+pub(crate) fn report_plan_card_mermaid_failures(
+    state: &TelegramState,
+    session_id: Uuid,
+    failures: &[String],
+) {
+    if failures.is_empty() {
+        return;
+    }
+    tracing::warn!(
+        "Telegram plan card: {} mermaid diagram(s) shipped as a failure block in the \
+         card body: {}",
+        failures.len(),
+        failures.join(" | ")
+    );
+    if state.try_spend_image_reentry(session_id) {
+        let nudge = crate::brain::agent::service::nudge::mermaid_plan_card_failure_nudge(failures);
+        tracing::info!(
+            "Telegram: post-delivery mermaid re-entry queued for session {session_id} \
+             ({} failed diagram(s) in the plan card)",
+            failures.len()
+        );
+        state.enqueue_detached_result(
+            session_id,
+            crate::brain::agent::QueuedUserMessage::system(
+                nudge,
+                format!(
+                    "📐 {} diagram(s) in the plan card could not be rendered — asking \
+                     the model to update the plan document",
+                    failures.len()
+                ),
+            ),
+        );
+    } else {
+        tracing::info!(
+            "Telegram: post-delivery mermaid re-entry latch already spent for session \
+             {session_id}; notice only"
+        );
+    }
+}
+
 /// Create or update the session's plan card to reflect the live plan state,
 /// carrying `plan_kb`. Removes the card when the plan is gone.
 ///
@@ -2205,8 +2265,9 @@ pub(crate) async fn refresh_plan_card(
     // details/summary collapsibles (probe-proven, 2026-09-10) and rendered
     // mermaid diagrams riding the media array instead of a bare HTML string
     // that drops every diagram (the defect HQ's card exposed). The assembled
-    // body resolves through `resolve_markdown_media` exactly ONCE, so diagN
-    // numbering is stable per body.
+    // body resolves through `resolve_markdown_media_reporting` exactly ONCE, so
+    // diagN numbering is stable per body and a degraded fence is reported once
+    // per distinct card (#1174).
     //
     // The body is assembled FIRST and measured against `RICH_CARD_CEILING`
     // before a single API call: an oversized card is then a decision taken
@@ -2255,7 +2316,8 @@ pub(crate) async fn refresh_plan_card(
             BoundedRichCard::Empty => break,
         };
         saw_card = true;
-        let (rich_md, media) = super::rich::mermaid::resolve_markdown_media(&md).await;
+        let (rich_md, media, failures) =
+            super::rich::mermaid::resolve_markdown_media_reporting(&md).await;
         // Route through the SHARED media-aware entry (#334): it runs the image
         // shield against THIS card's resolved media, so the `tg://photo?id=diagN`
         // refs the resolver just created keep resolving while genuine orphans are
@@ -2273,7 +2335,7 @@ pub(crate) async fn refresh_plan_card(
                      {RICH_CARD_CEILING} ceiling (pass {pass}, reserve {rich_reserve})",
                     rich_md.chars().count()
                 );
-                rich_assembled = Some((rich_md, media));
+                rich_assembled = Some((rich_md, media, failures));
                 break;
             }
             RichCardVerdict::TooLong { overage } => {
@@ -2298,7 +2360,7 @@ pub(crate) async fn refresh_plan_card(
         );
         rich_card_skipped = true;
     }
-    if let Some((rich_md, media)) = rich_assembled {
+    if let Some((rich_md, media, failures)) = rich_assembled {
         // `rich_assembled` is only ever set on a `Fits` verdict above, so this
         // guard is belt-and-braces: it keeps the classic arm reachable if a
         // future arm stores a body the verdict has not blessed (#649).
@@ -2320,10 +2382,25 @@ pub(crate) async fn refresh_plan_card(
                     ))
                     .collect::<Vec<_>>()
             );
-            if let Some((mid, last_sig)) = state.plan_card(session_id).await {
-                if last_sig == rich_sig {
-                    return true;
-                }
+            // #1174: a fence that degraded to a failure block is reported ONCE
+            // per distinct card. `failures` is deliberately NOT folded into
+            // `rich_sig`: a sig-skip must stay a skip, so the report sits
+            // AFTER the comparison and the first render of a card's content
+            // owns it. The shared post-delivery latch bounds the rest — one
+            // nudge per user turn, however many refreshes a broken diagram
+            // survives on the card's refresh cadence.
+            let tracked = state.plan_card(session_id).await;
+            if let Some((_, last_sig)) = &tracked
+                && *last_sig == rich_sig
+            {
+                return true;
+            }
+            // Report AFTER the sig-skip above, so a card whose content is
+            // unchanged never re-reports. A `None` tracked card means the
+            // content is NEW either way (a card being re-created, or this
+            // session's first rich render), so the report is owed.
+            report_plan_card_mermaid_failures(state, session_id, &failures);
+            if let Some((mid, _)) = tracked {
                 // G2 flood governor (#1211): plan-card refreshes are FINAL class —
                 // never dropped. When the edit bucket is empty the payload queues
                 // latest-wins and the governor's drainer lands it on refill; the

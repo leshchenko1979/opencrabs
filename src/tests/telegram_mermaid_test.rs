@@ -18,8 +18,8 @@ use crate::channels::telegram::rich::mermaid::{
     failure_html, find_mermaid_fences, has_mermaid_fence, image_html, ink_url, ink_url_svg,
     is_diagram_capped, is_image_response, looks_like_mermaid_source, markdown_failure_block,
     markdown_failure_block_with_link, neutralize_orphan_photo_refs, neutralize_prose_media_html,
-    replacement_for, resolve_blocks, resolve_markdown_media, svg_link_md, unresolved_media_refs,
-    unresolved_media_refs_by,
+    replacement_for, resolve_blocks, resolve_markdown_media_reporting, svg_link_md,
+    unresolved_media_refs, unresolved_media_refs_by,
 };
 use crate::channels::telegram::rich::normalize_rich_markdown_with_media;
 use crate::channels::telegram::rich::{markdown_to_html_mermaid, markdown_to_html_mermaid_p};
@@ -969,15 +969,19 @@ fn multipart_scalar_fields_carries_message_id_for_edits_only() {
 }
 
 // ---------------------------------------------------------------------------
-// resolve_markdown_media (no mermaid fence — no network)
+// resolve_markdown_media_reporting (no mermaid fence — no network)
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn resolve_markdown_media_passes_through_without_fences() {
+async fn resolve_markdown_media_reporting_passes_through_without_fences() {
     let text = "# Title\n\nSome **bold** text and a table:\n\n| a | b |\n|---|---|\n| 1 | 2 |";
-    let (resolved, media) = resolve_markdown_media(text).await;
+    let (resolved, media, failures) = resolve_markdown_media_reporting(text).await;
     assert_eq!(resolved, text, "no-fence text must be byte-identical");
     assert!(media.is_empty());
+    assert!(
+        failures.is_empty(),
+        "no fence means nothing degraded, so the report is empty"
+    );
 }
 
 // ---------------------------------------------------------------------------

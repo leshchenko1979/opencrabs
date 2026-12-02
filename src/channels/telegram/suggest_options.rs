@@ -1344,7 +1344,13 @@ pub(crate) async fn edit_rich_md_fencesafe(
         .await
         .map_err(|e| e.to_string());
     }
-    let (resolved, media) = super::rich::mermaid::resolve_markdown_media(markdown).await;
+    // A fence-safe REDRAW of a body that was ALREADY delivered: the original
+    // send reported any fence it had to degrade (#982), and this path only
+    // re-sends that same body, so reporting here would double-report. Dropping
+    // the notes is therefore correct — and binding them explicitly is the whole
+    // point of the reporting entry point having no 3-tuple wrapper (#1174).
+    let (resolved, media, _failures) =
+        super::rich::mermaid::resolve_markdown_media_reporting(markdown).await;
     if media.is_empty() {
         return super::rich::api::edit_rich_markdown(
             api_url,

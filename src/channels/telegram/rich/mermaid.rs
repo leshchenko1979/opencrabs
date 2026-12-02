@@ -1253,19 +1253,15 @@ async fn resolve_fence(style: &MermaidStyle, source: &str) -> MermaidResult {
 /// Resolve every mermaid fence in `text` for the markdown+media path: valid
 /// diagrams become `![diagram](tg://photo?id=diagN)` references with a
 /// matching [`MediaEntry`], broken ones become legible markdown failure
-/// blocks. Non-fence text is untouched (byte-identical). Boxed because the
-/// resolver is async and because it spans an await boundary.
-pub(crate) fn resolve_markdown_media(text: &str) -> BoxFuture<'static, (String, Vec<MediaEntry>)> {
-    let reporting = resolve_markdown_media_reporting(text);
-    async move {
-        let (text, media, _failures) = reporting.await;
-        (text, media)
-    }
-    .boxed()
-}
-
-/// [`resolve_markdown_media`], additionally reporting the renderer's note for
-/// every fence it had to degrade to a failure block (#982).
+/// blocks, and the renderer's note for each degraded fence comes back as the
+/// third element (#982). Non-fence text is untouched (byte-identical). Boxed
+/// because the resolver is async and because it spans an await boundary.
+///
+/// There is deliberately NO 3-tuple wrapper that drops the notes: a
+/// compatibility wrapper that discards a report is a bypass that looks like an
+/// API, and the plan-card call site silently joined it for exactly that reason
+/// (#1174). Every caller must now choose visibly — report the notes, or bind
+/// them to `_failures` with a comment saying why dropping them is correct.
 ///
 /// The preflight (`preflight_parse_errors`) tells the MODEL about a fence that
 /// will not parse, but only about a DETERMINISTIC rejection it can predict
@@ -1280,16 +1276,28 @@ pub(crate) fn resolve_markdown_media(text: &str) -> BoxFuture<'static, (String, 
 pub(crate) fn resolve_markdown_media_reporting(
     text: &str,
 ) -> BoxFuture<'static, (String, Vec<MediaEntry>, Vec<String>)> {
+    // Resolve the style ONCE for the whole message (#318): every fence in one
+    // message shares the same theme and surface, so re-resolving per fence
+    // would only re-read the config.
+    resolve_markdown_media_reporting_with_style(MermaidStyle::from_config(), text)
+}
+
+/// [`resolve_markdown_media_reporting`] against an EXPLICIT style.
+///
+/// The same seam shape as [`preflight_parse_errors`]: the delivery entry
+/// resolves the style from the live config, while a test passes a pinned one,
+/// so the reporting half is provable without touching the process-global
+/// config or the renderer endpoint (#1174).
+pub(crate) fn resolve_markdown_media_reporting_with_style(
+    style: MermaidStyle,
+    text: &str,
+) -> BoxFuture<'static, (String, Vec<MediaEntry>, Vec<String>)> {
     let text = text.to_string();
     async move {
         let fences = find_mermaid_fences(&text);
         if fences.is_empty() {
             return (text, Vec::new(), Vec::new());
         }
-        // Resolve the style ONCE for the whole message (#318): every fence in
-        // one message shares the same theme and surface, so re-resolving per
-        // fence would only re-read the config.
-        let style = MermaidStyle::from_config();
         let mut result = text.clone();
         let mut media = Vec::new();
         let mut failures = Vec::new();
@@ -1572,7 +1580,8 @@ pub(crate) fn unresolved_media_refs_by(text: &str, is_known: impl Fn(&str) -> bo
 pub(crate) fn resolve_blocks(blocks: Vec<Block>) -> BoxFuture<'static, Vec<Block>> {
     async move {
         // One style for the whole block tree (#318) — same reasoning as
-        // resolve_markdown_media: every fence in one message shares a theme.
+        // resolve_markdown_media_reporting: every fence in one message shares a
+        // theme.
         let style = MermaidStyle::from_config();
         let mut out = Vec::with_capacity(blocks.len());
         for block in blocks {
