@@ -7,11 +7,16 @@
 //!
 //! The 2×3 matrix this tool serves:
 //!
-//! | subject | peek (no block) | block in-turn | park durably |
-//! |---|---|---|---|
-//! | detached run | `task_output` | **`await`** | **`await`** |
-//! | child agent | `status` (no `wait_secs`) | `status` (`wait_secs`) | **`await`** |
-//! | external | — | — | **`await`** |
+//! | subject | peek (no block) | block in-turn | park durably | wake mechanism |
+//! |---|---|---|---|---|
+//! | detached run | `task_output` | **`await`** | **`await`** | real push (exit) |
+//! | child agent | `status` (no `wait_secs`) | `status` (`wait_secs`) | **`await`** | real push (`mark_completed`) |
+//! | `recheck_on_timeout` | — | — | **`await`** | clock only — no news |
+//!
+//! The subject names the WAKE CONTRACT, not the dependency (#1179). Two of the
+//! three have a real completion push; `recheck_on_timeout` has none, and says so
+//! in its own name, because the sweep selects on `await_at` age and never
+//! dereferences `ref`.
 //!
 //! `await` owns run-block and all three park cells. `status` keeps child peek
 //! (call it without `wait_secs`) and child block (call it with `wait_secs`): a
@@ -73,30 +78,32 @@ const MAX_WAIT_SECS: u64 = 600;
 /// How many matched lines the report carries before summarising.
 const SHOW_MATCHES: usize = 20;
 
-/// The kinds a lane may park on (#344, extended by #1139).
+/// The `await_kind` values written to the binding (#344, #1179).
 ///
-/// A closed set, validated rather than stored verbatim: the kind is written into
-/// the boot log and the sweep's log line, and free text there would make both
-/// unreadable at exactly the moment someone is trying to work out why a lane
-/// went quiet.
+/// **Derived from `subject`, never supplied by the caller.** The caller used to
+/// pass a `kind`, which let it name a dependency (`peer_lane`, `owner_gate`) as
+/// though the name described when it would be woken. It never did: the sweep
+/// selects on `await_at` age alone and merely logs this string, so a peer that
+/// replies in four minutes and a peer that never replies both wake at the
+/// staleness threshold. A caller-chosen name for the *dependency* therefore
+/// promised a notification that does not exist.
 ///
-/// `local_run` and `child_agent` are the two #1139 adds. Without them a lane
-/// waiting on its OWN work had to misreport the kind as `external`, which made
-/// the boot log and the sweep line say something untrue.
+/// So the caller now names the *wake contract* instead, via `subject`, and this
+/// list is the derived record of it. Kept as a closed set because the value is
+/// written into the boot log and the sweep's log line, where free text would be
+/// unreadable at exactly the moment someone is working out why a lane went
+/// quiet.
 ///
-/// `ci_run` was REMOVED (#1176). Nothing ever dereferenced it: the sweep
-/// selects on `await_at` age alone and merely logs the kind, so a lane that
+/// `local_run` and `child_agent` are the two substrates with a REAL completion
+/// push (process exit; `mark_completed`). `recheck_on_timeout` is the one with
+/// none — woken once after staleness, carrying no news about the dependency.
+///
+/// `ci_run` was REMOVED (#1176). Nothing ever dereferenced it: a lane that
 /// parked on a CI run was woken when `stale_secs` elapsed, not when the run
-/// finished. Advertising it promised a completion push that does not exist.
-/// The honest recipe is a detached `gh run watch <id> --exit-status` awaited as
-/// `subject='run'`, which has a real completion push and carries the output.
-pub const AWAIT_KINDS: &[&str] = &[
-    "local_run",
-    "child_agent",
-    "peer_lane",
-    "owner_gate",
-    "external",
-];
+/// finished. The honest recipe is a detached `gh run watch <id> --exit-status`
+/// awaited as `subject='run'`, which has a real completion push and carries the
+/// output.
+pub const AWAIT_KINDS: &[&str] = &["local_run", "child_agent", "recheck_on_timeout"];
 
 /// Which of a run's captures to watch.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -164,13 +171,19 @@ impl Tool for AwaitTool {
         "Wait for something, on any of three substrates — one verb, no mode to pick. \
          subject='run' (default) waits on a detached shell run: give 'wait_secs' to block \
          inside this turn ('pattern' as a regex returns the moment a complete output line \
-         matches), or omit it to PARK the turn and be woken when the run finishes. subject='child' parks on a sub-agent and wakes on its completion — \
+         matches), or omit it to PARK the turn and be woken when the run finishes. \
+         subject='child' parks on a sub-agent and wakes on its completion — \
          for a non-blocking read or a short bounded wait on a child, use 'status' instead, \
-         which owns child blocking. subject='external' parks on something no tool of yours \
-         owns: a peer lane ('peer_lane'), the owner's approval ('owner_gate'), or \
-         anything else ('external'). It is a dead-man backstop, NOT a completion \
-         notifier — the sweep re-checks on age, so for anything with a real finish \
-         signal wrap it in a detached run and await subject='run' instead. \
+         which owns child blocking. subject='recheck_on_timeout' parks on something NO \
+         TOOL OF YOURS OBSERVES: a peer lane, the owner's approval, a CI run, anything \
+         with no completion signal you can subscribe to. Read its name literally — \
+         NOTHING OBSERVES IT, so no completion will ever reach you. You are woken ONCE, \
+         after roughly an hour of staleness, purely so you can re-check it YOURSELF. \
+         The wake carries NO NEWS: it does not mean the thing happened, and it does not \
+         mean it failed. If the dependency has a real finish signal, wrap it in a \
+         detached run (e.g. 'gh run watch <id> --exit-status') and await subject='run' \
+         instead — that wakes the moment it finishes and carries the output. \
+         The timeout is NOT settable per call. \
          PARKING IS DURABLE: the record lives on your session binding, so a daemon restart \
          resumes you and the periodic sweep re-checks you if the completion never arrives. \
          Call action='clear' once the completion lands (or you abandon the wait) so a stale \
@@ -233,17 +246,12 @@ fn await_schema() -> Value {
             },
             "subject": {
                 "type": "string",
-                "enum": ["run", "child", "external"],
-                "description": "What you are waiting on. 'run' (default) = a detached shell run you started. 'child' = a sub-agent you spawned. 'external' = a CI run, a peer lane, an owner approval, anything no tool of yours owns."
+                "enum": ["run", "child", "recheck_on_timeout"],
+                "description": "How you will be WOKEN — read the name, not the dependency. 'run' (default) = a detached shell run you started; real completion push on process exit. 'child' = a sub-agent you spawned; real completion push when it finishes. 'recheck_on_timeout' = NOTHING OBSERVES IT: no completion will ever reach you. You are woken once, after roughly an hour of staleness, only so you can re-check it yourself. The wake carries no news — it does not mean it happened and it does not mean it failed. Use it for a peer lane, the owner's approval, a CI run, or anything with no completion signal you can subscribe to. If the thing has a real finish signal, wrap it in a detached run and await subject='run' instead."
             },
             "ref": {
                 "type": "string",
                 "description": "The thing you await: a run id, a child agent id, a lane name, an issue number. Strongly preferred — it is written into the boot and sweep logs so the wait is identifiable without guessing."
-            },
-            "kind": {
-                "type": "string",
-                "enum": AWAIT_KINDS,
-                "description": "For subject='external', what class of thing you await. Defaults to 'external'. 'local_run' for a run of your own you chose not to block on, 'child_agent' for a sub-agent you chose to park on, 'peer_lane' for another session/lane, 'owner_gate' for an approval only the human owner can give."
             },
             "wait_secs": {
                 "type": "number",
@@ -276,9 +284,13 @@ impl AwaitTool {
 
         // Refuse an unknown subject BEFORE touching any store: a typo must not
         // leave a record behind.
-        if !matches!(subject, "run" | "child" | "external") {
+        if !matches!(subject, "run" | "child" | "recheck_on_timeout") {
             return Ok(ToolResult::error(format!(
-                "Unknown subject '{subject}'. Valid: run, child, external."
+                "Unknown subject '{subject}'. Valid: run, child, recheck_on_timeout. \
+                 There is no 'external' any more (#1179): the caller names the WAKE \
+                 CONTRACT, not the dependency, because nothing dereferences the \
+                 dependency. Use 'recheck_on_timeout' for anything no tool of yours \
+                 observes."
             )));
         }
 
@@ -307,6 +319,30 @@ impl AwaitTool {
                     .to_string(),
             ));
         }
+        // `recheck_on_timeout` names a TIMEOUT, so a caller will reach for
+        // `wait_secs` to control it. It is not settable per call, and silently
+        // ignoring the field would let a lane believe it had shaped a wait it
+        // never touched. Refuse it rather than drop it (#1179).
+        if subject == "recheck_on_timeout" {
+            if input.get("wait_secs").is_some() {
+                return Ok(ToolResult::error(
+                    "subject='recheck_on_timeout' does not take 'wait_secs' — the staleness \
+                     interval is a process setting (await_stale_secs), not a per-call knob. \
+                     Naming a timeout does not make it yours to set. Drop 'wait_secs'; you \
+                     will be woken once after roughly an hour, and what you do then is \
+                     re-check the dependency yourself."
+                        .into(),
+                ));
+            }
+            if input.get("stream").is_some() {
+                return Ok(ToolResult::error(
+                    "subject='recheck_on_timeout' does not take 'stream' — nothing is \
+                     captured, so there is no capture to read. 'stream' applies only to \
+                     subject='run' with 'wait_secs'."
+                        .into(),
+                ));
+            }
+        }
 
         // ── The blocking path: run + wait_secs, only ──
         if subject == "run" && wait_secs.is_some() {
@@ -316,7 +352,7 @@ impl AwaitTool {
         }
 
         // ── The park path: everything else ──
-        self.park(subject, reference, input, context).await
+        self.park(subject, reference, context).await
     }
 
     /// `action: clear` — retire this session's record.
@@ -502,7 +538,6 @@ impl AwaitTool {
         &self,
         subject: &str,
         reference: Option<&str>,
-        input: &Value,
         context: &ToolExecutionContext,
     ) -> Result<ToolResult> {
         let session_id = context.session_id.to_string();
@@ -525,15 +560,13 @@ impl AwaitTool {
             }
         }
 
+        // Derived, never supplied: the caller names the wake contract via
+        // `subject` and this is its stored record. A caller-chosen `kind` used to
+        // let a lane name a dependency as though the name predicted the wake.
         let kind = match subject {
             "child" => "child_agent",
             "run" => "local_run",
-            _ => input
-                .get("kind")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("external"),
+            _ => "recheck_on_timeout",
         };
         if !AWAIT_KINDS.contains(&kind) {
             return Ok(ToolResult::error(format!(
@@ -771,20 +804,61 @@ mod tests {
     }
 
     #[test]
-    fn every_await_kind_is_advertised_in_the_schema() {
-        // One source of truth: the same const validates `execute`, so the
-        // advertised enum can never drift from the accepted set.
+    fn the_subject_enum_names_the_wake_contract_not_the_dependency() {
+        // #1179: the caller names HOW IT WILL BE WOKEN. There is no `kind`
+        // field any more, because a caller-chosen word for the *dependency*
+        // (`peer_lane`, `owner_gate`) promised a notification the sweep does
+        // not deliver — it selects on `await_at` age and never dereferences
+        // `ref`. A dependency name is unfixable; a contract name is the fix.
         let schema = await_schema();
-        assert_eq!(
-            schema["properties"]["kind"]["enum"],
-            serde_json::json!(AWAIT_KINDS)
+        assert!(
+            schema["properties"].get("kind").is_none(),
+            "`kind` must be gone — the subject names the contract"
         );
-        for kind in ["local_run", "child_agent"] {
+        assert_eq!(
+            schema["properties"]["subject"]["enum"],
+            serde_json::json!(["run", "child", "recheck_on_timeout"]),
+            "the three subjects are the two real completion pushes plus the clock"
+        );
+
+        // The name alone cannot carry the contract — a caller reads the
+        // description, and a model that parks believing "recheck" means
+        // "someone will tell me" is the exact lie #1179 removes. Pin the three
+        // facts the description must state, because prose drifts silently and
+        // this is the only place a future edit gets caught.
+        let described = schema["properties"]["subject"]["description"]
+            .as_str()
+            .expect("subject must carry a description");
+        assert!(
+            described.contains("NOTHING OBSERVES IT"),
+            "the description must say outright that nothing watches the dependency"
+        );
+        assert!(
+            described.contains("no news"),
+            "the description must say the wake carries no news, or a lane reads \
+             the wake as a completion"
+        );
+        assert!(
+            described.contains("re-check"),
+            "the description must name re-checking as the caller's own job"
+        );
+
+        // The stored vocabulary is derived from `subject`, so the two substrates
+        // with a real push are still recorded under their #1139 names.
+        for (subject, kind) in [
+            ("run", "local_run"),
+            ("child", "child_agent"),
+            ("recheck_on_timeout", "recheck_on_timeout"),
+        ] {
             assert!(
                 AWAIT_KINDS.contains(&kind),
-                "{kind} is the whole point of #1139"
+                "subject {subject:?} writes await_kind {kind:?}, which must be in AWAIT_KINDS"
             );
         }
+        assert!(
+            !AWAIT_KINDS.contains(&"peer_lane") && !AWAIT_KINDS.contains(&"owner_gate"),
+            "the dependency names are gone: they described a notifier that does not exist"
+        );
     }
 
     #[test]

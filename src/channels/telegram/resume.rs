@@ -2383,7 +2383,7 @@ pub async fn classify_recently_active(
                     target: "telegram",
                     "Boot classifier (#344): session {} awaits {} (ref={}) — resuming past the freshness gate",
                     short_session_id(sid),
-                    b.await_kind.as_deref().unwrap_or("external"),
+                    b.await_kind.as_deref().unwrap_or("recheck_on_timeout"),
                     b.await_ref.as_deref().unwrap_or("-")
                 );
                 recovery

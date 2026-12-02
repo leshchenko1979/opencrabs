@@ -443,8 +443,8 @@ async fn deferral_records_the_await_and_a_judged_turn_clears_it() {
 }
 
 /// THE #344 GUARD. Falsifying input: a session carrying BOTH a goal and a wait
-/// declared through `await_external`. An unscoped clear from the goal path would
-/// wipe the `ci_run` wait and leave that lane permanently un-wakeable — the
+/// declared through the `await` tool. An unscoped clear from the goal path would
+/// wipe the recheck wait and leave that lane permanently un-wakeable — the
 /// exact failure #344 exists to remove.
 #[tokio::test]
 async fn the_goal_path_never_clears_a_foreign_await_kind() {
@@ -459,7 +459,7 @@ async fn the_goal_path_never_clears_a_foreign_await_kind() {
         .await
         .expect("set_goal should succeed");
 
-    repo.set_await(&sid_s, "ci_run", Some("35423208985"))
+    repo.set_await(&sid_s, "recheck_on_timeout", Some("35423208985"))
         .await
         .expect("set_await failed");
 
@@ -481,7 +481,7 @@ async fn the_goal_path_never_clears_a_foreign_await_kind() {
         .expect("binding must exist");
     assert_eq!(
         binding.await_kind.as_deref(),
-        Some("ci_run"),
+        Some("recheck_on_timeout"),
         "the goal path must never un-park a wait it did not declare"
     );
     assert_eq!(binding.await_ref.as_deref(), Some("35423208985"));

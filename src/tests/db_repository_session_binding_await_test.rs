@@ -4,7 +4,7 @@
 //! gate, NOT a widening of it: it carries no time filter, so a binding the gate
 //! stopped considering hours ago is still readable. These tests pin that
 //! orthogonality, because the failure mode it guards against is silent — a lane
-//! parked on an external completion simply never gets classified, and nothing
+//! parked on something no tool observes simply never gets classified, and nothing
 //! reports it (the 2026-09-14 restart: six comatose lanes, `lanes inside the
 //! window = 0`).
 //!
@@ -75,7 +75,7 @@ async fn awaiting_survives_the_freshness_gate_that_hides_the_binding() {
     let sid = bind(&db, Uuid::new_v4(), "-100344", Some(344)).await;
     let repo = SessionBindingRepository::new(db.pool().clone());
 
-    repo.set_await(&sid, "ci_run", Some("35423208985"))
+    repo.set_await(&sid, "recheck_on_timeout", Some("35423208985"))
         .await
         .expect("set_await failed");
     // Parked 12 h ago — an order of magnitude past the 3600 s gate.
@@ -115,7 +115,10 @@ async fn awaiting_survives_the_freshness_gate_that_hides_the_binding() {
         "await_at IS NOT NULL must be readable regardless of updated_at"
     );
     assert_eq!(awaiting[0].session_id, sid);
-    assert_eq!(awaiting[0].await_kind.as_deref(), Some("ci_run"));
+    assert_eq!(
+        awaiting[0].await_kind.as_deref(),
+        Some("recheck_on_timeout")
+    );
     assert_eq!(awaiting[0].await_ref.as_deref(), Some("35423208985"));
     assert!(awaiting[0].await_at.is_some(), "await_at must be stamped");
     assert!(
@@ -147,7 +150,7 @@ async fn set_then_clear_await_round_trip() {
         "a binding with no await record must not be returned"
     );
 
-    repo.set_await(&sid, "peer_lane", Some("8b278a4f"))
+    repo.set_await(&sid, "recheck_on_timeout", Some("8b278a4f"))
         .await
         .expect("set_await failed");
     let after_set = repo.awaiting_for_channel("telegram").await.unwrap();
@@ -169,37 +172,46 @@ async fn set_then_clear_await_round_trip() {
 }
 
 /// Re-declaring a wait replaces the kind/ref rather than stacking — a lane that
-/// moves from one CI run to the next must not leave the old handle behind.
+/// moves from one recheck to the next must not leave the old handle behind.
 #[tokio::test]
 async fn set_await_is_idempotent_and_replaces_the_handle() {
     let db = test_db().await;
     let sid = bind(&db, Uuid::new_v4(), "-100346", Some(346)).await;
     let repo = SessionBindingRepository::new(db.pool().clone());
 
-    repo.set_await(&sid, "ci_run", Some("run-1")).await.unwrap();
-    repo.set_await(&sid, "ci_run", Some("run-2")).await.unwrap();
+    repo.set_await(&sid, "recheck_on_timeout", Some("run-1"))
+        .await
+        .unwrap();
+    repo.set_await(&sid, "recheck_on_timeout", Some("run-2"))
+        .await
+        .unwrap();
 
     let awaiting = repo.awaiting_for_channel("telegram").await.unwrap();
     assert_eq!(awaiting.len(), 1, "re-declaring must not duplicate the row");
     assert_eq!(awaiting[0].await_ref.as_deref(), Some("run-2"));
 }
 
-/// A wait with no handle is legal — the owner-gate case names no identifier.
+/// A wait with no handle is legal — the owner-approval case names no identifier.
 #[tokio::test]
 async fn await_ref_may_be_null() {
     let db = test_db().await;
     let sid = bind(&db, Uuid::new_v4(), "-100347", Some(347)).await;
     let repo = SessionBindingRepository::new(db.pool().clone());
 
-    repo.set_await(&sid, "owner_gate", None).await.unwrap();
+    repo.set_await(&sid, "recheck_on_timeout", None)
+        .await
+        .unwrap();
 
     let awaiting = repo.awaiting_for_channel("telegram").await.unwrap();
     assert_eq!(awaiting.len(), 1);
-    assert_eq!(awaiting[0].await_kind.as_deref(), Some("owner_gate"));
+    assert_eq!(
+        awaiting[0].await_kind.as_deref(),
+        Some("recheck_on_timeout")
+    );
     assert!(awaiting[0].await_ref.is_none(), "no handle is legal");
 }
 
-/// Re-binding a session that is parked on an external completion must NOT erase
+/// Re-binding a session that is parked on a recheck must NOT erase
 /// its wait. `upsert`'s column lists are explicit and name no `await_*` column;
 /// this test is what makes that property load-bearing rather than incidental.
 #[tokio::test]
@@ -209,7 +221,9 @@ async fn upsert_never_clobbers_an_existing_await_record() {
     let sid = bind(&db, session, "-100348", Some(348)).await;
     let repo = SessionBindingRepository::new(db.pool().clone());
 
-    repo.set_await(&sid, "ci_run", Some("run-9")).await.unwrap();
+    repo.set_await(&sid, "recheck_on_timeout", Some("run-9"))
+        .await
+        .unwrap();
 
     // The session moves to another topic — a routine re-bind.
     repo.upsert(
@@ -228,7 +242,10 @@ async fn upsert_never_clobbers_an_existing_await_record() {
         1,
         "a re-bind must not silently drop the wait"
     );
-    assert_eq!(awaiting[0].await_kind.as_deref(), Some("ci_run"));
+    assert_eq!(
+        awaiting[0].await_kind.as_deref(),
+        Some("recheck_on_timeout")
+    );
     assert_eq!(awaiting[0].await_ref.as_deref(), Some("run-9"));
     assert_eq!(awaiting[0].thread_id, Some(349), "the new route must win");
 }
@@ -252,7 +269,9 @@ async fn set_await_does_not_refresh_updated_at() {
     let before = repo.all_for_channel("telegram").await.unwrap()[0].await_at;
     assert!(before.is_none(), "precondition: not awaiting yet");
 
-    repo.set_await(&sid, "ci_run", Some("run-3")).await.unwrap();
+    repo.set_await(&sid, "recheck_on_timeout", Some("run-3"))
+        .await
+        .unwrap();
 
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -283,10 +302,10 @@ async fn awaiting_is_ordered_oldest_wait_first() {
     let older = bind(&db, Uuid::new_v4(), "-100352", Some(352)).await;
     let repo = SessionBindingRepository::new(db.pool().clone());
 
-    repo.set_await(&newer, "ci_run", Some("run-new"))
+    repo.set_await(&newer, "recheck_on_timeout", Some("run-new"))
         .await
         .unwrap();
-    repo.set_await(&older, "ci_run", Some("run-old"))
+    repo.set_await(&older, "recheck_on_timeout", Some("run-old"))
         .await
         .unwrap();
     // Backdate `await_at` itself — strftime has 1 s resolution, so two sets in
@@ -316,7 +335,9 @@ async fn awaiting_is_scoped_to_the_channel() {
     let sid = bind(&db, Uuid::new_v4(), "-100353", Some(353)).await;
     let repo = SessionBindingRepository::new(db.pool().clone());
 
-    repo.set_await(&sid, "ci_run", Some("run-4")).await.unwrap();
+    repo.set_await(&sid, "recheck_on_timeout", Some("run-4"))
+        .await
+        .unwrap();
 
     assert_eq!(
         repo.awaiting_for_channel("telegram").await.unwrap().len(),

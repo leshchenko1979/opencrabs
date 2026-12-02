@@ -108,7 +108,7 @@ async fn name_is_await() {
 async fn description_names_all_three_subjects_and_durability() {
     let db = test_db().await;
     let d = tool_for(&db).description().to_lowercase();
-    for subject in ["run", "child", "external"] {
+    for subject in ["run", "child", "recheck_on_timeout"] {
         assert!(d.contains(subject), "must name the {subject} subject");
     }
     assert!(d.contains("park"), "must say it can park");
@@ -176,7 +176,7 @@ async fn park_makes_awaiting_for_channel_return_the_row() {
     let res = call(
         &db,
         session,
-        serde_json::json!({"action": "set", "subject": "external", "kind": "peer_lane", "ref": "377"}),
+        serde_json::json!({"action": "set", "subject": "recheck_on_timeout", "ref": "377"}),
     )
     .await;
 
@@ -187,7 +187,7 @@ async fn park_makes_awaiting_for_channel_return_the_row() {
         .await
         .unwrap()
         .remove(0);
-    assert_eq!(b.await_kind.as_deref(), Some("peer_lane"));
+    assert_eq!(b.await_kind.as_deref(), Some("recheck_on_timeout"));
     assert_eq!(b.await_ref.as_deref(), Some("377"));
 }
 
@@ -203,7 +203,7 @@ async fn park_asks_the_loop_to_end_the_turn() {
     let res = call(
         &db,
         session,
-        serde_json::json!({"action": "set", "subject": "external", "kind": "peer_lane", "ref": "ops"}),
+        serde_json::json!({"action": "set", "subject": "recheck_on_timeout", "ref": "ops"}),
     )
     .await;
 
@@ -222,9 +222,10 @@ async fn park_asks_the_loop_to_end_the_turn() {
 
 #[tokio::test]
 async fn a_run_park_records_the_local_run_kind() {
-    // `local_run` is one of the two kinds #1139 adds. Without it a lane waiting
-    // on its OWN work had to misreport the kind as `external`, which made the
-    // boot log and the sweep line say something untrue.
+    // `local_run` is one of the two substrates with a real completion push
+    // (the other is `child_agent`). Without it a lane waiting on its OWN work
+    // had to misreport the kind, which made the boot log and the sweep line say
+    // something untrue (#1139).
     let db = test_db().await;
     let session = Uuid::new_v4();
     make_session(&db, session, Some(("-100123", Some(249)))).await;
@@ -245,7 +246,7 @@ async fn a_run_park_records_the_local_run_kind() {
     assert_eq!(
         b.await_kind.as_deref(),
         Some("local_run"),
-        "a run park is a local_run, not an external"
+        "a run park is a local_run, not a recheck"
     );
 }
 
@@ -258,7 +259,7 @@ async fn clear_makes_awaiting_for_channel_stop_returning_the_row() {
     call(
         &db,
         session,
-        serde_json::json!({"action": "set", "subject": "external", "kind": "peer_lane", "ref": "377"}),
+        serde_json::json!({"action": "set", "subject": "recheck_on_timeout", "ref": "377"}),
     )
     .await;
     assert_eq!(awaiting(&db).await.len(), 1);
@@ -272,9 +273,11 @@ async fn clear_makes_awaiting_for_channel_stop_returning_the_row() {
 }
 
 #[tokio::test]
-async fn an_omitted_kind_on_external_defaults_to_external() {
-    // `kind` is a refinement of `external`, not a requirement: a lane parking on
-    // something that fits no named class must not be forced to invent one.
+async fn a_recheck_park_stores_its_derived_kind_never_null() {
+    // There is no `kind` input any more (#1179): the stored `await_kind` is
+    // DERIVED from `subject`, so a lane parking on something no tool observes
+    // must not have to invent a dependency name. It still stores a value —
+    // never NULL — because the boot log and the sweep line read it.
     let db = test_db().await;
     let session = Uuid::new_v4();
     make_session(&db, session, Some(("-100123", Some(249)))).await;
@@ -282,7 +285,7 @@ async fn an_omitted_kind_on_external_defaults_to_external() {
     let res = call(
         &db,
         session,
-        serde_json::json!({"action": "set", "subject": "external", "ref": "something"}),
+        serde_json::json!({"action": "set", "subject": "recheck_on_timeout", "ref": "something"}),
     )
     .await;
     assert!(res.success, "{:?}", res.error);
@@ -294,13 +297,15 @@ async fn an_omitted_kind_on_external_defaults_to_external() {
         .remove(0);
     assert_eq!(
         b.await_kind.as_deref(),
-        Some("external"),
-        "an omitted kind must store as 'external', never NULL"
+        Some("recheck_on_timeout"),
+        "the derived kind must be stored, never NULL"
     );
 }
 
 #[tokio::test]
-async fn ref_is_optional_for_a_named_kind() {
+async fn ref_is_optional_for_a_recheck_park() {
+    // A wait on the owner's approval names no identifier, so `ref` stays
+    // optional on the recheck path (#1179).
     let db = test_db().await;
     let session = Uuid::new_v4();
     make_session(&db, session, Some(("-100123", Some(249)))).await;
@@ -308,7 +313,7 @@ async fn ref_is_optional_for_a_named_kind() {
     let res = call(
         &db,
         session,
-        serde_json::json!({"action": "set", "subject": "external", "kind": "owner_gate"}),
+        serde_json::json!({"action": "set", "subject": "recheck_on_timeout"}),
     )
     .await;
     assert!(res.success, "ref is optional: {:?}", res.error);
@@ -318,7 +323,7 @@ async fn ref_is_optional_for_a_named_kind() {
         .await
         .unwrap()
         .remove(0);
-    assert_eq!(b.await_kind.as_deref(), Some("owner_gate"));
+    assert_eq!(b.await_kind.as_deref(), Some("recheck_on_timeout"));
     assert!(b.await_ref.is_none(), "an omitted ref must store as NULL");
 }
 
@@ -387,7 +392,7 @@ async fn pattern_off_the_run_subject_is_refused() {
     let res = call(
         &db,
         session,
-        serde_json::json!({"action": "set", "subject": "external", "pattern": "boom"}),
+        serde_json::json!({"action": "set", "subject": "recheck_on_timeout", "pattern": "boom"}),
     )
     .await;
 
@@ -432,7 +437,7 @@ async fn park_on_a_session_with_no_binding_is_refused_not_silently_successful() 
     let res = call(
         &db,
         session,
-        serde_json::json!({"action": "set", "subject": "external", "kind": "peer_lane", "ref": "377"}),
+        serde_json::json!({"action": "set", "subject": "recheck_on_timeout", "ref": "377"}),
     )
     .await;
 
@@ -452,7 +457,13 @@ async fn park_on_a_session_with_no_binding_is_refused_not_silently_successful() 
 }
 
 #[tokio::test]
-async fn an_unknown_kind_is_refused_and_records_nothing() {
+async fn the_timeout_is_not_a_per_call_knob() {
+    // #1179: `subject='recheck_on_timeout'` names a TIMEOUT, so a caller will
+    // reach for `wait_secs` to shape it — and for `stream` to read a capture.
+    // Neither exists on this path: the staleness interval is a process setting
+    // (`await_stale_secs`) and nothing is captured. Silently dropping either
+    // field would let a lane believe it had shaped a wait it never touched, so
+    // both must be refused, and nothing may be recorded.
     let db = test_db().await;
     let session = Uuid::new_v4();
     make_session(&db, session, Some(("-100123", Some(249)))).await;
@@ -460,14 +471,47 @@ async fn an_unknown_kind_is_refused_and_records_nothing() {
     let res = call(
         &db,
         session,
-        serde_json::json!({"action": "set", "subject": "external", "kind": "vibes", "ref": "x"}),
+        serde_json::json!({
+            "action": "set",
+            "subject": "recheck_on_timeout",
+            "wait_secs": 60,
+            "ref": "x"
+        }),
     )
     .await;
 
-    assert!(!res.success, "an unknown kind must be refused");
+    assert!(!res.success, "wait_secs on a recheck must be refused");
+    let err = res.error.unwrap_or_default();
     assert!(
-        res.error.unwrap_or_default().contains("Unknown kind"),
-        "the error must name the problem"
+        err.contains("wait_secs"),
+        "the error must name the field it refused, got: {err}"
+    );
+    assert!(
+        err.contains("await_stale_secs"),
+        "the error must say where the interval actually lives, got: {err}"
+    );
+    assert!(
+        awaiting(&db).await.is_empty(),
+        "a refused set must record nothing"
+    );
+
+    let res = call(
+        &db,
+        session,
+        serde_json::json!({
+            "action": "set",
+            "subject": "recheck_on_timeout",
+            "stream": "stdout",
+            "ref": "x"
+        }),
+    )
+    .await;
+
+    assert!(!res.success, "stream on a recheck must be refused");
+    let err = res.error.unwrap_or_default();
+    assert!(
+        err.contains("stream"),
+        "the error must name the field it refused, got: {err}"
     );
     assert!(
         awaiting(&db).await.is_empty(),
@@ -476,18 +520,17 @@ async fn an_unknown_kind_is_refused_and_records_nothing() {
 }
 
 #[tokio::test]
-async fn ci_run_is_refused_because_nothing_dereferences_it() {
-    // #1176: `ci_run` advertised a completion push that does not exist. The
-    // sweep selects on `await_at` age alone and only LOGS the kind, so parking
-    // on a CI run woke the lane at `await_stale_secs` (default 3600s), never
-    // when the run finished. A lane awaiting a 10-minute gate was woken at 60.
+async fn the_retired_external_subject_points_at_recheck_on_timeout() {
+    // #1176 removed `ci_run`; #1179 removed `kind` entirely and renamed the
+    // third subject. The old `external` named the DEPENDENCY and promised a
+    // completion push the sweep never delivers — it selects on `await_at` age
+    // and only logs the kind. A caller still passing the old name must get a
+    // refusal that names the replacement rather than a silent park.
     //
-    // The honest recipe is a detached `gh run watch <id> --exit-status` awaited
-    // as `subject='run'`, which has a real completion push.
-    //
-    // This test pins the REMOVAL: if the kind is ever re-added without also
-    // wiring a real notifier, the schema would once again promise a wake the
-    // mechanism cannot deliver.
+    // This is the ONLY site left in `src/tests` that writes the retired name,
+    // and it must: handing the tool the old subject is the only way to prove
+    // the tool refuses it. A grep for the retired vocabulary therefore lands
+    // here, on an assertion ABOUT the name — never on a call that relies on it.
     let db = test_db().await;
     let session = Uuid::new_v4();
     make_session(&db, session, Some(("-100123", Some(249)))).await;
@@ -495,18 +538,26 @@ async fn ci_run_is_refused_because_nothing_dereferences_it() {
     let res = call(
         &db,
         session,
-        serde_json::json!({"action": "set", "subject": "external", "kind": "ci_run", "ref": "46754073639"}),
+        serde_json::json!({
+            "action": "set",
+            "subject": "external",
+            "ref": "46754073639"
+        }),
     )
     .await;
 
     assert!(
         !res.success,
-        "ci_run must be refused, not silently accepted"
+        "the retired subject must be refused, not silently accepted"
     );
     let err = res.error.unwrap_or_default();
     assert!(
-        err.contains("Unknown kind"),
+        err.contains("Unknown subject"),
         "the error must name the problem, got: {err}"
+    );
+    assert!(
+        err.contains("recheck_on_timeout"),
+        "the refusal must point at the replacement, got: {err}"
     );
     assert!(
         awaiting(&db).await.is_empty(),
@@ -549,13 +600,13 @@ async fn re_declaring_switches_the_wait_in_place() {
     call(
         &db,
         session,
-        serde_json::json!({"action": "set", "subject": "external", "kind": "peer_lane", "ref": "377"}),
+        serde_json::json!({"action": "set", "subject": "recheck_on_timeout", "ref": "377"}),
     )
     .await;
     call(
         &db,
         session,
-        serde_json::json!({"action": "set", "subject": "external", "kind": "peer_lane", "ref": "378"}),
+        serde_json::json!({"action": "set", "subject": "recheck_on_timeout", "ref": "378"}),
     )
     .await;
 
@@ -581,13 +632,13 @@ async fn another_sessions_await_is_untouched() {
     call(
         &db,
         theirs,
-        serde_json::json!({"action": "set", "subject": "external", "kind": "peer_lane", "ref": "other"}),
+        serde_json::json!({"action": "set", "subject": "recheck_on_timeout", "ref": "other"}),
     )
     .await;
     call(
         &db,
         mine,
-        serde_json::json!({"action": "set", "subject": "external", "kind": "owner_gate", "ref": "377"}),
+        serde_json::json!({"action": "set", "subject": "recheck_on_timeout", "ref": "377"}),
     )
     .await;
     call(&db, mine, serde_json::json!({"action": "clear"})).await;

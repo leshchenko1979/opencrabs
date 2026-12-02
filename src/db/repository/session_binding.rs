@@ -285,7 +285,7 @@ impl SessionBindingRepository {
     /// Clear a session's await record only when it carries `kind` (#567).
     ///
     /// Scoped deliberately. `await` writes its own waits (`local_run`,
-    /// `child_agent`, `peer_lane`, `owner_gate`, `external`) through the same
+    /// `child_agent`, `recheck_on_timeout`) through the same
     /// three columns, and a session can carry both a goal and a declared wait
     /// at once — an
     /// unscoped clear from the goal path would silently un-park that lane, which

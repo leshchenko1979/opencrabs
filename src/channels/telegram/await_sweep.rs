@@ -66,11 +66,12 @@ static SWEEPING: AtomicBool = AtomicBool::new(false);
 /// asks the lane to re-declare in the second case, which is what makes the
 /// pass safe to consume the record (see [`sweep_inner`]).
 const AWAIT_WAKE_PROMPT: &str = "[System: You declared that you were waiting on \
-an external completion — a run, a peer lane, or an owner decision — and that \
-wait has now outlived its expected duration. The dependency may have died \
-without telling you. Re-check it now: if it landed, continue from where you \
-left off; if it is genuinely still coming, say so briefly and declare the wait \
-again. Do not mention this reminder.]";
+something nothing was observing (subject='recheck_on_timeout'), and the \
+staleness interval has now elapsed. This wake carries NO NEWS: it does not mean \
+the thing happened, and it does not mean it failed — it means nobody was \
+watching and it is time for you to look. Re-check it now yourself: if it landed, \
+continue from where you left off; if it is genuinely still coming, say so \
+briefly and declare the wait again. Do not mention this reminder.]";
 
 /// The sweep period for a given config, or `None` when the sweep is off.
 ///
@@ -262,7 +263,7 @@ async fn sweep_inner(pool: &Pool, stale_secs: i64) -> ResumeTargets {
             target: "telegram",
             "Await sweep (#344): session {} has awaited {} (ref={}) for over {stale_secs}s — waking it",
             short_session_id(sid),
-            b.await_kind.as_deref().unwrap_or("external"),
+            b.await_kind.as_deref().unwrap_or("recheck_on_timeout"),
             b.await_ref.as_deref().unwrap_or("-")
         );
         targets.push((sid, chat_id, b.thread_id.map(i64::from)));

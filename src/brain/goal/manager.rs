@@ -389,8 +389,8 @@ impl GoalManager {
         // nothing while the wait is genuine.
         //
         // Scoped to `DEFERRED_AWAIT_KIND`, which only the deferral writes:
-        // `await` accepts `local_run | child_agent | peer_lane | owner_gate |
-        // external`, so a wait declared through that tool is untouched (#344).
+        // `await` accepts `local_run | child_agent | recheck_on_timeout`, so a
+        // wait declared through that tool is untouched (#344, #1179).
         self.clear_deferral_await(session_id).await;
 
         // Load current goal
@@ -652,7 +652,7 @@ impl GoalManager {
     /// Clear a deferral await record left by [`Self::record_deferral_await`].
     ///
     /// Scoped to [`DEFERRED_AWAIT_KIND`], so it can never un-park a lane whose
-    /// wait was declared through `await_external` (#344).
+    /// wait was declared through the `await` tool (#344).
     async fn clear_deferral_await(&self, session_id: Uuid) {
         let repo = SessionBindingRepository::new(self.ctx.pool());
         if let Err(e) = repo

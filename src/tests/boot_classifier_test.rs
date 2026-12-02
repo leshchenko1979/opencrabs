@@ -654,12 +654,13 @@ async fn wake_recent_secs_constant_value_is_3600() {
 // ---- #344: durable await record — waking a lane parked past the freshness gate ----
 //
 // The freshness gate measures when a binding was last TOUCHED, which is the
-// wrong clock for a lane waiting on an external completion: a CI run or a peer
-// lane outlives WAKE_RECENT_SECS by hours, and none of the other arms covers
-// that wait (`turn_open_at` is cleared, the topic's last message is the bot's,
-// and `has_active_autonomous_work` needs an ACTIVE plan or goal). These tests
-// pin the OR-path beside the gate: the await record alone promotes a lane, the
-// gate still holds for every lane that has none, and the buckets stay disjoint.
+// wrong clock for a lane waiting on something no tool observes: a peer lane or
+// an owner decision outlives WAKE_RECENT_SECS by hours, and none of the other
+// arms covers that wait (`turn_open_at` is cleared, the topic's last message is
+// the bot's, and `has_active_autonomous_work` needs an ACTIVE plan or goal).
+// These tests pin the OR-path beside the gate: the await record alone promotes a
+// lane, the gate still holds for every lane that has none, and the buckets stay
+// disjoint.
 
 /// Backdate a binding's `updated_at` by `age_secs`, so the freshness gate sees
 /// a lane untouched for that long. Panics unless exactly one row moved — a
@@ -695,9 +696,9 @@ async fn awaiting_binding_classifies_awaiting_past_freshness_gate() {
     // neither is visible to the freshness loop.
     backdate_binding(&db, parked, 12 * 3600).await;
     backdate_binding(&db, stale, 12 * 3600).await;
-    // Only the parked lane declared a wait on an external completion.
+    // Only the parked lane declared a wait on something no tool observes.
     SessionBindingRepository::new(db.pool().clone())
-        .set_await(&parked.to_string(), "ci_run", Some("377"))
+        .set_await(&parked.to_string(), "recheck_on_timeout", Some("377"))
         .await
         .unwrap();
 
@@ -742,7 +743,7 @@ async fn awaiting_inside_freshness_window_is_promoted_out_of_completed() {
     )
     .await;
     SessionBindingRepository::new(db.pool().clone())
-        .set_await(&sid.to_string(), "ci_run", Some("377"))
+        .set_await(&sid.to_string(), "recheck_on_timeout", Some("377"))
         .await
         .unwrap();
 
@@ -769,7 +770,7 @@ async fn cleared_await_stops_resuming_a_stale_lane() {
     backdate_binding(&db, sid, 12 * 3600).await;
     let repo = SessionBindingRepository::new(db.pool().clone());
     // A wait that was declared and then resolved must not re-wake the lane.
-    repo.set_await(&sid.to_string(), "ci_run", Some("377"))
+    repo.set_await(&sid.to_string(), "recheck_on_timeout", Some("377"))
         .await
         .unwrap();
     repo.clear_await(&sid.to_string()).await.unwrap();

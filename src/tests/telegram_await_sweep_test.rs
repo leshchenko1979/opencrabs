@@ -1,13 +1,14 @@
 //! The runtime await sweep wakes a lane whose declared wait outlived the thing
 //! it waited for — exactly once per declaration (#344).
 //!
-//! The boot classifier only runs on a RESTART, so a lane parked on a CI run
-//! that dies inside a healthy daemon waits forever. These tests drive a REAL
-//! sweep pass against a temp DB, with a recorder standing in for the live bot:
-//! the selection, the staleness boundary, the single-flight guard and the
-//! consumption of the await record are all exercised through `run_once` rather
-//! than re-implemented here, because a test that re-implements the selection
-//! proves nothing about the sweep.
+//! The boot classifier only runs on a RESTART, so a lane parked on something
+//! no tool observes — which then goes quiet inside a healthy daemon — waits
+//! forever. These tests drive a REAL sweep pass against a temp DB, with a
+//! recorder standing in for the live bot: the selection, the staleness
+//! boundary, the single-flight guard and the consumption of the await record
+//! are all exercised through `run_once` rather than re-implemented here,
+//! because a test that re-implements the selection proves nothing about the
+//! sweep.
 //!
 //! What is NOT exercised is `resume::spawn_resumes`, which the pass hands its
 //! batch to: it waits for a Telegram bot and drives a real turn. Stated rather
@@ -121,7 +122,7 @@ fn binding(await_at: Option<i64>) -> SessionBinding {
         thread_id: Some(249),
         last_origin: None,
         turn_open_at: None,
-        await_kind: Some("ci_run".to_string()),
+        await_kind: Some("recheck_on_timeout".to_string()),
         await_ref: Some("377".to_string()),
         await_at,
     }
@@ -141,7 +142,7 @@ fn the_default_interval_is_five_minutes() {
 
 #[test]
 fn the_default_patience_is_one_hour() {
-    // Must sit well clear of a normal CI run or peer-lane round trip, or the
+    // Must sit well clear of a normal run or peer-lane round trip, or the
     // sweep pre-empts waits that were about to resolve on their own.
     assert_eq!(TelegramConfig::default().await_stale_secs, 3600);
 }
@@ -206,7 +207,7 @@ async fn a_stale_await_is_woken_exactly_once() {
 
     let parked = Uuid::new_v4();
     bind(&db, parked, "-100123", Some(249)).await;
-    declare_await(&db, parked, "ci_run", Some("377")).await;
+    declare_await(&db, parked, "recheck_on_timeout", Some("377")).await;
     backdate_await(&db, parked, 7_200).await;
 
     // A companion lane with no await record, equally old. Nothing may wake it:
@@ -243,7 +244,7 @@ async fn a_second_pass_over_a_consumed_record_wakes_nobody() {
 
     let parked = Uuid::new_v4();
     bind(&db, parked, "-100123", Some(249)).await;
-    declare_await(&db, parked, "ci_run", Some("377")).await;
+    declare_await(&db, parked, "recheck_on_timeout", Some("377")).await;
     backdate_await(&db, parked, 7_200).await;
 
     let first = run_once(&pool, 3_600, |_| {}).await;
@@ -266,7 +267,7 @@ async fn a_fresh_await_is_left_alone_and_keeps_its_record() {
 
     let parked = Uuid::new_v4();
     bind(&db, parked, "-100123", Some(249)).await;
-    declare_await(&db, parked, "ci_run", Some("377")).await;
+    declare_await(&db, parked, "recheck_on_timeout", Some("377")).await;
 
     let mut batches: Vec<ResumeTargets> = Vec::new();
     let woken = run_once(&pool, 3_600, |t| batches.push(t)).await;
@@ -288,7 +289,7 @@ async fn an_await_on_another_channel_is_not_this_sweep_s_business() {
 
     let sid = Uuid::new_v4();
     bind(&db, sid, "-100123", Some(249)).await;
-    declare_await(&db, sid, "ci_run", Some("377")).await;
+    declare_await(&db, sid, "recheck_on_timeout", Some("377")).await;
     backdate_await(&db, sid, 7_200).await;
 
     // Re-point the binding at a different channel. The sweep serves Telegram
@@ -336,11 +337,12 @@ async fn a_second_pass_skips_while_the_first_holds_the_slot() {
 
 #[tokio::test]
 async fn the_sweep_selects_local_run_and_child_agent_by_age_not_kind() {
-    // `local_run` and `child_agent` are the two kinds #1139 adds. The sweep
-    // must reach them WITHOUT a new branch: `stale_bindings` filters on
-    // `await_at` age alone, and the kind appears only in a log line. A sweep
-    // that switched on kind would leave both parked forever — the coma #344
-    // exists to remove, reintroduced by a closed set.
+    // `local_run` and `child_agent` are the two substrates with a REAL
+    // completion push (#1139, and unchanged by #1179). The sweep must reach
+    // them WITHOUT a new branch: `stale_bindings` filters on `await_at` age
+    // alone, and the kind appears only in a log line. A sweep that switched on
+    // kind would leave both parked forever — the coma #344 exists to remove,
+    // reintroduced by a closed set.
     let _g = guard().await;
     let db = test_db().await;
     let pool = db.pool().clone();
@@ -380,7 +382,7 @@ async fn the_sweep_selects_local_run_and_child_agent_by_age_not_kind() {
     expected.sort();
     assert_eq!(
         selected, expected,
-        "both #1139 kinds must be selected by age alone, with no kind-specific code"
+        "both real-completion kinds must be selected by age alone, with no kind-specific code"
     );
 
     // And the real pass hands both to the wake in ONE batch.
@@ -419,7 +421,7 @@ async fn a_park_with_no_routable_chat_id_is_skipped_not_woken_elsewhere() {
 
     let routable = Uuid::new_v4();
     bind(&db, routable, "-100123", Some(249)).await;
-    declare_await(&db, routable, "owner_gate", Some("approve-42")).await;
+    declare_await(&db, routable, "recheck_on_timeout", Some("approve-42")).await;
     backdate_await(&db, routable, 7_200).await;
 
     // A binding with no chat id recorded: the column is TEXT NOT NULL, so the
