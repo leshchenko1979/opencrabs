@@ -46,7 +46,7 @@
 //! still unmeasured — see #981 — but *reachability* is not, and it is reported
 //! per query by [`ChunkScan`] at `info!`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use rusqlite::{Connection, OpenFlags};
@@ -155,6 +155,21 @@ pub struct ChunkScan {
     /// compares and sorts lexicographically.
     pub oldest_reached: Option<String>,
 }
+
+/// Emit a capped-scan report at `info!` at most once every this many capped
+/// queries (#1165).
+///
+/// The caller holds the `Store` mutex across this function — the same lock
+/// whose contention produced the 86 s p90 in #1130 — so an `info!` on every
+/// capped query would put subscriber I/O on that lock for every memory search.
+/// Sampling keeps the degradation visible (the first capped query in a process
+/// always reports, then one in `SCAN_REPORT_SAMPLE`) without paying that cost
+/// per query. The precise figures are always available on the returned
+/// [`ChunkScan`], which is what callers and tests should read.
+const SCAN_REPORT_SAMPLE: u64 = 32;
+
+/// Counts capped scans so the `info!` report above can be sampled.
+static CAPPED_SCAN_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Decode a little-endian f32 blob, the encoding `db.rs` writes.
 fn decode_embedding(bytes: &[u8]) -> Vec<f32> {
@@ -375,7 +390,7 @@ pub fn search_chunks_with_scan(
     // reached, and how far back it got. Both are derived from the rows the
     // scan really read, so they describe the window that was used rather than
     // a second, independently-computed guess at it.
-    let mut reached: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    let mut reached: HashSet<(String, String)> = HashSet::new();
     let mut oldest_reached: Option<String> = None;
     for row in rows {
         let (collection, path, title, hash, seq, pos, modified_at, blob) =
@@ -432,26 +447,34 @@ pub fn search_chunks_with_scan(
     let reached_documents = reached.len();
     let excluded_documents = in_scope_documents.saturating_sub(reached_documents);
 
-    // Instrumentation (#1165): one line per query at `info!`, so a capped scan
-    // is visible in a live log rather than only in a test. The #1130 line
-    // reported how much was scanned and never what was excluded, which is what
-    // made the loss silent: at the RRF fusion site (`search.rs`) a vector leg
-    // that reached nothing is indistinguishable from "no embedding exists" or
-    // "not semantically related". `excluded_documents` is the figure that
-    // separates those cases. Structured fields, the shape the rest of the tree
-    // logs, so nothing is formatted on a path that holds the store lock.
+    // Instrumentation (#1165): a capped scan is reported at `info!` so it is
+    // visible in a live log rather than only in a test. The #1130 line reported
+    // how much was scanned and never what was excluded, which is what made the
+    // loss silent: at the RRF fusion site (`search.rs`) a vector leg that
+    // reached nothing is indistinguishable from "no embedding exists" or "not
+    // semantically related". `excluded_documents` is the figure that separates
+    // those cases. Structured fields, the shape the rest of the tree logs, so
+    // nothing is formatted on a path that holds the store lock.
+    //
+    // Sampled: the caller holds the `Store` mutex here, so this is not a path to
+    // put per-query subscriber I/O on. The first capped scan in a process always
+    // reports (so the degradation is never invisible), then one in
+    // `SCAN_REPORT_SAMPLE`.
     if excluded_documents > 0 {
-        tracing::info!(
-            in_scope_chunks,
-            in_scope_documents,
-            decoded,
-            budget,
-            reached_documents,
-            excluded_documents,
-            oldest_reached = oldest_reached.as_deref().unwrap_or("-"),
-            hits = hits.len(),
-            "memory vector scan capped: documents outside the budget are unreachable"
-        );
+        let seen = CAPPED_SCAN_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if seen % SCAN_REPORT_SAMPLE == 0 {
+            tracing::info!(
+                in_scope_chunks,
+                in_scope_documents,
+                decoded,
+                budget,
+                reached_documents,
+                excluded_documents,
+                oldest_reached = oldest_reached.as_deref().unwrap_or("-"),
+                hits = hits.len(),
+                "memory vector scan capped: documents outside the budget are unreachable"
+            );
+        }
     } else {
         tracing::debug!(
             in_scope_chunks,
