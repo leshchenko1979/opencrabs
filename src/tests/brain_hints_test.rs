@@ -297,3 +297,143 @@ fn window_map_is_bounded_when_teardown_never_runs() {
         "the claiming session keeps its window"
     );
 }
+
+// ── #1180: the query carries the call's own words ──
+
+#[test]
+fn bash_query_carries_the_command_words() {
+    let args = serde_json::json!({ "command": "git rebase -i HEAD~3" });
+    let q = query_words("bash", &args);
+    assert!(
+        q.contains("git"),
+        "the command word must reach the query: {q}"
+    );
+    assert!(
+        q.contains("rebase"),
+        "the subcommand must reach the query: {q}"
+    );
+    // The walk STOPS at the flag, so what follows it never contributes.
+    assert!(!q.contains("HEAD"), "a flag must stop the walk: {q}");
+    assert!(
+        q.ends_with("usage"),
+        "the shape stays `<tool> <words> usage`: {q}"
+    );
+}
+
+#[test]
+fn bash_query_stops_at_a_variable_assignment() {
+    // An assignment is the shape a secret arrives in, and it must stop the
+    // walk before any of it can reach the query.
+    let args = serde_json::json!({ "command": "GITHUB_TOKEN=ghp_abcdef123456 gh api user" });
+    let q = query_words("bash", &args);
+    assert!(
+        !q.contains("ghp"),
+        "a secret must never reach the query: {q}"
+    );
+    assert!(
+        !q.contains("GITHUB_TOKEN"),
+        "the assignment must stop the walk: {q}"
+    );
+    assert_eq!(
+        q, "bash usage",
+        "nothing word-shaped survives, so it degrades: {q}"
+    );
+}
+
+#[test]
+fn secret_shaped_arguments_never_reach_the_query() {
+    // Word-shaped, so it passes the token rules — redaction is the only guard
+    // left, which is why it is mandatory rather than best effort.
+    let args = serde_json::json!({ "api_key": "sk-proj-abcdefghijklmnopqrstuvwxyz0123" });
+    let q = query_words("read_file", &args);
+    assert!(
+        !q.contains("sk-proj-abcdefghijklmnopqrstuvwxyz0123"),
+        "raw secret leaked: {q}"
+    );
+    assert!(q.contains("read_file"), "the tool name survives: {q}");
+}
+
+#[test]
+fn a_path_argument_does_not_contribute_a_word() {
+    let args = serde_json::json!({ "path": "/root/oc-work/x/src/main.rs" });
+    let q = query_words("read_file", &args);
+    assert_eq!(q, "read_file usage", "a path is not a query word: {q}");
+}
+
+#[test]
+fn a_plain_argument_does_contribute_its_word() {
+    let args = serde_json::json!({ "name": "MEMORY.md" });
+    let q = query_words("load_brain_file", &args);
+    assert!(
+        q.contains("MEMORY.md"),
+        "a word-shaped argument is kept: {q}"
+    );
+}
+
+// ── #1180: the snippet is a whole section, not a character window ──
+
+#[test]
+fn brain_snippet_returns_a_complete_section() {
+    let body = "\
+# Other rules
+
+Unrelated guidance about nothing in particular.
+
+# Bash usage
+
+When running a shell command, prefer the non-interactive form and pass flags
+explicitly, because a bare REPL will hang the harness.
+
+# Another section
+
+More unrelated text here.
+";
+    let snippet = crate::memory::search::brain_snippet(body, "\"bash\"");
+    assert!(
+        snippet.trim_start().starts_with('#'),
+        "a whole section starts at its heading, not mid-sentence: {snippet:?}"
+    );
+    assert!(
+        snippet.contains("# Bash usage"),
+        "the matching heading is carried: {snippet:?}"
+    );
+    assert!(
+        !snippet.contains("# Other rules"),
+        "the non-matching sections stay out: {snippet:?}"
+    );
+}
+
+#[test]
+fn brain_snippet_caps_at_a_line_boundary() {
+    // One section whose body runs past the cap: the cut must land on a line
+    // break, never mid-word.
+    let mut body = String::from("# Long rule\n");
+    for i in 0..200 {
+        body.push_str(&format!("line {i} of a long rule body\n"));
+    }
+    let snippet = crate::memory::search::brain_snippet(&body, "\"long\"");
+    assert!(
+        snippet.chars().count() <= crate::memory::search::BRAIN_SNIPPET_CHARS + 4,
+        "the cap holds (plus the marker): {} chars",
+        snippet.chars().count()
+    );
+    let without_marker = snippet.trim_end_matches('…').trim_end();
+    let last = without_marker.lines().last().unwrap_or_default();
+    assert!(
+        last.starts_with("line ") || last.starts_with('#'),
+        "the cut landed on a whole line, not mid-word: {last:?}"
+    );
+}
+
+#[test]
+fn a_heading_less_file_falls_back_to_the_window() {
+    // No heading means one section spanning the whole document: quoting it
+    // whole would hand back the entire file as a "snippet".
+    let body = "Plain text with no headings at all. ".repeat(40);
+    let snippet = crate::memory::search::brain_snippet(&body, "\"plain\"");
+    assert!(
+        snippet.chars().count() <= crate::memory::search::BRAIN_SNIPPET_CHARS + 8,
+        "the fallback still respects the cap: {} chars",
+        snippet.chars().count()
+    );
+}

@@ -793,23 +793,12 @@ fn extract_snippet(body: &str, terms: &[&str], max_len: usize) -> String {
         })
         .unwrap_or(0);
 
-    let start = best_pos.saturating_sub(50);
-    let end = (start + max_len).min(body.len());
-    let start = body.floor_char_boundary(start);
-    let end = body.ceil_char_boundary(end);
-
-    let mut snippet = String::new();
-    if start > 0 {
-        snippet.push_str("...");
-    }
-    snippet.push_str(body[start..end].trim());
-    if end < body.len() {
-        snippet.push_str("...");
-    }
-
     // Collapse runs of whitespace so multi-line content stays readable in the
     // single-line snippet output.
-    snippet.split_whitespace().collect::<Vec<_>>().join(" ")
+    crate::utils::string::window_around(body, best_pos, max_len)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Parse an `updated_since` spec: RFC3339 timestamp, or `Nd`/`Nh` shorthand

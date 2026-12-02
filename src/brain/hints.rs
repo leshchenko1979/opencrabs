@@ -22,6 +22,7 @@
 //! they must be sub-millisecond; we skip vector embeddings and RRF entirely.
 
 use crate::memory::{self, MemoryResult};
+use crate::utils::string::truncate_at_line;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use uuid::Uuid;
@@ -110,17 +111,25 @@ pub async fn hints_for(tool: &str, trigger: HintTrigger, query: &str) -> Option<
         Err(_) => return None,
     };
     let block = format_hints(&results)?;
-    let sources: Vec<String> = selected(&results)
-        .into_iter()
-        .map(|r| snippet_name(&r.path))
-        .collect();
+    let picked = selected(&results);
+    let sources: Vec<String> = picked.iter().map(|r| snippet_name(&r.path)).collect();
+    // #1180: `snippets` is how many blocks were emitted, `sections` how many of
+    // them are a whole rendered section (they begin with the heading line) as
+    // opposed to the character-window fallback. Without both counters the next
+    // measurement cannot tell the two shapes apart, and "did the section
+    // retrieval actually take effect" would be unanswerable from the log.
+    let sections = picked
+        .iter()
+        .filter(|r| r.snippet.trim_start().starts_with('#'))
+        .count();
     tracing::debug!(
         target: "brain::hints",
-        "brain hint block produced: trigger={}, tool={}, query={:?}, snippets={}, sources={:?}, chars={}",
+        "brain hint block produced: trigger={}, tool={}, query={:?}, snippets={}, sections={}, sources={:?}, chars={}",
         trigger.as_str(),
         tool,
         query,
         sources.len(),
+        sections,
         sources,
         block.chars().count(),
     );
@@ -160,13 +169,13 @@ pub(crate) fn format_hints(results: &[MemoryResult]) -> Option<String> {
     let mut block = String::from("\n\n─── relevant brain notes ───\n");
     for r in picked {
         let name = snippet_name(&r.path);
-        let snippet: String = r.snippet.chars().take(SNIPPET_CHARS).collect();
+        // Cut at a LINE boundary: a snippet that stops mid-word reads as
+        // complete while it is not (#1180).
+        let snippet = truncate_at_line(&r.snippet, SNIPPET_CHARS);
         block.push_str(&format!("• **{name}**: {snippet}\n"));
     }
     if block.chars().count() > MAX_HINT_CHARS {
-        let mut capped: String = block.chars().take(MAX_HINT_CHARS).collect();
-        capped.push('…');
-        return Some(capped);
+        return Some(truncate_at_line(&block, MAX_HINT_CHARS));
     }
     Some(block)
 }
@@ -343,7 +352,7 @@ const SHELL_SEPARATORS: [char; 7] = ['|', ';', '&', '>', '<', '(', ')'];
 /// A token failing any rule STOPS the walk rather than being skipped, which is
 /// what keeps `git rebase -i HEAD~3` from contributing `HEAD` and
 /// `GITHUB_TOKEN=ghp_… gh api` from contributing anything at all.
-fn is_query_word(token: &str) -> bool {
+pub(crate) fn is_query_word(token: &str) -> bool {
     if token.len() > MAX_QUERY_WORD_LEN {
         return false;
     }
@@ -367,7 +376,7 @@ fn is_query_word(token: &str) -> bool {
 /// `sqlite3 -readonly /root/x.db "select …"` → `sqlite3`; and
 /// `GITHUB_TOKEN=ghp_… gh api` → nothing, because the assignment stops the walk
 /// before any of it can reach the query.
-fn bash_words(args: &serde_json::Value) -> Vec<String> {
+pub(crate) fn bash_words(args: &serde_json::Value) -> Vec<String> {
     let Some(command) = args.get("command").and_then(serde_json::Value::as_str) else {
         return Vec::new();
     };
@@ -390,7 +399,7 @@ fn bash_words(args: &serde_json::Value) -> Vec<String> {
 /// Same keep/stop rule as [`bash_words`]: the walk ends at the first value that
 /// is not a plain word, so a path, a URL or free text stops it rather than
 /// contributing its first word by accident.
-fn argument_words(args: &serde_json::Value) -> Vec<String> {
+pub(crate) fn argument_words(args: &serde_json::Value) -> Vec<String> {
     let mut words = Vec::new();
     let Some(map) = args.as_object() else {
         return words;
@@ -427,7 +436,7 @@ fn argument_words(args: &serde_json::Value) -> Vec<String> {
 /// Falls back to the bare `"{tool_name} usage"` when no argument survives, which
 /// is exactly the old behaviour — a call with nothing word-shaped to say still
 /// gets the tool's own routing notes.
-fn query_words(tool: &str, args: &serde_json::Value) -> String {
+pub(crate) fn query_words(tool: &str, args: &serde_json::Value) -> String {
     let mut words = vec![tool.to_owned()];
     if tool == "bash" {
         words.extend(bash_words(args));

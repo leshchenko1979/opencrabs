@@ -678,7 +678,8 @@ pub async fn search_brain(
                 let snippet = match store.get_document(&r.doc.collection_name, &r.doc.path) {
                     Ok(Some(doc)) => {
                         let body = doc.body.as_deref().unwrap_or("");
-                        extract_snippet(body, &fts_query, 200)
+                        // #1180: a whole section, not a 200-char window.
+                        brain_snippet(body, &fts_query)
                     }
                     _ => r.doc.title.clone(),
                 };
@@ -938,22 +939,53 @@ pub(crate) fn extract_snippet(body: &str, query: &str, max_len: usize) -> String
         }
     }
 
-    let start = best_pos.saturating_sub(50);
-    let end = (start + max_len).min(body.len());
+    crate::utils::string::window_around(body, best_pos, max_len)
+}
 
-    let start = body.floor_char_boundary(start);
-    let end = body.ceil_char_boundary(end);
+/// Budget for the brain snippet: one whole section, heading included (#1180).
+///
+/// Same 500 as `hints::SNIPPET_CHARS`, and for the same reason: the block cap
+/// (900) is unchanged, so this is a quality change and not a budget change. The
+/// section is chosen WHOLE and then capped, so the failure mode degrades to "a
+/// shorter rule, cut at a line boundary and marked" rather than "a fragment of
+/// one cut mid-word", which is what the 200-character window produced.
+const BRAIN_SNIPPET_CHARS: usize = 500;
 
-    let mut snippet = String::new();
-    if start > 0 {
-        snippet.push_str("...");
+/// The snippet for one brain-file hit: the COMPLETE section that matched.
+///
+/// FTS has already decided this file is relevant, so the only remaining job is
+/// which part of it to show. `brain_sections::find_sections_with` is exactly
+/// that primitive — the same one `load_brain_file` uses when the model asks for
+/// a file with a query — so the two surfaces quote a file the same way instead
+/// of each having its own idea of what a relevant passage is.
+///
+/// `min_hits = 1` is the right bar here and `section_rank::Ranked` is the wrong
+/// tool: the ranker is tuned for automatic per-turn recall against a whole file
+/// (its floor is `RECALL_MIN_SCORE`, and it applies a heading boost), whereas
+/// this path has already had FTS judge the file relevant. Scoring the passage
+/// again would be a second opinion nobody asked for, and a stricter one than the
+/// decision it is second-guessing.
+///
+/// Falls back to the character window in two cases, and both are deliberate:
+/// a file with no heading at all yields ONE section spanning the whole file,
+/// which is the document rather than a passage; and a query whose terms survive
+/// in no section is a document-level FTS match with nothing to quote. Falling
+/// back keeps the old behaviour exactly where the new one has nothing better to
+/// say, so this can never return less than it used to.
+pub(crate) fn brain_snippet(body: &str, query: &str) -> String {
+    if let Some(section) =
+        crate::brain::brain_sections::find_sections_with(body, query, 1, BRAIN_SNIPPET_CHARS, 1)
+            .sections
+            .first()
+    {
+        let rendered = section.render();
+        // A heading-less file is one section covering everything; quoting it
+        // whole would hand back the entire document as a "snippet".
+        if !section.heading.is_empty() && !rendered.trim().is_empty() {
+            return crate::utils::string::truncate_at_line(&rendered, BRAIN_SNIPPET_CHARS);
+        }
     }
-    snippet.push_str(body[start..end].trim());
-    if end < body.len() {
-        snippet.push_str("...");
-    }
-
-    snippet
+    extract_snippet(body, query, BRAIN_SNIPPET_CHARS)
 }
 
 // ---------------------------------------------------------------------------

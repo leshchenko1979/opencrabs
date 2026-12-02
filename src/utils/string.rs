@@ -343,3 +343,97 @@ pub fn humanize_age(secs: i64) -> String {
         "<1m".to_string()
     }
 }
+
+/// The character window both snippet extractors cut (#1180).
+///
+/// Centres a `max_len`-character window on `best_pos`, pads with `...` on
+/// whichever side was cut, and lands on a char boundary at both ends so a
+/// multi-byte character can never be split. `best_pos` is the BYTE offset of the
+/// match, and finding it is the caller's job: session search centres on the
+/// whole query and falls back to the earliest single term, memory search skips
+/// FTS operator words and centres on the first content term. That policy is the
+/// one part the two genuinely differ in, so it stays with each caller.
+///
+/// Everything after the offset was byte-identical in both copies, and two
+/// copies of boundary arithmetic is two chances to panic on a non-ASCII body.
+pub fn window_around(body: &str, best_pos: usize, max_len: usize) -> String {
+    let start = best_pos.saturating_sub(50);
+    let end = (start + max_len).min(body.len());
+    let start = body.floor_char_boundary(start);
+    let end = body.ceil_char_boundary(end);
+
+    let mut snippet = String::new();
+    if start > 0 {
+        snippet.push_str("...");
+    }
+    snippet.push_str(body[start..end].trim());
+    if end < body.len() {
+        snippet.push_str("...");
+    }
+    snippet
+}
+
+/// Truncate to at most `cap` CHARACTERS, cutting at the last LINE boundary, and
+/// mark the cut (#1180).
+///
+/// [`truncate_chars`] cuts at an arbitrary character, which for prose or a
+/// markdown rule can land in the middle of a word or a sentence: the result
+/// reads as complete while it is not, and a half rule is worse than no rule.
+/// This keeps whole lines and appends `…` so the reader can see that material
+/// was removed.
+///
+/// The one case it cannot improve on is input with no newline at all — a single
+/// long line has no line boundary to cut at, so it falls back to the character
+/// cut. Brain sections always contain newlines, so the path that matters never
+/// reaches it.
+pub fn truncate_at_line(text: &str, cap: usize) -> String {
+    if text.chars().count() <= cap {
+        return text.to_string();
+    }
+    let byte_end = text
+        .char_indices()
+        .nth(cap)
+        .map(|(i, _)| i)
+        .unwrap_or(text.len());
+    let head = &text[..byte_end];
+    // Prefer the last newline, but never cut everything away: a head with no
+    // non-blank line before its final newline keeps the character cut instead.
+    let kept = match head.rfind('\n') {
+        Some(pos) if !head[..pos].trim().is_empty() => &head[..pos],
+        _ => head,
+    };
+    format!("{} …", kept.trim_end())
+}
+
+/// Truncate to at most `cap` CHARACTERS, cutting at the last LINE boundary, and
+/// mark the cut (#1180).
+///
+/// [`truncate_chars`] cuts at an arbitrary character, so a brain rule or any
+/// other prose is cut mid-word: the result reads as complete while it is not,
+/// which is the defect this exists for. A brain file is a set of rules and half
+/// a rule is worse than none — it reads as complete while dropping the qualifier
+/// that made it correct.
+///
+/// The marker is appended rather than woven in, so the caller can tell a cut
+/// from a short section. A single-line input with no newline to cut at falls
+/// back to the character cut; brain sections are multi-line, so the path that
+/// matters never reaches that.
+pub fn truncate_at_line(text: &str, cap: usize) -> String {
+    if text.chars().count() <= cap {
+        return text.to_string();
+    }
+    let byte_end = text
+        .char_indices()
+        .nth(cap)
+        .map(|(i, _)| i)
+        .unwrap_or(text.len());
+    let head = &text[..byte_end];
+    // Prefer the last complete line, but only when something survives it —
+    // a head that is blank before its final newline keeps the character cut
+    // rather than returning nothing.
+    let kept = match head.rfind('\n') {
+        Some(pos) if !head[..pos].trim().is_empty() => &head[..pos],
+        _ => head,
+    };
+    format!("{} …", kept.trim_end())
+}
