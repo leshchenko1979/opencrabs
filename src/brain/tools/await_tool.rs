@@ -83,8 +83,14 @@ const SHOW_MATCHES: usize = 20;
 /// `local_run` and `child_agent` are the two #1139 adds. Without them a lane
 /// waiting on its OWN work had to misreport the kind as `external`, which made
 /// the boot log and the sweep line say something untrue.
+///
+/// `ci_run` was REMOVED (#1176). Nothing ever dereferenced it: the sweep
+/// selects on `await_at` age alone and merely logs the kind, so a lane that
+/// parked on a CI run was woken when `stale_secs` elapsed, not when the run
+/// finished. Advertising it promised a completion push that does not exist.
+/// The honest recipe is a detached `gh run watch <id> --exit-status` awaited as
+/// `subject='run'`, which has a real completion push and carries the output.
 pub const AWAIT_KINDS: &[&str] = &[
-    "ci_run",
     "local_run",
     "child_agent",
     "peer_lane",
@@ -161,8 +167,10 @@ impl Tool for AwaitTool {
          matches), or omit it to PARK the turn and be woken when the run finishes. subject='child' parks on a sub-agent and wakes on its completion — \
          for a non-blocking read or a short bounded wait on a child, use 'status' instead, \
          which owns child blocking. subject='external' parks on something no tool of yours \
-         owns: a CI run ('ci_run'), a peer lane ('peer_lane'), the owner's approval \
-         ('owner_gate'), or anything else ('external'). \
+         owns: a peer lane ('peer_lane'), the owner's approval ('owner_gate'), or \
+         anything else ('external'). It is a dead-man backstop, NOT a completion \
+         notifier — the sweep re-checks on age, so for anything with a real finish \
+         signal wrap it in a detached run and await subject='run' instead. \
          PARKING IS DURABLE: the record lives on your session binding, so a daemon restart \
          resumes you and the periodic sweep re-checks you if the completion never arrives. \
          Call action='clear' once the completion lands (or you abandon the wait) so a stale \
@@ -230,12 +238,12 @@ fn await_schema() -> Value {
             },
             "ref": {
                 "type": "string",
-                "description": "The thing you await: a run id, a child agent id, a CI run id, a lane name, an issue number. Strongly preferred — it is written into the boot and sweep logs so the wait is identifiable without guessing."
+                "description": "The thing you await: a run id, a child agent id, a lane name, an issue number. Strongly preferred — it is written into the boot and sweep logs so the wait is identifiable without guessing."
             },
             "kind": {
                 "type": "string",
                 "enum": AWAIT_KINDS,
-                "description": "For subject='external', what class of thing you await. Defaults to 'external'. 'ci_run' for a workflow run, 'local_run' for a run of your own you chose not to block on, 'child_agent' for a sub-agent you chose to park on, 'peer_lane' for another session/lane, 'owner_gate' for an approval only the human owner can give."
+                "description": "For subject='external', what class of thing you await. Defaults to 'external'. 'local_run' for a run of your own you chose not to block on, 'child_agent' for a sub-agent you chose to park on, 'peer_lane' for another session/lane, 'owner_gate' for an approval only the human owner can give."
             },
             "wait_secs": {
                 "type": "number",

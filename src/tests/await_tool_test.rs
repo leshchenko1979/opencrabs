@@ -176,7 +176,7 @@ async fn park_makes_awaiting_for_channel_return_the_row() {
     let res = call(
         &db,
         session,
-        serde_json::json!({"action": "set", "subject": "external", "kind": "ci_run", "ref": "377"}),
+        serde_json::json!({"action": "set", "subject": "external", "kind": "peer_lane", "ref": "377"}),
     )
     .await;
 
@@ -187,7 +187,7 @@ async fn park_makes_awaiting_for_channel_return_the_row() {
         .await
         .unwrap()
         .remove(0);
-    assert_eq!(b.await_kind.as_deref(), Some("ci_run"));
+    assert_eq!(b.await_kind.as_deref(), Some("peer_lane"));
     assert_eq!(b.await_ref.as_deref(), Some("377"));
 }
 
@@ -258,7 +258,7 @@ async fn clear_makes_awaiting_for_channel_stop_returning_the_row() {
     call(
         &db,
         session,
-        serde_json::json!({"action": "set", "subject": "external", "kind": "ci_run", "ref": "377"}),
+        serde_json::json!({"action": "set", "subject": "external", "kind": "peer_lane", "ref": "377"}),
     )
     .await;
     assert_eq!(awaiting(&db).await.len(), 1);
@@ -432,7 +432,7 @@ async fn park_on_a_session_with_no_binding_is_refused_not_silently_successful() 
     let res = call(
         &db,
         session,
-        serde_json::json!({"action": "set", "subject": "external", "kind": "ci_run", "ref": "377"}),
+        serde_json::json!({"action": "set", "subject": "external", "kind": "peer_lane", "ref": "377"}),
     )
     .await;
 
@@ -476,6 +476,45 @@ async fn an_unknown_kind_is_refused_and_records_nothing() {
 }
 
 #[tokio::test]
+async fn ci_run_is_refused_because_nothing_dereferences_it() {
+    // #1176: `ci_run` advertised a completion push that does not exist. The
+    // sweep selects on `await_at` age alone and only LOGS the kind, so parking
+    // on a CI run woke the lane at `await_stale_secs` (default 3600s), never
+    // when the run finished. A lane awaiting a 10-minute gate was woken at 60.
+    //
+    // The honest recipe is a detached `gh run watch <id> --exit-status` awaited
+    // as `subject='run'`, which has a real completion push.
+    //
+    // This test pins the REMOVAL: if the kind is ever re-added without also
+    // wiring a real notifier, the schema would once again promise a wake the
+    // mechanism cannot deliver.
+    let db = test_db().await;
+    let session = Uuid::new_v4();
+    make_session(&db, session, Some(("-100123", Some(249)))).await;
+
+    let res = call(
+        &db,
+        session,
+        serde_json::json!({"action": "set", "subject": "external", "kind": "ci_run", "ref": "46754073639"}),
+    )
+    .await;
+
+    assert!(
+        !res.success,
+        "ci_run must be refused, not silently accepted"
+    );
+    let err = res.error.unwrap_or_default();
+    assert!(
+        err.contains("Unknown kind"),
+        "the error must name the problem, got: {err}"
+    );
+    assert!(
+        awaiting(&db).await.is_empty(),
+        "a refused set must record nothing"
+    );
+}
+
+#[tokio::test]
 async fn an_unknown_action_is_refused() {
     let db = test_db().await;
     let session = Uuid::new_v4();
@@ -510,13 +549,13 @@ async fn re_declaring_switches_the_wait_in_place() {
     call(
         &db,
         session,
-        serde_json::json!({"action": "set", "subject": "external", "kind": "ci_run", "ref": "377"}),
+        serde_json::json!({"action": "set", "subject": "external", "kind": "peer_lane", "ref": "377"}),
     )
     .await;
     call(
         &db,
         session,
-        serde_json::json!({"action": "set", "subject": "external", "kind": "ci_run", "ref": "378"}),
+        serde_json::json!({"action": "set", "subject": "external", "kind": "peer_lane", "ref": "378"}),
     )
     .await;
 
@@ -548,7 +587,7 @@ async fn another_sessions_await_is_untouched() {
     call(
         &db,
         mine,
-        serde_json::json!({"action": "set", "subject": "external", "kind": "ci_run", "ref": "377"}),
+        serde_json::json!({"action": "set", "subject": "external", "kind": "owner_gate", "ref": "377"}),
     )
     .await;
     call(&db, mine, serde_json::json!({"action": "clear"})).await;
