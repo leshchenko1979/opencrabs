@@ -274,17 +274,6 @@ pub(super) fn mark_cancelled(manager: &SubAgentManager, id: &str) {
     let _ = manager.cancel(id);
 }
 
-/// Transition the child to `Interrupted` in both stores — the state a child cut
-/// off by a daemon shutdown is recorded in.
-///
-/// The roster has no `Interrupted` setter, so `cancel` is the closest terminal
-/// transition and is what the shutdown path used inline before this module
-/// existed.
-pub(super) fn mark_interrupted(manager: &SubAgentManager, id: &str) {
-    let _ = mark_interrupted_on_disk(id);
-    let _ = manager.cancel(id);
-}
-
 /// Settle a child the daemon shutdown cut off: `Interrupted` in both stores,
 /// then the durable interruption report (#1141).
 ///
