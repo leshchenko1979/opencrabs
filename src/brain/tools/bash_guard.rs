@@ -375,9 +375,9 @@ fn hint(kind: HeavyKind, command: &str) -> String {
     out.push_str("Refused: `");
     out.push_str(&shown);
     out.push_str("` walks the tree unbounded. ");
-    out.push_str("This host is under heavy I/O pressure, and an unbounded walk can ");
-    out.push_str("stall the turn for minutes (measured: a bare ");
-    out.push_str("`find /root -name \"*.journal\"` took 15m47s).\n\n");
+    out.push_str("On this host an unbounded walk can stall the turn for minutes ");
+    out.push_str("(measured: a bare `find /root -name \"*.journal\"` took 15m47s ");
+    out.push_str("while `/proc/pressure/io` sat at avg10=92%).\n\n");
 
     out.push_str("Use the native tool instead: ");
     out.push_str(native_replacement(kind));
