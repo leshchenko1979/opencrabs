@@ -7810,9 +7810,11 @@ impl AgentService {
                             let err = format!("Tool not found: {}", tool_name);
                             tool_outputs.push((false, err.clone()));
                             let mut content = err;
-                            if let Some(hints) = crate::brain::hints::hints_for(&format!(
-                                "{tool_name} tool not found"
-                            ))
+                            if let Some(hints) = crate::brain::hints::hints_for(
+                                &tool_name,
+                                crate::brain::hints::HintTrigger::Miss,
+                                &format!("{tool_name} tool not found"),
+                            )
                             .await
                             {
                                 content.push_str(&hints);
@@ -8169,6 +8171,8 @@ impl AgentService {
                                         // content gets the hints.
                                         let mut content = err_msg;
                                         if let Some(hints) = crate::brain::hints::hints_for(
+                                            &tool_name,
+                                            crate::brain::hints::HintTrigger::Miss,
                                             &format!("{tool_name} {content}"),
                                         )
                                         .await
@@ -8495,8 +8499,12 @@ impl AgentService {
                         // pristine above for logging/feedback; only the
                         // model-facing content gets the hints.
                         let mut content = err_msg;
-                        if let Some(hints) =
-                            crate::brain::hints::hints_for(&format!("{tool_name} {content}")).await
+                        if let Some(hints) = crate::brain::hints::hints_for(
+                            &tool_name,
+                            crate::brain::hints::HintTrigger::Miss,
+                            &format!("{tool_name} {content}"),
+                        )
+                        .await
                         {
                             content.push_str(&hints);
                         }

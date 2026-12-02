@@ -89,3 +89,16 @@ fn uses_file_name_not_full_path() {
     assert!(block.contains("TOOLS.md"));
     assert!(!block.contains("/home/u"));
 }
+
+#[test]
+fn no_match_query_appends_no_block() {
+    // #1170: the caller appends whatever `format_hints` returns, so `None`
+    // is what guarantees no empty "relevant brain notes" header is injected
+    // on a query that matched nothing. Every result here is below the rank
+    // floor, which is what a no-match FTS query degrades to.
+    let results = vec![
+        result("TOOLS.md", "unrelated", 0.0),
+        result("AGENTS.md", "also unrelated", 0.05),
+    ];
+    assert_eq!(format_hints(&results), None);
+}

@@ -33,13 +33,43 @@ const MIN_RANK: f64 = 0.1;
 /// tool miss. Set once, read many, no lock on the hot path.
 static STORE_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
 
-/// Search the brain files for guidance relevant to a tool miss and format it
+/// Which path asked for a hint block.
+///
+/// Carried only so the one log line can separate the two mechanisms when
+/// counting how often this feature fires (#1170): the miss path is unlimited,
+/// the use path is windowed.
+#[derive(Clone, Copy, Debug)]
+pub enum HintTrigger {
+    /// A tool call missed: unknown name, denied, or execution error.
+    Miss,
+    /// A tool call SUCCEEDED — guidance on use (#1170).
+    Success,
+}
+
+impl HintTrigger {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Miss => "miss",
+            Self::Success => "success",
+        }
+    }
+}
+
+/// Search the brain files for guidance relevant to a tool call and format it
 /// as a hint block, or return `None` when nothing relevant was found.
 ///
-/// `query` is free text the caller builds from the miss context, e.g.
-/// `"telegram_send tool not found"` or a `tool_search` query. The brain files
-/// are indexed at startup, so this is a pure FTS read.
-pub async fn hints_for(query: &str) -> Option<String> {
+/// `tool` names the tool the guidance is about (used only for the log line),
+/// `trigger` says which mechanism asked, and `query` is the free text the
+/// caller builds from the context, e.g. `"telegram_send tool not found"`,
+/// `"telegram_send usage"`, or a `tool_search` query. The brain files are
+/// indexed at startup, so this is a pure FTS read.
+///
+/// The one `tracing::debug!` below is the feature's only instrument (#1170):
+/// before it, nobody could say whether hints fired a thousand times or never,
+/// because a zero-hit grep over the ops log proved nothing. It fires ONLY when
+/// a block is actually produced — a no-match call stays silent, or every tool
+/// call would log noise.
+pub async fn hints_for(tool: &str, trigger: HintTrigger, query: &str) -> Option<String> {
     if STORE_UNAVAILABLE.load(Ordering::Relaxed) {
         return None;
     }
@@ -56,7 +86,42 @@ pub async fn hints_for(query: &str) -> Option<String> {
         Ok(r) => r,
         Err(_) => return None,
     };
-    format_hints(&results)
+    let block = format_hints(&results)?;
+    let sources: Vec<String> = selected(&results)
+        .into_iter()
+        .map(|r| snippet_name(&r.path))
+        .collect();
+    tracing::debug!(
+        target: "brain::hints",
+        "brain hint block produced: trigger={}, tool={}, query={:?}, snippets={}, sources={:?}, chars={}",
+        trigger.as_str(),
+        tool,
+        query,
+        sources.len(),
+        sources,
+        block.chars().count(),
+    );
+    Some(block)
+}
+
+/// The results a hint block will actually carry: rank-gated, then capped at
+/// `MAX_SNIPPETS`. Shared by `format_hints` and the log line, so the counted
+/// snippet set is by construction the injected one.
+fn selected(results: &[MemoryResult]) -> Vec<&MemoryResult> {
+    results
+        .iter()
+        .filter(|r| r.rank >= MIN_RANK)
+        .take(MAX_SNIPPETS)
+        .collect()
+}
+
+/// The brain file name a snippet came from — the last path component, so
+/// `/home/u/.opencrabs/TOOLS.md` reads as `TOOLS.md`.
+fn snippet_name(path: &str) -> String {
+    std::path::Path::new(path)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.to_string())
 }
 
 /// Format FTS results into a compact hint block.
@@ -65,25 +130,15 @@ pub async fn hints_for(query: &str) -> Option<String> {
 /// `MAX_SNIPPETS`, each snippet at `SNIPPET_CHARS`, and the whole block at
 /// `MAX_HINT_CHARS`.
 pub(crate) fn format_hints(results: &[MemoryResult]) -> Option<String> {
+    let picked = selected(results);
+    if picked.is_empty() {
+        return None;
+    }
     let mut block = String::from("\n\n─── relevant brain notes ───\n");
-    let mut count = 0usize;
-    for r in results {
-        if count >= MAX_SNIPPETS {
-            break;
-        }
-        if r.rank < MIN_RANK {
-            continue;
-        }
-        let name = std::path::Path::new(&r.path)
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| r.path.clone());
+    for r in picked {
+        let name = snippet_name(&r.path);
         let snippet: String = r.snippet.chars().take(SNIPPET_CHARS).collect();
         block.push_str(&format!("• **{name}**: {snippet}\n"));
-        count += 1;
-    }
-    if count == 0 {
-        return None;
     }
     if block.chars().count() > MAX_HINT_CHARS {
         let mut capped: String = block.chars().take(MAX_HINT_CHARS).collect();

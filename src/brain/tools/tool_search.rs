@@ -161,7 +161,13 @@ impl Tool for ToolSearchTool {
         }
         // Surface relevant brain guidance alongside the discovered schemas so
         // routing rules (canonical names, gotchas) ride the discovery (#767).
-        if let Some(hints) = crate::brain::hints::hints_for(query).await {
+        if let Some(hints) = crate::brain::hints::hints_for(
+            "tool_search",
+            crate::brain::hints::HintTrigger::Success,
+            query,
+        )
+        .await
+        {
             out.push_str(&hints);
         }
         Ok(ToolResult::success(out))
