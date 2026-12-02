@@ -448,19 +448,13 @@ fn coverage_figures_are_self_consistent() {
 
     // The boundary is reported as the oldest `modified_at` actually read.
     // Document 0 is oldest and the window covers the newest 250 of 260, so the
-    // oldest reached is document 10.
+    // oldest reached is document 10, whose fixture stamp is `00:00:10`.
     let oldest = scan
         .oldest_reached
         .as_deref()
         .expect("a non-empty window must report its oldest timestamp");
     assert_eq!(
-        oldest,
-        format!(
-            "2026-01-01T{:02}:{:02}:{:02}Z",
-            10 / 3600,
-            (10 % 3600) / 60,
-            10 % 60
-        ),
+        oldest, "2026-01-01T00:00:10Z",
         "oldest_reached must be the oldest modified_at inside the window"
     );
     // A real boundary, not the corpus head: document 0 exists and is OLDER than

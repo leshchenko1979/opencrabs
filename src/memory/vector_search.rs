@@ -455,7 +455,7 @@ pub fn search_chunks_with_scan(
     // `SCAN_REPORT_SAMPLE`.
     if excluded_documents > 0 {
         let seen = CAPPED_SCAN_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if seen % SCAN_REPORT_SAMPLE == 0 {
+        if seen.is_multiple_of(SCAN_REPORT_SAMPLE) {
             tracing::info!(
                 in_scope_chunks,
                 in_scope_documents,
