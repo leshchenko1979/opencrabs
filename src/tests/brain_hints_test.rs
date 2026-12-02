@@ -15,12 +15,12 @@ fn result(path: &str, snippet: &str, rank: f64) -> MemoryResult {
     }
 }
 
-/// `format_hints` now needs the query, because the snippet is a whole section
-/// chosen by it rather than a pre-sliced window (#1180). The tests below pass a
-/// term the fixture snippets contain, so the section pick keeps whatever they
-/// already asserted.
+/// `format_hints` formats what `search_brain` already selected. The query lives
+/// in `search_brain`, which is what picks the whole section (#1180), so this
+/// stays a pure formatter over `MemoryResult` and the fixtures below are the
+/// already-rendered sections it will see.
 fn hints(results: &[MemoryResult]) -> Option<String> {
-    format_hints(results, "telegram_send")
+    format_hints(results)
 }
 
 #[test]
@@ -377,12 +377,19 @@ fn bash_query_stops_at_a_variable_assignment() {
 fn secret_shaped_arguments_never_reach_the_query() {
     // Word-shaped, so it passes the token rules — redaction is the only guard
     // left, which is why it is mandatory rather than best effort.
-    let args = serde_json::json!({ "api_key": "sk-proj-abcdefghijklmnopqrstuvwxyz0123" });
-    let q = query_words("read_file", &args);
+    // The fixture is deliberately SHORT enough to pass `is_query_word` and
+    // word-shaped enough to pass the character class, so redaction is the only
+    // thing standing between it and the query. A longer or more punctuated
+    // secret would be rejected by the token rules instead, and this leg would
+    // pass without exercising redaction at all.
+    const SECRET: &str = "ghp_abcdefghij0123456789";
     assert!(
-        !q.contains("sk-proj-abcdefghijklmnopqrstuvwxyz0123"),
-        "raw secret leaked: {q}"
+        is_query_word(SECRET),
+        "fixture must survive the token rules, or this test proves nothing"
     );
+    let args = serde_json::json!({ "token": SECRET });
+    let q = query_words("read_file", &args);
+    assert!(!q.contains(SECRET), "raw secret leaked into the query: {q}");
     assert!(q.contains("read_file"), "the tool name survives: {q}");
 }
 
@@ -487,10 +494,17 @@ fn a_miss_query_is_capped_and_redacted() {
         "the tool name always leads: {q}"
     );
 
-    let leaky = "Error: request failed with sk-proj-abcdefghijklmnopqrstuvwxyz0123 rejected";
+    // The secret is FIRST, so it sits inside the three tokens that survive the
+    // cap. Anywhere later and the cap would exclude it, and this leg would pass
+    // without redaction ever being consulted.
+    let leaky = "ghp_abcdefghij0123456789 rejected by the provider";
     let q2 = query_for_error("http_request", &leaky);
     assert!(
-        !q2.contains("sk-proj-abcdefghijklmnopqrstuvwxyz0123"),
+        !q2.contains("ghp_abcdefghij0123456789"),
         "a secret in an error must never reach the query: {q2}"
+    );
+    assert!(
+        q2.contains("http_request"),
+        "the tool name still leads: {q2}"
     );
 }
