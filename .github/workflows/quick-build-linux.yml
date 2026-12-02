@@ -32,7 +32,13 @@ name: Quick Linux Build
 # THE TRIGGER IS ONLY HALF THE CHANGE. A build that finishes at t+17 still
 # waits for the shipper's next 15-minute tick unless its completion wakes the
 # shipper, and then the tick is the latency floor and the trigger is cosmetic.
-# The wake ships with it (`workflow_run: completed` -> shipper).
+# THE WAKE IS HOST-SIDE, NOT A workflow_run: BLOCK: a workflow_run workflow
+# runs on GitHub's runners and cannot reach the host session that ships. The
+# wake is the shipper's own watchdog (tools/ship/oc-ship-watch --wake, cron
+# */15): it reads completed push runs of THIS workflow off the API and wakes
+# the lane that owns the sha. This file ships the trigger; the wake lives
+# beside the shipper it serves. (Design note: a `workflow_run: completed`
+# arm here was considered and rejected for exactly that reach limit.)
 # ---------------------------------------------------------------------------
 #
 # THE CARRIER DISPATCH ARM IS NOT DEAD and is not removed: a re-build of a sha
