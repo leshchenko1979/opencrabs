@@ -352,7 +352,14 @@ pub(crate) fn push_attention(
 /// that was really interrupted mid-work, which is precisely the state
 /// `reconcile` exists to record.
 pub(crate) fn is_deliberate_stop(token: &CancellationToken) -> bool {
-    token.is_cancelled() && !crate::brain::agent::service::shutdown::is_shutting_down()
+    // A read of the ONE classifier (#1164), never a second spelling of the
+    // same three-way question: `resume.rs` used to answer it on its own and
+    // got the shutdown case wrong, which is how a cut-off child came to be
+    // recorded `Failed`.
+    matches!(
+        super::exit::TurnExit::classify(token),
+        super::exit::TurnExit::Stopped
+    )
 }
 
 /// The live-child cap for this spawn (#1084): `[agent] max_live_subagents`,
@@ -891,26 +898,22 @@ pub fn launch_child(manager: Arc<SubAgentManager>, launch: ChildLaunch) -> Resul
         // "finished" result to the parent that had just stopped it, and the
         // failure path `return`ed early, skipping the worktree settle
         // entirely.
-        let stopped = is_deliberate_stop(&cancel_clone);
-
-        // A cancel that is NOT a deliberate stop is the daemon going down
-        // (#1086). `is_deliberate_stop` has already claimed the
-        // parent-stop case, so anything cancelled while the shutdown flag
-        // is raised was cut off by the process exit.
+        // THREE ways a round can end, and the classifier is the only place
+        // that decides which (#1164). Both arms of `outcome` are covered and
+        // they have to be: the parked branch breaks `Ok` (the round's content,
+        // so the parent can read it) and the tool-loop branch breaks
+        // `Err(Cancelled)`. Only the second looks like a cancellation, and
+        // recording the first as `Completed` marks a cut-off child finished AND
+        // pushes its half-finished round to a parent that is itself going down.
         //
-        // Both arms of `outcome` are covered, and they have to be: the
-        // parked branch breaks `Ok` (the round's content, so the parent can
-        // read it) and the tool-loop branch breaks `Err(Cancelled)`. Only
-        // the second looks like a cancellation, and recording the first as
-        // `Completed` marks a cut-off child finished AND pushes its
-        // half-finished round to a parent that is itself going down.
+        // The token check is what keeps a genuine completion safe: a child that
+        // finished its round naturally during a shutdown has an uncancelled
+        // token, so its `Completed` record and its result both stand.
         //
-        // The token check is what keeps a genuine completion safe: a child
-        // that finished its round naturally during a shutdown has an
-        // uncancelled token, so its `Completed` record and its result both
-        // stand.
-        let interrupted_by_shutdown = cancel_clone.is_cancelled()
-            && crate::brain::agent::service::shutdown::is_shutting_down();
+        // `spawn.rs` had all three arms before #1164; `resume.rs` had two and
+        // is now driven by the same classifier, so the two loops cannot
+        // disagree about what a shutdown kill leaves on disk.
+        let exit = super::exit::TurnExit::classify(&cancel_clone);
 
         // Return the tree, unless the child left work in it. A tree with
         // a commit or an uncommitted edit survives: discarding a child's
@@ -931,108 +934,99 @@ pub fn launch_child(manager: Arc<SubAgentManager>, launch: ChildLaunch) -> Resul
             }
         };
 
-        if stopped {
-            // A stop is the parent's decision, not a failure. Record it as
-            // `Cancelled` and push NOTHING: the parent asked for this and
-            // is not waiting on a report, so a completion here would be a
-            // message about work it deliberately abandoned. `status`
-            // waiters are already released by `manager.cancel()`, which
-            // the stop path called before this.
-            tracing::info!(
-                "Sub-agent {} stopped deliberately by its parent",
-                agent_id_clone
-            );
-            record::mark_cancelled(&task_manager, &agent_id_clone);
-            // The tree still settles: a stop is not a licence to throw away
-            // uncommitted work, so a dirty tree survives. The notice is
-            // logged rather than pushed, because silence is the point.
-            let notice = settle_worktree(String::new());
-            if !notice.is_empty() {
+        match exit {
+            super::exit::TurnExit::Stopped => {
+                // A stop is the parent's decision, not a failure. Record it as
+                // `Cancelled` and push NOTHING: the parent asked for this and
+                // is not waiting on a report, so a completion here would be a
+                // message about work it deliberately abandoned. `status`
+                // waiters are already released by `manager.cancel()`, which
+                // the stop path called before this.
                 tracing::info!(
-                    "Sub-agent {} stopped; worktree {}",
-                    agent_id_clone,
-                    notice.trim()
+                    "Sub-agent {} stopped deliberately by its parent",
+                    agent_id_clone
                 );
-            }
-        } else if interrupted_by_shutdown {
-            // The process is going down under this child (#1086). Record
-            // the truth — `Interrupted`, the state boot recovery writes for
-            // exactly this situation — and deliver NOTHING: the parent is
-            // exiting with us, and a completion here would hand it a
-            // half-finished round as though the child had chosen to stop.
-            //
-            // This branch is checked before `outcome`, because the parked
-            // path breaks `Ok` on a cancel: matching on the outcome first
-            // would mark a cut-off child `Completed`.
-            tracing::info!(
-                "Sub-agent {} was cut off by daemon shutdown; recorded interrupted",
-                agent_id_clone
-            );
-            // The tree still settles, on the same terms as a stop: a
-            // shutdown is not a licence to throw away uncommitted work.
-            let notice = settle_worktree(String::new());
-            if !notice.is_empty() {
-                tracing::info!(
-                    "Sub-agent {} interrupted by shutdown; worktree {}",
-                    agent_id_clone,
-                    notice.trim()
-                );
-            }
-            // Both stores, no push: `record::mark_interrupted` writes
-            // `Interrupted` to the file and moves the roster to its terminal
-            // state through `cancel`, which is idempotent — a state the drain
-            // already set is left alone.
-            record::mark_interrupted(&task_manager, &agent_id_clone);
-            // #1141: the record is now TERMINAL, which is exactly why nothing
-            // downstream will report it. Boot reconcile selects only
-            // non-terminal records, so a child stamped here would be silently
-            // lost — measured on the host that filed #1141, 55 restart notices
-            // in one session and ZERO naming a sub-agent.
-            //
-            // So leave a DURABLE report behind instead of a live push: the
-            // parent is exiting with us, but its session row is not, and boot's
-            // `redeliver_persisted_tombstones` delivers this the moment the
-            // parent's route exists. The row is keyed by the agent id, so a
-            // drain that also tries to report this child writes the SAME row
-            // rather than a second notice (exactly-once across both writers).
-            //
-            // Read the settled record back rather than reporting from the local
-            // `status`: `record::mark_interrupted` (the single writer, #862 step
-            // 10) re-reads the file, so what is on disk is authoritative. The
-            // local copy is only the fallback for a write that could not land,
-            // where a report from a stale copy still beats silence.
-            let record = WorkStatus::read(&agent_id_clone).unwrap_or_else(|| status.clone());
-            crate::brain::agent::service::restart_recovery::queue_shutdown_interruption(&record)
-                .await;
-        } else {
-            match outcome {
-                Ok(output) => {
-                    let output = settle_worktree(output);
-                    // #147: persist the COMPLETE output — the 200-char stub
-                    // lost every full report to restarts/compaction, and
-                    // nothing in production ever read the summary's content.
-                    // `complete_and_deliver` owns BOTH the roster transition
-                    // and the disk terminal write (via
-                    // `record::mark_completed_on_disk`), plus the push decision
-                    // — one writer, no pair to keep in step here.
-                    task_manager.complete_and_deliver(
-                        &agent_id_clone,
-                        output,
-                        parent_session_id,
-                        &label_clone,
+                record::mark_cancelled(&task_manager, &agent_id_clone);
+                // The tree still settles: a stop is not a licence to throw away
+                // uncommitted work, so a dirty tree survives. The notice is
+                // logged rather than pushed, because silence is the point.
+                let notice = settle_worktree(String::new());
+                if !notice.is_empty() {
+                    tracing::info!(
+                        "Sub-agent {} stopped; worktree {}",
+                        agent_id_clone,
+                        notice.trim()
                     );
                 }
-                Err(e) => {
-                    // A dropped write here loses the record of a failure
-                    // that already happened, and leaves the file reading
-                    // `Running` forever. Proceed either way, but say so.
-                    if record::mark_failed(&task_manager, &agent_id_clone, e.to_string()) {
-                        push_result(
+            }
+            super::exit::TurnExit::CutOff => {
+                // The process is going down under this child (#1086). Record
+                // the truth — `Interrupted`, the state boot recovery writes for
+                // exactly this situation — and deliver NOTHING: the parent is
+                // exiting with us, and a completion here would hand it a
+                // half-finished round as though the child had chosen to stop.
+                //
+                // This arm is reached on EITHER shape of `outcome`, which is
+                // why the classification is taken from the token rather than
+                // from the result: the parked path breaks `Ok` on a cancel, and
+                // matching on the outcome first would mark a cut-off child
+                // `Completed`.
+                tracing::info!(
+                    "Sub-agent {} was cut off by daemon shutdown; recorded interrupted",
+                    agent_id_clone
+                );
+                // The tree still settles, on the same terms as a stop: a
+                // shutdown is not a licence to throw away uncommitted work.
+                let notice = settle_worktree(String::new());
+                if !notice.is_empty() {
+                    tracing::info!(
+                        "Sub-agent {} interrupted by shutdown; worktree {}",
+                        agent_id_clone,
+                        notice.trim()
+                    );
+                }
+                // Both stores plus the durable report (#1141), in ONE place
+                // shared with the resume loop (#1164). Two copies of this
+                // sequence is two chances to write the wrong state, and the
+                // state is what the next boot's revive reads.
+                record::mark_interrupted_and_report(
+                    &task_manager,
+                    &agent_id_clone,
+                    Some(&status),
+                )
+                .await;
+            }
+
+            super::exit::TurnExit::NotCancelled => {
+                match outcome {
+                    Ok(output) => {
+                        let output = settle_worktree(output);
+                        // #147: persist the COMPLETE output — the 200-char stub
+                        // lost every full report to restarts/compaction, and
+                        // nothing in production ever read the summary's content.
+                        // `complete_and_deliver` owns BOTH the roster transition
+                        // and the disk terminal write (via
+                        // `record::mark_completed_on_disk`), plus the push decision
+                        // — one writer, no pair to keep in step here.
+                        task_manager.complete_and_deliver(
+                            &agent_id_clone,
+                            output,
                             parent_session_id,
                             &label_clone,
-                            &agent_id_clone,
-                            Err(&e.to_string()),
                         );
+                    }
+                    Err(e) => {
+                        // A dropped write here loses the record of a failure
+                        // that already happened, and leaves the file reading
+                        // `Running` forever. Proceed either way, but say so.
+                        if record::mark_failed(&task_manager, &agent_id_clone, e.to_string()) {
+                            push_result(
+                                parent_session_id,
+                                &label_clone,
+                                &agent_id_clone,
+                                Err(&e.to_string()),
+                            );
+                        }
                     }
                 }
             }

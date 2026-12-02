@@ -284,3 +284,50 @@ pub(super) fn mark_interrupted(manager: &SubAgentManager, id: &str) {
     let _ = mark_interrupted_on_disk(id);
     let _ = manager.cancel(id);
 }
+
+/// Settle a child the daemon shutdown cut off: `Interrupted` in both stores,
+/// then the durable interruption report (#1141).
+///
+/// This is the whole of a `TurnExit::CutOff` settlement, and it is here — not
+/// at either call site — because `spawn.rs` and `resume.rs` both need it and
+/// the two run loops have already drifted once on exactly this state (#1164:
+/// the resume loop wrote `Failed`). A second copy of the sequence is a second
+/// chance to get the state wrong, and the state is load-bearing: it is what
+/// `WorkStatus::is_revivable_agent` reads when the next boot decides whether to
+/// revive the child.
+///
+/// The report is what makes the terminal state survivable. `Interrupted` is
+/// terminal, so the boot reconcile pass (`!state.is_terminal()`) will never
+/// select this record and nothing else would tell the parent — measured on the
+/// host that filed #1141, 55 restart notices in one session and ZERO naming a
+/// sub-agent. `queue_shutdown_interruption` is keyed by the agent id, so a
+/// drain that also tries to report this child writes the SAME row rather than a
+/// second notice, and #1154's hold suppresses it entirely while a revive is
+/// owed.
+///
+/// `fallback` is the caller's own copy of the record, used only when the
+/// post-write re-read fails: a report from a slightly stale copy still beats
+/// silence, and the local copy is stale by at most the one write this function
+/// just made.
+pub(crate) async fn mark_interrupted_and_report(
+    manager: &SubAgentManager,
+    id: &str,
+    fallback: Option<&WorkStatus>,
+) {
+    let stamped = mark_interrupted_on_disk(id);
+    // Roster half: `cancel` is idempotent, so a state the shutdown drain
+    // already set is left alone.
+    let _ = manager.cancel(id);
+    let record = stamped.or_else(|| fallback.cloned());
+    match record {
+        Some(record) => {
+            crate::brain::agent::service::restart_recovery::queue_shutdown_interruption(&record)
+                .await;
+        }
+        None => tracing::warn!(
+            target: "subagent",
+            "Sub-agent {id} was cut off by shutdown and has no status record to report from; \
+             the parent will not be told"
+        ),
+    }
+}

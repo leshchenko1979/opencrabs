@@ -243,28 +243,89 @@ pub fn start_resume(manager: Arc<SubAgentManager>, run: ResumeRun) {
                             tracing::info!("Sub-agent {} received follow-up input", agent_id_clone);
                             current_prompt = text;
                         }
-                        None => break response.content,
+                        // #1164: the select's cancel arm fires on a
+                        // deliberate stop AND on daemon shutdown, and the two
+                        // must not leave the same record behind. `spawn.rs` has
+                        // always converted this to `Err(Cancelled)` so its exit
+                        // block can classify it; the resume loop broke `Ok`
+                        // here, which sent a shutdown-killed parked round
+                        // straight to `complete_and_deliver` and wrote
+                        // `Completed` over a child that never finished. The
+                        // break now matches spawn: a fired token is an error
+                        // the exit block classifies, and a CLOSED channel —
+                        // `None` with the token clear — stays the real "finish
+                        // with what I have".
+                        None => {
+                            if cancel_clone.is_cancelled() {
+                                break Err(crate::brain::agent::error::AgentError::Cancelled);
+                            }
+                            break response.content;
+                        }
                     }
                 }
                 Err(e) => {
-                    // #924: a cancelled turn surfaces here as an error, but a
-                    // stop is the parent's decision and must not be recorded as
-                    // a fault. Before #1080 this arm marked every stopped resume
-                    // `Failed` — and now that the arm writes to disk, doing so
-                    // would have put that lie in the durable record as well.
-                    if super::spawn::is_deliberate_stop(&cancel_clone) {
-                        tracing::info!(
-                            "Sub-agent {} stopped deliberately by its parent mid-round",
-                            agent_id_clone
-                        );
-                        record::mark_cancelled(&task_manager, &agent_id_clone);
-                        return;
+                    // #924/#1164: a cancelled turn surfaces here as an error,
+                    // and WHICH cancellation it was decides what the durable
+                    // record must say. The classifier is the SAME one the spawn
+                    // loop uses, so the two loops cannot disagree about the
+                    // state a kill leaves behind.
+                    match super::exit::TurnExit::classify(&cancel_clone) {
+                        super::exit::TurnExit::Stopped => {
+                            // #924: a stop is the parent's decision and must
+                            // not be recorded as a fault. Before #1080 this arm
+                            // marked every stopped resume `Failed` — and now
+                            // that the arm writes to disk, doing so would have
+                            // put that lie in the durable record as well.
+                            tracing::info!(
+                                "Sub-agent {} stopped deliberately by its parent mid-round",
+                                agent_id_clone
+                            );
+                            record::mark_cancelled(&task_manager, &agent_id_clone);
+                        }
+                        // #1164 — THE defect this loop carried. A shutdown
+                        // killed this resumed turn and the arm below wrote
+                        // `Failed`: a DECIDED outcome, which
+                        // `WorkStatus::is_revivable_agent` excludes. The next
+                        // boot therefore found no record for a child sitting on
+                        // disk the whole time, refused the revive, and let the
+                        // generic boot-resume pick the child up on the MAIN
+                        // service — #1160's hazard by another route.
+                        //
+                        // `spawn.rs` had this arm; the resume loop never did,
+                        // because it was written before #1086 gave shutdown its
+                        // own state. Measured live 2026-12-02: `resumed and
+                        // failed: Cancelled` at 02:05:46.737, and the record's
+                        // `finish.completed_at` stamped the same instant with
+                        // `state: "Failed"`.
+                        super::exit::TurnExit::CutOff => {
+                            tracing::info!(
+                                "Sub-agent {} was cut off by daemon shutdown mid-resume; \
+                                 recorded interrupted",
+                                agent_id_clone
+                            );
+                            // Same single sequence as the spawn loop, so the
+                            // state and the durable report cannot be written
+                            // one way here and another there.
+                            record::mark_interrupted_and_report(
+                                &task_manager,
+                                &agent_id_clone,
+                                None,
+                            )
+                            .await;
+                        }
+                        super::exit::TurnExit::NotCancelled => {
+                            tracing::error!(
+                                "Sub-agent {} resumed and failed: {}",
+                                agent_id_clone,
+                                e
+                            );
+                            // #1080: the failure reaches disk too. A dropped
+                            // write here would leave the record reading
+                            // `Running` for ever, which every liveness reader
+                            // takes as "still working".
+                            record::mark_failed(&task_manager, &agent_id_clone, e.to_string());
+                        }
                     }
-                    tracing::error!("Sub-agent {} resumed and failed: {}", agent_id_clone, e);
-                    // #1080: the failure reaches disk too. A dropped write here
-                    // would leave the record reading `Running` for ever, which
-                    // every liveness reader takes as "still working".
-                    record::mark_failed(&task_manager, &agent_id_clone, e.to_string());
                     return;
                 }
             }
@@ -276,13 +337,33 @@ pub fn start_resume(manager: Arc<SubAgentManager>, run: ResumeRun) {
         // terminal state `cancel` writes) and nothing is pushed. Without
         // this the resumed child's exit wrote `Completed` over the stop, both
         // in memory and now on disk.
-        if super::spawn::is_deliberate_stop(&cancel_clone) {
-            tracing::info!(
-                "Sub-agent {} stopped deliberately by its parent",
-                agent_id_clone
-            );
-            record::mark_cancelled(&task_manager, &agent_id_clone);
-            return;
+        //
+        // #1164: read through the shared classifier rather than
+        // `is_deliberate_stop`, so a shutdown that lands in the same window
+        // cannot fall through to the `Completed` write below. The two cases
+        // differ only in the state they leave, and this is the only place that
+        // knows which one it was.
+        match super::exit::TurnExit::classify(&cancel_clone) {
+            super::exit::TurnExit::Stopped => {
+                tracing::info!(
+                    "Sub-agent {} stopped deliberately by its parent",
+                    agent_id_clone
+                );
+                record::mark_cancelled(&task_manager, &agent_id_clone);
+                return;
+            }
+            super::exit::TurnExit::CutOff => {
+                tracing::info!(
+                    "Sub-agent {} was cut off by daemon shutdown before it could report; \
+                     recorded interrupted",
+                    agent_id_clone
+                );
+                record::mark_interrupted_and_report(&task_manager, &agent_id_clone, None).await;
+                return;
+            }
+            // The round ended on its own: `Completed`/`Failed` below is the
+            // truth and nothing here has an opinion.
+            super::exit::TurnExit::NotCancelled => {}
         }
 
         match (parent_session_id, label) {

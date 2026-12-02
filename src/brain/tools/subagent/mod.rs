@@ -50,6 +50,7 @@
 //! becomes real.
 
 pub(crate) mod agent_type;
+pub(crate) mod exit;
 pub(crate) mod ledger;
 pub(crate) mod manager;
 pub(crate) mod progress;

@@ -275,60 +275,125 @@ fn the_drain_raises_the_flag_before_cancelling_and_releases_locks_last() {
 
 /// A shutdown cancel must not be recorded as a failure — and it must not be
 /// recorded as a completion either.
+///
+/// #1164: this used to assert on two literal arms of `spawn.rs`. Both loops now
+/// ask ONE classifier (`subagent::exit::TurnExit`), so the assertion moved to
+/// the seam that actually decides: the classifier reads the TOKEN and the
+/// shutdown FLAG, and `spawn.rs` matches on its answer rather than re-deriving
+/// it. `resume.rs` is held to the same seam by `resume_exit_uses_the_shared_classifier`
+/// below — that absence is exactly the defect.
 #[test]
 fn a_shutdown_cancel_is_recorded_interrupted_not_failed() {
+    let classifier = include_str!("../brain/tools/subagent/exit.rs");
+
+    // The classification is taken from the TOKEN plus the FLAG, not from the
+    // outcome's shape: the parked path breaks `Ok` on a cancel, so a branch
+    // that matched on `outcome` first would mark a cut-off child `Completed`.
+    let classify = classifier
+        .split("pub(crate) fn classify")
+        .nth(1)
+        .expect("the classifier is gone from exit.rs");
+    // A `&str` pattern, not a char literal: the needle is three codepoints and
+    // `find('\n    }')` does not compile.
+    let classify = &classify[..classify.find("\n    }").unwrap_or(classify.len())];
     assert!(
-        SPAWN_SRC.contains("interrupted_by_shutdown"),
-        "the child exit block must tell a shutdown cancel from a real failure; \
-         recording it as `Failed` writes a fault that never happened"
+        classify.contains("is_cancelled()"),
+        "the classification must read the token; an outcome-shape test misses \
+         the parked `Ok` break"
+    );
+    assert!(
+        classify.contains("is_shutting_down()"),
+        "the classification must read the shutdown flag; a token alone cannot \
+         tell a parent stop from a process exit"
+    );
+    assert!(
+        classify.contains("CutOff"),
+        "a fired token during a shutdown must classify as `CutOff`, which is \
+         the state boot recovery can revive"
     );
 
-    // The shutdown decision is taken from the TOKEN plus the flag, not from the
-    // outcome's shape: the parked path breaks `Ok` on a cancel, so a branch that
-    // matched on `outcome` first would mark a cut-off child `Completed` and push
-    // its half-finished round to a dying parent.
-    let decision = SPAWN_SRC
-        .split("let interrupted_by_shutdown")
+    // `spawn.rs` must ASK the classifier and must route its `CutOff` arm to
+    // `Interrupted` — never `Failed`, never `Completed`, and never a push.
+    assert!(
+        SPAWN_SRC.contains("super::exit::TurnExit::classify(&cancel_clone)"),
+        "the child exit block must classify through the shared seam; a second \
+         copy of the decision is how the two loops drifted (#1164)"
+    );
+    let cut_off_arm = SPAWN_SRC
+        .split("super::exit::TurnExit::CutOff => {")
         .nth(1)
-        .expect("the shutdown decision is gone from the exit block");
-    let decision = &decision[..decision.find(';').unwrap_or(decision.len())];
+        .expect("the CutOff arm is gone from the spawn exit block");
+    let cut_off_arm = &cut_off_arm[..cut_off_arm
+        .find("super::exit::TurnExit::NotCancelled")
+        .unwrap_or(cut_off_arm.len())];
     assert!(
-        decision.contains("is_cancelled()"),
-        "the decision must read the token; an outcome-shape test misses the \
-         parked `Ok` break"
+        cut_off_arm.contains("mark_interrupted_and_report("),
+        "a shutdown-cancelled child must be recorded `Interrupted` and reported \
+         through the shared writer"
     );
     assert!(
-        decision.contains("is_shutting_down()"),
-        "the decision must read the shutdown flag; a token alone cannot tell a \
-         parent stop from a process exit"
-    );
-
-    let branch = SPAWN_SRC
-        .split("} else if interrupted_by_shutdown {")
-        .nth(1)
-        .expect("the shutdown branch is gone from the exit block");
-    let branch = &branch[..branch.find("} else {").unwrap_or(branch.len())];
-    assert!(
-        branch.contains("record::mark_interrupted("),
-        "a shutdown-cancelled child must be recorded `Interrupted` through the \
-         same WorkStatus path the rest of the exit block uses"
+        !cut_off_arm.contains("mark_failed("),
+        "the shutdown arm must not also mark the child failed"
     );
     assert!(
-        !branch.contains("mark_failed("),
-        "the shutdown branch must not also mark the child failed"
+        !cut_off_arm.contains("mark_completed("),
+        "the shutdown arm must not mark the child completed"
     );
     assert!(
-        !branch.contains("mark_completed("),
-        "the shutdown branch must not mark the child completed"
-    );
-    assert!(
-        !branch.contains("complete_and_deliver("),
+        !cut_off_arm.contains("complete_and_deliver("),
         "a child cut off by shutdown must not push its half-finished round to \
          the parent as a result"
     );
     assert!(
-        branch.contains("settle_worktree("),
+        cut_off_arm.contains("settle_worktree("),
         "the isolation tree must still settle: a shutdown is not a licence to \
          discard uncommitted work"
+    );
+}
+
+/// #1164: the resume loop must ask the SAME classifier, and its `CutOff` arm
+/// must settle the record the same way. Its absence is the defect — a
+/// shutdown-killed resumed turn fell through to `mark_failed`, and a `Failed`
+/// record is one the boot revive refuses.
+#[test]
+fn resume_exit_uses_the_shared_classifier() {
+    let resume = include_str!("../brain/tools/subagent/resume.rs");
+
+    assert!(
+        resume.contains("super::exit::TurnExit::classify(&cancel_clone)"),
+        "the resume exit block must classify through the shared seam; before \
+         #1164 it decided on its own with two arms and wrote `Failed` over a \
+         child the shutdown had merely cut off"
+    );
+
+    // Both settlement sites — the mid-round error arm and the post-loop exit —
+    // must have a CutOff arm, or one of them keeps writing the wrong state.
+    let cut_off_arms = resume.matches("super::exit::TurnExit::CutOff =>").count();
+    assert!(
+        cut_off_arms >= 2,
+        "both the mid-round error arm and the post-loop exit must handle \
+         `CutOff`; found {cut_off_arms}"
+    );
+    for arm in resume.split("super::exit::TurnExit::CutOff => {").skip(1) {
+        // Bound the arm by the NEXT arm marker, not by an indented closing
+        // brace: the arms sit at different indents, and a brace guess that
+        // misses runs the slice on into the next arm — where it finds the
+        // very `mark_interrupted_and_report` it is asserting on and passes
+        // for the wrong reason.
+        let arm = &arm[..arm.find("super::exit::TurnExit::").unwrap_or(arm.len())];
+        assert!(
+            arm.contains("mark_interrupted_and_report("),
+            "every CutOff arm must settle the record `Interrupted` through the \
+             shared writer, never `Failed`"
+        );
+    }
+
+    // The parked branch must convert a fired token into an error the exit block
+    // can classify. Breaking `Ok` there sends a cut-off parked round straight
+    // to `complete_and_deliver` and writes `Completed`.
+    assert!(
+        resume.contains("if cancel_clone.is_cancelled() {"),
+        "a parked resume whose token fired must break `Err(Cancelled)`, not \
+         `Ok(content)` — otherwise the shutdown kill is recorded `Completed`"
     );
 }
