@@ -234,7 +234,11 @@ async fn the_drain_ends_a_live_group_and_records_the_restart_as_the_cause() {
     // Its own process group, the same shape `setsid` gives a real detached run:
     // the pid IS the pgid, so the group form of the signal reaches the tree.
     let mut cmd = tokio::process::Command::new("/bin/sh");
-    cmd.arg("-c").arg("sleep 60");
+    // `exec` so the group holds exactly ONE process: a plain `sh -c "sleep 60"`
+    // forks the sleep and waits on it, and a group with two members would make
+    // the "exactly one run ended" count depend on which of them the signal
+    // reached first.
+    cmd.arg("-c").arg("exec sleep 60");
     cmd.process_group(0);
     let mut child = cmd.spawn().expect("spawn the stand-in run");
     let pgid = child.id().expect("the child has a pid");

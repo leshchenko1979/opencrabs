@@ -1127,7 +1127,13 @@ fn probing_a_group_of_unreaped_dead_processes_finds_nothing() {
     use std::os::unix::process::CommandExt as _;
 
     let mut cmd = std::process::Command::new("/bin/sh");
-    cmd.arg("-c").arg("sleep 60");
+    // `exec` matters: a plain `sh -c "sleep 60"` FORKS the sleep and waits for
+    // it, so the group holds two processes and killing the shell leaves the
+    // sleep standing — a genuinely surviving group, which would make this
+    // fixture assert the opposite of what it claims. With `exec` the shell is
+    // REPLACED, so the group holds exactly one process and the pid we kill is
+    // the only member.
+    cmd.arg("-c").arg("exec sleep 60");
     cmd.process_group(0);
     let mut child = cmd.spawn().expect("spawn sh");
     let pgid = child.id();
