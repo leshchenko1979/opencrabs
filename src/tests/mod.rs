@@ -385,6 +385,8 @@ pub mod fallback_suggestion_test;
 pub mod file_versions_test;
 pub mod generate_image_filename_test;
 pub mod git_branch_test;
+#[cfg(feature = "codemode")]
+pub mod git_gh_test;
 pub mod glob_tool_test;
 pub mod goal_budget_test;
 pub mod goal_command_test;

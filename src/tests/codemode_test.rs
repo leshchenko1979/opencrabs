@@ -3,12 +3,14 @@
 //!
 //! What these tests are FOR, in one sentence each:
 //!
-//! 1. **The whitelist is the boundary, in two tiers** — [`BOUND_TOOL_NAMES`] is
-//!    the MAXIMUM set (always-bound tools plus the agent/task verbs that bind
-//!    only when the live registry holds them). The always-bound tier is asserted
-//!    against a bare context, the full set against a real parent registry, so
-//!    widening the boundary is always a visible, reviewed edit. No shell, the
-//!    set of bound tools that modify system state is asserted EXACTLY, and a
+//! 1. **The whitelist is the boundary, in three tiers** — [`BOUND_TOOL_NAMES`] is
+//!    the MAXIMUM set: the always-bound tools (constructed unit structs), the
+//!    agent/task verbs, and the file writers (both resolved from the live
+//!    registry, so a child never binds what its registry does not hold). The
+//!    always-bound tier is asserted against a bare context, the full set against
+//!    a real parent registry, so widening the boundary is always a visible,
+//!    reviewed edit. The set of bound tools declaring `ExecuteShell` and the set
+//!    declaring `SystemModification` are each asserted EXACTLY, and a
 //!    CHILD registry binds none of the spawn/tell/cancel/status/notify verbs
 //!    while `run_code` itself IS present (the no-grandchildren guard). A
 //!    READ-ONLY child loses `run_code` altogether, because its `read_only:
@@ -174,15 +176,22 @@ async fn a_parent_session_binds_the_whole_maximum_set() {
     }
 }
 
-/// `BOUND_TOOL_NAMES` is exactly the union of the two tiers.
+/// `BOUND_TOOL_NAMES` is exactly the union of its THREE tiers.
 ///
-/// Keeps the maximum-set constant from drifting away from the two lists that
-/// actually drive binding.
+/// Keeps the maximum-set constant from drifting away from the lists that
+/// actually drive binding. The tiers answer different questions — always-bound
+/// is CONSTRUCTED (unit structs that cannot fail to build), the registry tiers
+/// are RESOLVED (the real instances live in the live registry) — so the union
+/// has to be checked against all three or a name could sit in a tier that
+/// `bound_tools` never walks.
 #[test]
-fn the_maximum_set_is_the_union_of_its_two_tiers() {
+fn the_maximum_set_is_the_union_of_its_three_tiers() {
+    use crate::brain::tools::codemode::bindings::WRITER_BOUND_TOOL_NAMES;
+
     for name in ALWAYS_BOUND_TOOL_NAMES
         .iter()
         .chain(REGISTRY_BOUND_TOOL_NAMES)
+        .chain(WRITER_BOUND_TOOL_NAMES)
     {
         assert!(
             BOUND_TOOL_NAMES.contains(name),
@@ -191,18 +200,41 @@ fn the_maximum_set_is_the_union_of_its_two_tiers() {
     }
     for name in BOUND_TOOL_NAMES {
         assert!(
-            ALWAYS_BOUND_TOOL_NAMES.contains(name) || REGISTRY_BOUND_TOOL_NAMES.contains(name),
-            "`{name}` is in BOUND_TOOL_NAMES but in neither tier, so nothing would ever bind it"
+            ALWAYS_BOUND_TOOL_NAMES.contains(name)
+                || REGISTRY_BOUND_TOOL_NAMES.contains(name)
+                || WRITER_BOUND_TOOL_NAMES.contains(name),
+            "`{name}` is in BOUND_TOOL_NAMES but in none of the three tiers, so nothing would              ever bind it"
         );
     }
-    // No name may sit in both tiers: the always-bound tier is constructed and
-    // the registry tier is resolved, and a name in both would bind twice.
-    for name in REGISTRY_BOUND_TOOL_NAMES {
-        assert!(
-            !ALWAYS_BOUND_TOOL_NAMES.contains(name),
-            "`{name}` is in both tiers"
-        );
+    // No name may sit in two tiers: the always-bound tier is constructed and the
+    // other two are resolved, and a name in two would bind twice.
+    let tiers: [(&str, &[&str]); 3] = [
+        ("ALWAYS", ALWAYS_BOUND_TOOL_NAMES),
+        ("REGISTRY", REGISTRY_BOUND_TOOL_NAMES),
+        ("WRITER", WRITER_BOUND_TOOL_NAMES),
+    ];
+    for (i, (a_name, a)) in tiers.iter().enumerate() {
+        for (b_name, b) in tiers.iter().skip(i + 1) {
+            for name in a.iter() {
+                assert!(
+                    !b.contains(name),
+                    "`{name}` is in both {a_name} and {b_name}; it would bind twice"
+                );
+            }
+        }
     }
+
+    // The counts, stated once so a widening is visible in the diff of this test.
+    assert_eq!(ALWAYS_BOUND_TOOL_NAMES.len(), 7, "always-bound tier");
+    assert_eq!(REGISTRY_BOUND_TOOL_NAMES.len(), 8, "registry tier");
+    assert_eq!(WRITER_BOUND_TOOL_NAMES.len(), 3, "writer tier");
+    assert_eq!(
+        BOUND_TOOL_NAMES.len(),
+        ALWAYS_BOUND_TOOL_NAMES.len()
+            + REGISTRY_BOUND_TOOL_NAMES.len()
+            + WRITER_BOUND_TOOL_NAMES.len(),
+        "the maximum set must be exactly 7 + 8 + 3 = 18 names"
+    );
 }
 
 /// Every bound name resolves through [`find`], and `find` is the only lookup.
@@ -234,13 +266,15 @@ async fn find_resolves_the_bound_set_and_nothing_else() {
         );
     }
     // The names that MUST NOT resolve even in a full parent session. Each one
-    // is either a writer, a privileged surface, or the tool itself (recursion).
+    // is either a privileged surface or the tool itself (recursion).
+    //
+    // The three file writers are DELIBERATELY absent from this list now: they
+    // are bound (WRITER_BOUND_TOOL_NAMES), each behind its own approval gate. If
+    // they reappear here, the widening was reverted without reverting the
+    // binding — the two must move together.
     for forbidden in [
         "bash",
-        "write_file",
-        "edit_file",
         "write_opencrabs_file",
-        "hashline_edit",
         "run_code",
         "cron_manage",
         "evolve",
@@ -361,6 +395,12 @@ async fn a_read_only_child_loses_run_code() {
     );
     // The strip is not indiscriminate: the read-only tools a child would use
     // directly survive it, which is why losing run_code costs it nothing.
+    //
+    // `git_gh` is in this loop and MUST survive: it declares `read_only: true`
+    // (the blocklist is what makes that true), so the strip keeps it. That is
+    // also the reason losing run_code costs the child nothing — the child can
+    // call `git_gh` directly for exactly the inspection a program would have
+    // done.
     for name in ALWAYS_BOUND_TOOL_NAMES {
         assert!(
             child.has_tool(name),
@@ -368,20 +408,43 @@ async fn a_read_only_child_loses_run_code() {
              instead of through run_code"
         );
     }
+    assert!(
+        child.has_tool("git_gh"),
+        "git_gh declares read_only: true, so a read-only child must KEEP it: losing run_code \
+         costs the child nothing only if the inspection tool survives the strip"
+    );
+
+    // The mirror half: the writers are NOT read_only, so the strip removes them.
+    // This is what keeps a write-frozen child from writing through a bound
+    // writer — the strip and the binding agree, and this asserts it rather than
+    // leaving it to be inferred.
+    for name in crate::brain::tools::codemode::bindings::WRITER_BOUND_TOOL_NAMES {
+        assert!(
+            !child.has_tool(name),
+            "`{name}` is a file writer and declares read_only: false, so the #649 strip must \
+             remove it from a read-only child"
+        );
+    }
 }
 
-/// No bound tool may reach the SHELL — and the set that reaches the SYSTEM is
-/// exactly the named agent verbs.
+/// The EXACT capability sets across the bound set — no bound tool re-imports the
+/// shell, and the set that reaches the SYSTEM is exactly the named verbs plus
+/// the three writers.
 ///
 /// The whitelist is a list of names; this asserts what each NAME can actually
 /// do. A future edit that swaps `ReadTool` for `BashTool` under the same name
 /// passes the name check and fails here.
 ///
-/// `SystemModification` is no longer forbidden outright — `session_notify` and
-/// `spawn_agent`/`tell` genuinely modify session state, and denying it would be
-/// the dishonest declaration #1127 just fixed. What matters is that the set is
-/// EXACT: a future widening to a writer is a visible edit to the list below, not
-/// a silent capability gain.
+/// `ExecuteShell` is no longer forbidden outright — `git_gh` declares it, because
+/// it genuinely spawns a process. That is not the shell coming back: `bash` is
+/// absent because it can run ANY command, while `git_gh` can run exactly two
+/// binaries under a read-only blocklist. So the assertion is EXACT rather than
+/// empty, and the exempt name is pinned: a second shell-capable tool is a
+/// visible edit to this list, not a silent gain.
+///
+/// `SystemModification` is likewise exact: the agent verbs genuinely modify
+/// session state, and the three writers genuinely modify files. Denying that
+/// would be the dishonest declaration #1127 fixed.
 #[tokio::test]
 async fn no_bound_tool_reaches_the_shell_and_the_system_set_is_exact() {
     use crate::brain::tools::r#trait::ToolCapability;
@@ -389,27 +452,47 @@ async fn no_bound_tool_reaches_the_shell_and_the_system_set_is_exact() {
     let (registry, _manager) = parent_registry().await;
     let context = parent_context(&registry);
 
+    let mut shell: Vec<&str> = Vec::new();
     let mut system_modifiers: Vec<&str> = Vec::new();
     for bound in bound_tools(&context) {
         let caps = bound.tool.capabilities();
-        assert!(
-            !caps.contains(&ToolCapability::ExecuteShell),
-            "`{}` is bound but declares ExecuteShell; `bash` is absent for exactly this reason \
-             and no bound tool may re-import the shell",
-            bound.name
-        );
+        if caps.contains(&ToolCapability::ExecuteShell) {
+            shell.push(bound.name);
+        }
         if caps.contains(&ToolCapability::SystemModification) {
             system_modifiers.push(bound.name);
         }
     }
+    shell.sort_unstable();
     system_modifiers.sort_unstable();
+
+    // `git_gh` is the ONE shell-capable bound tool, and the reason is structural:
+    // it spawns exactly two binaries, under a blocklist that refuses every
+    // mutating verb. Anything else appearing here is `bash` wearing a different
+    // name, which is what this test exists to catch.
+    assert_eq!(
+        shell,
+        vec!["git_gh"],
+        "only `git_gh` may declare ExecuteShell among the bound tools: it spawns exactly `git` \
+         and `gh` under a read-only blocklist, whereas `bash` runs any command and is absent for \
+         that reason. A second entry here is a new shell surface inside run_code."
+    );
 
     // The EXACT expected holder set. `spawn_agent` and `tell` create and restart
     // a child; `session_notify` pushes into another session's queue; `await`
-    // records scheduling state on the session binding.
+    // records scheduling state on the session binding; the three writers modify
+    // files.
     assert_eq!(
         system_modifiers,
-        vec!["await", "session_notify", "spawn_agent", "tell"],
+        vec![
+            "await",
+            "edit_file",
+            "hashline_edit",
+            "session_notify",
+            "spawn_agent",
+            "tell",
+            "write_file",
+        ],
         "the set of bound tools declaring SystemModification changed. That is allowed, but it \
          must be a deliberate edit to this list: a new system modifier inside run_code widens \
          what a program can change and belongs in the commit that adds it."
@@ -417,37 +500,67 @@ async fn no_bound_tool_reaches_the_shell_and_the_system_set_is_exact() {
 }
 
 /// NO bound tool declares a plan or file write capability — the additive writer
-/// set is EXACTLY empty.
+/// set is EXACTLY the three writers.
 ///
 /// `WriteFiles`/`PlanManagement` are what `plan_gate.rs` keys its session-`.md`
-/// write check on, so a bound tool declaring either would give a program a path
-/// into the plan surface. The agent verbs are `SystemModification` (session
-/// state), not `WriteFiles`, and this test pins that separation: it fails the
-/// moment a tool that can write a FILE is bound, which is the widening that
-/// would actually matter.
+/// write check on, so a bound tool declaring either has a path into the plan
+/// surface. The three writers ARE bound now (`WRITER_BOUND_TOOL_NAMES`), so this
+/// test pins the set EXACTLY rather than asserting it is empty: the guard is no
+/// longer "nothing bound writes files" but "only these three do, and each is
+/// approval-gated".
+///
+/// The mutant this kills: a fourth writer bound silently, or a bound tool that
+/// declares `PlanManagement` (which would reach plan state, not just a file).
 #[tokio::test]
 async fn no_bound_tool_declares_a_file_or_plan_write_capability() {
+    use crate::brain::tools::codemode::bindings::WRITER_BOUND_TOOL_NAMES;
     use crate::brain::tools::r#trait::ToolCapability;
 
     let (registry, _manager) = parent_registry().await;
     let context = parent_context(&registry);
 
-    let mut writers: Vec<&str> = Vec::new();
+    let mut file_writers: Vec<&str> = Vec::new();
+    let mut plan_writers: Vec<&str> = Vec::new();
     for bound in bound_tools(&context) {
         let caps = bound.tool.capabilities();
-        if caps.contains(&ToolCapability::WriteFiles)
-            || caps.contains(&ToolCapability::PlanManagement)
-        {
-            writers.push(bound.name);
+        if caps.contains(&ToolCapability::WriteFiles) {
+            file_writers.push(bound.name);
+        }
+        if caps.contains(&ToolCapability::PlanManagement) {
+            plan_writers.push(bound.name);
         }
     }
-    writers.sort_unstable();
-    assert!(
-        writers.is_empty(),
-        "bound tools declaring WriteFiles/PlanManagement: {writers:?}. No CodeMode program may \
-         write files or plan state; adding one widens the boundary AND invalidates run_code's \
-         hints, which plan_gate.rs trusts."
+    file_writers.sort_unstable();
+
+    assert_eq!(
+        file_writers,
+        {
+            let mut expected = WRITER_BOUND_TOOL_NAMES.to_vec();
+            expected.sort_unstable();
+            expected
+        },
+        "the set of bound tools declaring WriteFiles must be EXACTLY the three writers. A new \
+         one widens what a program can change and belongs in the commit that adds it; a missing \
+         one means a writer stopped declaring its capability."
     );
+    assert!(
+        plan_writers.is_empty(),
+        "bound tools declaring PlanManagement: {plan_writers:?}. No CodeMode program may reach \
+         plan state — plan_gate.rs keys its session-`.md` write check on this capability."
+    );
+
+    // The writers are only safe BECAUSE each declares requires_approval, so
+    // execute_bound refuses a bound call unless the run is already approved.
+    // Pinned here: a writer that stopped requiring approval would be a silent
+    // widening of the boundary, not just a hint change.
+    for name in WRITER_BOUND_TOOL_NAMES {
+        let bound = find(name, &context).expect("a parent session must bind every writer");
+        assert!(
+            bound.tool.requires_approval(),
+            "`{name}` is bound, so it MUST declare requires_approval: that is the gate \
+             execute_bound enforces, and without it a program could write a file unapproved"
+        );
+    }
 }
 
 /// `run_code` is NOT read_only, and its hint agrees with what is bound.
@@ -945,6 +1058,28 @@ fn the_description_teaches_what_the_model_must_know() {
         "the description must say each bound call is a real execution with real cost: \
          {description}"
     );
+    // (g) THE INSPECTION TOOL, BY NAME. `git_gh` is always bound, so the
+    // description must name it and its two arguments. A model that never sees
+    // the name will hand-roll `bash` instead — which is the shell surface this
+    // tool exists to avoid — or conclude it cannot look at a repo at all.
+    assert!(
+        description.contains("git_gh"),
+        "the description must name `git_gh`, the always-bound inspection tool: {description}"
+    );
+    assert!(
+        description.contains("git") && description.contains("gh"),
+        "the description must name both binaries git_gh reaches: {description}"
+    );
+    // (h) THE WRITERS, BY NAME. They are bound (behind their own approval gate),
+    // so a model that reads the description must be able to see that a program
+    // can finish an edit rather than handing findings back for a second
+    // round-trip. All three are named, not just "writers".
+    for writer in ["write_file", "edit_file", "hashline_edit"] {
+        assert!(
+            description.contains(writer),
+            "the description must name the bound writer `{writer}`: {description}"
+        );
+    }
     // (f) THE WRITE HONESTY. The bound set now includes agent verbs, so the model
     // must not read `run_code` as a read-only sandbox: a program can notify,
     // spawn, steer or await, and a model that assumes otherwise will either
@@ -1067,6 +1202,14 @@ async fn the_tool_is_absent_from_the_registry_when_the_flag_is_off() {
         !registry.has_tool("run_code"),
         "`run_code` must NOT be registered when codemode_enabled is false"
     );
+    // `git_gh` shares the SAME gate: it is a CodeMode binding, and a host with
+    // codemode off has no program to bind it into. Registering it anyway would
+    // advertise a tool whose only reason to exist is unreachable.
+    assert!(
+        !registry.has_tool("git_gh"),
+        "`git_gh` must NOT be registered when codemode_enabled is false — it exists to be \
+         called from a run_code program, and there are none with the flag off"
+    );
 }
 
 /// With `codemode_enabled` true the tool IS registered.
@@ -1087,6 +1230,12 @@ async fn the_tool_is_registered_when_the_flag_is_on() {
     assert!(
         registry.has_tool("run_code"),
         "`run_code` must be registered when codemode_enabled is true"
+    );
+    assert!(
+        registry.has_tool("git_gh"),
+        "`git_gh` must be registered when codemode_enabled is true: it is in \
+         ALWAYS_BOUND_TOOL_NAMES, so a program is told it can call a function the registry \
+         would not supply — an advertised-but-missing binding"
     );
 }
 
@@ -1163,6 +1312,20 @@ fn the_catalog_agrees_with_the_registry_about_codemode() {
         .iter()
         .flat_map(|(_, names)| names.iter().copied())
         .collect();
+    // `git_gh` is core-when-configured, exactly like `run_code`: it is bound into
+    // every program, so a `tool_search` round-trip to discover it would cost more
+    // than the tool saves. And for the same reason it must NOT be in the extended
+    // inventory — a core name there is the contradiction
+    // `tool_inventory_names_are_extended_not_core` rejects.
+    assert!(
+        catalog::is_core("git_gh"),
+        "git_gh must be CORE: it is always bound into run_code, so its schema has to ship when \
+         it is registered"
+    );
+    assert!(
+        !inventory.contains(&"git_gh"),
+        "git_gh is core, so listing it in the extended inventory is a contradiction: {inventory:?}"
+    );
     assert!(
         !inventory.contains(&"execute_code"),
         "(c) `execute_code` must not be advertised in the extended inventory: it is registered \
