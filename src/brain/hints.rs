@@ -306,3 +306,135 @@ impl ToolUseHintWindows {
             .unwrap_or(0)
     }
 }
+
+/// Longest token [`query_words`] will keep.
+///
+/// A word-shaped token is a tool name, a flag-free argument, a file stem or a
+/// subcommand. Anything longer is a base64 blob, a URL or a hash, and matching
+/// on it is worthless to BM25 while making the query unreadable in the log.
+const MAX_QUERY_WORD_LEN: usize = 32;
+/// `bash` keeps at most this many command words — enough to say what the command
+/// IS (`git rebase`, `cargo test`), short of describing its arguments.
+const MAX_BASH_QUERY_WORDS: usize = 3;
+/// Other tools keep at most this many word-shaped argument values.
+const MAX_ARG_QUERY_WORDS: usize = 2;
+
+/// Shell characters that END a command word: the operators a command line is
+/// composed with (`|`, `;`, `&&`, `||`, `>`, `<`, `2>&1`) and subshell parens.
+///
+/// `$` is deliberately absent. Splitting on it would turn `$HOME` into the bare
+/// word `HOME` — a variable NAME, and the worst possible search term. Leaving it
+/// in the token makes the token fail [`is_query_word`], so a variable STOPS the
+/// walk instead of contributing a word, which is what #1180 asks for.
+const SHELL_SEPARATORS: [char; 7] = ['|', ';', '&', '>', '<', '(', ')'];
+
+/// Whether `token` may go into a query.
+///
+/// Three rules, all from #1180:
+///
+/// - word-shaped: starts alphanumeric, then only alphanumerics and `._-`. A
+///   path (`/root/x`), a flag (`-i`), a quoted string and a URL all fail here;
+/// - not a pure number: it carries no meaning for BM25 and matches every
+///   version number in every brain file;
+/// - no `=`. The word class already excludes it, but `KEY=value` is the case
+///   this rule exists for, so a later loosening of the class cannot silently
+///   readmit it.
+///
+/// A token failing any rule STOPS the walk rather than being skipped, which is
+/// what keeps `git rebase -i HEAD~3` from contributing `HEAD` and
+/// `GITHUB_TOKEN=ghp_… gh api` from contributing anything at all.
+fn is_query_word(token: &str) -> bool {
+    if token.len() > MAX_QUERY_WORD_LEN {
+        return false;
+    }
+    if token.contains('=') {
+        return false;
+    }
+    if token.chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    let mut chars = token.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphanumeric() => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
+}
+
+/// The command-word sequence of a `bash` call.
+///
+/// `git rebase -i HEAD~3` → `git rebase` (the flag stops the walk);
+/// `sqlite3 -readonly /root/x.db "select …"` → `sqlite3`; and
+/// `GITHUB_TOKEN=ghp_… gh api` → nothing, because the assignment stops the walk
+/// before any of it can reach the query.
+fn bash_words(args: &serde_json::Value) -> Vec<String> {
+    let Some(command) = args.get("command").and_then(serde_json::Value::as_str) else {
+        return Vec::new();
+    };
+    let mut words = Vec::new();
+    for token in command
+        .split(|c: char| c.is_whitespace() || SHELL_SEPARATORS.contains(&c))
+        .filter(|token| !token.is_empty())
+    {
+        if words.len() >= MAX_BASH_QUERY_WORDS || !is_query_word(token) {
+            break;
+        }
+        words.push(token.to_owned());
+    }
+    words
+}
+
+/// Up to [`MAX_ARG_QUERY_WORDS`] word-shaped string arguments, in the order the
+/// tool's schema declares them.
+///
+/// Same keep/stop rule as [`bash_words`]: the walk ends at the first value that
+/// is not a plain word, so a path, a URL or free text stops it rather than
+/// contributing its first word by accident.
+fn argument_words(args: &serde_json::Value) -> Vec<String> {
+    let mut words = Vec::new();
+    let Some(map) = args.as_object() else {
+        return words;
+    };
+    for value in map.values() {
+        let Some(text) = value.as_str() else {
+            continue;
+        };
+        if words.len() >= MAX_ARG_QUERY_WORDS || !is_query_word(text) {
+            return words;
+        }
+        words.push(text.to_owned());
+    }
+    words
+}
+
+/// The search query a tool call earns (#1180): the tool name plus the words the
+/// CALL itself used, redacted, ending in `usage`.
+///
+/// The use path used to build `"{tool_name} usage"`, so every `bash` call
+/// searched the literal string `bash usage` whether it ran `git rebase` or
+/// `kill`: the least specific part of the call was the only signal, and the
+/// brain files were searched for a word that describes all of them equally.
+///
+/// The projection is deliberately narrow — a command-word sequence, not the
+/// command line. Redaction is mandatory rather than best effort, because a
+/// projection is a guard and not a proof: a `sk-proj-…` value passes the word
+/// class intact. [`crate::utils::sanitize::redact_secrets_for_logs`] is the
+/// UNCONDITIONAL scrub, unlike `redact_secrets`, which consults the display
+/// flag — a hint query is not a display surface, so a DM that deliberately shows
+/// the owner their own key must not put that key into an FTS query and its log
+/// line.
+///
+/// Falls back to the bare `"{tool_name} usage"` when no argument survives, which
+/// is exactly the old behaviour — a call with nothing word-shaped to say still
+/// gets the tool's own routing notes.
+fn query_words(tool: &str, args: &serde_json::Value) -> String {
+    let mut words = vec![tool.to_owned()];
+    if tool == "bash" {
+        words.extend(bash_words(args));
+    } else {
+        words.extend(argument_words(args));
+    }
+    words.push("usage".to_owned());
+    let query = words.join(" ");
+    crate::utils::sanitize::redact_secrets_for_logs(&query).into_owned()
+}

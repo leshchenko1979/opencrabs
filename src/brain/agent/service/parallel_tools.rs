@@ -421,7 +421,7 @@ impl super::AgentService {
             // slots by appearing in both.
             let mut content = o.content;
             if let Some(hints) = self
-                .tool_use_hint(session_id, &o.tool_name, o.success)
+                .tool_use_hint(session_id, &o.tool_name, &o.tool_input, o.success)
                 .await
             {
                 content.push_str(&hints);

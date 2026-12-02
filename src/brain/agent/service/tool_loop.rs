@@ -752,10 +752,17 @@ impl AgentService {
     /// A failed call returns `None` without touching the window: it already
     /// gets its own unlimited miss-path hint, and it must not burn one of the
     /// three use-path slots.
+    /// Guidance for the first successful use of `tool_name` in this window.
+    ///
+    /// `args` is the call's own input (#1180). The query is built from it so a
+    /// `bash` call searches for what the command actually does (`git rebase`)
+    /// instead of the literal `bash usage`, which every shell call matches
+    /// equally and therefore describes none of them.
     pub(super) async fn tool_use_hint(
         &self,
         session_id: Uuid,
         tool_name: &str,
+        args: &serde_json::Value,
         success: bool,
     ) -> Option<String> {
         if !self
@@ -767,7 +774,7 @@ impl AgentService {
         crate::brain::hints::hints_for(
             tool_name,
             crate::brain::hints::HintTrigger::Success,
-            &format!("{tool_name} usage"),
+            &crate::brain::hints::query_words(tool_name, args),
         )
         .await
     }
@@ -8109,7 +8116,12 @@ impl AgentService {
                                         // it wrong. Injected into the model-facing content only,
                                         // same shape as the miss-path sites.
                                         if let Some(hints) = self
-                                            .tool_use_hint(session_id, &tool_name, success)
+                                            .tool_use_hint(
+                                                session_id,
+                                                &tool_name,
+                                                &tool_input_for_progress,
+                                                success,
+                                            )
                                             .await
                                         {
                                             content.push_str(&hints);
@@ -8461,8 +8473,14 @@ impl AgentService {
                         // window carries its routing notes. Same shape as the
                         // approval-branch site above and the miss-path sites
                         // below: only the model-facing content is touched.
-                        if let Some(hints) =
-                            self.tool_use_hint(session_id, &tool_name, success).await
+                        if let Some(hints) = self
+                            .tool_use_hint(
+                                session_id,
+                                &tool_name,
+                                &tool_input_for_progress,
+                                success,
+                            )
+                            .await
                         {
                             content.push_str(&hints);
                         }
