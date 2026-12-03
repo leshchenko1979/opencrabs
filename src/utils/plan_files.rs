@@ -102,6 +102,66 @@ pub async fn plan_md_path(session_id: Uuid) -> PathBuf {
         .join(format!(".opencrabs_plan_{session_id}.md"))
 }
 
+/// The INVARIANT half of a delegated child's brief (#1182).
+///
+/// A fourth sibling artifact beside the `.json`, `.md` and `.preinit`: written
+/// once at spawn, deleted the moment the delegation ends. It exists because the
+/// rules block, the working directory and the task text a delegated child is
+/// given cannot be re-derived from the plan file — they exist only in the spawn
+/// text, which is a ONE-SHOT injection into the child's first message and is
+/// therefore eaten by the child's first compaction.
+///
+/// The MUTABLE half (the checklist and its statuses) is deliberately NOT stored
+/// here: a verbatim replay would be stale by construction, so
+/// `decorate_compaction_summary` re-derives it from the plan file at compaction
+/// time instead. Two blocks, two provenances.
+pub async fn plan_brief_path(session_id: Uuid) -> PathBuf {
+    session_dir(session_id)
+        .await
+        .join(format!(".opencrabs_plan_{session_id}.brief"))
+}
+
+/// Persist a delegated child's invariant brief. Overwrites: one delegation at a
+/// time, so the file describes the live one.
+pub async fn write_plan_brief(session_id: Uuid, text: &str) -> std::io::Result<PathBuf> {
+    let dir = session_dir(session_id).await;
+    std::fs::create_dir_all(&dir)?;
+    let path = plan_brief_path(session_id).await;
+    let tmp = path.with_extension("brief.tmp");
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(path)
+}
+
+/// The persisted invariant brief, or `None` when no delegation is live.
+///
+/// Empty files read as `None`: an empty block would spend summary budget to say
+/// nothing, and the caller's contract is "absent ⇒ append nothing".
+pub async fn read_plan_brief(session_id: Uuid) -> Option<String> {
+    let path = plan_brief_path(session_id).await;
+    match std::fs::read_to_string(&path) {
+        Ok(text) if !text.trim().is_empty() => Some(text),
+        Ok(_) => None,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            tracing::warn!("Plan brief {} unreadable: {e}", path.display());
+            None
+        }
+    }
+}
+
+/// Drop the persisted brief. Idempotent, and silent when absent — called on
+/// every save that leaves no delegation, so a stale brief can never outlive the
+/// delegation it describes.
+pub async fn remove_plan_brief(session_id: Uuid) {
+    let path = plan_brief_path(session_id).await;
+    if path.exists()
+        && let Err(e) = std::fs::remove_file(&path)
+    {
+        tracing::warn!("Failed to remove plan brief {}: {e}", path.display());
+    }
+}
+
 /// Durable pre-init marker path (resolved write location). Its mere presence
 /// means the session entered Plan-mode intent (`/plan` / soft-nudge) before any
 /// `plan init`. It carries no content — pre-init has no approvable document —
@@ -555,6 +615,14 @@ where
         save_plan(current)
             .await
             .map_err(|e| format!("Failed to save plan: {e}"))?;
+        // #1182: the invariant brief belongs to a LIVE delegation. Any save that
+        // leaves the plan undelegated drops it, so a brief can never outlive the
+        // delegation it describes — including when the delegation ends through
+        // the delegate's own final `complete` rather than through a reclaim.
+        // Idempotent and free when there is no brief to drop.
+        if current.delegated_to.is_none() {
+            remove_plan_brief(session_id).await;
+        }
         // Read-back receipt (#506, leg 2): the save is atomic by rename, so the
         // file can never tear — but it CAN be replaced wholesale by a writer
         // that does not take this lock (`archive_plan`, `discard_plan`, a
@@ -1144,6 +1212,15 @@ pub(crate) async fn remove_plan_files(
         && let Err(e) = std::fs::remove_file(&marker)
     {
         tracing::warn!("Failed to remove pre-init marker {}: {e}", marker.display());
+    }
+    // #1182: the delegated child's invariant brief goes with the plan it
+    // describes. Leaving it behind would replay a spawn brief into a summary
+    // for a plan that no longer exists.
+    let brief = json_path.with_extension("brief");
+    if brief.exists()
+        && let Err(e) = std::fs::remove_file(&brief)
+    {
+        tracing::warn!("Failed to remove plan brief {}: {e}", brief.display());
     }
     true
 }
