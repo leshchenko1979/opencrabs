@@ -390,19 +390,21 @@ impl TelegramAgent {
                                             {
                                                 let stale_host =
                                                     state.peek_stale_host(&cb_token).await;
-                                                let strip = match &stale_host {
+                                                let disable = match &stale_host {
                                                     Some(h) if h.rich => {
-                                                        // Rich host: rewrite the body without
-                                                        // the button rows; no reply-markup
-                                                        // ever existed on this bubble.
+                                                        // #1175 (owner order 2026-12-03): DISABLE
+                                                        // the dead keyboard, never strip it. The
+                                                        // rows stay visible, greyed and inert —
+                                                        // the bubble keeps showing what the
+                                                        // options WERE instead of losing content.
                                                         // Markdown-plane hosts (#79 piece 4)
-                                                        // ride the markdown strip source so
-                                                        // tables survive the strip
+                                                        // ride the markdown disable source so
+                                                        // tables survive the rewrite
                                                         // (ex-upstream adolfousier/opencrabs#679).
                                                         if let Some(md) = &h.markdown {
                                                             let body =
-                                                                super::suggest_options::strip_button_rows(md);
-                                                            // Fence-safe (#98): the strip redraw
+                                                                super::suggest_options::disable_button_rows(md);
+                                                            // Fence-safe (#98): the disable redraw
                                                             // must not re-soup a delivered diagram.
                                                             super::suggest_options::edit_rich_md_fencesafe(
                                                                 bot.api_url().as_str(),
@@ -411,13 +413,13 @@ impl TelegramAgent {
                                                                 msg.id.0,
                                                                 &body,
                                                                 None,
-                                                                "stale-strip",
-                                                                "#59 stale rich strip",
+                                                                "stale-disable",
+                                                                "#1175 stale rich disable",
                                                             )
                                                             .await
                                                         } else {
                                                             let body = super::suggest_options::
-                                                                strip_button_rows(&h.html);
+                                                                disable_button_rows(&h.html);
                                                             super::rich::api::edit_rich_html(
                                                                 bot.api_url().as_str(),
                                                                 bot.token(),
@@ -425,8 +427,8 @@ impl TelegramAgent {
                                                                 msg.id.0,
                                                                 &body,
                                                                 None,
-                                                                "stale-strip",
-                                                                "#59 stale rich strip",
+                                                                "stale-disable",
+                                                                "#1175 stale rich disable",
                                                                 super::governor::EditClass::Final,
                                                             )
                                                             .await
@@ -434,11 +436,15 @@ impl TelegramAgent {
                                                         }
                                                     }
                                                     _ => {
-                                                        // Classic/unknown: markup strip.
-                                                        // Unknown = pre-#59 record (or none):
-                                                        // keep the #1226 blind strip as the
-                                                        // last resort — it is the correct
-                                                        // move whenever markup exists.
+                                                        // Classic hosts: the classic
+                                                        // InlineKeyboardMarkup API has NO disabled
+                                                        // state (Bot API 10.3's type="disabled" is
+                                                        // rich-plane only), so an inert-looking
+                                                        // keyboard is not expressible there. Removing
+                                                        // the markup stays the only way to stop the
+                                                        // bubble eating taps — #1175's disable
+                                                        // applies to the rich plane, where the owner
+                                                        // sees these buttons.
                                                         bot.edit_message_reply_markup(
                                                                 msg.chat.id, msg.id)
                                                             .reply_markup(
@@ -450,18 +456,17 @@ impl TelegramAgent {
                                                             .map_err(|e| e.to_string())
                                                     }
                                                 };
-                                                match strip {
+                                                match disable {
                                                     Ok(_) => {
                                                         state.forget_stale_host(&cb_token).await;
-                                                        // #1226: the strip used to ride bare
-                                                        // rich_edit telemetry with nothing
-                                                        // naming it — log the outcome so a
-                                                        // stale-shell tap is re-derivable.
+                                                        // #1175: the outcome is named so a stale
+                                                        // tap is re-derivable — the dead keyboard
+                                                        // is greyed in place, not removed.
                                                         tracing::info!(
-                                                            "Telegram followup tap: stripped \
-                                                             dead keyboard from msg {} \
+                                                            "Telegram followup tap: disabled \
+                                                             dead keyboard on msg {} \
                                                              (expired token {cb_token}, \
-                                                             #59 host-matched={}, #1226)",
+                                                             #59 host-matched={}, #1175)",
                                                             msg.id,
                                                             stale_host.is_some()
                                                         );
@@ -469,7 +474,7 @@ impl TelegramAgent {
                                                     Err(e) => {
                                                         tracing::warn!(
                                                             "Telegram followup tap: stale \
-                                                             keyboard strip failed: {e}"
+                                                             keyboard disable failed: {e}"
                                                         );
                                                     }
                                                 }

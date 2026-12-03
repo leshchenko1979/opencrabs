@@ -18,8 +18,8 @@ use teloxide::types::MessageId;
 
 use crate::channels::telegram::state::{MergedHost, TelegramState};
 use crate::channels::telegram::suggest_options::{
-    PickRewrite, echo_fallback, go_tier_lines, mark_picked_button, pick_rewrite, picked_block,
-    suggestion_rows_rich_html,
+    PickRewrite, disable_button_rows, echo_fallback, go_tier_lines, mark_picked_button,
+    pick_rewrite, picked_block, suggestion_rows_rich_html,
 };
 
 const CHOICE: &str = "Update the SKILL.md with the new callback routing";
@@ -274,8 +274,72 @@ async fn stale_map_is_bounded_at_the_cap() {
     );
 }
 
-// ── #67 tap-redraw: mark_picked_button ──────────────────────────────────────
+// ── #1175: a stale keyboard is DISABLED, not stripped (owner order) ─────────
 
+#[test]
+fn stale_keyboard_is_disabled_in_place_never_stripped() {
+    // A styled set: #71 says a styled button renders ENABLED-LOOKING even
+    // when disabled, so the style-drop leg only means something here.
+    use crate::brain::tools::suggest_options::{SuggestionItem, SuggestionStyle};
+    let styled = suggestion_rows_rich_html(
+        &[
+            SuggestionItem::new("Approve", SuggestionStyle::Primary),
+            SuggestionItem::new("Decline", SuggestionStyle::Danger),
+        ],
+        "tok",
+    );
+    assert!(
+        styled.contains("style=\"primary\""),
+        "fixture must carry a styled button, else the style leg is vacuous: {styled}"
+    );
+    let body = disable_button_rows(&styled);
+    // The rows survive: the bubble still shows what the options WERE.
+    assert!(
+        body.contains("<tg-button-row>"),
+        "rows must survive the stale rewrite: {body}"
+    );
+    assert!(
+        body.contains("Approve") && body.contains("Decline"),
+        "both labels must survive: {body}"
+    );
+    // Every button is inert: no callback payload, rich-plane disabled type.
+    assert!(
+        !body.contains("followup:"),
+        "no callback data may survive a disable: {body}"
+    );
+    assert!(
+        !body.contains("data="),
+        "callback payload must be stripped: {body}"
+    );
+    assert_eq!(
+        body.matches("type=\"disabled\"").count(),
+        2,
+        "every button disabled: {body}"
+    );
+    // #71: a styled button renders enabled-looking even when disabled.
+    assert!(
+        !body.contains("style=\"primary\"") && !body.contains("style=\"danger\""),
+        "styled buttons must drop their style to render grayed: {body}"
+    );
+    // Nothing is picked — a stale keyboard has no chosen option.
+    assert!(
+        !body.contains("style=\"success\""),
+        "no button may read as picked: {body}"
+    );
+    assert!(
+        !body.contains('\u{2713}'),
+        "no checkmark on a stale set: {body}"
+    );
+}
+
+#[test]
+fn disable_leaves_non_followup_markup_untouched() {
+    // A URL button from another flow is not ours to disable.
+    let html = "<p>hi</p><tg-button-row><tg-button type=\"url\" data=\"https://example.com\">Docs</tg-button></tg-button-row>";
+    assert_eq!(disable_button_rows(html), html);
+}
+
+// ── #67 tap-redraw: mark_picked_button ──────────────────────────────────────
 fn shared_row_html() -> String {
     // Build via the real renderer so the transform is tested against the
     // production markup shape, not a hand-typed lookalike.

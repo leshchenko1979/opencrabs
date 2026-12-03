@@ -469,23 +469,25 @@ pub(crate) fn go_tier_lines(options: &[String]) -> String {
         .join("\n")
 }
 
-/// host-aware stale-shell strip: the #597 clear killed the stash, but the
-/// buttons keep rendering inside the body until the body is rewritten clean.
-pub(crate) fn strip_button_rows(html: &str) -> String {
-    let mut out = String::with_capacity(html.len());
-    let mut rest = html;
-    while let Some(start) = rest.find("<tg-button-row>") {
-        match rest[start..].find("</tg-button-row>") {
-            Some(rel) => {
-                let end = start + rel + "</tg-button-row>".len();
-                out.push_str(&rest[..start]);
-                rest = &rest[end..];
-            }
-            None => break, // unterminated span: leave the remainder untouched
-        }
-    }
-    out.push_str(rest);
-    out.trim_end().to_string()
+/// #1175 (owner order 2026-12-03): a stale keyboard is DISABLED, not stripped.
+///
+/// The strip erased the button rows, which threw away the record of what the
+/// options WERE and left the bubble looking like a rendering failure. Disabling
+/// keeps every choice visible and greyed, so the bubble says "this expired"
+/// instead of silently losing content — and a tap on it is inert by
+/// construction, because the disabled form carries no callback payload at all.
+///
+/// Implementation: the post-tap sibling rewrite IS the disabled form (#67/#71),
+/// so this delegates to it with an index no button can hold — nothing is
+/// "picked", every follow-up button gets the sibling treatment (style dropped,
+/// `data` stripped, `type="disabled"`). No second copy of the Bot API 10.3
+/// attribute grammar: see [`mark_picked_button`] for why `type="disabled"`
+/// rather than the boolean attribute, and why the style must go.
+///
+/// Non-follow-up markup (URL links, other flows' buttons) passes through
+/// byte-identical — this only disables what this module minted.
+pub(crate) fn disable_button_rows(html: &str) -> String {
+    mark_picked_button(html, usize::MAX)
 }
 
 /// #59 (DRY): the empty reply-markup used to strip dead keyboards — one
