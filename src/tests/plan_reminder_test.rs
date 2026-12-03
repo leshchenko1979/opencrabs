@@ -6,7 +6,7 @@
 //! plans (pre-init flag or design prose) get no execution nagging: telling
 //! an Editing session to `plan start` would corrupt the design track.
 
-use crate::brain::agent::service::format_plan_reminder;
+use crate::brain::agent::service::format_plan_reminder_for;
 use crate::tui::plan::{PlanDocument, PlanStatus, PlanTask, TaskStatus, TaskType};
 use uuid::Uuid;
 
@@ -31,7 +31,7 @@ fn active_plan_with_incomplete_tasks_is_reminded() {
             ("add tests", TaskStatus::Pending),
         ],
     );
-    let out = format_plan_reminder(&plan).expect("should remind for an in-flight plan");
+    let out = format_plan_reminder_for(&plan, None).expect("should remind for an in-flight plan");
     assert!(out.contains("ACTIVE PLAN REMINDER"));
     assert!(out.contains("1/3 done"));
     assert!(
@@ -50,7 +50,7 @@ fn active_plan_with_incomplete_tasks_is_reminded() {
 fn editing_plan_is_not_reminded() {
     // An Editing plan (design prose, checklist not live) must not nag.
     let plan = plan_with(PlanStatus::Editing, vec![("x", TaskStatus::Pending)]);
-    assert!(format_plan_reminder(&plan).is_none());
+    assert!(format_plan_reminder_for(&plan, None).is_none());
 }
 
 #[test]
@@ -59,7 +59,7 @@ fn pre_init_sidecar_is_not_reminded() {
     // if a stray status/tasks combination sneaks onto the sidecar.
     let mut plan = plan_with(PlanStatus::Active, vec![("x", TaskStatus::Pending)]);
     plan.pre_init_editing = true;
-    assert!(format_plan_reminder(&plan).is_none());
+    assert!(format_plan_reminder_for(&plan, None).is_none());
 }
 
 #[test]
@@ -70,7 +70,7 @@ fn legacy_editing_statuses_map_to_editing_and_are_not_reminded() {
         let status: PlanStatus = serde_json::from_str(&format!("\"{legacy}\"")).unwrap();
         assert_eq!(status, PlanStatus::Editing, "{legacy} must map to Editing");
         let plan = plan_with(status, vec![("x", TaskStatus::Pending)]);
-        assert!(format_plan_reminder(&plan).is_none());
+        assert!(format_plan_reminder_for(&plan, None).is_none());
     }
 }
 
@@ -81,7 +81,7 @@ fn fully_resolved_plan_is_not_reminded() {
         PlanStatus::Active,
         vec![("a", TaskStatus::Completed), ("b", TaskStatus::Skipped)],
     );
-    assert!(format_plan_reminder(&plan).is_none());
+    assert!(format_plan_reminder_for(&plan, None).is_none());
 }
 
 #[test]
@@ -90,7 +90,7 @@ fn legacy_active_statuses_map_to_active_and_are_reminded() {
         let status: PlanStatus = serde_json::from_str(&format!("\"{legacy}\"")).unwrap();
         assert_eq!(status, PlanStatus::Active, "{legacy} must map to Active");
         let plan = plan_with(status, vec![("only task", TaskStatus::Pending)]);
-        assert!(format_plan_reminder(&plan).is_some());
+        assert!(format_plan_reminder_for(&plan, None).is_some());
     }
 }
 
@@ -146,7 +146,7 @@ fn delegation_line_reads_differently_for_owner_and_delegate() {
     assert!(!plain_view.contains("Delegat"));
     assert_eq!(
         plain_view,
-        format_plan_reminder(&plain).expect("reminder"),
+        format_plan_reminder_for(&plain, None).expect("reminder"),
         "a non-delegated reminder must be identical for every reader"
     );
 }

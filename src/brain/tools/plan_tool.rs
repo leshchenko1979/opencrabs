@@ -6,8 +6,8 @@ use super::error::{Result, ToolError};
 use super::r#trait::{Tool, ToolCapability, ToolExecutionContext, ToolResult};
 use crate::brain::tools::subagent::ALWAYS_EXCLUDED;
 use crate::tui::plan::{
-    ApprovalSource, DelegatedExecutor, DelegationReclaim, PlanDocument, PlanStatus, PlanTask,
-    TaskDep, TaskScope, TaskStatus, TaskType,
+    ApprovalSource, DelegationReclaim, PlanDocument, PlanStatus, PlanTask, TaskDep, TaskScope,
+    TaskStatus, TaskType,
 };
 use async_trait::async_trait;
 use chrono::Utc;
@@ -3497,111 +3497,6 @@ pub(crate) struct WorkerPlanContext<'a> {
     /// what flips the brief from "no plan tool" to the verb scope it really
     /// has.
     pub delegated: bool,
-}
-
-/// The INVARIANT half of a worker brief (#1182): everything that cannot be
-/// re-derived from the plan file once the child's first compaction has eaten
-/// its spawn message — the task text, the acceptance criteria, the working
-/// directory, the scope contract and the rules.
-///
-/// Deliberately excludes the CHECKLIST and the done/total count: those are
-/// mutable, and a frozen copy of them would be stale by definition the moment
-/// the child completed its own task. `decorate_compaction_summary` re-derives
-/// them live from the plan file instead.
-///
-/// Pure, so the shape can be tested without a plan file or a spawn.
-pub(crate) fn build_brief_invariant(
-    order: usize,
-    task: &PlanTask,
-    working_dir: &Path,
-    epistemic_note: &str,
-    plan_ctx: Option<&WorkerPlanContext<'_>>,
-) -> String {
-    let delegated = plan_ctx.map(|c| c.delegated).unwrap_or(false);
-    let mut brief = format!("▶️ Task #{order}: {}\n", task.title);
-    if let Some(ctx) = plan_ctx {
-        brief.push_str(&format!("Plan: {}\n", ctx.plan.title.trim()));
-        if let Some(md) = ctx.md_path {
-            brief.push_str(&format!(
-                "Design document: {} (read it if you need the reasoning; do NOT edit it)\n",
-                md.display()
-            ));
-        }
-    }
-
-    if !task.description.trim().is_empty() {
-        brief.push_str(&format!("\nDescription: {}\n", task.description));
-    }
-    if !task.acceptance_criteria.is_empty() {
-        brief.push_str("\nAcceptance criteria:\n");
-        for c in &task.acceptance_criteria {
-            brief.push_str(&format!("- {c}\n"));
-        }
-    }
-    brief.push_str(&format!("\nWorking directory: {}\n", working_dir.display()));
-
-    if let Some(scope) = &task.scope {
-        match validate_task_scope(scope, working_dir) {
-            Ok(()) => {
-                brief.push_str("\nScope contract (HARD — paths are relative to working_dir):\n");
-                if !scope.do_write.is_empty() {
-                    brief.push_str("  ✅ MAY write:\n");
-                    for p in &scope.do_write {
-                        brief.push_str(&format!("    - {p}\n"));
-                    }
-                }
-                if !scope.do_not_write.is_empty() {
-                    brief.push_str("  🚫 MUST NOT write:\n");
-                    for p in &scope.do_not_write {
-                        brief.push_str(&format!("    - {p}\n"));
-                    }
-                }
-                if let Some(do_call) = &scope.do_call
-                    && !do_call.is_empty()
-                {
-                    brief.push_str("  ✅ MAY call tools:\n");
-                    for t in do_call {
-                        brief.push_str(&format!("    - {t}\n"));
-                    }
-                }
-                if let Some(do_not_call) = &scope.do_not_call
-                    && !do_not_call.is_empty()
-                {
-                    brief.push_str("  🚫 MUST NOT call tools:\n");
-                    for t in do_not_call {
-                        brief.push_str(&format!("    - {t}\n"));
-                    }
-                }
-                brief.push_str(
-                    "\nThe harness does NOT enforce this contract post-hoc in v1; \
-                     treat it as a hard rule. Writes outside the MAY list will be \
-                     reviewed by the parent and may cause this task to fail.\n",
-                );
-            }
-            Err(e) => {
-                brief.push_str(&format!(
-                    "\n⚠️ TaskScope validation FAILED: {e}\n\
-                     Falling back to free-text 'Work ONLY this task' rule.\n"
-                ));
-            }
-        }
-    }
-
-    if !epistemic_note.trim().is_empty() {
-        brief.push_str(&format!("\n{epistemic_note}\n"));
-    }
-
-    // Drift guard (#1195/#1229): pure workers verify + report; they never
-    // mutate - duplicated fixes across siblings are exactly what killed the
-    // Aug-25 checklist. Write-capable workers keep the original work mode.
-    let work_rule = worker_work_rule();
-    let plan_rule = if delegated {
-        DELEGATED_PLAN_RULE
-    } else {
-        NON_DELEGATED_PLAN_RULE
-    };
-    brief.push_str(&format!("\nRules:\n{work_rule}{plan_rule}"));
-    brief
 }
 
 /// Rule 1 of every worker brief. Shared with [`build_delegation_invariant`] so

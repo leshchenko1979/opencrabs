@@ -239,7 +239,7 @@ pub async fn build_goal_evidence(
         })
         .unwrap_or_default();
 
-    // The gate here MIRRORS `format_plan_reminder` exactly (#299): the reminder
+    // The gate here MIRRORS `format_plan_reminder_for` exactly (#299): the reminder
     // refuses to nag an Editing plan and one that is still pre-init, and the
     // evidence pack must agree — a draft awaiting approval is not outstanding
     // work, and a pack that counted it would hold the goal open forever.

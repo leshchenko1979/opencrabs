@@ -974,7 +974,7 @@ fn format_live_background_work_for_compaction(
 impl AgentService {
     /// The per-turn plan reminder pinned at the end of the prompt, keyed to
     /// the session's plan-mode state: an Active checklist gets the task
-    /// nudge (`format_plan_reminder`), an Editing session (pre-init or
+    /// nudge (`format_plan_reminder_for`), an Editing session (pre-init or)
     /// design prose) gets the Editing rules (`format_editing_reminder`),
     /// and NoPlan gets nothing. Loaded through the shared plan store so
     /// legacy statuses map (and terminal ones resolve) first.
@@ -3760,18 +3760,15 @@ pub(crate) fn format_editing_reminder(md_path: Option<std::path::PathBuf>) -> St
     }
 }
 
-/// Build the pinned plan reminder from a plan document. `None` unless the
-/// checklist is live (Active) with unresolved tasks — Editing (pre-init flag
-/// or design prose) gets no execution nagging. Pure (no IO) so it's
-/// unit-testable; `active_plan_reminder` does the file load.
-pub(crate) fn format_plan_reminder(plan: &crate::tui::plan::PlanDocument) -> Option<String> {
-    format_plan_reminder_for(plan, None)
-}
-
-/// [`format_plan_reminder`] as rendered FOR a particular reader (#1182).
+/// The pinned plan reminder as rendered FOR a particular reader (#1182).
 ///
-/// The delegation line has two readings of the same fact, and rendering the
-/// owner's version to the delegate would be actively wrong: a child told "a
+/// `None` unless the checklist is live (Active) with unresolved tasks —
+/// Editing (pre-init flag or design prose) gets no execution nagging. Pure (no
+/// IO) so it's unit-testable; `active_plan_reminder` does the file load.
+///
+/// The reader is a REQUIRED argument, not an optional convenience: the
+/// delegation line has two readings of the same fact, and rendering the
+/// owner's version to the delegate would be actively wrong — a child told "a
 /// sub-agent owns this checklist, your transitions will be refused" would stop
 /// driving the very plan it was spawned to drive. So `reader_session` decides —
 /// `Some(id)` equal to the recorded delegate gets "this is yours", everyone else
@@ -3901,7 +3898,7 @@ pub(crate) fn format_plan_reminder_for(
 /// #834: the hold prompt injected when an Active checklist is still open at the
 /// end of a text-only iteration.
 ///
-/// Pure, like `format_plan_reminder` above: the wording stays unit-testable
+/// Pure, like `format_plan_reminder_for` above: the wording stays unit-testable
 /// without a provider. Whether it is injected at all is the loop's decision
 /// (`tool_loop::plan_hold_allowed`) because that needs turn-local state.
 ///
