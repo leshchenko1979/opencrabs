@@ -120,7 +120,14 @@ jobs:
   test:
     name: main passes nextest
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # The JOB ceiling must exceed the sum of its own steps' declared caps:
+    # nextest 40 + Doctests 20 = 60, plus ~3 min of setup. At 45 the job's own
+    # clock killed it mid-doctests on every slow run — measured twice
+    # (2026-12-02 run 46927410025, 2026-12-03 run 47202587613 attempt 1).
+    # A job killed by its own clock reports CANCELLED with no verdict, so the
+    # tip of main sits build-green and gate-unverified and nothing re-runs it.
+    # Factory issue #311.
+    timeout-minutes: 65
     steps:
       - uses: actions/checkout@v5
 
