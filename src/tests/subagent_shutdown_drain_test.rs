@@ -263,8 +263,13 @@ fn the_drain_raises_the_flag_before_cancelling_and_releases_locks_last() {
     let cancel_at = body
         .find("drain_for_shutdown(drain_deadline)")
         .expect("the drain must call the sub-agent manager drain");
+    // The detached-run kill moved behind `drain_every_manager` (#1173 smoke
+    // fix): the daemon holds one manager per service, and draining only the
+    // TUI's left a Telegram-started run alive across a restart. The ORDER this
+    // test is about is unchanged — the kill is still one call, after the
+    // sub-agent drain and before the locks.
     let kill_at = body
-        .find("drain_for_shutdown(kill_grace)")
+        .find("drain_every_manager(passed, kill_grace)")
         .expect("the drain must kill the detached runs (#1173)");
     let locks_at = body
         .find("release_all_locks()")

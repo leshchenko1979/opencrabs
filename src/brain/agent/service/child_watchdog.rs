@@ -277,16 +277,30 @@ pub(crate) fn register_run_manager(manager: &Arc<BackgroundTaskManager>) {
     }
 }
 
+/// Every live `BackgroundTaskManager` in this process, dead entries dropped
+/// (#1157, #1173).
+///
+/// The registry is the process-wide truth about which managers can hold a
+/// detached run, and a daemon holds more than one: the TUI/daemon service and
+/// every channel session's service each build their own, and a run started from
+/// Telegram lives on the Telegram service's `Arc` — not on the one a caller
+/// happens to hold. Anything that has to reach ALL detached runs (the shutdown
+/// kill, the opt-out warning) must ask this, not a single service.
+///
+/// Swept on read for the same reason the sub-agent list is: a manager dropped
+/// with its service leaves a dead `Weak` behind, never a strong reference.
+pub(crate) fn live_run_managers() -> Vec<Arc<BackgroundTaskManager>> {
+    let mut guard = RUN_MANAGERS.lock().unwrap_or_else(|e| e.into_inner());
+    guard.retain(|w| w.strong_count() > 0);
+    guard.iter().filter_map(Weak::upgrade).collect()
+}
+
 /// Every live detached run across every registered manager (#1157).
 ///
 /// The union, deduped by run id: the same manager registered twice (a rebuilt
 /// service carrying the same `Arc`) must not double-count its runs.
 fn live_runs() -> Vec<RunHandle> {
-    let managers: Vec<Arc<BackgroundTaskManager>> = {
-        let mut guard = RUN_MANAGERS.lock().unwrap_or_else(|e| e.into_inner());
-        guard.retain(|w| w.strong_count() > 0);
-        guard.iter().filter_map(Weak::upgrade).collect()
-    };
+    let managers: Vec<Arc<BackgroundTaskManager>> = live_run_managers();
     let mut out: Vec<RunHandle> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     for manager in managers {

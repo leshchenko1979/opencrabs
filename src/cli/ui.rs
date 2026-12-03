@@ -4,6 +4,7 @@ use anyhow::{Context, Result};
 use std::sync::Arc;
 
 use crate::brain::BrainLoader;
+use crate::brain::agent::service::background_tasks::BackgroundTaskManager;
 use crate::brain::prompt_builder::RuntimeInfo;
 
 /// Register (or unregister) the tools whose availability depends on config /
@@ -2536,19 +2537,39 @@ async fn cmd_chat_inner(
             std::time::Duration::from_secs(config.daemon.shutdown_drain_secs.max(1));
         // #1173: a detached run is a sibling of this unit in its own transient
         // scope, so nothing in systemd reaps it once this process exits. The
-        // manager is taken off the service rather than rebuilt: it is the one
-        // that holds the roster, and a fresh one would have nothing to kill.
+        // managers are taken off the live services rather than rebuilt: they are
+        // the ones that hold the rosters, and a fresh one would have nothing to
+        // kill. More than one service exists (the daemon's and each channel
+        // session's), so the set is the registry union, not a single Arc.
         let kill_grace = std::time::Duration::from_secs(config.daemon.shutdown_kill_secs.max(1));
         // `app.agent_service()`, not the local: `set_agent_service` moved the
         // Arc into the app above, and the service is where the manager lives.
-        let background = if config.daemon.kill_detached_on_shutdown {
-            app.agent_service().background_manager()
-        } else {
-            // The operator opted out: a job is allowed to outlive the restart.
-            // Said out loud, because the run it leaves behind will never be
-            // watched again and the log is the only place that shows why.
-            if let Some(mgr) = app.agent_service().background_manager() {
-                let live = mgr.all_handles().len();
+        // That Arc is only ONE of the managers holding runs, though: a channel
+        // session (Telegram, Discord) builds its own service, and a run started
+        // from it lives there (#1173). `run_managers_to_drain` unions the
+        // explicit Arc with the process-wide registry, so the kill reaches every
+        // run whatever surface started it.
+        let background: Option<Vec<Arc<BackgroundTaskManager>>> =
+            if config.daemon.kill_detached_on_shutdown {
+                // The daemon service's own manager, when it has one: it is the
+                // only manager this surface can name, and the registry supplies
+                // the rest.
+                let daemon_manager = app.agent_service().background_manager();
+                let explicit: &[Arc<BackgroundTaskManager>] = match &daemon_manager {
+                    Some(mgr) => std::slice::from_ref(mgr),
+                    None => &[],
+                };
+                Some(crate::cli::shutdown::run_managers_to_drain(explicit))
+            } else {
+                // The operator opted out: a job is allowed to outlive the
+                // restart. Said out loud, because the run it leaves behind will
+                // never be watched again and the log is the only place that
+                // shows why. Counted across EVERY manager, not just this
+                // service's: a run started from a channel is left alive by this
+                // restart too, and a warning that counted only the daemon
+                // manager would understate exactly the runs the operator is
+                // choosing to abandon.
+                let live = crate::cli::shutdown::live_detached_run_count();
                 if live > 0 {
                     tracing::warn!(
                         target: "background_task",
@@ -2556,14 +2577,13 @@ async fn cmd_chat_inner(
                          running across this restart; they will not be watched or reaped"
                     );
                 }
-            }
-            None
-        };
+                None
+            };
         // The drain and the kill each log their own one-line summary when they
         // had anything to do, so nothing is duplicated here.
         crate::cli::shutdown::drain_and_release(
             Some(&subagent_manager),
-            background.as_ref(),
+            background.as_deref(),
             drain_deadline,
             kill_grace,
         )
