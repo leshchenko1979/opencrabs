@@ -165,8 +165,17 @@ fn child_registry_strips_interactive_only_tools() {
 
 /// (a, v0.4.98 owner ruling) The headless lazy-catalog ROSTER must not
 /// advertise the interactive-only pair: the registry gate removes them, so a
-/// roster that still names them promises a capability the surface lacks. The
-/// interactive roster keeps both (they are real, registered tools there).
+/// roster that still names them promises a capability the surface lacks.
+///
+/// 2026-12-03: BOTH names are CORE now (`session_notify` by the owner order
+/// "Task list and session notify must be in the core tool set",
+/// `suggest_options` long before it), so neither appears in an inventory group
+/// and the roster lists neither on ANY surface. The headless exclusion that
+/// matters is the REGISTRATION gate in `tool_setup.rs`, pinned by
+/// `headless_registry_lacks_session_notify_and_suggest_options` above. What
+/// this test still pins is that no roster mentions either name — the roster is
+/// names-only for EXTENDED tools, and a core name leaking into it would be the
+/// contradiction `tool_inventory_names_are_extended_not_core` rejects.
 #[test]
 fn headless_roster_excludes_interactive_only_tools() {
     let headless = catalog::tool_access_prompt(true);
@@ -181,14 +190,10 @@ fn headless_roster_excludes_interactive_only_tools() {
     // Sanity: the filter must not gut the roster — a real headless-reachable
     // tool still shows.
     //
-    // #1137: the `agents` group can no longer prove that. After the 2026-11-30
-    // owner order, `tell`/`cancel`/`status` are CORE (so they ship as schemas
-    // and appear in NO roster, headless or interactive), which leaves
-    // `session_notify` as the group's only member — and it is exactly the name
-    // the headless filter strips. So on a headless surface the group renders
-    // EMPTY and is skipped by `tool_inventory_prompt`'s `names.is_empty()`
-    // guard. Pin both halves: another group still reaches the roster, and the
-    // agents group is genuinely gone rather than silently malformed.
+    // #1137 made `tell`/`cancel`/`status` CORE, and 2026-12-03 did the same to
+    // `session_notify`, so the `agents` inventory group has no members left and
+    // was removed. Nothing from that surface can prove the roster is not
+    // gutted, so pin it with surviving groups instead.
     assert!(
         headless.contains("cron_manage") && headless.contains("browser_navigate"),
         "headless roster must still carry real extended tools from other groups"
@@ -199,19 +204,21 @@ fn headless_roster_excludes_interactive_only_tools() {
          advertises them on any surface. Roster:\n{headless}"
     );
 
-    // The roster only prints EXTENDED groups; suggest_options is a CORE tool
-    // (catalog::CORE_TOOLS) and never appears in the roster on ANY surface —
-    // it is registered in every non-sub-agent registry. session_notify IS an
-    // extended tool, so the interactive roster must still name it.
+    // The roster only prints EXTENDED groups, and both tools are CORE now, so
+    // the interactive roster must NOT name either one. (It used to carry
+    // `session_notify` verbatim; the 2026-12-03 owner order promoted it to
+    // CORE_TOOLS and it left the inventory with the now-empty `agents` group.)
     let interactive = catalog::tool_access_prompt(false);
     assert!(
-        interactive.contains("session_notify"),
-        "interactive roster keeps session_notify verbatim"
+        !interactive.contains("session_notify"),
+        "session_notify is CORE now (2026-12-03 owner order), so no roster names \
+         it on either surface — its headless exclusion is a REGISTRATION gate, \
+         not a roster filter. Roster:\n{interactive}"
     );
-    // suggest_options lives in CORE_TOOLS, outside the printed roster — pin the
-    // structural truth instead of a string the roster never contained.
+    // Pin the structural truth instead of a string the roster never contained.
     assert!(
-        catalog::CORE_TOOLS.contains(&"suggest_options"),
-        "suggest_options is core (registered on interactive surfaces), not rostered"
+        catalog::CORE_TOOLS.contains(&"suggest_options")
+            && catalog::CORE_TOOLS.contains(&"session_notify"),
+        "both interactive-only tools are CORE and therefore absent from every roster"
     );
 }

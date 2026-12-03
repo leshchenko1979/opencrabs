@@ -26,9 +26,12 @@
 //!  2. #1137 owner order — *"the agent tools need all to go to the core set
 //!     since they are first class now."* `tell`/`cancel`/`status` joined
 //!     `spawn_agent` in `CORE_TOOLS`, so the whole parent-side agent surface
-//!     ships unconditionally. The asymmetry is now `spawn_agent` (core) vs
-//!     `session_notify` (still extended, and a cross-SESSION tool rather than a
-//!     sub-agent verb) — the extended control in these tests is that name.
+//!     ships unconditionally.
+//!
+//! 2026-12-03 owner order — *"Task list and session notify must be in the core
+//! tool set"* — promoted `session_notify` (and `tasks_list`) too, so the
+//! extended control these tests use can no longer be an agent verb at all: it
+//! is `task_output`, the one remaining EXTENDED member of the task surface.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -37,9 +40,15 @@ use crate::brain::tools::Tool;
 use crate::brain::tools::ToolRegistry;
 use crate::brain::tools::session::SessionNotifyTool;
 use crate::brain::tools::subagent::{SpawnAgentTool, StatusTool, SubAgentManager};
+use crate::brain::tools::task_output::TaskOutputTool;
 
-/// A registry holding one core sub-agent tool and one still-extended tool, so
-/// the two visibility paths can be told apart.
+/// A registry holding core agent/task tools and one still-EXTENDED tool, so the
+/// two visibility paths can be told apart.
+///
+/// `session_notify` used to be the extended one; since the 2026-12-03 owner
+/// order it is core, so `task_output` plays that role now (it is still
+/// `tool_search`-gated). `session_notify` stays registered so the tests can
+/// prove its promotion actually ships its schema.
 fn registry_with_subagent_tools() -> ToolRegistry {
     let manager = Arc::new(SubAgentManager::new());
     let reg = ToolRegistry::new();
@@ -49,14 +58,15 @@ fn registry_with_subagent_tools() -> ToolRegistry {
     )));
     reg.register(Arc::new(StatusTool::new(manager)));
     reg.register(Arc::new(SessionNotifyTool));
+    reg.register(Arc::new(TaskOutputTool::new()));
     reg
 }
 
-/// The point of #861, extended by #1137: a session sees the agent tools WITHOUT
-/// having discovered them. `spawn_agent` and the verbs that act on a child all
-/// ship; `session_notify` — a cross-session push, not a sub-agent verb — still
-/// costs a `tool_search`. If the first half flips back, the 0.18% adoption rate
-/// comes back with it.
+/// The point of #861, extended by #1137 and the 2026-12-03 owner order: a
+/// session sees the agent and task verbs WITHOUT having discovered them.
+/// `spawn_agent`, `status` and `session_notify` all ship now; `task_output` —
+/// the one task-surface tool still extended — costs a `tool_search`. If the
+/// core half flips back, the 0.18% adoption rate comes back with it.
 #[test]
 fn agent_tools_ship_without_activation_while_extended_tools_do_not() {
     let reg = registry_with_subagent_tools();
@@ -66,18 +76,20 @@ fn agent_tools_ship_without_activation_while_extended_tools_do_not() {
         .map(|t| t.name)
         .collect();
 
-    for core in ["spawn_agent", "status"] {
+    for core in ["spawn_agent", "status", "session_notify"] {
         assert!(
             shipped.iter().any(|n| n == core),
             "{core} must be in the DEFAULT definitions (no tool_search needed) — \
-             that is the fix for #861/#1137. Shipped set: {shipped:?}"
+             that is the fix for #861/#1137 and the 2026-12-03 owner order \
+             (\"Task list and session notify must be in the core tool set\"). \
+             Shipped set: {shipped:?}"
         );
     }
     assert!(
-        !shipped.iter().any(|n| n == "session_notify"),
-        "session_notify must stay EXTENDED: it pushes into another session's queue, \
-         which a default turn does not need, so shipping its schema unconditionally \
-         is pure cost. Shipped set: {shipped:?}"
+        !shipped.iter().any(|n| n == "task_output"),
+        "task_output must stay EXTENDED: it reads one detached run's output and a \
+         default turn does not need it, so shipping its schema unconditionally is \
+         pure cost. Shipped set: {shipped:?}"
     );
 }
 
@@ -94,7 +106,7 @@ fn search_tools_still_reaches_extended_agent_tools_but_not_core_ones() {
         .into_iter()
         .map(|(name, ..)| name)
         .collect();
-    for core in ["spawn_agent", "tell", "cancel", "status"] {
+    for core in ["spawn_agent", "tell", "cancel", "status", "session_notify"] {
         assert!(
             !found.iter().any(|n| n == core),
             "{core} is CORE now, and search_tools filters core tools out by design \
@@ -103,16 +115,20 @@ fn search_tools_still_reaches_extended_agent_tools_but_not_core_ones() {
         );
     }
 
+    // 2026-12-03: the control used to be `session_notify` via a "session" query.
+    // It is core now, so `search_tools` correctly refuses to return it; the
+    // extended control has to be a tool that is still extended, or this test
+    // would pass because the search path is dead.
     let control: Vec<String> = reg
-        .search_tools("session", 10)
+        .search_tools("detached output", 10)
         .into_iter()
         .map(|(name, ..)| name)
         .collect();
     assert!(
-        control.iter().any(|n| n == "session_notify"),
-        "CONTROL: search_tools must still find an extended session-layer tool, \
-         otherwise the assertions above pass for the wrong reason (a dead search \
-         path). Found: {control:?}"
+        control.iter().any(|n| n == "task_output"),
+        "CONTROL: search_tools must still find an EXTENDED tool, otherwise the \
+         assertions above pass for the wrong reason (a dead search path). \
+         Found: {control:?}"
     );
 }
 
@@ -295,19 +311,23 @@ async fn parent_registry_has_exactly_four_agent_tools() {
 }
 
 /// Step 4(b) of #861: pin the promotion in the catalog itself, not just in the
-/// registry it produces, and prove the headless roster still strips
-/// `session_notify`. That assertion needs a control — `headless=false` must
-/// still advertise it — otherwise an empty roster would pass for the wrong
-/// reason.
+/// registry it produces, and pin that neither roster advertises
+/// `session_notify`.
 ///
-/// `HEADLESS_UNADVERTISED` names two tools but only ONE of them is reachable
-/// through this roster: `session_notify` is extended, `suggest_options` is CORE
-/// (`catalog.rs:80`) and appears in no inventory group, so it is absent from
-/// both rosters and asserting its presence on the interactive one is false by
-/// construction. The first draft of this test did assert that and went red in
-/// CI (11059 passed, 1 failed) — the roster is the wrong surface to observe a
-/// core tool's headless filtering, and this test says so rather than leaving
-/// the next reader to rediscover it.
+/// Both names in `HEADLESS_UNADVERTISED` are CORE now. `suggest_options` always
+/// was; `session_notify` became core on 2026-12-03 (owner order: "Task list and
+/// session notify must be in the core tool set"), which emptied the `agents`
+/// inventory group and removed it. So neither name is roster-visible on EITHER
+/// surface, and there is no roster control to hold: `session_notify`'s headless
+/// exclusion is enforced by the REGISTRATION gate in `tool_setup.rs` (it is not
+/// registered headless at all), which
+/// `headless_registry_lacks_session_notify_and_suggest_options` pins directly.
+///
+/// This test therefore asserts absence in BOTH modes rather than a presence
+/// control. The roster is the wrong surface to observe a core tool's headless
+/// filtering — an earlier draft asserted the interactive presence and went red
+/// in CI (11059 passed, 1 failed) — and this comment exists so the next reader
+/// does not rediscover that the hard way.
 #[test]
 fn spawn_agent_is_core_and_the_headless_roster_still_strips_interactive_tools() {
     use crate::brain::tools::catalog;
@@ -334,10 +354,11 @@ fn spawn_agent_is_core_and_the_headless_roster_still_strips_interactive_tools() 
          headless roster must not advertise it. Roster:\n{headless}"
     );
     assert!(
-        interactive.contains("session_notify"),
-        "CONTROL: session_notify must appear on an interactive roster, otherwise the \
-         assertion above passes because the roster is empty rather than because it \
-         filtered. Roster:\n{interactive}"
+        !interactive.contains("session_notify"),
+        "session_notify is CORE as of the 2026-12-03 owner order, so it is in no \
+         inventory group and NEITHER roster names it — there is no presence control \
+         to hold here. Its headless exclusion is enforced by the REGISTRATION gate in \
+         tool_setup.rs, not by the roster. Roster:\n{interactive}"
     );
     // `suggest_options` is the other half of HEADLESS_UNADVERTISED, but it is
     // CORE, so it is invisible here in BOTH directions — the roster is the wrong

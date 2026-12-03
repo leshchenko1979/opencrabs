@@ -127,6 +127,22 @@ pub const CORE_TOOLS: &[&str] = &[
     // never learns the name reports waiting as a missing capability. ~1.1 KB
     // per session, the same owner-approved trade as #861.
     "await",
+    // 2026-12-03 owner order: "Task list and session notify must be in the core
+    // tool set." Both were extended, so a session had to `tool_search` before
+    // it could read the roster of what it had already spawned (`tasks_list`) or
+    // push a message into another session's queue (`session_notify`) — the same
+    // shape #861 and #1137 fixed for the spawn/steer verbs, one surface over.
+    //
+    // `tasks_list` is registered on every path (`tool_setup.rs`), so core status
+    // makes it ship in every request, headless included: a cron session listing
+    // its detached runs needs no live user.
+    //
+    // `session_notify` keeps its #129 interactive-only registration gate — it is
+    // NOT registered headless, and `get_tool_definitions_filtered` only ships
+    // REGISTERED tools, so core status here cannot leak it onto a headless
+    // surface. Children still never see it (`ALWAYS_EXCLUDED`).
+    "tasks_list",
+    "session_notify",
     // The discovery tool itself
     TOOL_SEARCH_NAME,
 ];
@@ -186,24 +202,13 @@ pub const EXTENDED_TOOL_INVENTORY: &[(&str, &[&str])] = &[
             "browser_close",
         ],
     ),
-    (
-        // `spawn_agent` is deliberately ABSENT: #861 promoted it to CORE_TOOLS,
-        // so its schema always ships and listing it here would advertise a
-        // tool_search round-trip that no longer does anything.
-        //
-        // 2026-11-30 (#1137): the three post-collapse verbs — `tell`, `cancel`,
-        // `status` — are ABSENT for the same reason. They were the parent-side
-        // half of a surface whose spawn primitive had already been made core,
-        // which left a session able to delegate but unable to steer, stop or
-        // read the child without a discovery round-trip first. `is_core` is the
-        // exact gate for schema shipping (`registry.rs`), so their promotion is
-        // a real change to every request, not a label.
-        //
-        // `session_notify` stays: it is a cross-SESSION push (#1203), not a
-        // sub-agent verb, and it remains interactive-only (`HEADLESS_UNADVERTISED`).
-        "agents",
-        &["session_notify"],
-    ),
+    // 2026-12-03 (owner order): the `agents` group is GONE. `spawn_agent`
+    // (#861), `tell`/`cancel`/`status` (#1137) and now `session_notify` are all
+    // CORE_TOOLS, so the group had no members left. An empty group is not just
+    // dead weight: `tool_inventory_names_are_extended_not_core` asserts every
+    // group is non-empty, so keeping the key would have been a compile-clean
+    // test failure. The `agents` CATEGORY still exists in `tool_category` for
+    // any future `session_notify*` name; a synthetic name pins that arm.
     ("media", &["generate_image"]),
     (
         "documents",
@@ -236,7 +241,10 @@ pub const EXTENDED_TOOL_INVENTORY: &[(&str, &[&str])] = &[
             "decide_cached",
             "a2a_send",
             "profile_list",
-            "tasks_list",
+            // `tasks_list` is deliberately ABSENT: the 2026-12-03 owner order
+            // ("Task list and session notify must be in the core tool set")
+            // promoted it to CORE_TOOLS. `task_output` stays — it reads one
+            // task's captured output and is still a `tool_search` away.
             "task_output",
             "notebook_edit",
             "web_scrape",
@@ -249,6 +257,18 @@ pub const EXTENDED_TOOL_INVENTORY: &[(&str, &[&str])] = &[
 /// for sub-agents), so the headless roster must not advertise them either.
 /// Kept adjacent to the registry gate in `cli/tool_setup.rs` — when you gate a
 /// tool there, add its name here so the prompt stops promising it.
+///
+/// `suggest_options` is the only entry the roster filter could ever observe,
+/// and even it cannot: it is CORE, so it appears in no inventory group and no
+/// roster lists it in either mode. The entry is retained as documentation of
+/// the registry gate, not because this filter will hit it.
+///
+/// `session_notify` is CORE as of the 2026-12-03 owner order ("Task list and
+/// session notify must be in the core tool set"), so it too is in no inventory
+/// group and the roster lists it in NEITHER mode. Its headless exclusion is
+/// enforced by the REGISTRATION gate in `tool_setup.rs` — it is simply not
+/// registered headless — not by this roster filter. The name is kept here so
+/// the #129 pair stays documented together beside the gate it mirrors.
 const HEADLESS_UNADVERTISED: &[&str] = &["suggest_options", "session_notify"];
 
 /// Render the flat tool inventory block (#448): the built-in extended tool
@@ -257,10 +277,12 @@ const HEADLESS_UNADVERTISED: &[&str] = &["suggest_options", "session_notify"];
 /// tool is absent.
 ///
 /// `headless` (#129, owner-ruled catalog strip, v0.4.98 ruling a) filters the
-/// roster to tools the headless surface can actually register: the interactive
-/// only pair (`suggest_options`, `session_notify`) is excluded at the registry
-/// level, so advertising their names here would promise a capability the
-/// surface does not have — the same honesty law the registry gate implements.
+/// roster to tools the headless surface can actually register. Both names in
+/// `HEADLESS_UNADVERTISED` are CORE now, so neither is in an inventory group
+/// and the filter is effectively inert: the roster lists neither name in
+/// either mode. The real headless gate is registration in `tool_setup.rs`.
+/// The filter stays because it costs nothing and is the correct guard if an
+/// interactive-only tool ever returns to the inventory.
 pub fn tool_inventory_prompt(headless: bool) -> String {
     let mut out = String::from(
         "\nAVAILABLE EXTENDED TOOLS — you have these too, their schemas just aren't loaded yet. \

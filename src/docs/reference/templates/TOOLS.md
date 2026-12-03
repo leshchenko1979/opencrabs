@@ -12,7 +12,8 @@ convenience.
 **Core (always available):** `read_file`, `write_file`, `edit_file`, `hashline_edit`, `bash`,
 `ls`, `glob`, `grep`, `web_search`, `exa_search`, `memory_search`, `session_context`, `plan`,
 `http_request`, `load_brain_file`, `write_opencrabs_file`, `config_manager`, `slash_command`,
-`rename_session`, `suggest_options`, `spawn_agent`/`tell`/`cancel`/`status`, `tool_search`,
+`rename_session`, `suggest_options`, `spawn_agent`/`tell`/`cancel`/`status`, `await`, `tasks_list`,
+`session_notify` (interactive surfaces only — never registered headless), `tool_search`,
 `run_code` (only when `[agent] codemode_enabled = true`).
 
 **Extended (call `tool_search("…")` to discover + activate):**
@@ -21,11 +22,10 @@ convenience.
 |----------|----------------|---------------|
 | `browser` | navigate / click / type / screenshot / eval on live pages | "click a button on a web page" |
 | `channels` | Telegram / Discord / Slack / WhatsApp / Trello — send + connect | "send a telegram photo" |
-| `agents` | cross-session push (`session_notify`) — the sub-agent verbs `spawn_agent`/`tell`/`cancel`/`status` are CORE | "notify another session" |
 | `media` | generate / analyze images, analyze video, provider vision | "generate an image" |
 | `documents` | generate XLSX (live formulas) / DOCX / PDF / PPTX with branding, parse documents, PDF to images | "create a spreadsheet with formulas" |
 | `system` | feedback_record/analyze, self_improve, evolve, tool_manage, rsi_proposals | "upgrade to the latest release" |
-| `utility` | cron_manage, session_search, channel_search, mission_control_report, a2a_send | "create a cron job" |
+| `utility` | cron_manage, session_search, channel_search, mission_control_report, a2a_send, task_output | "create a cron job" |
 
 Rule: if a task needs a non-core tool, `tool_search` with a plain-words description FIRST — never assume it is missing.
 

@@ -88,12 +88,19 @@ fn catalog_splits_core_from_extended() {
     assert_eq!(catalog::tool_category("tell"), "core");
     assert_eq!(catalog::tool_category("cancel"), "core");
     assert_eq!(catalog::tool_category("status"), "core");
-    // #924's real concern survives: SOME tool must pin the `n.starts_with(…)`
-    // arm that derives the `agents` category, or a typo there would silently
-    // drop the group out of `tool_search` with no error and no failing test.
-    // `session_notify` is that tool now — it is the group's only member left.
-    assert_eq!(catalog::tool_category("session_notify"), "agents");
-    assert!(!catalog::is_core("session_notify"));
+    // #924's real concern survives, but its pin MOVED. The 2026-12-03 owner
+    // order ("Task list and session notify must be in the core tool set") made
+    // `session_notify` CORE, which emptied the `agents` inventory group and
+    // removed it — so the real tool no longer reaches the `n.starts_with(…)`
+    // arm at all (`tool_category` short-circuits on `is_core` first). The arm
+    // itself is still live code that derives the `agents` category for any
+    // future name, and a typo there would silently drop that group out of
+    // `tool_search` with no error — so pin it with a synthetic name that is
+    // NOT core and NOT in any inventory group. `session_notify_future` matches
+    // the `n.starts_with("session_notify")` guard.
+    assert!(catalog::is_core("session_notify"));
+    assert_eq!(catalog::tool_category("session_notify"), "core");
+    assert_eq!(catalog::tool_category("session_notify_future"), "agents");
     assert_eq!(catalog::tool_category("generate_image"), "media");
     assert_eq!(catalog::tool_category("self_improve"), "system");
 }
@@ -132,6 +139,12 @@ fn tool_inventory_names_are_extended_not_core() {
 /// The inventory half is the mirror: a core name must never be advertised for
 /// `tool_search`, because a core schema already ships and the round-trip it
 /// promises does nothing.
+///
+/// 2026-12-03: this used to look up the `agents` inventory group and assert
+/// `cancel` was not in it. That group no longer exists — its last member,
+/// `session_notify`, is core — so the lookup would panic. It flattens the whole
+/// inventory now, a stronger check that does not care which group a future core
+/// name might have lived in.
 #[test]
 fn cancel_is_core_and_withheld_from_children() {
     assert!(
@@ -143,15 +156,14 @@ fn cancel_is_core_and_withheld_from_children() {
         crate::brain::tools::subagent::ALWAYS_EXCLUDED.contains(&"cancel"),
         "cancel must be stripped from a child's registry — a child has no children of its own to cancel"
     );
-    let agents = catalog::EXTENDED_TOOL_INVENTORY
+    let inventoried: Vec<&str> = catalog::EXTENDED_TOOL_INVENTORY
         .iter()
-        .find(|(category, _)| *category == "agents")
-        .map(|(_, names)| *names)
-        .expect("the 'agents' inventory group exists");
+        .flat_map(|(_, names)| names.iter().copied())
+        .collect();
     assert!(
-        !agents.contains(&"cancel"),
-        "cancel is core now, so advertising it under 'agents' would promise a \
-         tool_search round-trip that activates nothing"
+        !inventoried.contains(&"cancel"),
+        "cancel is core now, so advertising it for tool_search would promise a \
+         round-trip that activates nothing: {inventoried:?}"
     );
 }
 
@@ -171,16 +183,17 @@ fn tool_access_prompt_pairs_directive_with_roster() {
     );
     // A representative name from several groups must render, proving the
     // inventory formatter walked the whole const, not just the first group.
-    // #1137: the `agents` representative is `session_notify`, not `status` —
-    // promotion to CORE_TOOLS took `tell`/`cancel`/`status` out of the roster
-    // entirely (a core schema ships, so there is nothing to advertise).
+    // 2026-12-03: `session_notify` used to be the `agents` representative here;
+    // it is core now, so it left the roster like `tell`/`cancel`/`status`
+    // before it, and the `agents` group itself is gone. Every name below is a
+    // real EXTENDED tool from a surviving group.
     for name in [
         "telegram_send",
         "browser_navigate",
-        "session_notify",
         "generate_document",
         "cron_manage",
         "self_improve",
+        "task_output",
     ] {
         assert!(
             prompt.contains(name),
