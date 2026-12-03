@@ -1235,18 +1235,77 @@ fn run_code_gets_its_own_icon_and_a_meaningful_hint() {
     assert_eq!(label, "🧩");
     assert_eq!(context, "rows = db.execute('select 1')");
 
-    // A program's only string field is its whole source, so the generic
-    // fallback dumped source into the row and middle-truncated it mid-statement.
-    // The hint is the first line that actually does something.
+    // A program's only string field is its whole source. The row joins its
+    // meaningful statements with `"; "` instead of showing the first line
+    // alone, and the cap ladder drops trailing statements rather than cutting
+    // through one (#1181).
     let program = serde_json::json!({
         "code": "\n# fetch the rows\nimport json\nfrom pathlib import Path\n\nrows = db.execute(\"select 1\")\nprint(rows)\n",
         "timeout_secs": 30
     });
     assert_eq!(
         crate::utils::tool_context_hint("run_code", &program),
-        "rows = db.execute(\"select 1\")",
-        "the hint must be the first meaningful line, not the raw source"
+        "rows = db.execute(\"select 1\"); print(rows)",
+        "the hint must join every meaningful statement, not just the first"
     );
+
+    // Scaffolding is not work: blanks, comments and imports are dropped, and a
+    // trailing `:` goes too, because in a joined chain `for row in rows:; …`
+    // reads as a syntax error.
+    let loop_program = serde_json::json!({
+        "code": "rows = db.execute(\"select 1\")\nfor row in rows:\n    print(row[\"id\"])\n"
+    });
+    assert_eq!(
+        crate::utils::tool_context_hint("run_code", &loop_program),
+        "rows = db.execute(\"select 1\"); for row in rows; print(row[\"id\"])"
+    );
+
+    // Over the cap, the ladder drops WHOLE trailing statements and counts them.
+    // The failure this pins: middle-truncating the joined label kept the head of
+    // one statement and the tail of another and spliced them into text that was
+    // never in the program.
+    let long_tail: Vec<String> = (0..40)
+        .map(|i| {
+            format!(
+                "value_{} = compute({}, \"a fairly long argument here\")",
+                i, i
+            )
+        })
+        .collect();
+    let long_program = serde_json::json!({ "code": long_tail.join("\n") });
+    let long_hint = crate::utils::tool_context_hint("run_code", &long_program);
+    assert!(
+        long_hint.len() <= 240,
+        "the label must respect CODE_LABEL_CAP, got {} bytes: {}",
+        long_hint.len(),
+        long_hint
+    );
+    assert!(
+        long_hint.starts_with("value_0 = compute(0,"),
+        "the label must start at the first statement, got: {}",
+        long_hint
+    );
+    let (kept, dropped) = long_hint
+        .rsplit_once(" +")
+        .expect("an over-cap label must count what it dropped");
+    assert!(
+        dropped.ends_with(" more"),
+        "the drop tail must read `+N more`, got: {}",
+        dropped
+    );
+    assert!(
+        kept.split("; ").count() < 40,
+        "the ladder must drop statements, not keep all 40"
+    );
+    // Each kept statement must be WHOLE. Every statement here ends in `)`, so a
+    // cut mid-statement shows up as a segment that does not.
+    for stmt in kept.split("; ") {
+        assert!(
+            stmt.ends_with(')'),
+            "a kept statement must be whole, got: {}",
+            stmt
+        );
+    }
 
     // A program of nothing but scaffolding must still name something rather
     // than render an empty context.

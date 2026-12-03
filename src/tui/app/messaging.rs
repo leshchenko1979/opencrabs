@@ -1682,28 +1682,24 @@ impl App {
                 format!("Agent: {}", desc)
             }
             "run_code" => {
-                // The program's whole source is the only string field, so show
-                // its first meaningful line rather than the bare tool name.
-                // Same skip set as the channel hint: blanks, comments, imports.
+                // The program's whole source is the only string field, so it
+                // renders as a joined statement list rather than the bare tool
+                // name. Same labeler as the channel hint, so the two surfaces
+                // cannot drift — and the same descending cap ladder, so a long
+                // program drops trailing statements instead of being cut
+                // through the middle of one.
                 let code = tool_input
                     .get("code")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                let first = code.lines().find_map(|line| {
-                    let t = line.trim();
-                    if t.is_empty()
-                        || t.starts_with('#')
-                        || t.starts_with("import ")
-                        || t.starts_with("from ")
-                    {
-                        None
-                    } else {
-                        Some(t.trim_end_matches(':').trim())
-                    }
-                });
-                match first {
-                    Some(t) => format!("Code: {}", t),
-                    None => "Code: program".to_string(),
+                let label = crate::utils::command_label::code_flow_label(
+                    code,
+                    crate::utils::command_label::CODE_LABEL_CAP,
+                );
+                if label.is_empty() {
+                    "Code: program".to_string()
+                } else {
+                    format!("Code: {}", label)
                 }
             }
             other => other.to_string(),

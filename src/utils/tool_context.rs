@@ -29,6 +29,28 @@ pub fn tool_context_hint(name: &str, input: &serde_json::Value) -> String {
             })
             .unwrap_or_default();
     }
+    // `run_code` returns early for the same reason bash does: the shared tail
+    // below middle-truncates every hint to 80 bytes, which would undo the
+    // ladder's work. A program's only string field is its whole source, so the
+    // generic fallback dumped raw Python into the row and cut it mid-statement;
+    // it now renders as a joined statement list under its own cap (#1156).
+    if name == "run_code" {
+        return safe
+            .get("code")
+            .and_then(|v| v.as_str())
+            .map(|code| {
+                let label = super::command_label::code_flow_label(
+                    code,
+                    super::command_label::CODE_LABEL_CAP,
+                );
+                if label.is_empty() {
+                    format!("{} line(s)", code.lines().count())
+                } else {
+                    label
+                }
+            })
+            .unwrap_or_default();
+    }
     let hint: Option<String> = match name {
         "read" | "read_file" | "write" | "write_file" | "edit" | "edit_file" => safe
             .get("path")
@@ -44,28 +66,6 @@ pub fn tool_context_hint(name: &str, input: &serde_json::Value) -> String {
             .and_then(|v| v.as_str())
             .map(String::from),
         "ls" => safe.get("path").and_then(|v| v.as_str()).map(String::from),
-        // `run_code`'s only string field is the whole Python program, so the
-        // generic fallback below dumped raw source into the flow row, truncated
-        // mid-statement. Show the first line that actually does something:
-        // blanks, comments and imports are scaffolding, not the work.
-        "run_code" => safe.get("code").and_then(|v| v.as_str()).map(|code| {
-            let meaningful = code.lines().find_map(|line| {
-                let t = line.trim();
-                if t.is_empty()
-                    || t.starts_with('#')
-                    || t.starts_with("import ")
-                    || t.starts_with("from ")
-                {
-                    None
-                } else {
-                    Some(t.trim_end_matches(':').trim())
-                }
-            });
-            match meaningful {
-                Some(first) => first.split_whitespace().collect::<Vec<_>>().join(" "),
-                None => format!("{} line(s)", code.lines().count()),
-            }
-        }),
         "http_request" | "web_fetch" => safe.get("url").and_then(|v| v.as_str()).map(String::from),
         "brave_search" | "exa_search" | "web_search" | "memory_search" => {
             safe.get("query").and_then(|v| v.as_str()).map(String::from)
