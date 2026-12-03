@@ -23,6 +23,15 @@ use crate::brain::agent::service::background_tasks::{
 use crate::brain::agent::service::work_status::{
     CommandPaths, GroupState, RunCause, SignalOrigin, WorkStatus, test_override,
 };
+// The all-managers cases spawn REAL process groups, so the seam they drive is
+// unix-only — and so are these imports, which would otherwise be unused on a
+// platform that cannot signal a group at all.
+#[cfg(unix)]
+use crate::brain::agent::service::background_tasks::RunHandle;
+#[cfg(unix)]
+use crate::brain::agent::service::child_watchdog::register_run_manager;
+#[cfg(unix)]
+use crate::cli::shutdown::{drain_every_manager, run_managers_to_drain};
 use std::fs;
 use std::sync::Arc;
 use std::time::Duration;
@@ -348,4 +357,255 @@ async fn an_empty_roster_drains_to_nothing() {
         KillOutcome::default(),
         "an empty roster must report nothing at all"
     );
+}
+
+// ── #1173 smoke fix: EVERY manager, not the one the caller holds ──────────
+//
+// A daemon runs more than one `AgentService`: the TUI/daemon one, and one per
+// channel session (Telegram, Discord, …). Each builds its own
+// `BackgroundTaskManager` and registers it, and a run started from a channel
+// lives on THAT manager's `Arc`. The drain used to be handed one `Arc` — the
+// daemon's — so a Telegram run was never signalled: measured 2026-12-03, three
+// runs recorded `Signalled { Restart }` and a fourth, started from the Telegram
+// session, was still alive after the bounce with no finish record at all.
+//
+// The cases below drive the real drain over two REAL managers, one live group
+// each side of the seam: the manager the caller passes, and one it has never
+// seen and only the registry knows about.
+
+/// Total live runs across the managers the drain will walk.
+#[cfg(unix)]
+fn roster_len(managers: &[Arc<BackgroundTaskManager>]) -> usize {
+    managers.iter().map(|m| m.all_handles().len()).sum()
+}
+
+/// Serialises the cases below, which put live runs into the PROCESS-WIDE
+/// `RUN_MANAGERS` registry that `drain_every_manager` walks.
+///
+/// `register_run_manager` is process-global by design (that is the whole fix),
+/// so two of these cases running in parallel would each see the other's
+/// manager, signal the other's run, and read a `live` count that includes the
+/// sibling's work. A lock owned by this module keeps them apart; a manager
+/// registered by another module's test carries an EMPTY roster, so it
+/// contributes nothing but a no-op drain.
+#[cfg(unix)]
+async fn roster_guard() -> tokio::sync::MutexGuard<'static, ()> {
+    static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    LOCK.lock().await
+}
+
+/// Spawn one live process group and seed its running record, returning the
+/// child (to reap), the pgid and the run id.
+///
+/// `exec` so the group holds exactly ONE process — a plain `sh -c "sleep 60"`
+/// forks the sleep and waits on it, and a group with two members makes the
+/// "exactly one run ended" count depend on which member the signal reached
+/// first.
+#[cfg(unix)]
+async fn live_group_fixture(command: &str) -> (tokio::process::Child, u32, String, Uuid) {
+    let sid = Uuid::new_v4();
+    let id = Uuid::new_v4().to_string();
+
+    let mut cmd = tokio::process::Command::new("/bin/sh");
+    cmd.arg("-c").arg(format!("exec {command}"));
+    cmd.process_group(0);
+    // No `mut`: the fixture only reads `id()` and hands the child back, and the
+    // gate runs `-D warnings`, where an unused `mut` is an error.
+    let child = cmd.spawn().expect("spawn the stand-in run");
+    let pgid = child.id().expect("the child has a pid");
+    assert!(
+        matches!(probe_group(Some(pgid)), GroupState::Survived { .. }),
+        "fixture must start as a live group"
+    );
+
+    WorkStatus::new_command(
+        &id,
+        &sid.to_string(),
+        command,
+        command,
+        CommandPaths::default(),
+    )
+    .expect("seed the run's status file");
+
+    (child, pgid, id, sid)
+}
+
+/// Put a live fixture on `mgr`'s roster, the way a detached bash call does.
+#[cfg(unix)]
+fn adopt(mgr: &BackgroundTaskManager, id: &str, sid: Uuid, pgid: u32, command: &str) {
+    mgr.started_run(RunHandle {
+        id: id.to_string(),
+        session_id: sid,
+        label: command.to_string(),
+        command: command.to_string(),
+        cwd: std::env::temp_dir(),
+        started: std::time::Instant::now(),
+        detached: true,
+        pid: Some(pgid),
+        output_out: crate::brain::agent::service::work_status::command_output_path(id, false),
+        output_err: crate::brain::agent::service::work_status::command_output_path(id, true),
+    });
+}
+
+/// Assert the run's terminal record names the RESTART as the cause.
+#[cfg(unix)]
+fn assert_recorded_as_restart(id: &str) {
+    let status = WorkStatus::read(id).expect("the owning manager must write a terminal record");
+    let finish = status.finish.expect("the record must be finished");
+    assert_eq!(
+        finish.code,
+        Some(128 + 15),
+        "the exit code must encode SIGTERM, got {:?}",
+        finish.code
+    );
+    match finish.cause.expect("a terminal record must carry a cause") {
+        RunCause::Signalled {
+            signal,
+            origin,
+            group,
+        } => {
+            assert_eq!(signal, 15, "the record must name the signal it sent");
+            assert_eq!(
+                origin,
+                SignalOrigin::Restart,
+                "the cause must be attributed to the restart, not to an outside sender"
+            );
+            assert!(
+                !matches!(group, GroupState::Survived { .. }),
+                "a group that is gone must not be recorded as surviving, got {group:?}"
+            );
+        }
+        other => panic!("expected a Signalled cause, got {other:?}"),
+    }
+}
+
+/// A run on the SECOND manager — the one the caller never passes — is
+/// signalled, and its OWNING manager writes its `Signalled { Restart }` record.
+///
+/// This is the measured defect. `mgr_b` stands for the Telegram service: it is
+/// registered the way `AgentService` build registers it, and it is deliberately
+/// NOT in the list the drain is handed. Only the registry knows about it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_run_on_the_second_manager_is_signalled_and_recorded_by_its_owner() {
+    let _serial = roster_guard().await;
+    isolate("second-manager");
+
+    let mgr_a = Arc::new(BackgroundTaskManager::new());
+    let mgr_b = Arc::new(BackgroundTaskManager::new());
+    register_run_manager(&mgr_a);
+    register_run_manager(&mgr_b);
+
+    let (mut child_a, pgid_a, id_a, sid_a) = live_group_fixture("sleep 60").await;
+    adopt(&mgr_a, &id_a, sid_a, pgid_a, "sleep 60");
+
+    let (mut child_b, pgid_b, id_b, sid_b) = live_group_fixture("sleep 61").await;
+    adopt(&mgr_b, &id_b, sid_b, pgid_b, "sleep 61");
+
+    // The caller passes ONLY the manager it holds — exactly what `ui.rs` used to
+    // hand the drain. `mgr_b` is reachable only through the registry.
+    let passed = run_managers_to_drain(std::slice::from_ref(&mgr_a));
+    assert!(
+        passed.iter().any(|m| Arc::ptr_eq(m, &mgr_b)),
+        "the drain list must include a registered manager the caller did not pass; \
+         without it a channel-started run outlives the restart"
+    );
+
+    // What the drain is expected to see, measured from the SAME deduped list it
+    // walks. Taken from the roster rather than hard-coded to 2 so a manager
+    // some other test module registered (an empty roster, but process-global
+    // for the length of that test) cannot make this count wrong — while a
+    // manager drained twice still doubles it and fails.
+    let before = roster_len(&passed);
+    assert_eq!(before, 2, "the fixture must have one run on each manager");
+
+    let outcome = drain_every_manager(&passed, Duration::from_secs(5)).await;
+
+    assert_eq!(
+        outcome.live, before,
+        "every run on the drain's list must be on its roster, counted once: {outcome:?}"
+    );
+    // Counted per-run below, not by asserting the aggregate is all zeros: the
+    // registry is process-global, so a manager another test module registered
+    // would contribute its own run to these tallies and the assertion would be
+    // about that run, not this one.
+    assert!(
+        outcome.terminated + outcome.killed >= 2,
+        "each of this fixture's two runs must be counted as ended: {outcome:?}"
+    );
+
+    // The measured half: the SECOND manager's group is really empty, and it
+    // left the SECOND manager's roster — no run was moved onto a foreign one.
+    assert!(
+        matches!(probe_group(Some(pgid_b)), GroupState::Exited),
+        "the run on the manager the caller never passed must be gone"
+    );
+    assert!(
+        mgr_b.handle(&id_b).is_none(),
+        "the second manager's own roster must be the one that dropped the run"
+    );
+    assert!(
+        mgr_a.handle(&id_a).is_none(),
+        "the passed manager's roster must have dropped its run too"
+    );
+
+    // Each record written by its OWNING manager, both naming the restart.
+    assert_recorded_as_restart(&id_a);
+    assert_recorded_as_restart(&id_b);
+
+    let _ = child_a.kill().await;
+    let _ = child_a.wait().await;
+    let _ = child_b.kill().await;
+    let _ = child_b.wait().await;
+}
+
+/// A manager that is BOTH registered and passed explicitly is drained ONCE.
+///
+/// The common shape: `ui.rs` passes the daemon service's manager, which
+/// `AgentService` build already registered. Draining it twice would snapshot the
+/// same roster twice before either pass signalled, signal the group twice, write
+/// the terminal record twice and report two runs where one exists — the summed
+/// `live` is the count an operator reads, so it is the assertion.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_manager_passed_and_registered_is_drained_once() {
+    let _serial = roster_guard().await;
+    isolate("dedupe");
+
+    let mgr = Arc::new(BackgroundTaskManager::new());
+    register_run_manager(&mgr);
+
+    let (mut child, pgid, id, sid) = live_group_fixture("sleep 62").await;
+    adopt(&mgr, &id, sid, pgid, "sleep 62");
+
+    let passed = run_managers_to_drain(std::slice::from_ref(&mgr));
+    assert_eq!(
+        passed.iter().filter(|m| Arc::ptr_eq(m, &mgr)).count(),
+        1,
+        "a registered manager passed again must appear once in the drain list"
+    );
+
+    let before = roster_len(&passed);
+    assert_eq!(before, 1, "the fixture must have exactly one run in total");
+
+    let outcome = drain_every_manager(&passed, Duration::from_secs(5)).await;
+
+    assert_eq!(
+        outcome.live, before,
+        "the same Arc must not be drained twice — a second pass would snapshot \
+         the same roster and report two runs where one exists: {outcome:?}"
+    );
+    assert_eq!(
+        outcome.terminated + outcome.killed,
+        before,
+        "one run, one terminal count: {outcome:?}"
+    );
+    assert!(
+        matches!(probe_group(Some(pgid)), GroupState::Exited),
+        "the group must be empty after the single drain"
+    );
+    assert_recorded_as_restart(&id);
+
+    let _ = child.kill().await;
+    let _ = child.wait().await;
 }
