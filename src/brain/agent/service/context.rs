@@ -1785,6 +1785,25 @@ impl AgentService {
         summary: String,
         opts: &CompactionDecorateOpts<'_>,
     ) -> String {
+        // #1182: the INVARIANT half of a delegated child's brief, replayed
+        // verbatim. It is frozen on disk because nothing can re-derive it —
+        // the rules, the working directory and the task text exist only in the
+        // spawn message the first compaction ate.
+        //
+        // UNNUMBERED `##` on purpose. `is_must_keep_section` protects
+        // `None | 0 | 7 | 8 | 9 | 10`, so an unnumbered block is kept and a
+        // `## 11.` block would be TRIMMABLE — the opposite of the design
+        // document's assumption, which was written against an older trimmer.
+        let summary = match opts.plan_session {
+            Some(plan_sid) => match Self::delegated_brief_block(plan_sid).await {
+                Some(block) => format!("{summary}\n\n{block}"),
+                None => summary,
+            },
+            None => summary,
+        };
+        // The MUTABLE half: title, done/total, every row and its status, read
+        // from the plan file at THIS instant. Two blocks, two provenances — the
+        // brief above can never assert a status because it carries none.
         let summary = match plan_state_block(opts.session_id, opts.plan_session).await {
             Some(block) => format!("{summary}\n\n{block}"),
             None => summary,
@@ -3531,6 +3550,18 @@ impl AppliedCompaction {
             super::compaction::CompactionOutcome::Summarised(self.applied_marker.clone())
         }
     }
+}
+
+/// The replayed INVARIANT half of a delegated child's spawn brief (#1182).
+///
+/// Returns `None` when no brief is on disk — which is the normal case for every
+/// session that is not a delegated child, and is what keeps a non-delegated
+/// compaction output byte-identical to before this change.
+pub(crate) async fn delegated_brief_block(plan_sid: Uuid) -> Option<String> {
+    let brief = crate::utils::plan_files::read_plan_brief(plan_sid).await?;
+    Some(format!(
+        "## Delegated plan brief (harness, verbatim)\n{brief}"
+    ))
 }
 
 /// Harness-written plan-state block appended to every compaction summary

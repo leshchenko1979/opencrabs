@@ -374,6 +374,43 @@ impl Tool for SpawnAgentTool {
         // the new tree from the first turn.
         let worktree = worktree::create(&context.working_dir(), &agent_id);
 
+        // Persist the INVARIANT half of a delegated child's brief (#1182).
+        //
+        // The spawn prompt below is a one-shot injection into the child's first
+        // message, so the child's first compaction eats it — and with it the
+        // rules, the working directory and the task text, none of which can be
+        // re-derived from the plan file. Writing them beside the plan here is
+        // what lets `decorate_compaction_summary` replay them verbatim into
+        // every later summary.
+        //
+        // Best-effort: a failed write must not abort a spawn that is otherwise
+        // sound. The cost of the failure is that this child's post-compaction
+        // context is thinner than it should be, not that the work cannot start.
+        if delegate_plan && let Some(plan_sid) = plan_session_override {
+            let child_dir = worktree
+                .as_ref()
+                .map(|w| w.path.clone())
+                .unwrap_or_else(|| context.working_dir());
+            let md_path = crate::utils::plan_files::plan_md_path(plan_sid).await;
+            let md_path = md_path.exists().then_some(md_path);
+            let plan_title = crate::utils::plan_files::load_plan(plan_sid)
+                .await
+                .map(|p| p.title)
+                .unwrap_or_default();
+            let invariant = crate::brain::tools::plan_tool::build_delegation_invariant(
+                &plan_title,
+                md_path.as_deref(),
+                &child_dir,
+                &prompt,
+            );
+            if let Err(e) = crate::utils::plan_files::write_plan_brief(plan_sid, &invariant).await {
+                tracing::warn!(
+                    "Plan {plan_sid}: could not persist the delegated brief ({e}); this \
+                     child's post-compaction context will lack its spawn rules"
+                );
+            }
+        }
+
         // Create cancel token and input channel for the child
         let cancel_token = CancellationToken::new();
         let (input_tx, input_rx) = mpsc::unbounded_channel::<String>();

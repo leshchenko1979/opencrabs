@@ -1893,6 +1893,10 @@ impl Tool for PlanTool {
                     });
                     current.updated_at = Utc::now();
                 }
+                // #1182: the reclaimed child's invariant brief dies with its
+                // delegation. A replayed brief would keep telling summaries
+                // that a session which no longer holds the plan owns it.
+                crate::utils::plan_files::remove_plan_brief(plan_sid).await;
                 tracing::warn!(
                     "Plan {plan_sid}: delegation to {} reclaimed — heartbeat {} older than \
                      {stale_secs}s",
@@ -3495,6 +3499,181 @@ pub(crate) struct WorkerPlanContext<'a> {
     pub delegated: bool,
 }
 
+/// The INVARIANT half of a worker brief (#1182): everything that cannot be
+/// re-derived from the plan file once the child's first compaction has eaten
+/// its spawn message — the task text, the acceptance criteria, the working
+/// directory, the scope contract and the rules.
+///
+/// Deliberately excludes the CHECKLIST and the done/total count: those are
+/// mutable, and a frozen copy of them would be stale by definition the moment
+/// the child completed its own task. `decorate_compaction_summary` re-derives
+/// them live from the plan file instead.
+///
+/// Pure, so the shape can be tested without a plan file or a spawn.
+pub(crate) fn build_brief_invariant(
+    order: usize,
+    task: &PlanTask,
+    working_dir: &Path,
+    epistemic_note: &str,
+    plan_ctx: Option<&WorkerPlanContext<'_>>,
+) -> String {
+    let delegated = plan_ctx.map(|c| c.delegated).unwrap_or(false);
+    let mut brief = format!("▶️ Task #{order}: {}\n", task.title);
+    if let Some(ctx) = plan_ctx {
+        brief.push_str(&format!("Plan: {}\n", ctx.plan.title.trim()));
+        if let Some(md) = ctx.md_path {
+            brief.push_str(&format!(
+                "Design document: {} (read it if you need the reasoning; do NOT edit it)\n",
+                md.display()
+            ));
+        }
+    }
+
+    if !task.description.trim().is_empty() {
+        brief.push_str(&format!("\nDescription: {}\n", task.description));
+    }
+    if !task.acceptance_criteria.is_empty() {
+        brief.push_str("\nAcceptance criteria:\n");
+        for c in &task.acceptance_criteria {
+            brief.push_str(&format!("- {c}\n"));
+        }
+    }
+    brief.push_str(&format!("\nWorking directory: {}\n", working_dir.display()));
+
+    if let Some(scope) = &task.scope {
+        match validate_task_scope(scope, working_dir) {
+            Ok(()) => {
+                brief.push_str("\nScope contract (HARD — paths are relative to working_dir):\n");
+                if !scope.do_write.is_empty() {
+                    brief.push_str("  ✅ MAY write:\n");
+                    for p in &scope.do_write {
+                        brief.push_str(&format!("    - {p}\n"));
+                    }
+                }
+                if !scope.do_not_write.is_empty() {
+                    brief.push_str("  🚫 MUST NOT write:\n");
+                    for p in &scope.do_not_write {
+                        brief.push_str(&format!("    - {p}\n"));
+                    }
+                }
+                if let Some(do_call) = &scope.do_call
+                    && !do_call.is_empty()
+                {
+                    brief.push_str("  ✅ MAY call tools:\n");
+                    for t in do_call {
+                        brief.push_str(&format!("    - {t}\n"));
+                    }
+                }
+                if let Some(do_not_call) = &scope.do_not_call
+                    && !do_not_call.is_empty()
+                {
+                    brief.push_str("  🚫 MUST NOT call tools:\n");
+                    for t in do_not_call {
+                        brief.push_str(&format!("    - {t}\n"));
+                    }
+                }
+                brief.push_str(
+                    "\nThe harness does NOT enforce this contract post-hoc in v1; \
+                     treat it as a hard rule. Writes outside the MAY list will be \
+                     reviewed by the parent and may cause this task to fail.\n",
+                );
+            }
+            Err(e) => {
+                brief.push_str(&format!(
+                    "\n⚠️ TaskScope validation FAILED: {e}\n\
+                     Falling back to free-text 'Work ONLY this task' rule.\n"
+                ));
+            }
+        }
+    }
+
+    if !epistemic_note.trim().is_empty() {
+        brief.push_str(&format!("\n{epistemic_note}\n"));
+    }
+
+    // Drift guard (#1195/#1229): pure workers verify + report; they never
+    // mutate - duplicated fixes across siblings are exactly what killed the
+    // Aug-25 checklist. Write-capable workers keep the original work mode.
+    let work_rule = worker_work_rule();
+    let plan_rule = if delegated {
+        DELEGATED_PLAN_RULE
+    } else {
+        NON_DELEGATED_PLAN_RULE
+    };
+    brief.push_str(&format!("\nRules:\n{work_rule}{plan_rule}"));
+    brief
+}
+
+/// Rule 1 of every worker brief. Shared with [`build_delegation_invariant`] so
+/// the replayed half and the spawn half can never disagree.
+pub(crate) fn worker_work_rule() -> &'static str {
+    if crate::config::Config::load()
+        .map(|c| !c.agent.plan_worker_allow_write)
+        .unwrap_or(true)
+    {
+        "1. READ-ONLY WORKER: investigate, run checks, verify with real commands - do NOT edit files, stage, or commit. Discovered defects go in your FINAL MESSAGE; the parent routes fixes.\n"
+    } else {
+        "1. Do the work with real tool calls. Verify with real commands before claiming anything.\n"
+    }
+}
+
+/// Rules 2-3 for a child that OWNS the plan (#1182).
+pub(crate) const DELEGATED_PLAN_RULE: &str = "2. You OWN this plan's checklist: `start` the task before working on it, and \
+     `complete` it with your verdict when done. Never claim success you did not verify. \
+     You cannot init, add, approve or discard — the owning session does those.\n\
+     3. Work ONLY the rows you were given; do not pick up a sibling's row unless the brief \
+     says every row is yours.\n";
+
+/// Rules 2-3 for a plain worker (#1195): no plan pen at all.
+pub(crate) const NON_DELEGATED_PLAN_RULE: &str = "2. You have NO plan tool access. When done, report the outcome in your FINAL MESSAGE: \
+     success or failure plus an honest summary. Never claim success you did not verify; \
+     your parent session records the verdict on the checklist.\n\
+     3. Work ONLY this task. Do not start other tasks; do not touch plans at all.\n";
+
+/// The block persisted as `.opencrabs_plan_<sid>.brief` at spawn and replayed
+/// verbatim into every compaction of a delegated child (#1182).
+///
+/// It carries only what the plan file CANNOT give back: the rules, the working
+/// directory, the design path, who owns which rows, and the task text the
+/// parent wrote. The checklist and its statuses are excluded on purpose — a
+/// frozen copy would assert "task 3 pending" after the child completed it, so
+/// `decorate_compaction_summary` derives those live and appends them in a
+/// separate block.
+pub(crate) fn build_delegation_invariant(
+    plan_title: &str,
+    md_path: Option<&Path>,
+    working_dir: &Path,
+    prompt: &str,
+) -> String {
+    let mut out = format!(
+        "You OWN the plan \"{}\" — every row of it (#1182).\n\
+         This block is the SPAWN BRIEF, repeated verbatim because it exists nowhere \
+         else on disk. The live checklist follows it and is re-read from the plan file \
+         on every compaction — trust THAT for statuses, never this text.\n",
+        plan_title.trim()
+    );
+    if let Some(md) = md_path {
+        out.push_str(&format!(
+            "Design document: {} (read it for the reasoning; do NOT edit it)\n",
+            md.display()
+        ));
+    }
+    out.push_str(&format!(
+        "Working directory: {}\n\
+         Your rows: every task in this plan.\n",
+        working_dir.display()
+    ));
+    out.push_str(&format!(
+        "\nRules:\n{}{}",
+        worker_work_rule(),
+        DELEGATED_PLAN_RULE
+    ));
+    if !prompt.trim().is_empty() {
+        out.push_str(&format!("\nSpawn task text (verbatim):\n{prompt}\n"));
+    }
+    out
+}
+
 /// Task brief handed to an isolated plan worker. The child session is
 /// FRESH: this brief plus the parent's plan file is everything it gets —
 /// no parent conversation, never. Keep it self-contained.
@@ -3638,24 +3817,11 @@ pub(crate) fn build_worker_brief(
     // Drift guard (#1195/#1229): pure workers verify + report; they never
     // mutate - duplicated fixes across siblings are exactly what killed the
     // Aug-25 checklist. Write-capable workers keep the original work mode.
-    let work_rule = if crate::config::Config::load()
-        .map(|c| !c.agent.plan_worker_allow_write)
-        .unwrap_or(true)
-    {
-        "1. READ-ONLY WORKER: investigate, run checks, verify with real commands - do NOT edit files, stage, or commit. Discovered defects go in your FINAL MESSAGE; the parent routes fixes.\n"
-    } else {
-        "1. Do the work with real tool calls. Verify with real commands before claiming anything.\n"
-    };
+    let work_rule = worker_work_rule();
     let plan_rule = if delegated {
-        "2. You OWN this plan's checklist: `start` the task before working on it, and \
-         `complete` it with your verdict when done. Never claim success you did not verify. \
-         You cannot init, add, approve or discard — the owning session does those.\n\
-         3. Work ONLY the task marked YOURS above. Do not pick up a sibling's row.\n"
+        DELEGATED_PLAN_RULE
     } else {
-        "2. You have NO plan tool access. When done, report the outcome in your FINAL MESSAGE: \
-         success or failure plus an honest summary. Never claim success you did not verify; \
-         your parent session records the verdict on the checklist.\n\
-         3. Work ONLY this task. Do not start other tasks; do not touch plans at all.\n"
+        NON_DELEGATED_PLAN_RULE
     };
     brief.push_str(&format!("\nRules:\n{work_rule}{plan_rule}"));
     brief
