@@ -165,6 +165,124 @@ fn fits(label: &str, cap: usize) -> bool {
     label.len() <= cap
 }
 
+/// Total byte cap for a `run_code` label rendered in a channel flow row (#1181).
+///
+/// Same budget as `BASH_LABEL_CAP`, for the same reason: this is about
+/// scanability in a phone-width card, not a message limit. A program's lines are
+/// longer than a shell command's segments, so the ladder below is reached more
+/// often here — which is exactly why it has to degrade by dropping whole
+/// statements rather than by cutting through one.
+pub const CODE_LABEL_CAP: usize = 240;
+
+/// A `run_code` label for a channel flow row: the program's meaningful lines
+/// joined with `"; "`, capped by the same descending ladder bash uses (#1135).
+///
+/// The bug this replaces: a program's only string field is its whole source, so
+/// the generic hint path dumped raw Python into the row and middle-truncated it
+/// to 80 bytes. `truncate_middle` keeps both ends, so a two-statement program
+/// rendered its first statement's head and its second statement's tail with the
+/// work between them deleted — text that was never in the program, in the one
+/// place a reader looks to see what the call did.
+///
+/// Joining keeps every statement the budget allows. The ladder then degrades by
+/// DROPPING trailing statements, never by shortening one: a half statement is
+/// not code a reader can parse, and bash's per-segment rung (keep the command
+/// word and the last argument) has no meaning for a statement.
+///
+/// * **R0** — every meaningful line, joined.
+/// * **R1** — as many leading lines as fit, plus ` +N more`.
+/// * **R2** — `truncate_middle` on the R0 label, the total fallback.
+///
+/// Returns an empty string when the program is nothing but scaffolding; callers
+/// supply their own placeholder.
+pub fn code_flow_label(code: &str, cap: usize) -> String {
+    let segments = code_segments(code);
+    if segments.is_empty() {
+        return String::new();
+    }
+
+    // R0 — lossless in the sense that matters: the scaffolding is already gone
+    // and every statement that survives said something the call did.
+    let r0_label = segments.join("; ");
+    if fits(&r0_label, cap) {
+        return r0_label;
+    }
+
+    // R1 — as many leading statements as fit, plus a count of the rest. The
+    // candidate is built WITH its tail before the fit is checked, so the
+    // `+N more` suffix is paid for out of the cap rather than appended after
+    // it and pushing the label back over.
+    let mut kept: Vec<&str> = Vec::new();
+    for (i, seg) in segments.iter().enumerate() {
+        let remaining = segments.len() - i - 1;
+        let mut candidate = kept.join("; ");
+        if !candidate.is_empty() {
+            candidate.push_str("; ");
+        }
+        candidate.push_str(seg);
+        if remaining > 0 {
+            candidate.push_str(&format!(" +{} more", remaining));
+        }
+        if fits(&candidate, cap) {
+            kept.push(seg.as_str());
+        } else {
+            break;
+        }
+    }
+    if !kept.is_empty() {
+        let remaining = segments.len() - kept.len();
+        let label = if remaining > 0 {
+            format!("{} +{} more", kept.join("; "), remaining)
+        } else {
+            kept.join("; ")
+        };
+        if fits(&label, cap) {
+            return label;
+        }
+    }
+
+    // R2 — the first statement alone, truncated, plus a count of the rest. A
+    // single statement longer than the whole cap has to be cut somewhere, but
+    // cutting the JOINED label would keep the head of one statement and the tail
+    // of another and splice them into text that was never in the program — the
+    // exact defect this replaces.
+    let tail = if segments.len() > 1 {
+        format!(" +{} more", segments.len() - 1)
+    } else {
+        String::new()
+    };
+    let room = cap.saturating_sub(tail.len());
+    format!(
+        "{}{}",
+        crate::utils::string::truncate_middle(&segments[0], room),
+        tail
+    )
+}
+
+/// A program's meaningful lines: blanks, comments and imports are scaffolding,
+/// not the work.
+///
+/// A trailing `:` is dropped because the label is a JOINED chain, and
+/// `for row in rows:; print(row)` renders a colon as punctuation directly
+/// against a separator. The single-line form already stripped it for the same
+/// reason, so the rule is unchanged — it now applies to every statement.
+fn code_segments(code: &str) -> Vec<String> {
+    code.lines()
+        .filter_map(|line| {
+            let t = line.trim();
+            if t.is_empty()
+                || t.starts_with('#')
+                || t.starts_with("import ")
+                || t.starts_with("from ")
+            {
+                None
+            } else {
+                Some(collapse_whitespace(t.trim_end_matches(':').trim()))
+            }
+        })
+        .collect()
+}
+
 /// Display sugar for this box's layout: longest prefix first, so the skills
 /// tree wins over its parent. A path that matches nothing is left alone.
 const ROOT_PREFIXES: &[(&str, &str)] = &[
