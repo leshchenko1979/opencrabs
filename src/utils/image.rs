@@ -45,6 +45,12 @@ pub fn extract_vid_markers(text: &str) -> (String, Vec<String>) {
 ///   exact-match dedup against the already-sent intermediate: both copies
 ///   of the message landed in the chat);
 /// * occurrences inside backtick code spans are never treated as directives.
+///
+/// The second guard is silent by design but no longer invisible (#1183): when
+/// a valid marker is skipped because it sat in a code span and nothing else
+/// fired, one `tracing::warn!` names the refused emoji. A missing reaction is
+/// then a one-grep diagnosis (`react directive`) instead of an unexplained
+/// absence. The verdict itself is unchanged — docs examples still stay text.
 pub fn extract_react_marker(text: &str) -> (String, Option<String>) {
     extract_react_marker_inner(text, true)
 }
@@ -117,8 +123,8 @@ fn extract_react_marker_inner(
     // Pass 1: the plain scanner. Fires on canonical turns and preserves all
     // code-span semantics; the ONLY path taken when the text has no backticks.
     let plain = scan_react_text(text_arg, respect_code_spans);
-    if plain.1.is_some() || !text_arg.contains('`') {
-        return plain;
+    if plain.emoji.is_some() || !text_arg.contains('`') {
+        return (plain.text, plain.emoji);
     }
     // Pass 2 (#1182): strict found nothing and backticks are present — try
     // orphan-fence recovery. A full junk-prefixed directive means the text is
@@ -130,16 +136,79 @@ fn extract_react_marker_inner(
     // carries a trailing code fence.
     match recover_orphan_fenced_directive(text_arg) {
         Some((cleaned, emoji)) => (cleaned.trim().to_string(), Some(emoji)),
-        None => plain,
+        None => {
+            // Nothing fired and the strict pass skipped a valid marker because
+            // it sat inside a code span: that is the silent drop of #1183. The
+            // verdict is correct (docs examples must stay text) but it used to
+            // leave ZERO trace, so a missing reaction was undiagnosable. Say
+            // which emoji was refused and why; one grep on `react directive`
+            // now finds it. Only the strict pass can land here — the lenient
+            // extractor scans with `respect_code_spans = false`, so it can
+            // never record a suppression.
+            if let Some(suppressed) = &plain.suppressed {
+                tracing::warn!(
+                    "{}",
+                    suppressed_directive_warning(&suppressed.emoji, suppressed.reason)
+                );
+            }
+            (plain.text, plain.emoji)
+        }
     }
+}
+
+/// One pass of [`scan_react_text`]: the text left behind, the first emoji
+/// extracted as a real directive, and the first valid marker the code-span
+/// guard refused to fire.
+///
+/// The third field exists only for observability (#1183): a suppressed marker
+/// is behaviourally identical to prose about the feature, so without it the
+/// silent drop can neither be asserted from a test nor reported in a log.
+#[derive(Debug)]
+pub(crate) struct ScanResult {
+    /// Text with every extracted directive removed, trimmed.
+    pub(crate) text: String,
+    /// First valid reaction emoji extracted, if any.
+    pub(crate) emoji: Option<String>,
+    /// First valid reaction emoji found inside a code span and therefore NOT
+    /// fired. Always `None` when the scan ran with `respect_code_spans =
+    /// false`, since that mode never skips a marker.
+    pub(crate) suppressed: Option<SuppressedDirective>,
+}
+
+/// A valid reaction marker the code-span guard refused to fire (#1183).
+#[derive(Debug)]
+pub(crate) struct SuppressedDirective {
+    /// The emoji payload that was left in the text instead of fired.
+    pub(crate) emoji: String,
+    /// Why it was refused. Carried here so the log line and the tests share
+    /// one wording instead of each restating it.
+    pub(crate) reason: &'static str,
+}
+
+/// The only reason a valid marker is ever skipped: it sat inside a backtick
+/// code span, so it is quoted documentation rather than a directive.
+pub(crate) const CODE_SPAN_REASON: &str = "backtick code span";
+
+/// The one log line a suppressed directive produces (#1183).
+///
+/// Split out of the `warn!` call so the wording is a single greppable string a
+/// test can assert on without installing a tracing subscriber: a human hunting
+/// a missing reaction greps the daily log for `react directive` and the emoji
+/// is right there in the line.
+pub(crate) fn suppressed_directive_warning(emoji: &str, reason: &str) -> String {
+    format!(
+        "react directive <<react:{emoji}>> suppressed inside a {reason} — no reaction \
+         fired; emit the marker bare (outside backticks) to react"
+    )
 }
 
 /// Single left-to-right scan extracting the first reaction marker, honouring
 /// the code-span guard when `respect_code_spans` is set. Shared by both
 /// passes of [`extract_react_marker_inner`].
-fn scan_react_text(text: &str, respect_code_spans: bool) -> (String, Option<String>) {
+pub(crate) fn scan_react_text(text: &str, respect_code_spans: bool) -> ScanResult {
     let mut out = String::with_capacity(text.len());
     let mut emoji: Option<String> = None;
+    let mut suppressed: Option<SuppressedDirective> = None;
     let mut in_code = false;
     let mut i = 0;
 
@@ -151,24 +220,37 @@ fn scan_react_text(text: &str, respect_code_spans: bool) -> (String, Option<Stri
             i += 1;
             continue;
         }
-        if (!respect_code_spans || !in_code)
-            && let Some(open_len) = match_react_open(&text[i..])
+        if let Some(open_len) = match_react_open(&text[i..])
             && let Some((rel_end, term_len)) = find_react_close(&text[i + open_len..])
         {
             let payload = text[i + open_len..i + open_len + rel_end].trim();
             if is_reaction_emoji(payload) {
-                if emoji.is_none() {
-                    emoji = Some(payload.to_string());
+                if !respect_code_spans || !in_code {
+                    if emoji.is_none() {
+                        emoji = Some(payload.to_string());
+                    }
+                    i += open_len + rel_end + term_len; // past the terminator
+                    continue;
                 }
-                i += open_len + rel_end + term_len; // past the terminator
-                continue;
+                // Inside a code span the marker stays as text — but remember
+                // the first one so the caller can report the suppression.
+                if suppressed.is_none() {
+                    suppressed = Some(SuppressedDirective {
+                        emoji: payload.to_string(),
+                        reason: CODE_SPAN_REASON,
+                    });
+                }
             }
         }
         out.push(ch);
         i += ch.len_utf8();
     }
 
-    (out.trim().to_string(), emoji)
+    ScanResult {
+        text: out.trim().to_string(),
+        emoji,
+        suppressed,
+    }
 }
 
 /// Recovery pass for reaction directives mangled by an orphan code fence (#1182).

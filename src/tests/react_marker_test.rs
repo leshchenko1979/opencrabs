@@ -510,3 +510,110 @@ fn reaction_path_wires_strip_after_extractor_and_threads_the_reply() {
         "sentinel anchors to the reaction handler, not some other path"
     );
 }
+
+// ── suppressed-directive observability (#1183) ───────────────────────────
+// A valid marker inside a code span fires nothing BY DESIGN — docs examples
+// must stay text. The defect was that it also left zero trace, so a missing
+// reaction was undiagnosable. The scan now reports what it refused, and the
+// strict extractor logs it. Behaviour is unchanged: these tests pin BOTH the
+// unchanged verdict and the new report.
+
+use crate::utils::image::{CODE_SPAN_REASON, scan_react_text, suppressed_directive_warning};
+
+#[test]
+fn scan_reports_suppression_for_single_line_code_span() {
+    // The live #1183 shape: prose, then the marker in a single-line span.
+    let raw = "all done `<<react:⚡>>`";
+    let scan = scan_react_text(raw, true);
+    assert_eq!(scan.emoji, None, "a code-span marker must not fire");
+    assert_eq!(scan.text, raw, "text comes back untouched");
+    let suppressed = scan.suppressed.expect("suppression must be reported");
+    assert_eq!(suppressed.emoji, "⚡");
+    assert_eq!(suppressed.reason, CODE_SPAN_REASON);
+}
+
+#[test]
+fn extract_unchanged_for_marker_in_code_span_after_prose() {
+    // Behaviour preservation guard: the verdict is exactly what it was before
+    // the observability change — text unchanged, no emoji.
+    let raw = "the stream tail was `<<react:⚡>>`";
+    let (text, emoji) = extract_react_marker(raw);
+    assert_eq!(emoji, None);
+    assert_eq!(text, raw);
+
+    // ...while the scan can now say WHY nothing fired.
+    let scan = scan_react_text(raw, true);
+    assert_eq!(scan.suppressed.map(|s| s.emoji).as_deref(), Some("⚡"));
+}
+
+#[test]
+fn scan_reports_suppression_inside_multiline_fence() {
+    // A fenced block used as a language example — the docs case the guard
+    // exists for. Suppressed, with the reason recorded.
+    let docs = "Use fences like this:\n```html\n<<react:✅>>\n```\nto react.";
+    let scan = scan_react_text(docs, true);
+    assert_eq!(scan.emoji, None);
+    let suppressed = scan.suppressed.expect("suppression must be reported");
+    assert_eq!(suppressed.emoji, "✅");
+    assert_eq!(suppressed.reason, CODE_SPAN_REASON);
+}
+
+#[test]
+fn scan_records_no_suppression_for_a_bare_marker() {
+    // Regression guard: a real directive is extracted and nothing is reported
+    // as suppressed, so no warning can fire on a healthy turn.
+    let scan = scan_react_text("Sure thing! <<react:✅>>", true);
+    assert_eq!(scan.emoji.as_deref(), Some("✅"));
+    assert_eq!(scan.text, "Sure thing!");
+    assert!(
+        scan.suppressed.is_none(),
+        "a fired marker must not also be reported as suppressed"
+    );
+}
+
+#[test]
+fn lenient_scan_never_suppresses() {
+    // The lenient extractor passes respect_code_spans = false, so the guard
+    // never trips and no suppression (hence no warning) can be recorded.
+    let scan = scan_react_text("reply with only `<<react:🙏>>`.", false);
+    assert_eq!(scan.emoji.as_deref(), Some("🙏"));
+    assert!(scan.suppressed.is_none());
+}
+
+#[test]
+fn prose_about_the_feature_stays_text_and_reports_suppression() {
+    // The canonical docs line: still text, still no reaction — but now the
+    // refusal is observable instead of silent.
+    let docs = "use `<<react:👍>>` to react";
+    let (text, emoji) = extract_react_marker(docs);
+    assert_eq!(emoji, None);
+    assert_eq!(text, docs);
+
+    let scan = scan_react_text(docs, true);
+    assert_eq!(scan.emoji, None);
+    assert_eq!(scan.suppressed.map(|s| s.emoji).as_deref(), Some("👍"));
+}
+
+#[test]
+fn suppression_warning_is_greppable_and_names_the_emoji() {
+    // The rendered log line, not a source sentinel: a human diagnosing a
+    // missing reaction greps the daily log for `react directive`, and the
+    // refused emoji plus the guard that refused it are right there.
+    let line = suppressed_directive_warning("⚡", CODE_SPAN_REASON);
+    assert!(
+        line.contains("react directive <<react:⚡>>"),
+        "must name the directive and the refused emoji: {line}"
+    );
+    assert!(
+        line.contains("code span"),
+        "must name the guard that refused it: {line}"
+    );
+    assert!(
+        line.contains("no reaction"),
+        "must say nothing fired: {line}"
+    );
+    assert!(
+        line.contains("bare"),
+        "must name the remedy — emit it bare: {line}"
+    );
+}
