@@ -2100,6 +2100,18 @@ async fn cmd_chat_inner(
     #[cfg(feature = "telegram")]
     crate::channels::telegram::topic_reconcile::spawn(db.pool().clone(), telegram_state.clone());
 
+    // Plan-card watcher (#1182): a plan can be mutated from outside the owning
+    // session's turn loop — that is the whole point of whole-plan delegation, a
+    // child drives `start`/`complete` from its own task — and the card the user
+    // is looking at would otherwise sit frozen at whatever the child found.
+    // Started here, beside the other boot-time background passes and before the
+    // channel manager, so it is live before any channel can produce an event.
+    #[cfg(feature = "telegram")]
+    crate::channels::telegram::plan_watch::spawn(
+        telegram_state.clone(),
+        std::sync::Arc::downgrade(app.agent_service()),
+    );
+
     // Channel manager — handles dynamic spawn/stop of channel agents on config reload
     let channel_manager = Arc::new(crate::channels::ChannelManager::new(
         channel_factory.clone(),
