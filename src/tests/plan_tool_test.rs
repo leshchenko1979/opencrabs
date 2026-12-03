@@ -1013,6 +1013,753 @@ async fn plan_worker_sessions_cannot_init_plans() {
     .await;
 }
 
+// ── #1182: whole-plan delegation — scope, lockout, heartbeat, reclaim ─────
+
+/// Stamp a whole-plan delegation onto `plan_sid` WITHOUT spawning a child.
+///
+/// The tool's admission logic reads the delegation from the plan JSON alone,
+/// so a hand-written `delegated_to` exercises exactly the same arms a real
+/// `delegate_plan` spawn would — with no subagent machinery in the test.
+/// `heartbeat_age_secs` is how long ago the delegate last proved it was alive;
+/// the default window is 900s.
+async fn stamp_delegation(plan_sid: uuid::Uuid, child: uuid::Uuid, heartbeat_age_secs: i64) {
+    let stamp = chrono::Utc::now() - chrono::Duration::seconds(heartbeat_age_secs);
+    crate::utils::plan_files::mutate_plan(plan_sid, move |plan| {
+        let plan = plan.as_mut().ok_or("plan missing for delegation stamp")?;
+        plan.delegated_to = Some(crate::tui::plan::DelegatedExecutor {
+            session_id: child,
+            since: stamp,
+            heartbeat_at: stamp,
+        });
+        Ok(())
+    })
+    .await
+    .expect("stamp delegation");
+}
+
+/// A context for a DELEGATED child: its own session id, the parent's plan
+/// override, and the delegation grant (#1182).
+fn delegate_ctx(child: uuid::Uuid, parent: uuid::Uuid) -> ToolExecutionContext {
+    let mut ctx = ToolExecutionContext::new(child);
+    ctx.plan_session_override = Some(parent);
+    ctx.plan_delegate = Some(child);
+    ctx
+}
+
+/// The delegate holds the checklist, so it gets a verb SCOPE rather than the
+/// #1195 wall: reads plus the two transitions it was spawned to make.
+/// Everything that creates, reshapes or approves the plan stays with the
+/// owner — a child that could `approve` a design nobody read, or `discard`
+/// the plan it was handed, defeats the gate the delegation exists to serve.
+#[tokio::test]
+async fn delegated_worker_may_read_and_transition_only() {
+    in_temp_home(async {
+        let tool = PlanTool;
+        let parent_ctx = setup_plan_with_tasks(&tool, 3).await;
+        let parent_sid = parent_ctx.session_id;
+        let child_sid = uuid::Uuid::new_v4();
+        stamp_delegation(parent_sid, child_sid, 0).await;
+        let child = delegate_ctx(child_sid, parent_sid);
+
+        // ── allowed: the read that motivates the delegation ──
+        let shown = tool
+            .execute(serde_json::json!({ "operation": "show_plan" }), &child)
+            .await
+            .unwrap();
+        assert!(shown.success, "delegate show_plan must work: {shown:?}");
+        assert!(
+            shown.output.contains("Task 1"),
+            "the delegate must see the checklist rows, got: {}",
+            shown.output
+        );
+
+        // ── allowed: the two transitions it was spawned for ──
+        let started = tool
+            .execute(
+                serde_json::json!({ "operation": "start", "task_order": 1 }),
+                &child,
+            )
+            .await
+            .unwrap();
+        assert!(started.success, "delegate start must work: {started:?}");
+
+        let completed = tool
+            .execute(
+                serde_json::json!({
+                    "operation": "complete",
+                    "task_order": 1,
+                    "action": "success",
+                    "output": "delegate did the work"
+                }),
+                &child,
+            )
+            .await
+            .unwrap();
+        assert!(
+            completed.success,
+            "delegate complete must work: {completed:?}"
+        );
+
+        // ── refused: create, reshape, approve, destroy ──
+        let refused = [
+            (
+                "init",
+                serde_json::json!({ "operation": "init", "title": "Hijacked" }),
+            ),
+            (
+                "add_tasks",
+                serde_json::json!({
+                    "operation": "add_tasks",
+                    "tasks": [{ "title": "Sneaky", "description": "not mine to add" }]
+                }),
+            ),
+            (
+                "add_task",
+                serde_json::json!({
+                    "operation": "add_task",
+                    "title": "Sneaky",
+                    "description": "not mine to add"
+                }),
+            ),
+            ("approve", serde_json::json!({ "operation": "approve" })),
+            (
+                "grant_autonomy",
+                serde_json::json!({ "operation": "grant_autonomy" }),
+            ),
+            (
+                "revoke_autonomy",
+                serde_json::json!({ "operation": "revoke_autonomy" }),
+            ),
+            ("discard", serde_json::json!({ "operation": "discard" })),
+        ];
+        for (verb, input) in refused {
+            let result = tool.execute(input, &child).await.unwrap();
+            let blob = format!(
+                "{}|{}",
+                result.output,
+                result.error.clone().unwrap_or_default()
+            );
+            assert!(!result.success, "delegate `{verb}` must be refused: {blob}");
+            assert!(
+                blob.contains("is not available to a delegated plan worker"),
+                "the `{verb}` refusal must name the delegation scope, got: {blob}"
+            );
+            assert!(
+                blob.contains("approve") && blob.contains("discard"),
+                "the refusal must name the owner-only verbs, got: {blob}"
+            );
+        }
+
+        // Disk truth: the three surviving rows are exactly as the delegate
+        // left them, and the plan was not reshaped by any refused verb.
+        let plan = crate::utils::plan_files::load_plan(parent_sid)
+            .await
+            .expect("plan must survive");
+        assert_eq!(plan.tasks.len(), 3, "no verb may add or remove tasks");
+        assert_eq!(plan.title, "Flow test", "init must not rename the plan");
+        assert_eq!(
+            plan.tasks[0].status,
+            crate::tui::plan::TaskStatus::Completed
+        );
+    })
+    .await;
+}
+
+/// While a LIVE delegation holds the plan the owner cannot transition it —
+/// it is told exactly who holds it and how to get it back — but it can still
+/// SEE progress, which is the point of the reminder (#1182 step 9).
+#[tokio::test]
+async fn owner_is_locked_out_while_delegation_is_live() {
+    in_temp_home(async {
+        let tool = PlanTool;
+        let owner = setup_plan_with_tasks(&tool, 2).await;
+        let parent_sid = owner.session_id;
+        let child_sid = uuid::Uuid::new_v4();
+        // Fresh heartbeat: the delegation is alive.
+        stamp_delegation(parent_sid, child_sid, 0).await;
+
+        for input in [
+            serde_json::json!({ "operation": "start", "task_order": 1 }),
+            serde_json::json!({
+                "operation": "complete",
+                "task_order": 1,
+                "action": "success"
+            }),
+        ] {
+            let result = tool.execute(input, &owner).await.unwrap();
+            let blob = format!(
+                "{}|{}",
+                result.output,
+                result.error.clone().unwrap_or_default()
+            );
+            assert!(
+                !result.success,
+                "owner transition must be locked out: {blob}"
+            );
+            assert!(
+                blob.contains(&child_sid.to_string()),
+                "the lockout must name the delegate, got: {blob}"
+            );
+            assert!(
+                blob.contains("reclaims it"),
+                "the lockout must say how the owner gets control back, got: {blob}"
+            );
+        }
+
+        // Reads are never blocked: knowing where the child is, is how the
+        // owner decides whether to wait or reclaim.
+        let shown = tool
+            .execute(serde_json::json!({ "operation": "show_plan" }), &owner)
+            .await
+            .unwrap();
+        assert!(
+            shown.success,
+            "owner show_plan must stay available: {shown:?}"
+        );
+
+        // The child's own work is untouched by the refused owner calls.
+        let plan = crate::utils::plan_files::load_plan(parent_sid)
+            .await
+            .unwrap();
+        assert_eq!(plan.tasks[0].status, crate::tui::plan::TaskStatus::Pending);
+        assert_eq!(
+            plan.delegated_to.as_ref().map(|d| d.session_id),
+            Some(child_sid),
+            "a refused owner transition must not end the delegation"
+        );
+    })
+    .await;
+}
+
+/// A delegate that goes quiet past `[agent] plan_delegation_stale_secs`
+/// (default 900) is RECLAIMED by the owner's next transition rather than
+/// wedging the plan forever: the delegation is cleared, the reclaim is
+/// recorded on disk as a receipt, and the owner's transition then proceeds
+/// (#1182 step 10). Without this, one dead child locks the plan permanently.
+#[tokio::test]
+async fn stale_delegation_is_reclaimed_by_the_owner() {
+    in_temp_home(async {
+        let tool = PlanTool;
+        let owner = setup_plan_with_tasks(&tool, 2).await;
+        let parent_sid = owner.session_id;
+        let child_sid = uuid::Uuid::new_v4();
+        // 2000s of silence: comfortably past the 900s default window.
+        stamp_delegation(parent_sid, child_sid, 2000).await;
+
+        let result = tool
+            .execute(
+                serde_json::json!({
+                    "operation": "complete",
+                    "task_order": 1,
+                    "action": "success",
+                    "output": "owner took the plan back and finished the row"
+                }),
+                &owner,
+            )
+            .await
+            .unwrap();
+        assert!(
+            result.success,
+            "a stale delegation must not block the owner: {result:?}"
+        );
+
+        let plan = crate::utils::plan_files::load_plan(parent_sid)
+            .await
+            .expect("plan must survive the reclaim");
+        assert!(
+            plan.delegated_to.is_none(),
+            "the reclaim must clear the delegation"
+        );
+        let receipt = plan
+            .last_reclaim
+            .expect("a reclaim must leave an auditable receipt on disk");
+        assert_eq!(
+            receipt.session_id, child_sid,
+            "the receipt must name the displaced delegate"
+        );
+        assert_eq!(
+            plan.tasks[0].status,
+            crate::tui::plan::TaskStatus::Completed,
+            "the owner's transition must land after the reclaim"
+        );
+    })
+    .await;
+}
+
+/// A delegation that is still beating is NOT reclaimed: the same owner
+/// transition that succeeds against a stale child is refused against a live
+/// one. This is the pair that makes the reclaim a staleness decision rather
+/// than a "owner always wins" race.
+#[tokio::test]
+async fn fresh_delegation_is_not_reclaimed() {
+    in_temp_home(async {
+        let tool = PlanTool;
+        let owner = setup_plan_with_tasks(&tool, 2).await;
+        let parent_sid = owner.session_id;
+        let child_sid = uuid::Uuid::new_v4();
+        // 60s of silence: well inside the 900s window.
+        stamp_delegation(parent_sid, child_sid, 60).await;
+
+        let result = tool
+            .execute(
+                serde_json::json!({
+                    "operation": "complete",
+                    "task_order": 1,
+                    "action": "success"
+                }),
+                &owner,
+            )
+            .await
+            .unwrap();
+        assert!(
+            !result.success,
+            "a live delegation must still lock the owner out: {result:?}"
+        );
+
+        let plan = crate::utils::plan_files::load_plan(parent_sid)
+            .await
+            .unwrap();
+        assert!(
+            plan.last_reclaim.is_none(),
+            "no reclaim may be recorded for a live delegation"
+        );
+        assert_eq!(
+            plan.delegated_to.as_ref().map(|d| d.session_id),
+            Some(child_sid)
+        );
+    })
+    .await;
+}
+
+/// THE HEARTBEAT (#1182): a delegate's own successful transition refreshes
+/// `heartbeat_at`, and that refresh is what stops a working child being
+/// reclaimed out from under itself. A delegate spawned with a 2000s-old
+/// heartbeat (already stale by the 900s window) must, after ONE transition,
+/// be live again — the owner's very next transition has to be refused, and
+/// no reclaim may be recorded.
+#[tokio::test]
+async fn delegate_transition_refreshes_the_heartbeat() {
+    in_temp_home(async {
+        let tool = PlanTool;
+        let owner = setup_plan_with_tasks(&tool, 2).await;
+        let parent_sid = owner.session_id;
+        let child_sid = uuid::Uuid::new_v4();
+        stamp_delegation(parent_sid, child_sid, 2000).await;
+
+        // The delegate proves it is alive by doing its job.
+        let child = delegate_ctx(child_sid, parent_sid);
+        let started = tool
+            .execute(
+                serde_json::json!({ "operation": "start", "task_order": 1 }),
+                &child,
+            )
+            .await
+            .unwrap();
+        assert!(started.success, "delegate start must work: {started:?}");
+
+        let plan = crate::utils::plan_files::load_plan(parent_sid)
+            .await
+            .unwrap();
+        let live = plan
+            .delegated_to
+            .as_ref()
+            .expect("the delegation must still hold");
+        assert!(
+            !live.is_stale(900),
+            "the delegate's own transition must refresh the heartbeat — \
+             heartbeat is still {}s old",
+            chrono::Utc::now()
+                .signed_duration_since(live.heartbeat_at)
+                .num_seconds()
+        );
+
+        // The proof that the refresh is load-bearing: the owner is locked out
+        // again. A heartbeat left at 2000s would have let this through.
+        let owner_attempt = tool
+            .execute(
+                serde_json::json!({
+                    "operation": "complete",
+                    "task_order": 2,
+                    "action": "success"
+                }),
+                &owner,
+            )
+            .await
+            .unwrap();
+        assert!(
+            !owner_attempt.success,
+            "a refreshed heartbeat must keep the owner locked out: {owner_attempt:?}"
+        );
+        let plan = crate::utils::plan_files::load_plan(parent_sid)
+            .await
+            .unwrap();
+        assert!(
+            plan.last_reclaim.is_none(),
+            "no reclaim may fire against a refreshed heartbeat"
+        );
+    })
+    .await;
+}
+
+/// The reclaim kills the delegation's invariant brief along with it: a
+/// replayed brief would keep telling compaction summaries that a session
+/// which no longer holds the plan still owns it (#1182 step 6 + 10).
+#[tokio::test]
+async fn reclaim_removes_the_delegation_brief() {
+    in_temp_home(async {
+        let tool = PlanTool;
+        let owner = setup_plan_with_tasks(&tool, 2).await;
+        let parent_sid = owner.session_id;
+        let child_sid = uuid::Uuid::new_v4();
+        stamp_delegation(parent_sid, child_sid, 2000).await;
+
+        crate::utils::plan_files::write_plan_brief(parent_sid, "INVARIANT BRIEF")
+            .await
+            .expect("write brief");
+        assert!(
+            crate::utils::plan_files::read_plan_brief(parent_sid)
+                .await
+                .is_some(),
+            "precondition: the brief exists before the reclaim"
+        );
+
+        tool.execute(
+            serde_json::json!({
+                "operation": "complete",
+                "task_order": 1,
+                "action": "success"
+            }),
+            &owner,
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            crate::utils::plan_files::read_plan_brief(parent_sid)
+                .await
+                .is_none(),
+            "the reclaimed delegation's brief must be deleted with it"
+        );
+    })
+    .await;
+}
+
+/// A child whose delegation was reclaimed (or never recorded) may still READ
+/// but must not write: its transition is refused with a named reason, and the
+/// plan is left exactly as the owner left it (#1182 step 3, the CAS half).
+#[tokio::test]
+async fn reclaimed_delegate_cannot_transition() {
+    in_temp_home(async {
+        let tool = PlanTool;
+        let owner = setup_plan_with_tasks(&tool, 2).await;
+        let parent_sid = owner.session_id;
+        let child_sid = uuid::Uuid::new_v4();
+        stamp_delegation(parent_sid, child_sid, 2000).await;
+
+        // The owner's transition reclaims the plan.
+        tool.execute(
+            serde_json::json!({
+                "operation": "complete",
+                "task_order": 1,
+                "action": "success"
+            }),
+            &owner,
+        )
+        .await
+        .unwrap();
+
+        // The displaced child is now writing into a plan it does not hold.
+        let child = delegate_ctx(child_sid, parent_sid);
+        let refused = tool
+            .execute(
+                serde_json::json!({ "operation": "start", "task_order": 2 }),
+                &child,
+            )
+            .await
+            .unwrap();
+        let blob = format!(
+            "{}|{}",
+            refused.output,
+            refused.error.clone().unwrap_or_default()
+        );
+        assert!(
+            !refused.success,
+            "a reclaimed delegate must not write: {blob}"
+        );
+        assert!(
+            blob.contains("no longer holds this plan"),
+            "the refusal must explain the delegation is gone, got: {blob}"
+        );
+
+        // Reads stay available — that is how a stale child learns to stop.
+        let shown = tool
+            .execute(serde_json::json!({ "operation": "show_plan" }), &child)
+            .await
+            .unwrap();
+        assert!(
+            shown.success,
+            "a reclaimed delegate may still read the plan: {shown:?}"
+        );
+
+        let plan = crate::utils::plan_files::load_plan(parent_sid)
+            .await
+            .unwrap();
+        assert_eq!(
+            plan.tasks[1].status,
+            crate::tui::plan::TaskStatus::Pending,
+            "the displaced child's write must never land"
+        );
+    })
+    .await;
+}
+
+/// The CAS half of #1182: a delegate may only record a verdict for a task it
+/// STARTED — `InProgress -> {Completed, Failed, Skipped}`. The plan lock
+/// orders writes, not decisions, so this guard is what stops a delegate
+/// completing a row another executor already finished.
+#[tokio::test]
+async fn delegate_cannot_complete_a_task_it_did_not_start() {
+    in_temp_home(async {
+        let tool = PlanTool;
+        let owner = setup_plan_with_tasks(&tool, 3).await;
+        let parent_sid = owner.session_id;
+        let child_sid = uuid::Uuid::new_v4();
+        stamp_delegation(parent_sid, child_sid, 0).await;
+        let child = delegate_ctx(child_sid, parent_sid);
+
+        // Task 1 is Pending — the delegate never started it.
+        let refused = tool
+            .execute(
+                serde_json::json!({
+                    "operation": "complete",
+                    "task_order": 1,
+                    "action": "success",
+                    "output": "I did not start this"
+                }),
+                &child,
+            )
+            .await
+            .unwrap();
+        let blob = format!(
+            "{}|{}",
+            refused.output,
+            refused.error.clone().unwrap_or_default()
+        );
+        assert!(!refused.success, "a CAS violation must be refused: {blob}");
+        assert!(
+            blob.contains("not 'in progress'"),
+            "the refusal must name the row's actual state, got: {blob}"
+        );
+
+        // The legal path: start it first, then the verdict lands.
+        tool.execute(
+            serde_json::json!({ "operation": "start", "task_order": 1 }),
+            &child,
+        )
+        .await
+        .unwrap();
+        let completed = tool
+            .execute(
+                serde_json::json!({
+                    "operation": "complete",
+                    "task_order": 1,
+                    "action": "success"
+                }),
+                &child,
+            )
+            .await
+            .unwrap();
+        assert!(
+            completed.success,
+            "in-progress -> completed must be allowed: {completed:?}"
+        );
+
+        let plan = crate::utils::plan_files::load_plan(parent_sid)
+            .await
+            .unwrap();
+        assert_eq!(
+            plan.tasks[0].status,
+            crate::tui::plan::TaskStatus::Completed
+        );
+        assert_eq!(
+            plan.tasks[1].status,
+            crate::tui::plan::TaskStatus::Pending,
+            "no other row may be touched"
+        );
+    })
+    .await;
+}
+
+// ── #1182: the brief has two voices, and the invariant half is replayable ──
+
+/// A delegated worker's brief says it OWNS the checklist; a plain worker's
+/// says it has no plan tool at all. The two must never blur — one tells the
+/// child to drive the plan, the other tells it to keep its hands off.
+#[tokio::test]
+async fn delegated_worker_brief_owns_the_checklist() {
+    use crate::brain::tools::plan_tool::{WorkerPlanContext, build_worker_brief};
+
+    in_temp_home(async {
+        let tool = PlanTool;
+        let ctx = setup_plan_with_tasks(&tool, 3).await;
+        let plan = crate::utils::plan_files::load_plan(ctx.session_id)
+            .await
+            .expect("plan must exist");
+        let md = std::path::Path::new("/tmp/design.md");
+        let plan_ctx = WorkerPlanContext {
+            plan: &plan,
+            md_path: Some(md),
+            delegated: true,
+        };
+        let brief = build_worker_brief(
+            2,
+            &plan.tasks[1],
+            std::path::Path::new("/tmp/work"),
+            "",
+            Some(&plan_ctx),
+        );
+
+        assert!(
+            brief.contains("You OWN this plan's checklist"),
+            "a delegated brief must claim the checklist:\n{brief}"
+        );
+        assert!(
+            !brief.contains("NO plan tool access"),
+            "a delegated brief must never tell the owner of the checklist it has no plan tool:\n{brief}"
+        );
+        assert!(
+            brief.contains("Flow test"),
+            "the brief must name the plan it belongs to:\n{brief}"
+        );
+        assert!(
+            brief.contains("0/3 done"),
+            "the brief must carry the live progress count:\n{brief}"
+        );
+        assert!(
+            brief.contains("Task #1") && brief.contains("Task #3"),
+            "every sibling row must be listed so the worker knows where it sits:\n{brief}"
+        );
+        assert!(
+            brief.contains("← YOURS"),
+            "the row in hand must be marked as the worker's:\n{brief}"
+        );
+        assert!(
+            brief.contains("/tmp/design.md"),
+            "the design path must be handed over for reading:\n{brief}"
+        );
+        assert!(
+            brief.contains("You cannot init, add or approve"),
+            "the brief must state the verb scope:\n{brief}"
+        );
+    })
+    .await;
+}
+
+/// The invariant half is what survives compaction, so it must carry exactly
+/// what the plan file CANNOT give back — rules, working dir, spawn text — and
+/// NOT the mutable checklist, whose frozen copy would lie about statuses.
+#[tokio::test]
+async fn delegation_invariant_carries_rules_not_statuses() {
+    use crate::brain::tools::plan_tool::build_delegation_invariant;
+
+    let md = std::path::Path::new("/tmp/design.md");
+    let out = build_delegation_invariant(
+        "Ship login flow",
+        Some(md),
+        std::path::Path::new("/tmp/work"),
+        "Implement the login form and wire it to the auth service.",
+    );
+
+    assert!(
+        out.contains("You OWN the plan \"Ship login flow\""),
+        "the replayed brief must name the plan it grants:\n{out}"
+    );
+    assert!(
+        out.contains("/tmp/design.md"),
+        "the design path exists nowhere else once the spawn message is gone:\n{out}"
+    );
+    assert!(
+        out.contains("Working directory: /tmp/work"),
+        "the working directory must survive compaction:\n{out}"
+    );
+    assert!(
+        out.contains("Implement the login form"),
+        "the spawn task text must be replayed verbatim:\n{out}"
+    );
+    assert!(
+        out.contains("You OWN this plan's checklist"),
+        "the rules block must be the DELEGATED one, not the plain-worker one:\n{out}"
+    );
+    assert!(
+        !out.contains("NO plan tool access"),
+        "the replayed brief must never revoke the delegation it exists to carry:\n{out}"
+    );
+    // The mutable half is deliberately absent: statuses are re-derived live.
+    assert!(
+        !out.contains("Checklist:"),
+        "the invariant half must not freeze a checklist — that half is re-derived \
+         from the plan file at compaction time:\n{out}"
+    );
+    assert!(
+        !out.contains('☐') && !out.contains('☑') && !out.contains('✓'),
+        "no status marks may be frozen into the replayed brief:\n{out}"
+    );
+}
+
+/// The verb layer announces itself through the store, not by remembering to.
+///
+/// This is the contract the card watcher stands on: a delegated child's
+/// `complete` runs in the CHILD's turn, with no parent turn loop anywhere in
+/// sight, so the parent's card repaints only if the save it causes publishes an
+/// event naming the parent. Asserting it here — through the real tool, not
+/// through `save_plan` directly — is what proves no verb can forget to announce.
+#[tokio::test]
+async fn a_delegate_completion_announces_the_parent_plan() {
+    use crate::utils::plan_files::{PlanChangeKind, subscribe_plan_changes};
+    in_temp_home(async {
+        let tool = PlanTool;
+        let parent_ctx = setup_plan_with_tasks(&tool, 2).await;
+        let parent_sid = parent_ctx.session_id;
+        let child_sid = uuid::Uuid::new_v4();
+        stamp_delegation(parent_sid, child_sid, 0).await;
+        let child = delegate_ctx(child_sid, parent_sid);
+
+        let mut rx = subscribe_plan_changes();
+        // The stamp itself saved; anything queued before we listen is not ours.
+        while rx.try_recv().is_ok() {}
+
+        tool.execute(
+            serde_json::json!({
+                "operation": "complete",
+                "task_order": 1,
+                "action": "success",
+                "output": "child finished row one"
+            }),
+            &child,
+        )
+        .await
+        .unwrap();
+
+        let mut announced = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            if e.session == parent_sid {
+                announced.push(e.kind);
+            }
+        }
+        assert!(
+            !announced.is_empty(),
+            "the child's complete saved the PARENT's plan and must have \
+             announced it under the parent's session — that event is the only \
+             thing that repaints a card the child can never touch"
+        );
+        assert!(
+            announced.iter().all(|k| *k == PlanChangeKind::Saved),
+            "a mutation must announce Saved, never Removed: {announced:?}"
+        );
+    })
+    .await;
+}
+
 // ── #908 task 4: isolated execution — decision table + worker plumbing ────
 
 /// Every row of `resolve_task_execution`, deterministic (#908 option A).

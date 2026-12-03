@@ -557,3 +557,208 @@ async fn plan_recovery_derives_from_state() {
     })
     .await;
 }
+
+// ── #1182: compaction decoration for a delegated child ────────────────────
+
+/// A delegated child resolves the PARENT's plan in the compaction block: its
+/// own session has no plan at all, so without `plan_session` the child would
+/// compact into a summary that says nothing about the checklist it is
+/// executing. The delegate's own sentence must be the one rendered.
+#[tokio::test]
+async fn plan_state_block_resolves_the_parent_plan_for_a_delegate() {
+    use crate::brain::agent::service::plan_state_block;
+    use crate::tui::plan::DelegatedExecutor;
+
+    in_temp_home(async {
+        let parent = Uuid::new_v4();
+        let child = Uuid::new_v4();
+        // A live two-row checklist on the PARENT session.
+        let mut plan = PlanDocument::new(parent, "Delegated plan".to_string());
+        for (i, title) in ["wire auth", "build form"].iter().enumerate() {
+            plan.add_task(PlanTask::new(
+                i + 1,
+                title.to_string(),
+                String::new(),
+                TaskType::Edit,
+            ));
+        }
+        plan.status = PlanStatus::Active;
+        plan.approved_at = Some(chrono::Utc::now());
+        plan.approval_source = Some(ApprovalSource::User);
+        plan.delegated_to = Some(DelegatedExecutor::new(child));
+        save_plan(&plan).await.unwrap();
+
+        // The child alone has no plan.
+        assert!(
+            plan_state_block(child, None).await.is_none(),
+            "the child's own session must have no plan of its own"
+        );
+
+        // Resolving the parent's plan gives the checklist AND the delegate's
+        // own reading of the delegation.
+        let block = plan_state_block(child, Some(parent))
+            .await
+            .expect("a delegate must see the plan it owns");
+        assert!(
+            block.contains("Delegated plan"),
+            "the parent's plan title must appear:\n{block}"
+        );
+        assert!(
+            block.contains("Task #1: wire auth") && block.contains("Task #2: build form"),
+            "every row must be re-derived live:\n{block}"
+        );
+        assert!(
+            block.contains("YOU own this checklist"),
+            "the DELEGATE must read its own sentence, not the owner's:\n{block}"
+        );
+
+        // The OWNER reading the same plan gets the lockout sentence instead.
+        let owner_block = plan_state_block(parent, None)
+            .await
+            .expect("the owner must see its plan");
+        assert!(
+            owner_block.contains(&child.to_string()),
+            "the owner must be told which child holds the plan:\n{owner_block}"
+        );
+        assert!(
+            !owner_block.contains("YOU own this checklist"),
+            "the owner must not be told it owns a delegated checklist:\n{owner_block}"
+        );
+    })
+    .await;
+}
+
+/// The replayed invariant brief rides into every compaction, and it is
+/// UNNUMBERED on purpose: `is_must_keep_section` protects `None | 0 | 7 | 8 |
+/// 9 | 10`, so an unnumbered `##` block survives the budget trimmer while a
+/// numbered one would be cuttable. Absent brief ⇒ nothing appended.
+#[tokio::test]
+async fn compaction_replays_the_delegation_brief_verbatim() {
+    use crate::brain::agent::service::context::CompactionDecorateOpts;
+
+    in_temp_home(async {
+        let parent = Uuid::new_v4();
+        let child = Uuid::new_v4();
+        let mut plan = PlanDocument::new(parent, "Briefed plan".to_string());
+        plan.add_task(PlanTask::new(
+            1,
+            "the only row".to_string(),
+            String::new(),
+            TaskType::Edit,
+        ));
+        plan.status = PlanStatus::Active;
+        plan.approved_at = Some(chrono::Utc::now());
+        plan.approval_source = Some(ApprovalSource::User);
+        plan.delegated_to = Some(crate::tui::plan::DelegatedExecutor::new(child));
+        save_plan(&plan).await.unwrap();
+
+        let opts = |plan_session: Option<Uuid>| CompactionDecorateOpts {
+            session_id: child,
+            plan_session,
+            harness: Default::default(),
+            tail_messages: None,
+        };
+
+        // No brief on disk ⇒ no brief block: the "absent ⇒ append nothing"
+        // contract, which is what keeps every non-delegated compaction
+        // byte-identical.
+        let plain = crate::brain::agent::service::AgentService::decorate_compaction_summary(
+            "SUMMARY".to_string(),
+            &opts(Some(parent)),
+        )
+        .await;
+        assert!(
+            !plain.contains("Delegated plan brief"),
+            "no brief file must mean no brief block:\n{plain}"
+        );
+
+        // With a brief, the invariant half is replayed VERBATIM and ahead of
+        // the live checklist.
+        plan_files::write_plan_brief(parent, "RULES AND WORKING DIRECTORY")
+            .await
+            .unwrap();
+        let first = crate::brain::agent::service::AgentService::decorate_compaction_summary(
+            "SUMMARY ONE".to_string(),
+            &opts(Some(parent)),
+        )
+        .await;
+        assert!(
+            first.contains("## Delegated plan brief (harness, verbatim)"),
+            "the brief block must be present:\n{first}"
+        );
+        assert!(
+            first.contains("RULES AND WORKING DIRECTORY"),
+            "the brief must be replayed verbatim, not paraphrased:\n{first}"
+        );
+        let brief_at = first.find("Delegated plan brief").unwrap();
+        let checklist_at = first.find("PLAN STATE").unwrap();
+        assert!(
+            brief_at < checklist_at,
+            "the invariant brief must precede the live checklist:\n{first}"
+        );
+        assert!(
+            first.contains("Task #1: the only row"),
+            "the live checklist must ride along with the brief:\n{first}"
+        );
+
+        // The child does its work, then compacts a SECOND time. The frozen
+        // half must be byte-identical (it describes the delegation, which has
+        // not changed) while the live half reports the new status — which is
+        // the whole reason the two halves have separate provenances.
+        plan_files::mutate_plan(parent, |p| {
+            let plan = p.as_mut().ok_or("plan gone")?;
+            plan.tasks[0].start();
+            plan.tasks[0].complete(Some("row finished between compactions".to_string()));
+            Ok(())
+        })
+        .await
+        .expect("mutate plan");
+
+        let second = crate::brain::agent::service::AgentService::decorate_compaction_summary(
+            "SUMMARY TWO".to_string(),
+            &opts(Some(parent)),
+        )
+        .await;
+        let brief_of = |doc: &str| {
+            let start = doc.find("## Delegated plan brief").expect("brief block");
+            let end = doc[start..]
+                .find("\n\n## ")
+                .map(|off| start + off)
+                .unwrap_or(doc.len());
+            doc[start..end].to_string()
+        };
+        assert_eq!(
+            brief_of(&first),
+            brief_of(&second),
+            "the invariant half must survive a second compaction byte-identically"
+        );
+        assert!(
+            !first.contains("(1/1 done)") && second.contains("(1/1 done)"),
+            "the live checklist must follow the status change, not the frozen \
+             brief:\nfirst={first}\n\nsecond={second}"
+        );
+
+        // A session with no plan and no delegation gains none of this: the
+        // decoration contract is "absent ⇒ append nothing", which is what keeps
+        // every ordinary session's compaction output unchanged.
+        let untouched = crate::brain::agent::service::AgentService::decorate_compaction_summary(
+            "SUMMARY".to_string(),
+            &CompactionDecorateOpts {
+                session_id: Uuid::new_v4(),
+                plan_session: None,
+                harness: Default::default(),
+                tail_messages: None,
+            },
+        )
+        .await;
+        assert!(
+            untouched.starts_with("SUMMARY"),
+            "decoration must only ever append:\n{untouched}"
+        );
+        assert!(
+            !untouched.contains("Delegated plan brief") && !untouched.contains("PLAN STATE"),
+            "a session with no plan and no delegation must gain no plan block:\n{untouched}"
+        );
+    })
+    .await;
+}

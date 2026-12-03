@@ -23,7 +23,8 @@ pub(crate) mod thinking_trim;
 pub(crate) mod work_status;
 #[allow(unused_imports)] // only used in test code
 pub(crate) use context::{
-    format_editing_reminder, format_plan_reminder, plan_state_block, unresolved_tasks,
+    format_editing_reminder, format_plan_reminder, format_plan_reminder_for, plan_state_block,
+    unresolved_tasks,
 };
 pub(crate) mod child_watchdog;
 pub(crate) mod failure_window;

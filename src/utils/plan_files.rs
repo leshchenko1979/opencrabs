@@ -733,23 +733,41 @@ pub async fn verify_persisted(session_id: Uuid, expected: &PlanDocument) -> Resu
 
 /// Save the plan atomically (temp file + rename), writing the canonical
 /// `"Editing"` / `"Active"` status strings.
+///
+/// A save whose bytes match what is already on disk is a NO-OP: it neither
+/// rewrites the file nor publishes a plan-change event (#1182). Both halves
+/// matter. The write is wasted IO, and the event is worse than wasted — it
+/// wakes every card watcher to re-render a card that cannot have changed,
+/// which is how a fan-out of children turns into a storm of edits. Publishing
+/// only on a real change is what makes "a no-op mutation publishes none" true
+/// at the source, rather than relying on a consumer's signature gate to absorb
+/// it.
 pub async fn save_plan(plan: &PlanDocument) -> std::io::Result<()> {
     let dir = session_dir(plan.session_id).await;
     std::fs::create_dir_all(&dir)?;
     let path = plan_json_path(plan.session_id).await;
     let json = serde_json::to_string_pretty(plan)
         .map_err(|e| std::io::Error::other(format!("serialize plan: {e}")))?;
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, &json)?;
-    std::fs::rename(&tmp, &path)?;
-    // #1182: tell whoever is watching this session that the plan moved. Here,
-    // in the one save everything funnels through, so no verb can forget to
-    // announce itself — a delegated child's `complete` reaches the parent's card
-    // even though the child never touches a channel.
-    publish_plan_change(plan.session_id, PlanChangeKind::Saved);
+    // No-op detection. A read error (missing file, permissions) is NOT treated
+    // as "identical": the write must go ahead so the failure surfaces on the
+    // rename rather than being swallowed as a successful no-op.
+    let unchanged = std::fs::read_to_string(&path)
+        .map(|existing| existing == json)
+        .unwrap_or(false);
+    if !unchanged {
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, &json)?;
+        std::fs::rename(&tmp, &path)?;
+        // #1182: tell whoever is watching this session that the plan moved. Here,
+        // in the one save everything funnels through, so no verb can forget to
+        // announce itself — a delegated child's `complete` reaches the parent's
+        // card even though the child never touches a channel.
+        publish_plan_change(plan.session_id, PlanChangeKind::Saved);
+    }
     // A real plan supersedes any pre-init marker: `plan init` writing the first
     // JSON clears the intent bit so a stale marker can't later resurrect
-    // pre-init after the plan is archived (#569).
+    // pre-init after the plan is archived (#569). Runs on the no-op path too:
+    // the marker is orthogonal to whether the JSON changed.
     let marker = dir.join(format!(".opencrabs_plan_{}.preinit", plan.session_id));
     if marker.exists()
         && let Err(e) = std::fs::remove_file(&marker)
