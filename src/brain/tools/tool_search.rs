@@ -69,7 +69,7 @@ impl Tool for ToolSearchTool {
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": "Plain-words description of what you need to do (e.g. 'send a telegram photo', 'click a button on a web page', 'generate an image', 'create a cron job'). May also be a category: browser, channels, agents, media, system, utility."
+                    "description": "Plain-words description of what you need to do (e.g. 'send a telegram photo', 'click a button on a web page', 'generate an image', 'create a cron job'). May also be a category: browser, channels, media, documents, system, utility."
                 }
             },
             "required": ["query"]
@@ -111,8 +111,8 @@ impl Tool for ToolSearchTool {
         if matches.is_empty() {
             return Ok(ToolResult::success(format!(
                 "No additional tools matched \"{query}\". Your core tools may already cover it; \
-                 otherwise try different words or a category (browser, channels, agents, media, \
-                 system, utility)."
+                 otherwise try different words or a category (browser, channels, media, \
+                 documents, system, utility)."
             )));
         }
 
