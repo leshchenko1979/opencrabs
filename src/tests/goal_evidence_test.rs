@@ -8,7 +8,7 @@
 //! finished.
 
 use crate::brain::agent::service::background_tasks::{BackgroundTaskManager, RunRequest};
-use crate::brain::agent::service::{format_plan_reminder, unresolved_tasks};
+use crate::brain::agent::service::{format_plan_reminder_for, unresolved_tasks};
 use crate::brain::goal::evidence::{GoalEvidence, build_goal_evidence};
 use crate::config::profile::{home_for_profile, with_profile_home_async};
 use crate::tui::plan::{PlanDocument, PlanStatus, PlanTask, TaskStatus, TaskType};
@@ -120,7 +120,7 @@ fn reminder_agrees_with_unresolved_tasks() {
     );
     assert!(unresolved_tasks(&all_resolved).is_empty());
     assert!(
-        format_plan_reminder(&all_resolved).is_none(),
+        format_plan_reminder_for(&all_resolved, None).is_none(),
         "a fully resolved plan must not be reminded"
     );
 
@@ -130,7 +130,7 @@ fn reminder_agrees_with_unresolved_tasks() {
         &[("a", TaskStatus::Completed), ("b", TaskStatus::Pending)],
     );
     assert_eq!(unresolved_tasks(&one_open).len(), 1);
-    assert!(format_plan_reminder(&one_open).is_some());
+    assert!(format_plan_reminder_for(&one_open, None).is_some());
 }
 
 // ---------------------------------------------------------------------------
@@ -294,7 +294,7 @@ async fn editing_plan_is_not_evidence() {
 }
 
 /// The reminder's gate and the evidence pack's gate are the SAME predicate
-/// (#299). `format_plan_reminder` refuses a pre-init plan, so the pack must too
+/// (#299). `format_plan_reminder_for` refuses a pre-init plan, so the pack must too
 /// — otherwise the goal is held open by a plan the reminder deliberately
 /// ignores, and the two consumers disagree about whether work is outstanding.
 #[tokio::test]
@@ -313,7 +313,7 @@ async fn evidence_agrees_with_the_reminder_on_a_pre_init_plan() {
             .await
             .expect("plan loads");
         assert!(
-            format_plan_reminder(&loaded).is_none(),
+            format_plan_reminder_for(&loaded, None).is_none(),
             "the reminder stays silent on a pre-init plan"
         );
 
