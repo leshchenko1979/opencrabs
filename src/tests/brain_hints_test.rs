@@ -375,8 +375,6 @@ fn bash_query_stops_at_a_variable_assignment() {
 
 #[test]
 fn secret_shaped_arguments_never_reach_the_query() {
-    // Word-shaped, so it passes the token rules — redaction is the only guard
-    // left, which is why it is mandatory rather than best effort.
     // The fixture is deliberately SHORT enough to pass `is_query_word` and
     // word-shaped enough to pass the character class, so redaction is the only
     // thing standing between it and the query. A longer or more punctuated
@@ -498,7 +496,7 @@ fn a_miss_query_is_capped_and_redacted() {
     // cap. Anywhere later and the cap would exclude it, and this leg would pass
     // without redaction ever being consulted.
     let leaky = "ghp_abcdefghij0123456789 rejected by the provider";
-    let q2 = query_for_error("http_request", &leaky);
+    let q2 = query_for_error("http_request", leaky);
     assert!(
         !q2.contains("ghp_abcdefghij0123456789"),
         "a secret in an error must never reach the query: {q2}"
