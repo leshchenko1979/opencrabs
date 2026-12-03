@@ -1072,7 +1072,10 @@ impl AgentService {
             }
             PlanModeState::Active => {
                 let plan = plan_files::load_plan(sid).await?;
-                format_plan_reminder(&plan)
+                // The READER is the turn's own session, not the plan's: a
+                // delegated child resolves the parent's plan but must read the
+                // delegate's sentence, not the owner's (#1182).
+                Self::format_plan_reminder_for(&plan, Some(session_id))
             }
         }
     }
@@ -3661,12 +3664,31 @@ pub(crate) async fn plan_state_block(
                     )
                 })
                 .collect();
+            // #1182: the compaction block gets the same reader distinction as
+            // the turn reminder. A delegated child that compacted mid-work must
+            // be told the checklist is ITS pen; the owner must be told who holds
+            // it. Rendering the owner's sentence to the child would tell the
+            // worker to stop driving the plan it was spawned to drive.
+            let delegate_line = match plan.delegated_to.as_ref() {
+                Some(d) if Some(d.session_id) == plan_session => format!(
+                    "\nDelegation: YOU own this checklist (since {}). `start` and `complete` \
+                     it; `init`/`add_tasks`/`approve`/`discard` stay with the owning session.",
+                    d.since.to_rfc3339()
+                ),
+                Some(d) => format!(
+                    "\nDelegation: sub-agent {} owns this checklist since {}; your own \
+                     `start`/`complete` are refused until it finishes or is reclaimed.",
+                    d.session_id,
+                    d.since.to_rfc3339()
+                ),
+                None => String::new(),
+            };
             Some(format!(
                 "## PLAN STATE (harness)\n\
                  State: Active checklist \"{title}\" ({done}/{total} done).{md_line}\n\
                  Checklist:{rows}\n\
                  Next: call plan start (no args) to resurface the in-progress task, \
-                 then continue executing the checklist."
+                 then continue executing the checklist.{delegate_line}"
             ))
         }
     }
@@ -3738,6 +3760,21 @@ pub(crate) fn format_editing_reminder(md_path: Option<std::path::PathBuf>) -> St
 /// or design prose) gets no execution nagging. Pure (no IO) so it's
 /// unit-testable; `active_plan_reminder` does the file load.
 pub(crate) fn format_plan_reminder(plan: &crate::tui::plan::PlanDocument) -> Option<String> {
+    Self::format_plan_reminder_for(plan, None)
+}
+
+/// [`format_plan_reminder`] as rendered FOR a particular reader (#1182).
+///
+/// The delegation line has two readings of the same fact, and rendering the
+/// owner's version to the delegate would be actively wrong: a child told "a
+/// sub-agent owns this checklist, your transitions will be refused" would stop
+/// driving the very plan it was spawned to drive. So `reader_session` decides —
+/// `Some(id)` equal to the recorded delegate gets "this is yours", everyone else
+/// gets the lockout notice, and `None` (a pure/unit caller) gets the owner's.
+pub(crate) fn format_plan_reminder_for(
+    plan: &crate::tui::plan::PlanDocument,
+    reader_session: Option<Uuid>,
+) -> Option<String> {
     use crate::tui::plan::{PlanStatus, TaskStatus};
 
     if plan.status != PlanStatus::Active || plan.pre_init_editing {
@@ -3766,6 +3803,34 @@ pub(crate) fn format_plan_reminder(plan: &crate::tui::plan::PlanDocument) -> Opt
          plan is already displayed to the user by the surface they are reading.\n",
         plan.title
     );
+    // #1182: while a delegated child holds the checklist, the owner cannot
+    // transition it — and a lockout the owner cannot explain reads as a broken
+    // tool. Naming the holder (and the reclaim window) turns a refusal the
+    // model would otherwise retry into a fact it can work with.
+    //
+    // The DELEGATE reads the opposite sentence. It is the one holding the pen,
+    // so telling it "your transitions will be refused" would stop the work this
+    // whole feature exists to enable.
+    if let Some(delegate) = &plan.delegated_to {
+        if reader_session == Some(delegate.session_id) {
+            out.push_str(&format!(
+                "✅ YOU OWN this checklist (delegated since {}). Drive it: `start` the task \
+                 you are on, `complete` it with your verdict, then `start` the next eligible \
+                 one. `init`, `add_tasks`, `approve` and `discard` stay with the owning \
+                 session.\n",
+                delegate.since.to_rfc3339()
+            ));
+        } else {
+            out.push_str(&format!(
+                "⚠️ DELEGATED: sub-agent {} owns this checklist since {} and is driving it. \
+                 Your own `start`/`complete` will be refused until it finishes or its \
+                 heartbeat goes quiet long enough for you to reclaim it; `show_plan` always \
+                 shows current progress.\n",
+                delegate.session_id,
+                delegate.since.to_rfc3339()
+            ));
+        }
+    }
     let mut tasks: Vec<&crate::tui::plan::PlanTask> = plan.tasks.iter().collect();
     tasks.sort_by_key(|t| t.order);
     // Resolve the set of completed/skipped task ids once, so we can name a

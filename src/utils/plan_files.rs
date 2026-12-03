@@ -591,6 +591,69 @@ pub fn plan_card_lock(session_id: Uuid) -> Arc<tokio::sync::Mutex<()>> {
     locks_for(session_id).card.clone()
 }
 
+/// What changed about a session's plan (#1182).
+///
+/// Deliberately channel-agnostic: the plan store must not learn about Telegram,
+/// so this carries a session and a coarse kind and nothing about how a surface
+/// should render it. A consumer that cares re-reads the plan and decides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanChangeKind {
+    /// A plan was created, mutated or approved — re-render the card.
+    Saved,
+    /// A plan's artifacts were removed (discard, archive, legacy migration) —
+    /// the card should go away rather than repaint.
+    Removed,
+}
+
+/// One plan mutation, as published to subscribers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlanChanged {
+    /// The session whose plan changed — NOT necessarily the session that
+    /// changed it. A delegated child mutates its PARENT's plan, and the parent's
+    /// card is the one the user is looking at.
+    pub session: Uuid,
+    pub kind: PlanChangeKind,
+}
+
+/// Subscriber side of the plan-change channel (#1182).
+///
+/// ONE process-wide broadcast rather than a channel per session. The reason is
+/// the consumer, not the producer: the Telegram card refresher must repaint the
+/// card of whichever session changed, and it has no way to know that set in
+/// advance — a per-session channel would force it to hold a subscription for
+/// every session that ever had a plan, and to create one on the fly for every
+/// new one. The event already carries its session, so filtering at the consumer
+/// costs nothing and the producer stays ignorant of who is listening.
+///
+/// Bounded, because these events are worthless once stale: a consumer that
+/// falls behind gets `RecvError::Lagged` and repaints once from the file, which
+/// is the correct recovery and is why the capacity can be small.
+const PLAN_CHANGE_CAPACITY: usize = 64;
+
+fn plan_change_tx() -> &'static tokio::sync::broadcast::Sender<PlanChanged> {
+    static TX: OnceLock<tokio::sync::broadcast::Sender<PlanChanged>> = OnceLock::new();
+    TX.get_or_init(|| tokio::sync::broadcast::channel(PLAN_CHANGE_CAPACITY).0)
+}
+
+/// Subscribe to plan changes for every session.
+///
+/// A publish that happens before any subscriber exists is simply not delivered;
+/// a subscriber must therefore do one unconditional render before waiting, or
+/// it can miss the mutation that landed in between.
+pub fn subscribe_plan_changes() -> tokio::sync::broadcast::Receiver<PlanChanged> {
+    plan_change_tx().subscribe()
+}
+
+/// Publish one plan change. Never fails: `send` errors only when there are no
+/// receivers, and a plan mutation must not fail — or even warn — for want of an
+/// audience.
+pub fn publish_plan_change(session_id: Uuid, kind: PlanChangeKind) {
+    let _ = plan_change_tx().send(PlanChanged {
+        session: session_id,
+        kind,
+    });
+}
+
 /// The single serialised read-modify-write for a session's plan (#506).
 ///
 /// Takes the `state` slot, loads the plan FRESH from disk inside the critical
@@ -679,6 +742,11 @@ pub async fn save_plan(plan: &PlanDocument) -> std::io::Result<()> {
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, &json)?;
     std::fs::rename(&tmp, &path)?;
+    // #1182: tell whoever is watching this session that the plan moved. Here,
+    // in the one save everything funnels through, so no verb can forget to
+    // announce itself — a delegated child's `complete` reaches the parent's card
+    // even though the child never touches a channel.
+    publish_plan_change(plan.session_id, PlanChangeKind::Saved);
     // A real plan supersedes any pre-init marker: `plan init` writing the first
     // JSON clears the intent bit so a stale marker can't later resurrect
     // pre-init after the plan is archived (#569).
@@ -1221,6 +1289,10 @@ pub(crate) async fn remove_plan_files(
         && let Err(e) = std::fs::remove_file(&brief)
     {
         tracing::warn!("Failed to remove plan brief {}: {e}", brief.display());
+    }
+    // #1182: a removed plan is a card that should disappear, not repaint.
+    if let Some(sid) = session_id {
+        publish_plan_change(sid, PlanChangeKind::Removed);
     }
     true
 }
