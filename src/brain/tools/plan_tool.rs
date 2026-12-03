@@ -6,7 +6,8 @@ use super::error::{Result, ToolError};
 use super::r#trait::{Tool, ToolCapability, ToolExecutionContext, ToolResult};
 use crate::brain::tools::subagent::ALWAYS_EXCLUDED;
 use crate::tui::plan::{
-    ApprovalSource, PlanDocument, PlanStatus, PlanTask, TaskDep, TaskScope, TaskStatus, TaskType,
+    ApprovalSource, DelegatedExecutor, DelegationReclaim, PlanDocument, PlanStatus, PlanTask,
+    TaskDep, TaskScope, TaskStatus, TaskType,
 };
 use async_trait::async_trait;
 use chrono::Utc;
@@ -134,6 +135,54 @@ enum PlanOperation {
     },
 }
 
+impl PlanOperation {
+    /// The wire name of this verb, for refusals that must name what was
+    /// refused (#1182). Matches the serde tag so a child can copy it straight
+    /// back out of the message.
+    fn verb(&self) -> &'static str {
+        match self {
+            PlanOperation::Init { .. } => "init",
+            PlanOperation::AddTasks { .. } => "add_tasks",
+            PlanOperation::AddTask { .. } => "add_task",
+            PlanOperation::Start { .. } => "start",
+            PlanOperation::Complete { .. } => "complete",
+            PlanOperation::Approve => "approve",
+            PlanOperation::GrantAutonomy => "grant_autonomy",
+            PlanOperation::RevokeAutonomy => "revoke_autonomy",
+            PlanOperation::Discard => "discard",
+            PlanOperation::ShowPlan { .. } => "show_plan",
+        }
+    }
+
+    /// May a DELEGATED executor (a child handed the whole plan) run this
+    /// verb? (#1182)
+    ///
+    /// The scope is deliberately tiny and the exclusions are the point:
+    ///
+    /// - `approve` and `grant_autonomy` stay with the owner. A child that can
+    ///   approve a design the owner never saw, or grant itself the autonomy to
+    ///   do so, defeats the entire approval gate — this is the single most
+    ///   dangerous verb to hand a sub-agent, so it is refused here rather than
+    ///   relying on the autonomy check to hold.
+    /// - `discard` destroys the plan. The owner's escape hatch must not be
+    ///   reachable by the worker it is escaping.
+    /// - `init` / `add_tasks` / `add_task` change WHAT the plan is. A delegate
+    ///   executes the checklist it was given; reshaping it is the owner's job.
+    /// - `revoke_autonomy` is the owner's own control surface.
+    ///
+    /// Allowed: `show_plan` (read — the whole reason the delegation exists),
+    /// and `start`/`complete` (the transitions the delegate is spawned to
+    /// make).
+    fn delegate_may_run(&self) -> bool {
+        matches!(
+            self,
+            PlanOperation::ShowPlan { .. }
+                | PlanOperation::Start { .. }
+                | PlanOperation::Complete { .. }
+        )
+    }
+}
+
 /// Inline task definition accepted by `init` so a plan and its tasks can be
 /// created in a single call.
 #[derive(Debug, Deserialize, Serialize)]
@@ -161,6 +210,15 @@ pub(crate) fn default_complexity() -> u8 {
 /// read the same default policy.
 fn plan_require_approval_enabled() -> bool {
     crate::utils::plan_files::plan_require_approval_enabled()
+}
+
+/// #1182: how long a whole-plan delegation may go quiet before the owner may
+/// reclaim it. Read per call so a config reload takes effect without a restart,
+/// matching every other `[agent]` plan key.
+fn plan_delegation_stale_secs() -> u64 {
+    crate::config::Config::load()
+        .map(|c| c.agent.plan_delegation_stale_secs)
+        .unwrap_or(900)
 }
 
 fn default_task_type() -> String {
@@ -1732,17 +1790,126 @@ impl Tool for PlanTool {
         let mut plan: Option<PlanDocument> = crate::utils::plan_files::load_plan(plan_sid).await;
         let state = crate::utils::plan_files::plan_mode_state(plan_sid).await;
 
-        // #1195: delegated plan workers have NO plan tool access — not for
-        // mutations, not for reads. They do the assigned work and report the
-        // outcome in their final message; the PARENT session owns every
-        // checklist transition (single-writer invariant).
-        if context.plan_session_override.is_some() {
+        // #1195 / #1182: who may use this tool, and for what.
+        //
+        // A PLAIN worker — an override with no delegation — is the #1195
+        // child: no plan tool at all, reads included. It does the assigned
+        // work and reports; the parent records the verdict.
+        //
+        // A DELEGATE owns the checklist for the duration (#1182), so it gets
+        // a verb scope instead of a wall: reads, plus the two transitions it
+        // was spawned to make. `approve` / `grant_autonomy` / `discard` stay
+        // with the owner — see `PlanOperation::delegate_may_run`.
+        let delegate = context.plan_delegate;
+        if delegate.is_none() && context.plan_session_override.is_some() {
             return Ok(ToolResult::error(
                 "⛔ Plan tool is unavailable to delegated worker sessions. Do the assigned \
                  work with real tool calls, then report the outcome in your final message — \
                  your parent session records the verdict on the checklist."
                     .to_string(),
             ));
+        }
+        if delegate.is_some() && !operation.delegate_may_run() {
+            return Ok(ToolResult::error(format!(
+                "⛔ `{}` is not available to a delegated plan worker.\n\n\
+                 Allowed: `show_plan` (read the checklist), `start` (begin a task), \
+                 `complete` (record a task's verdict).\n\
+                 Refused: init, add_tasks, add_task, approve, grant_autonomy, \
+                 revoke_autonomy, discard — those create, reshape or approve the plan, \
+                 which stays with the session that owns it.",
+                operation.verb()
+            )));
+        }
+
+        // A transition needs a LIVE delegation that still names THIS child. A
+        // reclaimed or superseded delegation gets a named refusal rather than a
+        // write: the plan may have moved on without it (#1182). Reads stay
+        // available — knowing the current state is how a stale child stops
+        // rather than keeps guessing.
+        let is_transition = matches!(
+            &operation,
+            PlanOperation::Start { .. } | PlanOperation::Complete { .. }
+        );
+        if let Some(delegate_id) = delegate
+            && is_transition
+        {
+            match plan.as_ref().and_then(|p| p.delegated_to.clone()) {
+                Some(active) if active.session_id == delegate_id => {
+                    // THE HEARTBEAT (#1182). This is the only place it can be
+                    // taken: a delegate's own successful transition IS its
+                    // proof of life, and `is_stale` measures from here, not
+                    // from the spawn. Without this stamp a delegate that works
+                    // for longer than `plan_delegation_stale_secs` without
+                    // touching the plan gets reclaimed out from under itself
+                    // and loses the work — the exact failure the window exists
+                    // to prevent. Stamped BEFORE the verb runs, so the mutation
+                    // it performs is covered by the fresh heartbeat.
+                    if let Some(current) = plan.as_mut()
+                        && let Some(live) = current.delegated_to.as_mut()
+                        && live.session_id == delegate_id
+                    {
+                        live.heartbeat_at = Utc::now();
+                    }
+                }
+                Some(other) => {
+                    return Ok(ToolResult::error(format!(
+                        "⛔ This plan is delegated to another session ({} since {}), not to \
+                         you. Do read-only work and report your findings in your final \
+                         message; the plan's owner records the verdict.",
+                        other.session_id,
+                        other.since.to_rfc3339()
+                    )));
+                }
+                None => {
+                    return Ok(ToolResult::error(
+                        "⛔ Your delegation no longer holds this plan: it was reclaimed by the \
+                         plan's owner, or never recorded. Do read-only work and report your \
+                         findings in your final message — `show_plan` still shows current \
+                         progress."
+                            .to_string(),
+                    ));
+                }
+            }
+        }
+
+        // #1182 (steps 9 + 10): the OWNER is locked out of transitions while a
+        // live delegation holds the plan, and RECLAIMS it once the delegate's
+        // heartbeat is stale. Without the reclaim a child that dies mid-task
+        // wedges the plan permanently — the owner is locked out and cannot
+        // proceed. `show_plan` and the owner-only verbs stay available in both
+        // arms, so the parent can always SEE progress and can always discard.
+        if delegate.is_none()
+            && context.plan_session_override.is_none()
+            && is_transition
+            && let Some(existing) = plan.as_ref().and_then(|p| p.delegated_to.clone())
+        {
+            let stale_secs = plan_delegation_stale_secs();
+            if existing.is_stale(stale_secs) {
+                if let Some(current) = plan.as_mut() {
+                    current.delegated_to = None;
+                    current.last_reclaim = Some(DelegationReclaim {
+                        session_id: existing.session_id,
+                        at: Utc::now(),
+                    });
+                    current.updated_at = Utc::now();
+                }
+                tracing::warn!(
+                    "Plan {plan_sid}: delegation to {} reclaimed — heartbeat {} older than \
+                     {stale_secs}s",
+                    existing.session_id,
+                    existing.heartbeat_at.to_rfc3339()
+                );
+            } else {
+                return Ok(ToolResult::error(format!(
+                    "⛔ This plan is delegated to sub-agent {} (since {}), which owns its \
+                     checklist until it finishes — or until it goes quiet for {} minutes, \
+                     at which point your next `start`/`complete` reclaims it.\n\
+                     `show_plan` shows current progress in the meantime.",
+                    existing.session_id,
+                    existing.since.to_rfc3339(),
+                    stale_secs.max(1) / 60
+                )));
+            }
         }
 
         let result = match operation {
@@ -2576,11 +2743,28 @@ impl Tool for PlanTool {
                                         .get_task_by_order(order)
                                         .cloned()
                                         .expect("task resolved above");
+                                    // #1182: a delegated spawn gets the whole
+                                    // checklist and the design path in its
+                                    // brief; a plain worker keeps the
+                                    // single-task shape it has always had.
+                                    let md_path =
+                                        crate::utils::plan_files::plan_md_path(plan_sid).await;
+                                    let md_path = if md_path.exists() {
+                                        Some(md_path)
+                                    } else {
+                                        None
+                                    };
+                                    let plan_ctx = WorkerPlanContext {
+                                        plan: current_plan,
+                                        md_path: md_path.as_deref(),
+                                        delegated: context.plan_delegate.is_some(),
+                                    };
                                     let brief = build_worker_brief(
                                         order,
                                         &snapshot,
                                         &context.working_dir(),
                                         &epistemic_task_flags(current_plan.id, order),
+                                        Some(&plan_ctx),
                                     );
                                     // Persist InProgress BEFORE the spawn so
                                     // the worker, the TUI and any observer
@@ -2793,6 +2977,31 @@ impl Tool for PlanTool {
                             "🔒 Ralph Loop receipt binding REJECTED task #{task_order}.\n\n{receipt_msg}"
                         )));
                     }
+                }
+
+                // CAS on the row (#1182): a DELEGATE may only move a task that
+                // it actually STARTED — `InProgress` -> {Completed, Failed,
+                // Skipped}. This is what stops a reclaimed child, or one that
+                // resumed after a long gap, writing over a task somebody else
+                // already finished. The plan lock orders WRITES; it does not
+                // order DECISIONS, so the stale-decision guard has to live
+                // here, against the row's current state.
+                //
+                // The owner has no such restriction: it may complete a Pending
+                // row it did inline, which is the historical behaviour.
+                if delegate.is_some()
+                    && let Some(task) = current_plan.get_task_by_order(task_order)
+                    && !matches!(task.status, TaskStatus::InProgress)
+                {
+                    return Ok(ToolResult::error(format!(
+                        "⛔ Task #{task_order} is '{}', not 'in progress'. A delegated worker \
+                         may only record a verdict for a task it started itself \
+                         (in progress → completed/failed/skipped) — otherwise a stale or \
+                         reclaimed worker could overwrite work it did not do.\n\
+                         Use `start` with task_order={task_order} to claim it first, or \
+                         `show_plan` to see who has.",
+                        task.status
+                    )));
                 }
 
                 let (verb, emoji) = {
@@ -3267,22 +3476,101 @@ pub(crate) fn validate_task_scope(scope: &TaskScope, working_dir: &Path) -> Resu
     Ok(())
 }
 
+/// What a worker brief may say about the plan it is part of (#1182).
+///
+/// `None` (the historical shape) renders the single-task brief with no plan
+/// context at all. `Some` renders the plan title, the live checklist and the
+/// design `.md` path — the difference between a worker that knows its place in
+/// a plan and one that only knows its own paragraph.
+pub(crate) struct WorkerPlanContext<'a> {
+    /// The plan the task belongs to, as it stands at spawn time.
+    pub plan: &'a PlanDocument,
+    /// The design document, when the plan has one. Labelled READ, DO NOT EDIT
+    /// in the brief: a worker that rewrites the design mid-execution is
+    /// editing the contract it was hired to satisfy.
+    pub md_path: Option<&'a Path>,
+    /// True when this child OWNS the checklist (`delegate_plan`), which is
+    /// what flips the brief from "no plan tool" to the verb scope it really
+    /// has.
+    pub delegated: bool,
+}
+
 /// Task brief handed to an isolated plan worker. The child session is
 /// FRESH: this brief plus the parent's plan file is everything it gets —
 /// no parent conversation, never. Keep it self-contained.
+///
+/// The brief is a ONE-SHOT injection into the child's first message, so it is
+/// eaten by the child's first compaction. That is why the durable carriers are
+/// the plan file (re-read through the reminder path) and the invariant half
+/// persisted at spawn — not this text. Here it exists to give the worker a
+/// correct START, including the full checklist, so it never has to guess where
+/// its task sits.
 pub(crate) fn build_worker_brief(
     order: usize,
     task: &PlanTask,
     working_dir: &Path,
     epistemic_note: &str,
+    plan_ctx: Option<&WorkerPlanContext<'_>>,
 ) -> String {
-    let mut brief = format!(
-        "You are a plan-task worker running in a fresh session. You have NO plan tool \
-         access: you do not touch any checklist. Your parent session reads your final \
-         message and records the verdict for you.\n\n\
-         ▶️ Task #{}: {}\n",
-        order, task.title
-    );
+    let delegated = plan_ctx.map(|c| c.delegated).unwrap_or(false);
+    let mut brief = if delegated {
+        format!(
+            "You are a plan worker running in a fresh session. You OWN this plan's \
+             checklist: `show_plan` reads it, `start` claims a task, `complete` records a \
+             verdict for a task you started. You cannot init, add or approve tasks, and \
+             you cannot discard the plan — those stay with the session that owns it.\n\n\
+             ▶️ Task #{}: {}\n",
+            order, task.title
+        )
+    } else {
+        format!(
+            "You are a plan-task worker running in a fresh session. You have NO plan tool \
+             access: you do not touch any checklist. Your parent session reads your final \
+             message and records the verdict for you.\n\n\
+             ▶️ Task #{}: {}\n",
+            order, task.title
+        )
+    };
+
+    // The checklist (#1182). Task names + criteria are small (measured at
+    // 1.2–7.6 KB for 4–14 tasks) so the whole thing is inlined; the design
+    // PROSE is not, and never will be — it is orders of magnitude larger and
+    // would be compacted away anyway.
+    if let Some(ctx) = plan_ctx {
+        let plan = ctx.plan;
+        let done = plan
+            .tasks
+            .iter()
+            .filter(|t| matches!(t.status, TaskStatus::Completed))
+            .count();
+        brief.push_str(&format!(
+            "\nPLAN: {} — {done}/{} done\n",
+            plan.title.trim(),
+            plan.tasks.len()
+        ));
+        if let Some(md) = ctx.md_path {
+            brief.push_str(&format!(
+                "Design document: {} (read it if you need the reasoning; do NOT edit it)\n",
+                md.display()
+            ));
+        }
+        brief.push_str("Checklist:\n");
+        for t in &plan.tasks {
+            // Sibling rows stay ONE LINE each: full text is for the task in
+            // hand. Handing a worker every sibling's description invites it to
+            // re-do a sibling's fix, which is exactly what duplicated work
+            // across a fan-out looks like.
+            let mine = t.order == order;
+            brief.push_str(&format!(
+                "  {} Task #{}: {}{}\n",
+                crate::tui::plan::status_mark(&t.status),
+                t.order,
+                t.title,
+                if mine { "  ← YOURS" } else { "" }
+            ));
+        }
+    }
+
     if !task.description.trim().is_empty() {
         brief.push_str(&format!("\nDescription: {}\n", task.description));
     }
@@ -3358,14 +3646,18 @@ pub(crate) fn build_worker_brief(
     } else {
         "1. Do the work with real tool calls. Verify with real commands before claiming anything.\n"
     };
-    brief.push_str(&format!(
-        "\nRules:\n\
-         {work_rule}\
-         2. You have NO plan tool access. When done, report the outcome in your FINAL MESSAGE: \
+    let plan_rule = if delegated {
+        "2. You OWN this plan's checklist: `start` the task before working on it, and \
+         `complete` it with your verdict when done. Never claim success you did not verify. \
+         You cannot init, add, approve or discard — the owning session does those.\n\
+         3. Work ONLY the task marked YOURS above. Do not pick up a sibling's row.\n"
+    } else {
+        "2. You have NO plan tool access. When done, report the outcome in your FINAL MESSAGE: \
          success or failure plus an honest summary. Never claim success you did not verify; \
          your parent session records the verdict on the checklist.\n\
-         3. Work ONLY this task. Do not start other tasks; do not touch plans at all.\n",
-    ));
+         3. Work ONLY this task. Do not start other tasks; do not touch plans at all.\n"
+    };
+    brief.push_str(&format!("\nRules:\n{work_rule}{plan_rule}"));
     brief
 }
 

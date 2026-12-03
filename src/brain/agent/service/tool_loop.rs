@@ -1936,6 +1936,7 @@ impl AgentService {
         let working_directory = self.get_working_directory_for_session(session_id);
         let (mut context_user_message, recall) = Self::augment_user_message(
             session_id,
+            self.plan_session_override,
             &user_message,
             brain_dir.as_deref(),
             Some(&working_directory),
@@ -2221,6 +2222,7 @@ impl AgentService {
         tool_context.progress_callback = progress_callback.clone();
         tool_context.background_manager = self.background_manager.clone();
         tool_context.plan_session_override = self.plan_session_override;
+        tool_context.plan_delegate = self.plan_delegate;
         tool_context.subagent_manager = self.subagent_manager.clone();
         // Vision resolves the CURRENT provider first (#1318); a tool cannot
         // ask AgentService for it, and this loop has both.

@@ -717,6 +717,11 @@ pub(crate) struct CompactionHarnessAttach {
 /// Session + harness snapshot passed into decoration/finalize (#1019).
 pub(crate) struct CompactionDecorateOpts<'a> {
     pub session_id: Uuid,
+    /// The plan session this turn resolves (#1182): `None` = the session's own
+    /// plan (the normal case), `Some(parent)` = a delegated child, whose
+    /// compaction must carry the OWNER's checklist rather than resolving its
+    /// own fresh session to `NoPlan` and appending nothing at all.
+    pub plan_session: Option<Uuid>,
     pub harness: CompactionHarnessAttach,
     pub tail_messages: Option<&'a [Message]>,
 }
@@ -997,6 +1002,7 @@ impl AgentService {
     /// channel.
     pub(crate) async fn augment_user_message(
         session_id: Uuid,
+        plan_session: Option<Uuid>,
         user_message: &str,
         brain_dir: Option<&std::path::Path>,
         working_dir: Option<&std::path::Path>,
@@ -1015,7 +1021,7 @@ impl AgentService {
 
         let mut out = format!("{time_marker}\n\n{user_message}");
 
-        if let Some(reminder) = Self::active_plan_reminder(session_id).await {
+        if let Some(reminder) = Self::active_plan_reminder(session_id, plan_session).await {
             out.push_str("\n\n");
             out.push_str(&reminder);
         }
@@ -1037,13 +1043,25 @@ impl AgentService {
         (out, recall_summary)
     }
 
-    pub(super) async fn active_plan_reminder(session_id: Uuid) -> Option<String> {
+    /// Plan reminder for the turn (#908 option A, #1182).
+    ///
+    /// `plan_session` is the session whose plan state this turn resolves:
+    /// `None` means the turn's own session (the normal case), `Some(parent)`
+    /// is a delegated child rendering the PARENT's checklist. Without that
+    /// second arm a child resolves its own fresh session to `NoPlan` and gets
+    /// no reminder at all — which is how a delegated worker loses the plan it
+    /// is executing.
+    pub(super) async fn active_plan_reminder(
+        session_id: Uuid,
+        plan_session: Option<Uuid>,
+    ) -> Option<String> {
         use crate::utils::plan_files::{self, PlanModeState};
-        match plan_files::plan_mode_state(session_id).await {
+        let sid = plan_session.unwrap_or(session_id);
+        match plan_files::plan_mode_state(sid).await {
             PlanModeState::NoPlan => None,
             PlanModeState::PreInitEditing => Some(format_editing_reminder(None)),
             PlanModeState::PostInitEditing => {
-                let md = plan_files::plan_md_path(session_id).await;
+                let md = plan_files::plan_md_path(sid).await;
                 // Checklist plans have no design document (#1145): don't
                 // point the reminder at a file that does not exist.
                 Some(if md.exists() {
@@ -1053,7 +1071,7 @@ impl AgentService {
                 })
             }
             PlanModeState::Active => {
-                let plan = plan_files::load_plan(session_id).await?;
+                let plan = plan_files::load_plan(sid).await?;
                 format_plan_reminder(&plan)
             }
         }
@@ -1168,6 +1186,7 @@ impl AgentService {
         // text itself is unchanged.
         let (context_user_message, _recall) = Self::augment_user_message(
             session_id,
+            self.plan_session_override,
             &user_message,
             brain_dir.as_deref(),
             Some(&working_directory),
@@ -1477,6 +1496,7 @@ impl AgentService {
         let tail_messages = context.messages.as_slice();
         let decorate_opts = CompactionDecorateOpts {
             session_id,
+            plan_session: self.plan_session_override,
             harness: CompactionHarnessAttach {
                 subagents: self.subagent_manager.clone(),
                 background: self.background_manager.clone(),
@@ -1670,6 +1690,7 @@ impl AgentService {
 
         let decorate_opts = CompactionDecorateOpts {
             session_id,
+            plan_session: self.plan_session_override,
             harness: CompactionHarnessAttach {
                 subagents: self.subagent_manager.clone(),
                 background: self.background_manager.clone(),
@@ -1764,7 +1785,7 @@ impl AgentService {
         summary: String,
         opts: &CompactionDecorateOpts<'_>,
     ) -> String {
-        let summary = match plan_state_block(opts.session_id).await {
+        let summary = match plan_state_block(opts.session_id, opts.plan_session).await {
             Some(block) => format!("{summary}\n\n{block}"),
             None => summary,
         };
@@ -3516,10 +3537,18 @@ impl AppliedCompaction {
 /// while session plan artifacts exist: state (Editing / Active), the
 /// absolute `.md` path when present, and one line on what to do next.
 /// `None` when the session is NoPlan (no plan chatter in the summary).
-pub(crate) async fn plan_state_block(session_id: Uuid) -> Option<String> {
+pub(crate) async fn plan_state_block(
+    session_id: Uuid,
+    plan_session: Option<Uuid>,
+) -> Option<String> {
     use crate::utils::plan_files::{self, PlanModeState};
-    let md = plan_files::plan_md_path(session_id).await;
-    match plan_files::plan_mode_state(session_id).await {
+    // #1182: a delegated child resolves the OWNER's plan here. This is the leg
+    // that survives compaction — the spawn brief is a one-shot injection into
+    // message history, so the first compaction eats it, while this block is
+    // re-derived from the plan file on every compaction.
+    let sid = plan_session.unwrap_or(session_id);
+    let md = plan_files::plan_md_path(sid).await;
+    match plan_files::plan_mode_state(sid).await {
         PlanModeState::NoPlan => None,
         PlanModeState::PreInitEditing => Some(
             "[PLAN MODE — injected by the harness, not from the user]\n\
@@ -3566,31 +3595,45 @@ pub(crate) async fn plan_state_block(session_id: Uuid) -> Option<String> {
             }
         }
         PlanModeState::Active => {
-            let (title, done, total) = plan_files::load_plan(session_id)
-                .await
-                .map(|p| {
-                    let done = p
-                        .tasks
-                        .iter()
-                        .filter(|t| {
-                            matches!(
-                                t.status,
-                                crate::tui::plan::TaskStatus::Completed
-                                    | crate::tui::plan::TaskStatus::Skipped
-                            )
-                        })
-                        .count();
-                    (p.title, done, p.tasks.len())
+            let plan = plan_files::load_plan(sid).await?;
+            let done = plan
+                .tasks
+                .iter()
+                .filter(|t| {
+                    matches!(
+                        t.status,
+                        crate::tui::plan::TaskStatus::Completed
+                            | crate::tui::plan::TaskStatus::Skipped
+                    )
                 })
-                .unwrap_or_default();
+                .count();
+            let total = plan.tasks.len();
+            let title = plan.title.clone();
             let md_line = if md.exists() {
                 format!("\nPlan document (frozen): {}", md.display())
             } else {
                 String::new()
             };
+            // #1182: the checklist itself, bounded. Task rows run 1.2–7.6 KB
+            // for 4–14 tasks on the live plans measured for this change, so
+            // they inline comfortably; the design PROSE stays a path only,
+            // because that is where the size actually is.
+            let rows: String = plan
+                .tasks
+                .iter()
+                .map(|t| {
+                    format!(
+                        "\n  {} Task #{}: {}",
+                        crate::tui::plan::status_mark(&t.status),
+                        t.order,
+                        t.title
+                    )
+                })
+                .collect();
             Some(format!(
                 "## PLAN STATE (harness)\n\
                  State: Active checklist \"{title}\" ({done}/{total} done).{md_line}\n\
+                 Checklist:{rows}\n\
                  Next: call plan start (no args) to resurface the in-progress task, \
                  then continue executing the checklist."
             ))

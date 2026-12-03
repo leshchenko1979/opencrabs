@@ -2132,6 +2132,18 @@ pub struct AgentConfig {
     #[serde(default)]
     pub plan_worker_allow_write: bool,
 
+    /// How long a whole-plan delegation may go QUIET before the plan's owner
+    /// may reclaim it (#1182). Measured from the delegate's last successful
+    /// `start`/`complete` heartbeat, not from the spawn, so a working child is
+    /// never reclaimed out from under itself.
+    ///
+    /// Default 900s (15 min). The window is a judgement call: too short
+    /// reclaims a child that is thinking, too long wedges the plan behind a
+    /// child that died. `0` disables reclaim entirely (the owner stays locked
+    /// out until the delegate finishes or the plan is discarded).
+    #[serde(default = "default_plan_delegation_stale_secs")]
+    pub plan_delegation_stale_secs: u64,
+
     /// Register the `run_code` tool (#1127): one Python program that chains our
     /// READ-ONLY tools as ordinary functions, so a dependent chain
     /// (`grep` → `read` → `grep`) costs one provider round-trip instead of N.
@@ -2715,6 +2727,13 @@ fn default_plan_auto_start() -> bool {
     false
 }
 
+fn default_plan_delegation_stale_secs() -> u64 {
+    // 15 minutes (#1182). Long enough that a delegate reading a large plan or
+    // running a test suite is never reclaimed mid-thought; short enough that a
+    // child which died does not wedge the plan for the rest of the day.
+    900
+}
+
 fn default_plan_require_approval() -> bool {
     // #20: the plan approval gate is never satisfied by the tool
     // auto-approve policy unless the operator explicitly opts out.
@@ -2757,6 +2776,7 @@ impl Default for AgentConfig {
             plan_require_approval: default_plan_require_approval(),
             plan_worker_allow_nested: false,
             plan_worker_allow_write: false,
+            plan_delegation_stale_secs: default_plan_delegation_stale_secs(),
             codemode_enabled: default_codemode_enabled(),
             codemode_timeout_secs: default_codemode_timeout_secs(),
             auto_update: default_auto_update(),

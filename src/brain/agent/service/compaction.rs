@@ -2684,6 +2684,9 @@ impl AgentService {
         let background_manager = self.background_manager.clone();
         let compaction_messages = messages;
         let tail_for_decorate = compaction_messages.clone();
+        // #1182: read on `&self` BEFORE the summariser closure is built — the
+        // task owns copies, it never borrows the service.
+        let plan_session_for_decorate = self.plan_session_override;
         let attempt_deadline = self.compaction_attempt_deadline(session_id);
         // #138 part 2: the inventory stamp lists the UNION (active ∪ seen).
         // Re-injection below stays active-only on purpose.
@@ -2754,6 +2757,12 @@ impl AgentService {
             // #934 source pin reads this call site by argument name.
             let decorate_opts = super::context::CompactionDecorateOpts {
                 session_id,
+                // #1182: a delegated child's compaction must carry the OWNER's
+                // checklist. Without the override it resolves its own fresh
+                // session, finds `NoPlan`, and appends nothing — so the one
+                // moment the plan is most likely to be lost is the moment it
+                // is guaranteed to be dropped.
+                plan_session: plan_session_for_decorate,
                 harness: super::context::CompactionHarnessAttach {
                     subagents: subagents.clone(),
                     background: background_manager.clone(),
