@@ -95,6 +95,22 @@ pub struct ToolExecutionContext {
     /// plan-driven spawns) resolves against the session's own id.
     pub plan_session_override: Option<Uuid>,
 
+    /// This session OWNS the plan it is working on (#1182) — the other half
+    /// of [`Self::plan_session_override`].
+    ///
+    /// `Some(child_session_id)` means a whole-plan delegation was granted at
+    /// spawn: this session may READ the plan and drive `start`/`complete`,
+    /// and the owning session is locked out of those transitions until the
+    /// delegation ends. `None` (every session except a delegated spawn)
+    /// keeps the historical behaviour where an override is a read-free
+    /// bookkeeping key and the parent owns every transition.
+    ///
+    /// Deliberately code-set, never model-set: like
+    /// [`Self::plan_review_worker`], this is a privilege, so it is stamped by
+    /// the spawn host from a validated input, not read from tool JSON by any
+    /// tool.
+    pub plan_delegate: Option<Uuid>,
+
     /// Sub-agent manager (#908). When present, tools may spawn child
     /// sessions directly — plan `start` uses this for isolated task
     /// execution. `None` on surfaces without sub-agent support.
@@ -180,6 +196,7 @@ impl ToolExecutionContext {
             progress_callback: None,
             background_manager: None,
             plan_session_override: None,
+            plan_delegate: None,
             subagent_manager: None,
             session_provider: None,
             origin_target: None,

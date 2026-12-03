@@ -115,7 +115,11 @@ impl Tool for SpawnAgentTool {
                 },
                 "plan_session": {
                     "type": "string",
-                    "description": "Optional session UUID whose plan state this child operates on (#908). When set, the child's plan tool resolves that session's plan (JSON, design .md, markers, task goal) instead of its own. Plan-driven execution passes the parent session id here so a task worker sees the parent's checklist; the child's own session stays fresh. Omit for normal sub-agents."
+                    "description": "Optional session UUID whose plan state this child RESOLVES (#908). When set, the child's plan tool reads that session's plan files (JSON, design .md, markers) instead of its own — the child's own session stays fresh. This is a state-routing key ONLY: on its own it grants no plan access, and a child spawned with just `plan_session` is refused by the plan tool entirely (it does the work and reports; the parent records the verdict). To actually hand the child the checklist, pass `delegate_plan: true` as well."
+                },
+                "delegate_plan": {
+                    "type": "boolean",
+                    "description": "Hand this child OWNERSHIP of the plan named by `plan_session` (#1182). Requires `plan_session` — without it the spawn is refused with a named error. A delegated child may `show_plan` (read the checklist and its statuses), `start` (claim a task) and `complete` (record a task's verdict, only for a task it started). It may NOT `init`, `add_tasks`, `add_task`, `approve`, `grant_autonomy`, `revoke_autonomy` or `discard` — those stay with the owning session, so no child can approve a design you never saw or shred the plan it was given. While the delegation is live the owning session cannot transition the plan (it is told who holds it); it reclaims control automatically once the child's heartbeat goes quiet for `[agent] plan_delegation_stale_secs` (default 900). Default false: a plain worker that reports and lets the parent tick the boxes."
                 }
             },
             "required": ["prompt"]
@@ -249,6 +253,34 @@ impl Tool for SpawnAgentTool {
             None => None,
         };
 
+        // Whole-plan delegation (#1182): the child OWNS the plan it is handed,
+        // so its `plan` tool may read and drive `start`/`complete` instead of
+        // being refused outright. Only meaningful beside `plan_session` — the
+        // override is what names WHICH plan — so the pairing is validated here
+        // rather than silently ignored: a delegation with no plan to delegate
+        // would otherwise look granted and behave like a plain worker.
+        let delegate_plan = match input.get("delegate_plan") {
+            None | Some(serde_json::Value::Bool(_)) => input
+                .get("delegate_plan")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            Some(_) => {
+                return Ok(ToolResult::error(
+                    "'delegate_plan' must be a boolean (true = this child owns the plan's \
+                     checklist, false = plain worker)"
+                        .to_string(),
+                ));
+            }
+        };
+        if delegate_plan && plan_session_override.is_none() {
+            return Ok(ToolResult::error(
+                "'delegate_plan' requires 'plan_session': there is no plan to delegate \
+                 without a plan session id. Pass the owning session's UUID as \
+                 'plan_session', or drop 'delegate_plan' to spawn a plain worker."
+                    .to_string(),
+            ));
+        }
+
         // Live-child admission cap (#1084). Placed here — after every input
         // check above, and above session creation, the worktree cut and the
         // spawn task: a refusal must cost nothing, and this is the last moment
@@ -309,6 +341,35 @@ impl Tool for SpawnAgentTool {
 
         let child_session_id = child_session.id;
         let agent_id = SubAgentManager::generate_id();
+
+        // Record the delegation on the PLAN (#1182), before the child can run.
+        // The stamp has to exist before the child's first `plan` call, or that
+        // call sees "no delegation recorded" and refuses a child that was
+        // legitimately granted the plan. Stamped through the shared store so
+        // the write is serialised with every other plan mutation.
+        if delegate_plan && let Some(plan_sid) = plan_session_override {
+            let delegate_id = child_session_id;
+            let stamped = crate::utils::plan_files::mutate_plan(plan_sid, move |plan| {
+                let Some(current) = plan.as_mut() else {
+                    return Err(
+                        "cannot delegate: the plan session has no live plan to delegate"
+                            .to_string(),
+                    );
+                };
+                current.delegated_to = Some(crate::tui::plan::DelegatedExecutor::new(delegate_id));
+                current.updated_at = chrono::Utc::now();
+                Ok(())
+            })
+            .await;
+            if let Err(e) = stamped {
+                return Ok(ToolResult::error(format!(
+                    "Could not record the plan delegation: {e}. The child was not started."
+                )));
+            }
+            tracing::info!(
+                "Plan {plan_sid}: delegated to child session {child_session_id} (agent {agent_id})"
+            );
+        }
         // Cut before the child is built so its working directory can point at
         // the new tree from the first turn.
         let worktree = worktree::create(&context.working_dir(), &agent_id);
@@ -497,7 +558,11 @@ impl Tool for SpawnAgentTool {
                             })
                         },
                     )))
-                    .with_plan_session_override(plan_session_override);
+                    .with_plan_session_override(plan_session_override)
+                    // #1182: the child OWNS this plan's checklist. Stamped
+                    // from the validated input above, never read back out of
+                    // tool JSON by the plan tool itself.
+                    .with_plan_delegate(delegate_plan.then_some(child_session_id));
 
             if let Some(brain) = system_brain {
                 agent = agent.with_system_brain(brain);

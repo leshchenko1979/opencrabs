@@ -622,6 +622,12 @@ pub struct AgentService {
     /// checklist while their own session stays fresh. `None` — the normal
     /// case — resolves against the session's own id.
     pub(super) plan_session_override: Option<Uuid>,
+
+    /// This agent OWNS the plan its override resolves (#1182). `Some(child
+    /// session id)` on a whole-plan delegation: the plan tool may read and
+    /// drive `start`/`complete`. `None` keeps the historical rule that an
+    /// override is a read-free bookkeeping key.
+    pub(super) plan_delegate: Option<Uuid>,
 }
 
 /// How long a turn waits for a busy session before giving up (#1085).
@@ -893,6 +899,7 @@ impl AgentService {
             subagent_manager: None,
             channel_manager: None,
             plan_session_override: None,
+            plan_delegate: None,
         }
     }
 
@@ -1493,6 +1500,18 @@ impl AgentService {
     /// default) keeps plan state session-local.
     pub fn with_plan_session_override(mut self, plan_session: Option<Uuid>) -> Self {
         self.plan_session_override = plan_session;
+        self
+    }
+
+    /// Stamp this agent as the OWNER of the plan it resolves (#1182).
+    ///
+    /// The other half of [`Self::with_plan_session_override`]: the override
+    /// names WHICH plan, this names WHO may transition it. A spawned child
+    /// carrying both reads the parent's checklist and drives `start` /
+    /// `complete` on it; without this stamp the override stays a read-free
+    /// bookkeeping key and the plan tool refuses the child outright (#1195).
+    pub fn with_plan_delegate(mut self, delegate: Option<Uuid>) -> Self {
+        self.plan_delegate = delegate;
         self
     }
 

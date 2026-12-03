@@ -762,6 +762,7 @@ async fn documents_block_lists_paths_and_line_counts() {
     let out = {
         let opts = crate::brain::agent::service::context::CompactionDecorateOpts {
             session_id: sid,
+            plan_session: None,
             harness: Default::default(),
             tail_messages: None,
         };
@@ -798,6 +799,7 @@ async fn documents_block_is_absent_when_nothing_was_read() {
     let out = {
         let opts = crate::brain::agent::service::context::CompactionDecorateOpts {
             session_id: sid,
+            plan_session: None,
             harness: Default::default(),
             tail_messages: None,
         };
@@ -819,6 +821,7 @@ async fn documents_block_survives_a_degraded_summary() {
     let out = {
         let opts = crate::brain::agent::service::context::CompactionDecorateOpts {
             session_id: sid,
+            plan_session: None,
             harness: Default::default(),
             tail_messages: None,
         };

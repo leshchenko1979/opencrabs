@@ -508,11 +508,11 @@ async fn editing_reminder_and_plan_state_block_follow_state() {
     in_temp_home(async {
         let sid = Uuid::new_v4();
         // NoPlan: no summary block.
-        assert!(plan_state_block(sid).await.is_none());
+        assert!(plan_state_block(sid, None).await.is_none());
 
         // Pre-init: reminder and block teach init mode='design', never start.
         set_pre_init_editing(sid).await.unwrap();
-        let block = plan_state_block(sid).await.unwrap();
+        let block = plan_state_block(sid, None).await.unwrap();
         assert!(block.contains("Pre-init") && block.contains("mode='design'"));
         let reminder = format_editing_reminder(None);
         assert!(reminder.contains("plan init") && !reminder.contains("operation=\"start\""));
@@ -521,7 +521,7 @@ async fn editing_reminder_and_plan_state_block_follow_state() {
         // Post-init: both carry the absolute .md path and forbid start.
         make_post_init(sid, GOLDEN_MD).await;
         let md = plan_md_path(sid).await.display().to_string();
-        let block = plan_state_block(sid).await.unwrap();
+        let block = plan_state_block(sid, None).await.unwrap();
         assert!(block.contains(&md) && block.contains("No `plan start`"));
         let reminder = format_editing_reminder(Some(plan_md_path(sid).await));
         assert!(reminder.contains(&md));
@@ -532,7 +532,7 @@ async fn editing_reminder_and_plan_state_block_follow_state() {
             try_approve(sid, ApprovalSource::User).await,
             ApproveOutcome::SeedTurn { .. }
         ));
-        let block = plan_state_block(sid).await.unwrap();
+        let block = plan_state_block(sid, None).await.unwrap();
         assert!(block.contains("Active checklist") && block.contains("plan start"));
     })
     .await;

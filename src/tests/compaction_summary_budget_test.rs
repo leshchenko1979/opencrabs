@@ -658,6 +658,7 @@ async fn finalize_bounds_the_decorated_document() {
     let decorated = {
         let opts = crate::brain::agent::service::context::CompactionDecorateOpts {
             session_id: sid,
+            plan_session: None,
             harness: Default::default(),
             tail_messages: None,
         };
@@ -673,6 +674,7 @@ async fn finalize_bounds_the_decorated_document() {
     let out = {
         let opts = crate::brain::agent::service::context::CompactionDecorateOpts {
             session_id: sid,
+            plan_session: None,
             harness: Default::default(),
             tail_messages: None,
         };

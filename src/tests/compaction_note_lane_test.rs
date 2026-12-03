@@ -37,6 +37,7 @@ fn decorate_opts<'a>(
 ) -> CompactionDecorateOpts<'a> {
     CompactionDecorateOpts {
         session_id: sid,
+        plan_session: None,
         harness,
         tail_messages: tail,
     }

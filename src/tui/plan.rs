@@ -288,6 +288,84 @@ pub struct PlanDocument {
     /// mechanical commit receipts. Absent keeps the session-cwd behavior.
     #[serde(default)]
     pub working_directory: Option<String>,
+
+    /// The sub-agent session that currently OWNS this plan's checklist
+    /// (#1182). `None` is the normal case: the session that owns the plan is
+    /// the only writer.
+    ///
+    /// When set, control has been delegated: the delegate may read the plan
+    /// and drive `start`/`complete`, and the owning session is locked out of
+    /// those same transitions until the delegation ends (reclaim on a stale
+    /// heartbeat, or `discard`). `approve`, `grant_autonomy` and `discard`
+    /// stay with the owner in EVERY case — a child approving a design the
+    /// owner never saw is the failure this field must never enable.
+    ///
+    /// Serialised into the existing plan JSON: no new file, no new store, so
+    /// the grant travels with the plan it governs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegated_to: Option<DelegatedExecutor>,
+
+    /// The most recent reclaim of this plan's delegation (#1182).
+    ///
+    /// A reclaim is an OWNER act taken because the delegate went quiet, so it
+    /// must be auditable rather than silent — the child it displaced may still
+    /// be running, and "why did my `complete` stop working" has to have an
+    /// answer on disk. Last-one-wins: this is a receipt, not a log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reclaim: Option<DelegationReclaim>,
+}
+
+/// A recorded reclaim of a plan delegation (#1182): which child lost the
+/// plan, and when the owner took it back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DelegationReclaim {
+    /// The displaced delegate's session id.
+    pub session_id: Uuid,
+    /// When the owner reclaimed.
+    #[serde(default = "default_now")]
+    pub at: DateTime<Utc>,
+}
+
+/// A live whole-plan delegation (#1182): which child owns the checklist,
+/// since when, and how recently it proved it was still working.
+///
+/// `heartbeat_at` is what makes a delegation reclaimable rather than
+/// permanent. A child that dies mid-task leaves the plan locked; the owner's
+/// next `start`/`complete` sees a heartbeat older than
+/// `[agent] plan_delegation_stale_secs` and takes the plan back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DelegatedExecutor {
+    /// The delegated child's own session id — NOT the plan's session.
+    pub session_id: Uuid,
+    /// When the delegation was granted.
+    #[serde(default = "default_now")]
+    pub since: DateTime<Utc>,
+    /// Last successful mutation by the delegate. Staleness is measured from
+    /// here, so a working child is never reclaimed out from under itself.
+    #[serde(default = "default_now")]
+    pub heartbeat_at: DateTime<Utc>,
+}
+
+impl DelegatedExecutor {
+    /// A fresh delegation to `session_id`, stamped now.
+    pub fn new(session_id: Uuid) -> Self {
+        let now = Utc::now();
+        Self {
+            session_id,
+            since: now,
+            heartbeat_at: now,
+        }
+    }
+
+    /// True when this delegation has gone quiet for longer than `stale_secs`.
+    /// A zero window never reclaims (the operator turned the reclaim off).
+    pub fn is_stale(&self, stale_secs: u64) -> bool {
+        if stale_secs == 0 {
+            return false;
+        }
+        let age = Utc::now().signed_duration_since(self.heartbeat_at);
+        age.num_seconds() >= stale_secs as i64
+    }
 }
 
 impl PlanDocument {
@@ -307,6 +385,8 @@ impl PlanDocument {
             pre_init_editing: false,
             pending_approval: false,
             working_directory: None,
+            delegated_to: None,
+            last_reclaim: None,
         }
     }
 

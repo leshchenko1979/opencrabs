@@ -1151,6 +1151,7 @@ async fn worker_brief_is_self_contained() {
             &plan.tasks[0],
             std::path::Path::new("/tmp/work"),
             "\n\nEpistemic flags (1):\n  ⚠ [contradicted] plan:task:1: prior failure",
+            None,
         );
         assert!(brief.contains("Task #1: T1"), "title missing:\n{brief}");
         assert!(brief.contains("Description: D1"), "description missing");
@@ -1190,6 +1191,7 @@ async fn worker_brief_is_self_contained() {
             &bare_task,
             std::path::Path::new("/tmp"),
             "",
+            None,
         );
         assert!(
             !bare.contains("Description:"),
@@ -1595,7 +1597,7 @@ fn worker_brief_renders_task_scope_as_contract() {
         do_not_call: Some(vec!["telegram_send".into()]),
     });
 
-    let brief = build_worker_brief(1, &task, std::path::Path::new("/tmp/work"), "");
+    let brief = build_worker_brief(1, &task, std::path::Path::new("/tmp/work"), "", None);
 
     // The contract header must be present.
     assert!(
