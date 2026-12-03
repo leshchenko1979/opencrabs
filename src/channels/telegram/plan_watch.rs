@@ -30,7 +30,6 @@
 
 use std::sync::Arc;
 use std::sync::Weak;
-use uuid::Uuid;
 
 use crate::brain::agent::AgentService;
 use crate::channels::telegram::TelegramState;
@@ -54,13 +53,11 @@ pub(crate) fn spawn(state: Arc<TelegramState>, agent: Weak<AgentService>) {
                     // spawn, then the verdict), and a fan-out saves once per
                     // child; refreshing per event would spend an API call per
                     // save to land the same final card.
-                    let mut sessions = vec![first];
+                    let mut events = vec![first];
                     while let Ok(next) = rx.try_recv() {
-                        if !sessions.iter().any(|s| s.session == next.session) {
-                            sessions.push(next);
-                        }
+                        events.push(next);
                     }
-                    for event in sessions {
+                    for event in dedupe_sessions(&events) {
                         apply(&state, &agent, event).await;
                     }
                 }
@@ -125,15 +122,23 @@ async fn apply(state: &Arc<TelegramState>, agent: &Weak<AgentService>, event: Pl
     .await;
 }
 
-/// The sessions a batch of events names, in arrival order, deduplicated.
+/// Collapse a burst of events to one action per session.
 ///
-/// Split out from [`apply`] so the collapsing rule — one refresh per session per
-/// burst, first arrival wins — is testable without a bot, a chat, or a plan.
-pub(crate) fn dedupe_sessions(events: &[PlanChanged]) -> Vec<Uuid> {
-    let mut out: Vec<Uuid> = Vec::new();
+/// Two rules, both about landing the FINAL state rather than replaying history:
+/// first arrival fixes the position (so a session's card is touched once), and
+/// the LAST event for that session decides the kind. Last-wins matters because a
+/// burst can end in a removal — a delegated child finishing the last row retires
+/// the plan, so the same session publishes `Saved` then `Removed`. Repainting on
+/// the first event would resurrect a card that the plan file no longer backs.
+///
+/// Split out from [`apply`] so the collapsing rule is testable without a bot, a
+/// chat, or a plan.
+pub(crate) fn dedupe_sessions(events: &[PlanChanged]) -> Vec<PlanChanged> {
+    let mut out: Vec<PlanChanged> = Vec::new();
     for e in events {
-        if !out.contains(&e.session) {
-            out.push(e.session);
+        match out.iter_mut().find(|prev| prev.session == e.session) {
+            Some(prev) => *prev = *e,
+            None => out.push(*e),
         }
     }
     out

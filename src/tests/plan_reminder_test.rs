@@ -93,3 +93,77 @@ fn legacy_active_statuses_map_to_active_and_are_reminded() {
         assert!(format_plan_reminder(&plan).is_some());
     }
 }
+
+// ── #1182: the delegation line has two readers ────────────────────────────
+
+/// A delegated plan renders the LOCKOUT sentence to its owner and the
+/// "this is YOURS" sentence to the delegate. Rendering the owner's version to
+/// the child would tell the worker to stop driving the plan it was spawned to
+/// drive — so the reader, not the plan, picks the sentence.
+#[test]
+fn delegation_line_reads_differently_for_owner_and_delegate() {
+    use crate::brain::agent::service::format_plan_reminder_for;
+    use crate::tui::plan::DelegatedExecutor;
+
+    let delegate = Uuid::new_v4();
+    let owner = Uuid::new_v4();
+    let mut plan = plan_with(PlanStatus::Active, vec![("only task", TaskStatus::Pending)]);
+    plan.delegated_to = Some(DelegatedExecutor::new(delegate));
+
+    // The OWNER: named holder, named consequence, named way out.
+    let owner_view = format_plan_reminder_for(&plan, Some(owner)).expect("owner must be reminded");
+    assert!(
+        owner_view.contains(&delegate.to_string()),
+        "the owner must be told WHICH session holds the plan, got: {owner_view}"
+    );
+    assert!(
+        owner_view.contains("will be refused"),
+        "the owner must be told its transitions are refused, got: {owner_view}"
+    );
+    assert!(
+        !owner_view.contains("YOU OWN this checklist"),
+        "the owner must not be told it owns the delegated checklist, got: {owner_view}"
+    );
+
+    // The DELEGATE: the opposite sentence, and no lockout warning.
+    let delegate_view =
+        format_plan_reminder_for(&plan, Some(delegate)).expect("delegate must be reminded");
+    assert!(
+        delegate_view.contains("YOU OWN this checklist"),
+        "the delegate must be told the checklist is its pen, got: {delegate_view}"
+    );
+    assert!(
+        !delegate_view.contains("will be refused"),
+        "the delegate must NOT be told its own transitions are refused, got: {delegate_view}"
+    );
+
+    // No delegation → neither sentence: the reminder is byte-identical to the
+    // pre-#1182 rendering, which is what keeps every other session unaffected.
+    let plain = plan_with(PlanStatus::Active, vec![("only task", TaskStatus::Pending)]);
+    let plain_view = format_plan_reminder_for(&plain, Some(owner)).expect("reminder");
+    assert!(!plain_view.contains("DELEGATED"));
+    assert!(!plain_view.contains("YOU OWN this checklist"));
+    assert!(!plain_view.contains("Delegat"));
+    assert_eq!(
+        plain_view,
+        format_plan_reminder(&plain).expect("reminder"),
+        "a non-delegated reminder must be identical for every reader"
+    );
+}
+
+/// The owner's view must survive the plan being delegated by a session it has
+/// never heard of (the `None` reader is the pure/unit caller), and must not
+/// silently claim ownership in that case either.
+#[test]
+fn delegation_line_defaults_to_the_owner_sentence() {
+    use crate::brain::agent::service::format_plan_reminder_for;
+    use crate::tui::plan::DelegatedExecutor;
+
+    let mut plan = plan_with(PlanStatus::Active, vec![("only task", TaskStatus::Pending)]);
+    plan.delegated_to = Some(DelegatedExecutor::new(Uuid::new_v4()));
+    let view = format_plan_reminder_for(&plan, None).expect("reminder");
+    assert!(
+        view.contains("DELEGATED"),
+        "an unknown reader must get the owner's lockout sentence, got: {view}"
+    );
+}

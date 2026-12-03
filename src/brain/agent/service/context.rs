@@ -1075,7 +1075,7 @@ impl AgentService {
                 // The READER is the turn's own session, not the plan's: a
                 // delegated child resolves the parent's plan but must read the
                 // delegate's sentence, not the owner's (#1182).
-                Self::format_plan_reminder_for(&plan, Some(session_id))
+                format_plan_reminder_for(&plan, Some(session_id))
             }
         }
     }
@@ -1798,7 +1798,7 @@ impl AgentService {
         // `## 11.` block would be TRIMMABLE — the opposite of the design
         // document's assumption, which was written against an older trimmer.
         let summary = match opts.plan_session {
-            Some(plan_sid) => match Self::delegated_brief_block(plan_sid).await {
+            Some(plan_sid) => match delegated_brief_block(plan_sid).await {
                 Some(block) => format!("{summary}\n\n{block}"),
                 None => summary,
             },
@@ -3669,8 +3669,13 @@ pub(crate) async fn plan_state_block(
             // be told the checklist is ITS pen; the owner must be told who holds
             // it. Rendering the owner's sentence to the child would tell the
             // worker to stop driving the plan it was spawned to drive.
+            //
+            // The comparison is against the READER (`session_id`), never
+            // `plan_session`: a delegate resolves the OWNER's plan, so
+            // `plan_session` is the parent's id and matching on it would hand
+            // the child exactly the sentence meant for its parent.
             let delegate_line = match plan.delegated_to.as_ref() {
-                Some(d) if Some(d.session_id) == plan_session => format!(
+                Some(d) if d.session_id == session_id => format!(
                     "\nDelegation: YOU own this checklist (since {}). `start` and `complete` \
                      it; `init`/`add_tasks`/`approve`/`discard` stay with the owning session.",
                     d.since.to_rfc3339()
@@ -3760,7 +3765,7 @@ pub(crate) fn format_editing_reminder(md_path: Option<std::path::PathBuf>) -> St
 /// or design prose) gets no execution nagging. Pure (no IO) so it's
 /// unit-testable; `active_plan_reminder` does the file load.
 pub(crate) fn format_plan_reminder(plan: &crate::tui::plan::PlanDocument) -> Option<String> {
-    Self::format_plan_reminder_for(plan, None)
+    format_plan_reminder_for(plan, None)
 }
 
 /// [`format_plan_reminder`] as rendered FOR a particular reader (#1182).
