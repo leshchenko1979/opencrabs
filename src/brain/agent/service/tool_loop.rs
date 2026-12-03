@@ -752,7 +752,6 @@ impl AgentService {
     /// A failed call returns `None` without touching the window: it already
     /// gets its own unlimited miss-path hint, and it must not burn one of the
     /// three use-path slots.
-    /// Guidance for the first successful use of `tool_name` in this window.
     ///
     /// `args` is the call's own input (#1180). The query is built from it so a
     /// `bash` call searches for what the command actually does (`git rebase`)
