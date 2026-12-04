@@ -162,6 +162,77 @@ pub async fn remove_plan_brief(session_id: Uuid) {
     }
 }
 
+/// Release a plan delegation because the delegated child's run has ENDED (#1185).
+///
+/// The counterpart of the SET at spawn (`subagent_host::spawn`) and of the
+/// OWNER reclaim in the plan tool. A delegation is a lease on the checklist for
+/// as long as the child is working; the moment the child stops — completed,
+/// failed, stopped by its parent, or cut off by a shutdown — the lease is over
+/// and the owner's `start`/`complete` must be available again.
+///
+/// Before this, the ONLY release was the owner's stale reclaim, so a child that
+/// finished in eight seconds left its parent locked out for the whole
+/// `[agent] plan_delegation_stale_secs` window (900s by default) — while the
+/// tool's own reminder text promised the opposite ("which owns its checklist
+/// until it finishes — or until it goes quiet for N minutes"). Only the second
+/// half was implemented.
+///
+/// Guarded by IDENTITY, not by hope: the delegation is cleared only while it
+/// still names `child_sid`. A child whose plan was already reclaimed — or
+/// handed to a successor — must not take the plan away from whoever holds it
+/// now, so a mismatch is a silent no-op that reports `false`.
+///
+/// Deliberately does NOT stamp `last_reclaim`: that receipt means "the owner
+/// took the plan back because the child went quiet", and a clean finish is not
+/// a reclaim. The invariant brief dies with the delegation, exactly as it does
+/// on the reclaim path — a replayed brief would keep telling compaction
+/// summaries that a session which has finished still owns the plan.
+///
+/// Returns whether a delegation was actually cleared. Errors are logged and
+/// reported as `false`: the caller is settling a child and must not fail
+/// because the plan file could not be written — a lost release costs the owner
+/// the stale window (the pre-#1185 behaviour), not a wedge.
+pub(crate) async fn release_delegation(plan_sid: Uuid, child_sid: Uuid, reason: &str) -> bool {
+    let cleared = mutate_plan(plan_sid, move |plan| {
+        let Some(current) = plan.as_mut() else {
+            return Ok(false);
+        };
+        let holds_it = current
+            .delegated_to
+            .as_ref()
+            .is_some_and(|d| d.session_id == child_sid);
+        if !holds_it {
+            return Ok(false);
+        }
+        current.delegated_to = None;
+        current.updated_at = chrono::Utc::now();
+        Ok(true)
+    })
+    .await;
+
+    match cleared {
+        Ok(true) => {
+            // Redundant with `mutate_plan`'s own drop-on-undelegated hook, and
+            // kept on purpose: this is the one path whose whole contract is
+            // "the brief dies with the delegation", and it must not depend on
+            // a rule enforced elsewhere staying true. Idempotent and free.
+            remove_plan_brief(plan_sid).await;
+            tracing::info!(
+                "Plan {plan_sid}: delegation to {child_sid} released — child finished ({reason})"
+            );
+            true
+        }
+        Ok(false) => {
+            tracing::debug!("Plan {plan_sid}: no delegation to {child_sid} to release ({reason})");
+            false
+        }
+        Err(e) => {
+            tracing::warn!("Plan {plan_sid}: could not release the {child_sid} delegation: {e}");
+            false
+        }
+    }
+}
+
 /// Durable pre-init marker path (resolved write location). Its mere presence
 /// means the session entered Plan-mode intent (`/plan` / soft-nudge) before any
 /// `plan init`. It carries no content — pre-init has no approvable document —
