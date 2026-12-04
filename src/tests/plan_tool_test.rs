@@ -1748,17 +1748,26 @@ async fn a_delegate_completion_announces_the_parent_plan() {
         );
         while rx.try_recv().is_ok() {}
 
-        tool.execute(
-            serde_json::json!({
-                "operation": "complete",
-                "task_order": 1,
-                "action": "success",
-                "output": "child finished row one"
-            }),
-            &child,
-        )
-        .await
-        .unwrap();
+        let completed = tool
+            .execute(
+                serde_json::json!({
+                    "operation": "complete",
+                    "task_order": 1,
+                    "action": "success",
+                    "output": "child finished row one"
+                }),
+                &child,
+            )
+            .await
+            .unwrap();
+        // A refused `complete` saves nothing and so announces nothing, which
+        // would make the emptiness assertion below fail for the wrong reason —
+        // naming the refusal here is what keeps this test about the PUBLISH.
+        assert!(
+            completed.success,
+            "the delegate must be able to record a verdict on the row it claimed: {}",
+            completed.output
+        );
 
         let mut announced = Vec::new();
         while let Ok(e) = rx.try_recv() {
