@@ -183,6 +183,27 @@ pub(crate) fn append_skill_stamp_with(
     text
 }
 
+/// #1190: count-only receipt that the session-context store survived the
+/// compaction. States counts, never content — the store is unbounded and the
+/// prompt must stay additive between compactions. An all-zero store produces
+/// NO stamp (zero marginal tokens for sessions that never used the tool).
+///
+/// Why it matters: the store is keyed by the session id, which a compaction
+/// does not change, so the file survives — but nothing re-surfaced it, leaving
+/// it write-only. This line is the way back: `session_context`
+/// operation="summary".
+pub fn context_store_stamp(
+    prompts: &CompactionPrompts,
+    facts: usize,
+    decisions: usize,
+    variables: usize,
+) -> String {
+    if facts == 0 && decisions == 0 && variables == 0 {
+        return String::new();
+    }
+    prompts.context_store_stamp(facts, decisions, variables)
+}
+
 /// #1106: the compaction-time budget receipt, appended to the continuation
 /// prompt when the retained set was over budget and something was dropped.
 ///

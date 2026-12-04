@@ -173,6 +173,38 @@ fn get_store_path(context: &ToolExecutionContext) -> PathBuf {
     dir.join(format!("context_{}.json", context.session_id))
 }
 
+/// #1190: the store path for a session, for readers outside this tool.
+///
+/// Unlike [`get_store_path`] this does not create the directory: it is a
+/// read-side path, and the compaction continuation must never have a
+/// filesystem side effect on its account.
+pub(crate) fn store_path_for(session_id: &str) -> PathBuf {
+    crate::config::opencrabs_home()
+        .join("agents")
+        .join("session")
+        .join(format!("context_{session_id}.json"))
+}
+
+/// #1190: `(facts, decisions, variables)` counts for a session's store.
+///
+/// A missing or unparseable file yields `(0, 0, 0)` — never an error, because
+/// this rides the compaction continuation path and must not be able to fail a
+/// compaction. Counts only, never content: the store is unbounded.
+pub(crate) fn summary_counts(session_id: &str) -> (usize, usize, usize) {
+    let path = store_path_for(session_id);
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return (0, 0, 0);
+    };
+    let Ok(store) = serde_json::from_str::<ContextStore>(&text) else {
+        return (0, 0, 0);
+    };
+    (
+        store.facts.len(),
+        store.decisions.len(),
+        store.variables.len(),
+    )
+}
+
 #[async_trait]
 impl Tool for ContextTool {
     fn name(&self) -> &str {

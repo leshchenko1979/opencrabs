@@ -75,6 +75,19 @@ const BUDGET_PLACEHOLDER: &str = "summary_budget_tokens";
 /// The placeholder carried by `continuation.shared.skill_stamp`.
 const SKILL_STAMP_PLACEHOLDER: &str = "skills";
 
+/// The placeholders carried by `continuation.shared.context_store_stamp`
+/// (#1190). Each is a COUNT, never content: the session-context store is
+/// unbounded, and the continuation prompt must stay additive between
+/// compactions with no variable-size growth.
+const CONTEXT_STORE_FACTS: &str = "facts";
+const CONTEXT_STORE_DECISIONS: &str = "decisions";
+const CONTEXT_STORE_VARIABLES: &str = "variables";
+const CONTEXT_STORE_PLACEHOLDERS: [&str; 3] = [
+    CONTEXT_STORE_FACTS,
+    CONTEXT_STORE_DECISIONS,
+    CONTEXT_STORE_VARIABLES,
+];
+
 /// Where the prompt set in hand came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum Source {
@@ -161,6 +174,17 @@ pub(crate) struct SharedSuffixes {
     pub approval_tail: String,
     /// The #125 skill-inventory stamp — carries `{skills}`.
     pub skill_stamp: String,
+    /// #1190 count-only receipt that the session-context store survived the
+    /// compaction — carries `{facts}`, `{decisions}`, `{variables}`.
+    ///
+    /// `#[serde(default)]` is load-bearing: this struct is
+    /// `deny_unknown_fields` with no other defaults, so without it every
+    /// existing profile override (which predates this key) fails to parse and
+    /// `load` falls back wholesale to the compiled-in default, silently
+    /// discarding the operator's customisations. With the attribute an old
+    /// override keeps working and the stamp simply renders empty.
+    #[serde(default)]
+    pub context_store_stamp: String,
 }
 
 /// `[continuation]`
@@ -334,6 +358,7 @@ impl CompactionPrompts {
     /// 18. `continuation.shared.session_recovery_active`
     /// 19. `continuation.shared.approval_tail`
     /// 20. `continuation.shared.skill_stamp`
+    /// 21. `continuation.shared.context_store_stamp`
     ///
     /// `meta.description` is excluded: it is documentation, not prompt text.
     pub(crate) fn fingerprint(&self) -> String {
@@ -367,6 +392,7 @@ impl CompactionPrompts {
         feed(&mut h, &self.continuation.shared.session_recovery_active);
         feed(&mut h, &self.continuation.shared.approval_tail);
         feed(&mut h, &self.continuation.shared.skill_stamp);
+        feed(&mut h, &self.continuation.shared.context_store_stamp);
         format!("{:x}", h.finalize())
     }
 
@@ -391,6 +417,11 @@ impl CompactionPrompts {
     /// body's placeholder set exactly [`BODY_PLACEHOLDERS`], the budget
     /// directive's `{summary_budget_tokens}`, and the skill stamp's
     /// `{skills}`. Each failure names the offending key or token.
+    ///
+    /// #1190: the context-store stamp is the ONE optional key. It may be
+    /// absent (a pre-#1190 override, `#[serde(default)]`) and, when present,
+    /// may carry only the three count placeholders — but it is never
+    /// *required* to be non-empty, since an empty stamp is the intended no-op.
     pub(crate) fn validate(&self) -> Result<(), String> {
         if self.meta.version == 0 {
             return Err("meta.version is missing or 0".to_string());
@@ -454,36 +485,55 @@ impl CompactionPrompts {
         if !empty.is_empty() {
             return Err(format!("empty required key(s): {}", empty.join(", ")));
         }
-        let shared: [(&str, &str); 6] = [
+        // Known `[continuation.shared]` keys, each with whether it is REQUIRED
+        // to be non-empty. The #1190 context-store stamp is the one OPTIONAL
+        // entry: an override written before #1190 omits it (`#[serde(default)]`
+        // makes it empty) and an empty stamp is the intended no-op — a session
+        // that never used `session_context` gets zero extra tokens. Requiring
+        // it would make every pre-#1190 override fall back wholesale to the
+        // compiled-in default, the exact silent discard `#[serde(default)]`
+        // exists to prevent.
+        let shared: [(&str, &str, bool); 7] = [
             (
                 "continuation.shared.obligation_status",
                 &self.continuation.shared.obligation_status,
+                true,
             ),
             (
                 "continuation.shared.session_recovery_noplan",
                 &self.continuation.shared.session_recovery_noplan,
+                true,
             ),
             (
                 "continuation.shared.session_recovery_editing",
                 &self.continuation.shared.session_recovery_editing,
+                true,
             ),
             (
                 "continuation.shared.session_recovery_active",
                 &self.continuation.shared.session_recovery_active,
+                true,
             ),
             (
                 "continuation.shared.approval_tail",
                 &self.continuation.shared.approval_tail,
+                true,
             ),
             (
                 "continuation.shared.skill_stamp",
                 &self.continuation.shared.skill_stamp,
+                true,
+            ),
+            (
+                "continuation.shared.context_store_stamp",
+                &self.continuation.shared.context_store_stamp,
+                false,
             ),
         ];
         let empty: Vec<&str> = shared
             .iter()
-            .filter(|(_, v)| v.trim().is_empty())
-            .map(|(k, _)| *k)
+            .filter(|(_, v, required)| *required && v.trim().is_empty())
+            .map(|(k, _, _)| *k)
             .collect();
         if !empty.is_empty() {
             return Err(format!("empty required key(s): {}", empty.join(", ")));
@@ -535,6 +585,33 @@ impl CompactionPrompts {
             return Err(format!(
                 "continuation.shared.skill_stamp must carry exactly `{{{SKILL_STAMP_PLACEHOLDER}}}`, found {stamp:?}"
             ));
+        }
+
+        // #1190: optional key. An empty template is the intended no-op (a
+        // pre-#1190 override omits it, `#[serde(default)]` makes it empty), so
+        // validate only when the operator supplied text. Any `{token}` it
+        // carries must be one of the three counts — a typo would otherwise
+        // render literally into the prompt.
+        if !self
+            .continuation
+            .shared
+            .context_store_stamp
+            .trim()
+            .is_empty()
+        {
+            let store = placeholder_tokens(&self.continuation.shared.context_store_stamp)
+                .map_err(|e| format!("continuation.shared.context_store_stamp: {e}"))?;
+            let unknown: Vec<&str> = store
+                .iter()
+                .map(String::as_str)
+                .filter(|t| !CONTEXT_STORE_PLACEHOLDERS.contains(t))
+                .collect();
+            if !unknown.is_empty() {
+                return Err(format!(
+                    "continuation.shared.context_store_stamp has unknown placeholder(s) \
+                     {unknown:?}; known: {CONTEXT_STORE_PLACEHOLDERS:?}"
+                ));
+            }
         }
 
         Ok(())
@@ -692,6 +769,31 @@ impl CompactionPrompts {
         render(
             &self.continuation.shared.skill_stamp,
             &[(SKILL_STAMP_PLACEHOLDER, names)],
+        )
+    }
+
+    /// #1190: the session-context store receipt with the three counts
+    /// substituted.
+    ///
+    /// An empty template — an override written before #1190, or a profile
+    /// that never customised it — renders to an empty string, which is the
+    /// intended no-op.
+    pub(crate) fn context_store_stamp(
+        &self,
+        facts: usize,
+        decisions: usize,
+        variables: usize,
+    ) -> String {
+        let facts = facts.to_string();
+        let decisions = decisions.to_string();
+        let variables = variables.to_string();
+        render(
+            &self.continuation.shared.context_store_stamp,
+            &[
+                (CONTEXT_STORE_FACTS, facts.as_str()),
+                (CONTEXT_STORE_DECISIONS, decisions.as_str()),
+                (CONTEXT_STORE_VARIABLES, variables.as_str()),
+            ],
         )
     }
 }

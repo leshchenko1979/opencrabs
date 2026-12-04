@@ -825,6 +825,26 @@ impl AgentService {
             ),
             &skills,
         );
+        // #1190: the session-context store is keyed by the session id, which a
+        // compaction does not change — so the store survives, but nothing
+        // re-surfaced it and it was write-only after a compaction. This is the
+        // count-only receipt that points back at it: fixed size, states counts
+        // and never content (the store is unbounded, and the prompt must stay
+        // additive between compactions).
+        //
+        // The prompt set is loaded only when there is something to say: an
+        // all-zero store appends nothing, so the common case — a session that
+        // never used `session_context` — pays neither a file read nor tokens.
+        let (facts, decisions, variables) =
+            crate::brain::tools::context::summary_counts(&session_id.to_string());
+        if facts + decisions + variables > 0 {
+            let prompts = super::prompt_file::CompactionPrompts::load(
+                &crate::config::profile::resolve_profile_home(),
+            );
+            text.push_str(&super::compaction_prompts::context_store_stamp(
+                &prompts, facts, decisions, variables,
+            ));
+        }
         // #1106: the enforcement's own receipt, appended only when it actually
         // shed something. It states what the APPLY did — measured, budget, what
         // went — never what the manifest asked for (#1099: a card claimed a
