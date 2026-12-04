@@ -632,6 +632,12 @@ impl Tool for SpawnAgentTool {
             &stacked[notes_len..]
         );
 
+        // #1185: the plan whose delegation this child must RELEASE when it
+        // exits, gated exactly like the SET above — a delegation that was never
+        // stamped has nothing to release, so a plain worker carries `None` and
+        // the runtime's settle block does no plan I/O at all.
+        let plan_session = plan_session_override.filter(|_| delegate_plan);
+
         // Everything below this line is the RUNTIME's job (#1111): the durable
         // status record, roster registration before the task starts, the
         // prompt → wait → prompt loop, and the single settle on every exit.
@@ -654,6 +660,7 @@ impl Tool for SpawnAgentTool {
                 worktree,
                 model_override,
                 agent_id: agent_id.clone(),
+                plan_session,
                 cancel_token,
                 input_tx,
                 input_rx,

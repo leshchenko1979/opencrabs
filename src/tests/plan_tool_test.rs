@@ -18,7 +18,7 @@ use crate::brain::tools::plan_tool::{
 };
 use crate::brain::tools::{Tool, ToolExecutionContext};
 use crate::config::profile::{home_for_profile, with_profile_home_async};
-use crate::utils::plan_files::load_plan;
+use crate::utils::plan_files::{load_plan, release_delegation};
 use std::path::PathBuf;
 use tempfile::TempDir;
 
@@ -1585,6 +1585,168 @@ async fn delegate_cannot_complete_a_task_it_did_not_start() {
             plan.tasks[1].status,
             crate::tui::plan::TaskStatus::Pending,
             "no other row may be touched"
+        );
+    })
+    .await;
+}
+
+// ── #1185: a finished child RELEASES its delegation ────────────────────────
+
+/// THE defect (#1185): a child that finishes normally must hand the plan back.
+///
+/// Before this, `delegated_to` was cleared ONLY by the owner's stale reclaim,
+/// so a child that finished in eight seconds left its parent locked out of
+/// `plan start`/`complete` for the whole `[agent] plan_delegation_stale_secs`
+/// window (900s by default) — while the tool's own reminder text promised the
+/// child "owns its checklist until it finishes". Only the second half existed.
+///
+/// This is the DISCRIMINATING test: the delegation here is FRESH (0s old, i.e.
+/// not stale by any window), so the owner can only transition if the release
+/// itself cleared it. With the bug the owner is refused, because nothing but
+/// a stale reclaim could take the plan back.
+#[tokio::test]
+async fn finished_delegate_releases_the_plan_for_the_owner() {
+    in_temp_home(async {
+        let tool = PlanTool;
+        let owner = setup_plan_with_tasks(&tool, 2).await;
+        let parent_sid = owner.session_id;
+        let child_sid = uuid::Uuid::new_v4();
+        // FRESH heartbeat: nothing here is reclaimable, so only an explicit
+        // release can free the plan.
+        stamp_delegation(parent_sid, child_sid, 0).await;
+
+        // Precondition: the owner IS locked out while the child works. Without
+        // this the test would pass against a build that never delegated at all.
+        let refused = tool
+            .execute(
+                serde_json::json!({
+                    "operation": "complete",
+                    "task_order": 1,
+                    "action": "success"
+                }),
+                &owner,
+            )
+            .await
+            .unwrap();
+        assert!(
+            !refused.success,
+            "precondition: a live delegation must lock the owner out: {refused:?}"
+        );
+
+        // The child finishes. This is the call the settle block makes on every
+        // exit arm (#1185).
+        let released = release_delegation(parent_sid, child_sid, "completed").await;
+        assert!(
+            released,
+            "the release must report that it cleared a delegation"
+        );
+
+        let plan = crate::utils::plan_files::load_plan(parent_sid)
+            .await
+            .expect("plan must survive the release");
+        assert!(
+            plan.delegated_to.is_none(),
+            "a finished child's delegation must be cleared"
+        );
+        assert!(
+            plan.last_reclaim.is_none(),
+            "a clean finish is NOT a reclaim — no receipt may be written"
+        );
+
+        // The owner is free IMMEDIATELY, on a heartbeat that is 0s old — no
+        // 900s window, no reclaim.
+        let completed = tool
+            .execute(
+                serde_json::json!({
+                    "operation": "complete",
+                    "task_order": 1,
+                    "action": "success",
+                    "output": "owner took over after the child finished"
+                }),
+                &owner,
+            )
+            .await
+            .unwrap();
+        assert!(
+            completed.success,
+            "the owner must be able to transition right after the release: {completed:?}"
+        );
+        let plan = crate::utils::plan_files::load_plan(parent_sid)
+            .await
+            .unwrap();
+        assert_eq!(
+            plan.tasks[0].status,
+            crate::tui::plan::TaskStatus::Completed,
+            "the owner's transition must land"
+        );
+        assert!(
+            plan.last_reclaim.is_none(),
+            "the owner's transition must not have needed a reclaim"
+        );
+    })
+    .await;
+}
+
+/// The release kills the delegation's invariant brief along with it, exactly as
+/// the reclaim path does: a brief that outlived its delegation would keep
+/// telling compaction summaries that a finished session still owns the plan
+/// (#1185, same invariant as #1182 step 6).
+#[tokio::test]
+async fn releasing_the_delegation_removes_the_brief() {
+    in_temp_home(async {
+        let owner = setup_plan_with_tasks(&PlanTool, 2).await;
+        let parent_sid = owner.session_id;
+        let child_sid = uuid::Uuid::new_v4();
+        stamp_delegation(parent_sid, child_sid, 0).await;
+        crate::utils::plan_files::write_plan_brief(parent_sid, "INVARIANT BRIEF")
+            .await
+            .expect("write brief");
+        assert!(
+            crate::utils::plan_files::read_plan_brief(parent_sid)
+                .await
+                .is_some(),
+            "precondition: the brief exists before the release"
+        );
+
+        release_delegation(parent_sid, child_sid, "completed").await;
+
+        assert!(
+            crate::utils::plan_files::read_plan_brief(parent_sid)
+                .await
+                .is_none(),
+            "the released delegation's brief must be deleted with it"
+        );
+    })
+    .await;
+}
+
+/// NEGATIVE CONTROL (#1185): the release is guarded by identity, so a child
+/// that is NOT the recorded delegate cannot take the plan away from the one
+/// that holds it. A superseded child — or one whose delegation was already
+/// reclaimed — settles long after the plan moved on, and clearing on its word
+/// would silently unlock a plan somebody else is driving.
+#[tokio::test]
+async fn release_from_a_non_delegate_leaves_the_delegation_untouched() {
+    in_temp_home(async {
+        let owner = setup_plan_with_tasks(&PlanTool, 2).await;
+        let parent_sid = owner.session_id;
+        let holder = uuid::Uuid::new_v4();
+        let impostor = uuid::Uuid::new_v4();
+        stamp_delegation(parent_sid, holder, 0).await;
+
+        let released = release_delegation(parent_sid, impostor, "completed").await;
+        assert!(
+            !released,
+            "a child that does not hold the delegation must not release it"
+        );
+
+        let plan = crate::utils::plan_files::load_plan(parent_sid)
+            .await
+            .unwrap();
+        assert_eq!(
+            plan.delegated_to.as_ref().map(|d| d.session_id),
+            Some(holder),
+            "the real delegate's delegation must survive a stranger's release"
         );
     })
     .await;

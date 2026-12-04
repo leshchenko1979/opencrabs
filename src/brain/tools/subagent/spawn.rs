@@ -28,6 +28,7 @@ use super::runner::{ChildRunner, ChildTurn};
 use super::worktree::SubagentWorktree;
 use crate::brain::agent::error::AgentError;
 use crate::brain::agent::service::work_status::{AgentGrant, WorkStatus};
+use crate::utils::plan_files::release_delegation;
 use futures::FutureExt;
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -543,6 +544,15 @@ pub struct ChildLaunch {
     pub model_override: Option<String>,
     /// The agent id the host half already minted and returned to the caller.
     pub agent_id: String,
+    /// The plan session this child was delegated (#1182), or `None` for a plain
+    /// worker (#1185).
+    ///
+    /// The run loop needs it to RELEASE the delegation when the child exits.
+    /// The lease used to end only when the owner's stale reclaim fired, so a
+    /// child that finished in seconds left its parent locked out of `plan
+    /// start`/`complete` for the whole stale window. A plain `Option<Uuid>`:
+    /// no tool type crosses the seam (#1118).
+    pub plan_session: Option<uuid::Uuid>,
     /// Cancel token shared with the roster entry.
     pub cancel_token: CancellationToken,
     /// The input channel the roster entry will expose.
@@ -574,6 +584,7 @@ pub fn launch_child(manager: Arc<SubAgentManager>, launch: ChildLaunch) -> Resul
         worktree,
         model_override,
         agent_id,
+        plan_session,
         cancel_token,
         input_tx,
         input_rx,
@@ -678,6 +689,11 @@ pub fn launch_child(manager: Arc<SubAgentManager>, launch: ChildLaunch) -> Resul
     let guard_agent_id = agent_id_clone.clone();
     let guard_label = label_clone.clone();
     let guard_cancel = cancel_clone.clone();
+    // #1185: the plan this child may hold, so the PANIC guard below can release
+    // it too. A child that panics never reaches the exit block's release, and
+    // leaving the owner locked out for the stale window after a crash is the
+    // same defect by another route.
+    let guard_plan_session = plan_session;
 
     let handle = tokio::spawn(async move {
         // Catch an unwind around the WHOLE body (#1090). `catch_unwind` on
@@ -915,6 +931,32 @@ pub fn launch_child(manager: Arc<SubAgentManager>, launch: ChildLaunch) -> Resul
         // disagree about what a shutdown kill leaves on disk.
         let exit = super::exit::TurnExit::classify(&cancel_clone);
 
+        // #1185: the delegation dies with the CHILD, not with the stale window.
+        //
+        // A delegation is a lease on the owner's checklist for as long as the
+        // child is working. It was SET at spawn and — before this — cleared
+        // only by the owner's stale reclaim, so a child that finished in eight
+        // seconds kept its parent locked out of `plan start`/`complete` for the
+        // full `[agent] plan_delegation_stale_secs` window (900s default).
+        //
+        // ONE release here, above the `match`, rather than four copies in the
+        // arms: every exit below this line — completed, failed, stopped, cut
+        // off — means the child is no longer working, and in all of them the
+        // owner must get the plan back. `release_delegation` itself is guarded
+        // by identity (it clears only a delegation still naming THIS child) and
+        // skips `last_reclaim`, so a clean finish is not recorded as a reclaim.
+        if let Some(plan_sid) = plan_session {
+            let reason = match exit {
+                super::exit::TurnExit::Stopped => "stopped by its parent",
+                super::exit::TurnExit::CutOff => "cut off by daemon shutdown",
+                super::exit::TurnExit::NotCancelled => match &outcome {
+                    Ok(_) => "completed",
+                    Err(_) => "failed",
+                },
+            };
+            release_delegation(plan_sid, child_session_id, reason).await;
+        }
+
         // Return the tree, unless the child left work in it. A tree with
         // a commit or an uncommitted edit survives: discarding a child's
         // work silently would be worse than the collisions the isolation
@@ -1060,6 +1102,12 @@ pub fn launch_child(manager: Arc<SubAgentManager>, launch: ChildLaunch) -> Resul
                 is_deliberate_stop(&guard_cancel),
                 payload.as_ref(),
             );
+            // #1185: the exit block's release was skipped with it. Same guarded
+            // helper, so a delegation already reclaimed — or held by somebody
+            // else — is left alone.
+            if let Some(plan_sid) = guard_plan_session {
+                release_delegation(plan_sid, child_session_id, "panicked").await;
+            }
         }
     });
 
