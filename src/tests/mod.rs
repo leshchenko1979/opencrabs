@@ -568,6 +568,7 @@ pub mod session_search_tokenized_test;
 pub mod sessions_parent_session_id_test;
 pub mod shutdown_recovery_row_test;
 pub mod sqlite_maintenance_test;
+pub mod sqlite_test;
 #[cfg(feature = "telegram")]
 #[cfg(feature = "telegram")]
 pub mod start_gate_allowed_user_test;

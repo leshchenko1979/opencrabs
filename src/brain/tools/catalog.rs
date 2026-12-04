@@ -97,6 +97,17 @@ pub const CORE_TOOLS: &[&str] = &[
     // `EXTENDED_TOOL_INVENTORY`: a core name appearing in the extended
     // inventory is a contradiction the inventory test rejects.
     "git_gh",
+    // Read-only SQL over a SQLite database — the third member of the CODEMODE
+    // block (`run_code`, `git_gh`, `sqlite`), the three registered only under
+    // `codemode_enabled`. It is here for the strongest reason of the three:
+    // monty carries no C-extension modules, so `import sqlite3` is structurally
+    // impossible and this binding is the ONLY route to a database from inside a
+    // program. A tool that is the sole route to a capability must never cost a
+    // `tool_search` round-trip to discover. Absent from
+    // `EXTENDED_TOOL_INVENTORY` for the same reason as its two neighbours: a
+    // core name in the extended inventory is the contradiction
+    // `tool_inventory_names_are_extended_not_core` rejects.
+    "sqlite",
     // #852: a sub-agent's only channel back to its parent. Core because the
     // child registry gets it from `build_child_registry` with no `tool_search`
     // round-trip available in a headless one-shot turn; a name that is not in

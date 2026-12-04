@@ -16,6 +16,7 @@ pub(crate) mod r#trait;
 
 pub mod fuzzy;
 pub mod git_gh;
+pub mod sqlite;
 pub mod tool_name_heal;
 // Tool implementations - Phase 1: Essential File Operations
 pub mod bash;

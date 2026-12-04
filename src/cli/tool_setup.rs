@@ -91,6 +91,14 @@ pub(crate) fn register_core_agent_tools(
         // value is being callable from a program without a `tool_search` round
         // trip. A host with codemode off has no program to bind it into.
         tool_registry.register(Arc::new(crate::brain::tools::git_gh::GitGhTool));
+        // Read-only SQL over a SQLite database, for the same reason and under
+        // the same gate. This one is not a convenience: the sandbox has no
+        // `import sqlite3` (monty carries no C-extension modules), so without
+        // this binding a program has no route to a database at all. It must be
+        // REGISTERED — not merely constructible — because the always-bound tier
+        // is resolved by name in a real session, and `a_read_only_child_loses_
+        // run_code` asserts a child keeps every always-bound tool it declares.
+        tool_registry.register(Arc::new(crate::brain::tools::sqlite::SqliteTool));
     }
     tool_registry.register(Arc::new(NotebookEditTool));
     tool_registry.register(Arc::new(DocParserTool));

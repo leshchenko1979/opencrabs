@@ -225,7 +225,7 @@ fn the_maximum_set_is_the_union_of_its_three_tiers() {
     }
 
     // The counts, stated once so a widening is visible in the diff of this test.
-    assert_eq!(ALWAYS_BOUND_TOOL_NAMES.len(), 7, "always-bound tier");
+    assert_eq!(ALWAYS_BOUND_TOOL_NAMES.len(), 8, "always-bound tier");
     assert_eq!(REGISTRY_BOUND_TOOL_NAMES.len(), 8, "registry tier");
     assert_eq!(WRITER_BOUND_TOOL_NAMES.len(), 3, "writer tier");
     assert_eq!(
@@ -233,7 +233,7 @@ fn the_maximum_set_is_the_union_of_its_three_tiers() {
         ALWAYS_BOUND_TOOL_NAMES.len()
             + REGISTRY_BOUND_TOOL_NAMES.len()
             + WRITER_BOUND_TOOL_NAMES.len(),
-        "the maximum set must be exactly 7 + 8 + 3 = 18 names"
+        "the maximum set must be exactly 8 + 8 + 3 = 19 names"
     );
 }
 
@@ -1210,6 +1210,11 @@ async fn the_tool_is_absent_from_the_registry_when_the_flag_is_off() {
         "`git_gh` must NOT be registered when codemode_enabled is false — it exists to be \
          called from a run_code program, and there are none with the flag off"
     );
+    assert!(
+        !registry.has_tool("sqlite"),
+        "`sqlite` must NOT be registered when codemode_enabled is false — same gate, same \
+         reason: it is a CodeMode binding with no program to bind into"
+    );
 }
 
 /// With `codemode_enabled` true the tool IS registered.
@@ -1236,6 +1241,16 @@ async fn the_tool_is_registered_when_the_flag_is_on() {
         "`git_gh` must be registered when codemode_enabled is true: it is in \
          ALWAYS_BOUND_TOOL_NAMES, so a program is told it can call a function the registry \
          would not supply — an advertised-but-missing binding"
+    );
+    // `sqlite` shares the gate AND the reason. It is always-bound, so a parent
+    // registry that does not hold it makes the preamble advertise a function
+    // `a_read_only_child_loses_run_code` would then fail to find after the
+    // read-only strip.
+    assert!(
+        registry.has_tool("sqlite"),
+        "`sqlite` must be registered when codemode_enabled is true: it is in \
+         ALWAYS_BOUND_TOOL_NAMES, so the preamble promises a function the registry does not \
+         supply"
     );
 }
 
@@ -1332,6 +1347,21 @@ fn the_catalog_agrees_with_the_registry_about_codemode() {
          but superseded by run_code for the chaining job, and advertising both leaves the model \
          a coin flip at the exact moment it is trying to stop hand-rolling a chain. Found: \
          {inventory:?}"
+    );
+
+    // `sqlite` is the third member of the same block and is pinned the same way:
+    // it is always bound into every program, so its schema has to ship when it is
+    // registered, and it must NOT appear in the extended inventory — the
+    // contradiction `tool_inventory_names_are_extended_not_core` rejects.
+    assert!(
+        catalog::is_core("sqlite"),
+        "sqlite must be CORE: it is always bound into run_code (the sandbox has no `import \
+         sqlite3`), so a `tool_search` round-trip to discover it would cost more than the tool \
+         saves"
+    );
+    assert!(
+        !inventory.contains(&"sqlite"),
+        "sqlite is core, so listing it in the extended inventory is a contradiction: {inventory:?}"
     );
     assert!(
         catalog::is_core("spawn_agent")

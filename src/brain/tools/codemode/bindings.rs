@@ -8,13 +8,19 @@
 //! The boundary has three tiers, and the difference is WHERE the instance comes
 //! from rather than what it does:
 //!
-//! - **Always bound** ([`ALWAYS_BOUND_TOOL_NAMES`]): seven tools built from unit
+//! - **Always bound** ([`ALWAYS_BOUND_TOOL_NAMES`]): eight tools built from unit
 //!   structs with no dependencies. They bind in every context, including the
 //!   ones with no live tool registry (tests, cron turns), so a program always
-//!   has *something* to call. Six are read-only or structured; the seventh,
+//!   has *something* to call. Six are read-only or structured. The seventh,
 //!   `git_gh`, is read-only too but declares `requires_approval() == true`
 //!   (executing an external binary always asks), so a bound `git_gh` call is
 //!   refused unless the run is already approved — see the consequences below.
+//!   The eighth, `sqlite`, is the read-only database reader, and it is the
+//!   member whose absence would leave a capability with NO route at all: the
+//!   sandbox has no `import sqlite3`, so a program cannot reach a database any
+//!   other way. Its read-only guarantee is the statement gate plus
+//!   `SQLITE_OPEN_READ_ONLY`, not the registry — which is why it sits here
+//!   rather than in the writer tier, and why it needs no approval prompt.
 //! - **Bound when the session holds them** ([`REGISTRY_BOUND_TOOL_NAMES`]): the
 //!   agent and task verbs — `session_notify`, `await`, `tasks_list`,
 //!   `task_output`, `spawn_agent`, `tell`, `cancel`, `status`. They are resolved
@@ -127,6 +133,7 @@ pub const BOUND_TOOL_NAMES: &[&str] = &[
     "memory_search",
     "http_request",
     "git_gh",
+    "sqlite",
     // ── bound when the live registry holds them ────────────────────────────
     "session_notify",
     "await",
@@ -144,7 +151,7 @@ pub const BOUND_TOOL_NAMES: &[&str] = &[
 
 /// The tools bound in EVERY context, registry or not.
 ///
-/// All seven are unit structs with no dependencies, so binding them cannot fail
+/// All eight are unit structs with no dependencies, so binding them cannot fail
 /// and cannot drag in state a test or a cron turn does not have. The three
 /// writers are NOT here: they are resolved from the live registry (see
 /// [`WRITER_BOUND_TOOL_NAMES`]), because a fresh instance would be a second
@@ -156,6 +163,13 @@ pub const BOUND_TOOL_NAMES: &[&str] = &[
 /// still refuses a `git_gh` call unless the run is already approved. Binding it
 /// here is what lets a program inspect a repo at all in a context with no
 /// registry; the approval gate is what keeps it read-only in practice.
+///
+/// `sqlite` is here for the same CONSTRUCTION reason, and because the sandbox
+/// has no `import sqlite3`: without it a program has no route to a database in
+/// ANY context. It differs from `git_gh` on approval — it declares
+/// `requires_approval() == false`, because it opens one file through a library
+/// with `SQLITE_OPEN_READ_ONLY` and a statement gate in front of it, rather than
+/// spawning a binary. The two gates, not a prompt, are what make it a read.
 pub const ALWAYS_BOUND_TOOL_NAMES: &[&str] = &[
     "read_file",
     "ls",
@@ -164,6 +178,7 @@ pub const ALWAYS_BOUND_TOOL_NAMES: &[&str] = &[
     "memory_search",
     "http_request",
     "git_gh",
+    "sqlite",
 ];
 
 /// The agent and task verbs, bound only when the live registry resolves them.
@@ -257,7 +272,7 @@ pub struct BoundTool {
 
 /// Builds the bound registry for THIS execution context.
 ///
-/// Three tiers (see the module docs): the seven always-bound tools are constructed
+/// Three tiers (see the module docs): the eight always-bound tools are constructed
 /// fresh (unit structs, free); each registry-bound agent/task name and each
 /// writer name is RESOLVED from [`ToolExecutionContext::parent_tool_registry`]
 /// rather than constructed — which both supplies the wiring these tools need and
@@ -308,7 +323,7 @@ pub fn bound_tools(context: &ToolExecutionContext) -> Vec<BoundTool> {
     bound
 }
 
-/// The seven tools bound in every context, registry or not.
+/// The eight tools bound in every context, registry or not.
 ///
 /// Driven by [`ALWAYS_BOUND_TOOL_NAMES`] so the list and the constructed set
 /// cannot drift: a name added to the constant without a constructor arm is
@@ -318,7 +333,7 @@ pub fn bound_tools(context: &ToolExecutionContext) -> Vec<BoundTool> {
 fn always_bound_tools() -> Vec<BoundTool> {
     use crate::brain::tools::{
         git_gh::GitGhTool, glob::GlobTool, grep::GrepTool, http::HttpClientTool, ls::LsTool,
-        memory_search::MemorySearchTool, read::ReadTool,
+        memory_search::MemorySearchTool, read::ReadTool, sqlite::SqliteTool,
     };
 
     ALWAYS_BOUND_TOOL_NAMES
@@ -336,6 +351,7 @@ fn always_bound_tools() -> Vec<BoundTool> {
                 "memory_search" => Arc::new(MemorySearchTool),
                 "http_request" => Arc::new(HttpClientTool),
                 "git_gh" => Arc::new(GitGhTool),
+                "sqlite" => Arc::new(SqliteTool),
                 // A declared name with no arm here is SKIPPED, not a panic: a
                 // test or cron turn must still get the tools that do resolve.
                 // `always_bound_names_match_the_constructed_set` fails on the
@@ -385,6 +401,8 @@ pub fn preamble(context: &ToolExecutionContext) -> String {
     out.push_str(
         "\nSandbox rules:\n\
          - A Python subset only: no third-party packages, no filesystem, no network, no subprocess.\n\
+         - `sqlite` reads a SQLite database read-only. It is the ONLY way to reach a database \
+         from here — the subset has no `import sqlite3`, and no filesystem API either.\n\
          - Not supported: `enum`, `logging`, and other stdlib modules outside the subset.\n\
          - Each call starts a CLEAN interpreter: variables, imports and open files from an earlier\n\
            call do NOT exist. Rebuild state, or pass it in as a literal — do not assume a name you\n\
@@ -404,7 +422,7 @@ pub fn preamble(context: &ToolExecutionContext) -> String {
 /// one string is shared by the parent and all its children. A per-context
 /// signature list therefore cannot live in the description.
 ///
-/// What the description CAN say honestly is every tier at once: the seven
+/// What the description CAN say honestly is every tier at once: the eight
 /// always-bound signatures in full, then the agent/task verbs and the writers
 /// named as conditional. That is the truth on every surface — a parent holds
 /// them and a child does not — and it never promises a function that will raise
@@ -438,6 +456,8 @@ pub fn description_preamble() -> String {
     out.push_str(
         "\nSandbox rules:\n\
          - A Python subset only: no third-party packages, no filesystem, no network, no subprocess.\n\
+         - `sqlite` reads a SQLite database read-only. It is the ONLY way to reach a database \
+         from here — the subset has no `import sqlite3`, and no filesystem API either.\n\
          - Not supported: `enum`, `logging`, and other stdlib modules outside the subset.\n\
          - Each call starts a CLEAN interpreter: variables, imports and open files from an earlier\n\
            call do NOT exist. Rebuild state, or pass it in as a literal — do not assume a name you\n\
