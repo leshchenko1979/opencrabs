@@ -1728,6 +1728,26 @@ async fn a_delegate_completion_announces_the_parent_plan() {
         // The stamp itself saved; anything queued before we listen is not ours.
         while rx.try_recv().is_ok() {}
 
+        // The delegate CAS (#1182) lets a child resolve only a row it STARTED,
+        // so claiming the row is part of the real flow — a `complete` on a
+        // `Pending` row is refused and saves nothing. Drain the start's own
+        // event: this test is about the COMPLETE announcing, and an event from
+        // the start would satisfy the assertion with `complete` never
+        // publishing at all.
+        let started = tool
+            .execute(
+                serde_json::json!({ "operation": "start", "task_order": 1 }),
+                &child,
+            )
+            .await
+            .unwrap();
+        assert!(
+            started.success,
+            "the delegate must be able to claim a row it owns: {}",
+            started.output
+        );
+        while rx.try_recv().is_ok() {}
+
         tool.execute(
             serde_json::json!({
                 "operation": "complete",
