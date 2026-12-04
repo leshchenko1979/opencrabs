@@ -312,6 +312,73 @@ fn stamp_detach(result: &mut ToolResult, run_id: &str, cause: &str) {
 const HANDOVER_TAIL_BYTES: u64 = 4096;
 const HANDOVER_TAIL_LINES: usize = 15;
 
+/// Ceiling on any bash deadline, however it was requested.
+const MAX_TIMEOUT_SECS: u64 = 600;
+
+/// How a bash call's `timeout_secs` resolves into a deadline (#1188).
+///
+/// `Some(0)` is the documented "hand over immediately" sentinel — the same
+/// request the retired `background: true` param made (#752) — so it must never
+/// become `Duration::from_secs(0)`. A zero-length `tokio::time::timeout` fires
+/// before the child is ever polled, which surfaced as "Tool execution timed out
+/// after 0s" for a command that never ran (measured 2026-12-04T00:59:13Z, 17 ms
+/// from spawn to the kill sweep). The old `.min(600)` clamp kept the zero and
+/// handed it straight to every inline arm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Deadline {
+    /// Wait this long inline; hand the run over if the child outlives it.
+    After(std::time::Duration),
+    /// Hand the run over before waiting at all.
+    Immediately,
+}
+
+impl Deadline {
+    /// The number every message and log line reports.
+    pub(crate) fn secs(self) -> u64 {
+        match self {
+            Self::After(d) => d.as_secs(),
+            Self::Immediately => 0,
+        }
+    }
+}
+
+/// Resolve a caller's `timeout_secs` against the context default (#1188).
+///
+/// A resolved `After` is always at least one second: a configured default of
+/// zero would otherwise reproduce the same never-ran instant error on a path
+/// that never asked for it.
+pub(crate) fn resolve_deadline(requested: Option<u64>, default_secs: u64) -> Deadline {
+    match requested {
+        Some(0) => Deadline::Immediately,
+        Some(secs) => Deadline::After(std::time::Duration::from_secs(
+            secs.clamp(1, MAX_TIMEOUT_SECS),
+        )),
+        None => Deadline::After(std::time::Duration::from_secs(
+            default_secs.clamp(1, MAX_TIMEOUT_SECS),
+        )),
+    }
+}
+
+/// Why an immediate-handover request could not be honoured (#1188).
+///
+/// The two exclusions are the ones the deadline handover already carries: sudo
+/// owns the inline password flow, and a pure worker may not leave anything
+/// behind (#1195). Naming the actual reason beats reporting a timeout of zero,
+/// which described neither the cause nor anything the caller could act on.
+pub(crate) fn immediate_handover_refusal(is_sudo: bool, nesting_ok: bool) -> String {
+    let why = if is_sudo {
+        "sudo commands keep the inline password flow"
+    } else if !nesting_ok {
+        "this is a pure worker (allow_nested=false), so nothing may outlive its verdict"
+    } else {
+        "this surface has no background manager wired"
+    };
+    format!(
+        "timeout_secs: 0 asks for immediate handover, but it cannot be honoured here: {why}. \
+         Give a positive timeout_secs, or omit it, so the command runs inline."
+    )
+}
+
 /// Bounded tail of a live capture, for the handover notice (#752).
 ///
 /// The file is a LIVE capture that can grow to the whole output cap (8 MiB by
@@ -674,8 +741,11 @@ impl Tool for BashTool {
         // truth — the same pair every detached/child spawn uses)
         let (shell, shell_arg) = crate::utils::shell::shell_pair();
 
-        // Determine timeout: use input override if provided, else context default, cap at 600s
-        let effective_timeout = input.timeout_secs.unwrap_or(context.timeout_secs).min(600);
+        // Determine timeout: use input override if provided, else context default, cap at 600s.
+        // `Some(0)` is the "hand over immediately" sentinel, never a zero-second
+        // deadline (#1188) — see `resolve_deadline`.
+        let deadline = resolve_deadline(input.timeout_secs, context.timeout_secs);
+        let effective_timeout = deadline.secs();
 
         // Genuinely long tasks (builds, test runs, CI waits, renders) run
         // DETACHED and resume the session on completion instead of churning
@@ -722,6 +792,42 @@ impl Tool for BashTool {
         // (#752): `true` was exactly `timeout_secs: 0`, and `false` promised
         // "force inline execution" while its arm only logged and fell through
         // — the filter that decides handover never read it.
+        //
+        // `timeout_secs: 0` asks for immediate handover (#1188), and it is
+        // honoured BEFORE the classifier: `classify` measures a `timeout` wrapper
+        // against the caller's deadline, and a zero would make every wrapped
+        // command look long. Refused rather than silently downgraded to a
+        // zero-second deadline — the exclusions are exactly the ones the deadline
+        // handover carries, and saying WHY is the difference between a caller that
+        // can fix its call and one that reads "timed out after 0s" for a command
+        // that never ran.
+        if deadline == Deadline::Immediately {
+            if let Some(ref mgr) = context.background_manager
+                && !is_sudo
+                && nesting_ok
+            {
+                let label =
+                    crate::brain::agent::service::background_tasks::short_label(&input.command);
+                let run_id = mgr.clone().spawn_command(RunRequest {
+                    session_id: context.session_id,
+                    cwd: context.working_directory.clone(),
+                    label: label.clone(),
+                    command: input.command.clone(),
+                    wake,
+                });
+                let mut started = ToolResult::success(format!(
+                    "Started in the background: {label}\n\n`timeout_secs: 0` handed this run \
+                     over immediately, so it is running detached. I'll continue this session \
+                     automatically when it finishes — no need to poll or wait."
+                ));
+                stamp_detach(&mut started, &run_id, "spawn");
+                return Ok(started);
+            }
+            return Ok(ToolResult::error(immediate_handover_refusal(
+                is_sudo, nesting_ok,
+            )));
+        }
+
         if let Some(ref mgr) = context.background_manager
             && !is_sudo
             && nesting_ok

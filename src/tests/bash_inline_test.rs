@@ -96,3 +96,103 @@ fn grep_as_argument_not_command() {
     assert!(!is_search_no_match("echo grep", 1, ""));
     assert!(!is_search_no_match("cat file | wc -l", 1, ""));
 }
+
+// ---------------------------------------------------------------------------
+// #1188: `timeout_secs: 0` is the "hand over immediately" sentinel, never a
+// zero-second deadline. A zero-length `tokio::time::timeout` fires before the
+// child is polled, so every inline arm reported "timed out after 0s" for a
+// command that never ran (measured 2026-12-04T00:59:13Z).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn zero_timeout_is_immediate_handover_not_a_zero_deadline() {
+    assert_eq!(resolve_deadline(Some(0), 120), Deadline::Immediately);
+    assert_eq!(resolve_deadline(Some(0), 0), Deadline::Immediately);
+}
+
+#[test]
+fn positive_timeout_resolves_to_its_own_seconds() {
+    assert_eq!(
+        resolve_deadline(Some(45), 120),
+        Deadline::After(std::time::Duration::from_secs(45))
+    );
+    // The caller's number wins over the context default.
+    assert_eq!(
+        resolve_deadline(Some(7), 600),
+        Deadline::After(std::time::Duration::from_secs(7))
+    );
+}
+
+#[test]
+fn absent_timeout_uses_the_context_default() {
+    assert_eq!(
+        resolve_deadline(None, 120),
+        Deadline::After(std::time::Duration::from_secs(120))
+    );
+}
+
+#[test]
+fn a_resolved_deadline_is_never_zero() {
+    // The whole defect in one assertion: no input can produce a zero-length
+    // wait, because a zero-length wait is what killed every inline command.
+    for requested in [None, Some(0), Some(1), Some(600), Some(99_999)] {
+        for default in [0u64, 1, 120, 600] {
+            let deadline = resolve_deadline(requested, default);
+            if let Deadline::After(d) = deadline {
+                assert!(
+                    d.as_secs() >= 1,
+                    "resolve_deadline({requested:?}, {default}) produced a zero-length deadline"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn the_600s_ceiling_still_applies() {
+    assert_eq!(
+        resolve_deadline(Some(99_999), 120),
+        Deadline::After(std::time::Duration::from_secs(600))
+    );
+    assert_eq!(
+        resolve_deadline(None, 99_999),
+        Deadline::After(std::time::Duration::from_secs(600))
+    );
+}
+
+#[test]
+fn deadline_secs_reports_what_messages_quote() {
+    assert_eq!(Deadline::Immediately.secs(), 0);
+    assert_eq!(
+        Deadline::After(std::time::Duration::from_secs(45)).secs(),
+        45
+    );
+}
+
+#[test]
+fn an_unhonourable_immediate_request_names_its_reason() {
+    // Each exclusion gets its own sentence: "timed out after 0s" named neither
+    // the cause nor anything the caller could act on.
+    let sudo = immediate_handover_refusal(true, true);
+    assert!(sudo.contains("sudo"), "sudo refusal must name sudo: {sudo}");
+
+    let worker = immediate_handover_refusal(false, false);
+    assert!(
+        worker.contains("allow_nested=false"),
+        "worker refusal must name the nesting rule: {worker}"
+    );
+
+    let unwired = immediate_handover_refusal(false, true);
+    assert!(
+        unwired.contains("no background manager"),
+        "unwired refusal must name the missing manager: {unwired}"
+    );
+
+    // Every refusal tells the caller how to proceed.
+    for msg in [sudo, worker, unwired] {
+        assert!(
+            msg.contains("positive timeout_secs"),
+            "refusal must say what to do instead: {msg}"
+        );
+    }
+}
