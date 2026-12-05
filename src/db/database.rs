@@ -1245,6 +1245,7 @@ impl Database {
                     crate::db::migration_heal::heal_drop_usage_ledger_indexes(conn)?;
                     crate::db::migration_heal::heal_feedback_ledger_type_created_index(conn)?;
                     crate::db::migration_heal::heal_sessions_parent_session_id(conn)?;
+                    crate::db::migration_heal::heal_sessions_subagent_grant(conn)?;
                     // #855: the FTS5 index over `messages.content`. Created
                     // UNBUILT — the rebuild is O(all message text) (minutes on
                     // the 144k-row ops profile) and belongs in the maintenance

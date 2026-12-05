@@ -64,6 +64,8 @@ async fn create_session(db: &Database) -> Uuid {
             project_id: None,
             channel_chat_key: None,
             parent_session_id: None,
+            include_brain: None,
+            read_only: None,
         })
         .await
         .expect("create session row");

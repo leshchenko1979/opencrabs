@@ -32,6 +32,8 @@ fn sess(id: Uuid, title: &str) -> crate::db::models::Session {
         project_id: None,
         channel_chat_key: None,
         parent_session_id: None,
+        include_brain: None,
+        read_only: None,
     };
     s.id = id;
     s.title = Some(title.to_string());

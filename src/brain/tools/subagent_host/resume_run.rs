@@ -243,31 +243,6 @@ pub(crate) async fn resume_child(
             );
         }
 
-        // #129: a resumed child is still a headless session — re-assert the
-        // final-message law on every resume (the original spawn's preamble was
-        // consumed by the first run's context). #859: same answer channel too — a
-        // resumed child is just as able to park for an answer as a fresh one.
-        //
-        // The READ-ONLY capability note is re-asserted as well, because this path
-        // used to DROP it: a restricted child resumed after a restart was handed a
-        // prompt whose only mention of its toolset was the absence of tools, which
-        // reads as a broken registry rather than a grant.
-        //
-        // Stacked HERE, below `resolve` and below the grant read, and that ordering
-        // is the whole point: a child that outlived the process is rehydrated BY
-        // `resolve`, so reading its grant any earlier returns `None` and silently
-        // drops the note — the very bug this block exists to fix.
-        //
-        // The LEAN-BRAIN note is deliberately NOT re-asserted. The child's own
-        // context already carries whichever note its first turn received, and
-        // inventing the opposite on resume could contradict it — a resumed
-        // `include_brain: true` child would be told it has no brain files while
-        // holding them. `include_brain` is therefore passed as `true` here: it only
-        // suppresses the lean note, and the real value is applied to the brain
-        // itself by `child_system_brain` just below.
-        let notes = brain::child_prompt(grant.read_only, true, "");
-        let prompt = brain::stack_child_prompt(&notes, prompt);
-
         let include_brain = manager.get_include_brain(agent_id).unwrap_or(false);
         let system_brain = brain::child_system_brain(
             include_brain,
@@ -319,6 +294,36 @@ pub(crate) async fn resume_child(
         Arc::new(builder)
     };
 
+    // #129: a resumed child is still a headless session — re-assert the
+    // final-message law on every resume (the original spawn's preamble was
+    // consumed by the first run's context). #859: same answer channel too — a
+    // resumed child is just as able to park for an answer as a fresh one.
+    //
+    // The READ-ONLY capability note is re-asserted as well, because this path
+    // used to DROP it: a restricted child resumed after a restart was handed a
+    // prompt whose only mention of its toolset was the absence of tools, which
+    // reads as a broken registry rather than a grant.
+    //
+    // Stacked HERE, below `resolve` and below the grant read, and that ordering
+    // is the whole point: a child that outlived the process is rehydrated BY
+    // `resolve`, so reading its grant any earlier returns `None` and silently
+    // drops the note — the very bug this block exists to fix.
+    //
+    // The LEAN-BRAIN note is deliberately NOT re-asserted. The child's own
+    // context already carries whichever note its first turn received, and
+    // inventing the opposite on resume could contradict it — a resumed
+    // `include_brain: true` child would be told it has no brain files while
+    // holding them. `include_brain` is therefore passed as `true` here: it only
+    // suppresses the lean note, and the real value is applied to the brain
+    // itself by `child_system_brain` above.
+    //
+    // The read-only grant is re-read from the manager rather than carried out of
+    // the block above: `grant` is scoped to it, and the value is identical — it
+    // was built from this very call. Resolve has already run either way, which is
+    // the ordering that matters.
+    let notes = brain::child_prompt(manager.get_read_only(agent_id).unwrap_or(false), true, "");
+    let full_prompt = brain::stack_child_prompt(&notes, prompt);
+
     // Delivery identity (#1197): on natural completion the parent must be woken
     // even though nobody registered a waiter for this resume.
     let parent_of_child = manager.get_parent_session_id(agent_id);
@@ -338,7 +343,7 @@ pub(crate) async fn resume_child(
             parent_session_id: parent_of_child,
             label: child_label,
             model_override: subagent_model,
-            full_prompt: prompt.clone(),
+            full_prompt,
             cancel_token,
             input_rx,
         },

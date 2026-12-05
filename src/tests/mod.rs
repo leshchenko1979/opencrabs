@@ -568,6 +568,7 @@ pub mod session_search_scope_test;
 pub mod session_search_tail_test;
 pub mod session_search_tokenized_test;
 pub mod sessions_parent_session_id_test;
+pub mod sessions_subagent_grant_test;
 pub mod shutdown_recovery_row_test;
 pub mod sqlite_maintenance_test;
 pub mod sqlite_test;

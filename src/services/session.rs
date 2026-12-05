@@ -47,6 +47,62 @@ impl SessionService {
         working_directory: Option<String>,
         parent_session_id: Option<Uuid>,
     ) -> Result<Session> {
+        self.insert_session(
+            title,
+            provider_name,
+            model,
+            working_directory,
+            parent_session_id,
+            None,
+        )
+        .await
+    }
+
+    /// Create the session row for a spawned child, recording its frozen grant.
+    ///
+    /// A child's `include_brain` / `read_only` lived only on the in-memory
+    /// `SubAgent`, so after a restart "how many children ran with the workspace
+    /// brain" could be answered only by string-matching a child's first message
+    /// for the capability note. Writing both onto the child's OWN row makes it
+    /// one query, and makes a resumed child's grant auditable rather than
+    /// inferred.
+    ///
+    /// A dedicated constructor rather than two more parameters on
+    /// [`Self::create_session_with_provider`]: seven of that function's eight
+    /// callers are top-level sessions with no grant, and threading
+    /// `None, None` through them would be noise around the one caller that has
+    /// something to say.
+    pub async fn create_child_session(
+        &self,
+        title: Option<String>,
+        provider_name: Option<String>,
+        model: Option<String>,
+        working_directory: Option<String>,
+        parent_session_id: Uuid,
+        include_brain: bool,
+        read_only: bool,
+    ) -> Result<Session> {
+        self.insert_session(
+            title,
+            provider_name,
+            model,
+            working_directory,
+            Some(parent_session_id),
+            Some((include_brain, read_only)),
+        )
+        .await
+    }
+
+    /// The single INSERT path both constructors above go through.
+    async fn insert_session(
+        &self,
+        title: Option<String>,
+        provider_name: Option<String>,
+        model: Option<String>,
+        working_directory: Option<String>,
+        parent_session_id: Option<Uuid>,
+        grant: Option<(bool, bool)>,
+    ) -> Result<Session> {
         let repo = SessionRepository::new(self.context.pool());
 
         let session = Session {
@@ -64,6 +120,8 @@ impl SessionService {
             project_id: None,
             channel_chat_key: None,
             parent_session_id,
+            include_brain: grant.map(|(include_brain, _)| include_brain),
+            read_only: grant.map(|(_, read_only)| read_only),
         };
 
         repo.create(&session)
@@ -104,6 +162,10 @@ impl SessionService {
             project_id: None,
             channel_chat_key: None,
             parent_session_id: None,
+            // A channel session is never a spawned child, so it carries no
+            // sub-agent grant.
+            include_brain: None,
+            read_only: None,
         };
 
         let result = repo

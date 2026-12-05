@@ -1104,6 +1104,47 @@ pub(crate) fn heal_sessions_parent_session_id(
     Ok(true)
 }
 
+/// Add `sessions.include_brain` and `sessions.read_only` when they are absent.
+///
+/// A spawned child's grant is frozen on the in-memory `SubAgent`
+/// (`subagent/manager.rs`) and was never written to disk, so "how many children
+/// ran with the workspace brain" could only be answered by string-matching a
+/// child's first message for the capability note — a reconstruction, not a
+/// query. These two nullable columns make it one `SELECT`.
+///
+/// Supplied by a heal rather than a `MIGRATION_SQL` entry, for the reason
+/// recorded on [`heal_sessions_parent_session_id`]: a new migration index
+/// re-arms the pre-migration `VACUUM INTO` snapshot on every profile (#1034),
+/// and an `ALTER TABLE ... ADD COLUMN` on a nullable column touches no rows, so
+/// a crash mid-way costs nothing a re-run cannot redo.
+///
+/// Deliberately NOT asked about in [`heals_would_write`]: every existing profile
+/// lacks both columns, so the predicate would answer "yes" everywhere and
+/// re-arm the very snapshot this heal avoids needing. Same reasoning as the
+/// #855 FTS heal.
+pub(crate) fn heal_sessions_subagent_grant(conn: &rusqlite::Connection) -> rusqlite::Result<bool> {
+    if !has_table(conn, "sessions")? {
+        return Ok(false);
+    }
+    let mut changed = false;
+    if !has_column(conn, "sessions", "include_brain")? {
+        conn.execute_batch("ALTER TABLE sessions ADD COLUMN include_brain INTEGER;")?;
+        changed = true;
+    }
+    if !has_column(conn, "sessions", "read_only")? {
+        conn.execute_batch("ALTER TABLE sessions ADD COLUMN read_only INTEGER;")?;
+        changed = true;
+    }
+    if changed {
+        tracing::warn!(
+            "Healed sessions: the sub-agent grant columns (include_brain, read_only) were \
+             missing. Child grants are now recorded on the child's own row instead of being \
+             reconstructable only from its first message."
+        );
+    }
+    Ok(changed)
+}
+
 /// Create `feedback_ledger(event_type, created_at)` when it is absent (#1077).
 ///
 /// The per-type retention leg added by #1077 deletes `event_type =

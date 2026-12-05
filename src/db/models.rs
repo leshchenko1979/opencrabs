@@ -159,6 +159,17 @@ pub struct Session {
     /// The session that spawned this one as a sub-agent (#192). NULL for a
     /// top-level session. Lets a child uuid resolve back to its lane.
     pub parent_session_id: Option<Uuid>,
+    /// The child's frozen `include_brain` grant, when this row IS a spawned
+    /// child. `None` for every non-child row AND for children spawned before
+    /// the column existed — the two are indistinguishable, which is why the
+    /// heal adds a nullable column rather than backfilling a guess.
+    ///
+    /// Recorded at spawn so "how many children ran with the workspace brain" is
+    /// one query instead of a string-match against a child's first message.
+    pub include_brain: Option<bool>,
+    /// The child's frozen `read_only` grant. Same shape and same reason as
+    /// [`Self::include_brain`].
+    pub read_only: Option<bool>,
 }
 
 impl Session {
@@ -186,6 +197,16 @@ impl Session {
                 .ok()
                 .flatten()
                 .and_then(|s| Uuid::parse_str(&s).ok()),
+            include_brain: row
+                .get::<_, Option<i64>>("include_brain")
+                .ok()
+                .flatten()
+                .map(|v| v != 0),
+            read_only: row
+                .get::<_, Option<i64>>("read_only")
+                .ok()
+                .flatten()
+                .map(|v| v != 0),
         })
     }
 
@@ -211,6 +232,8 @@ impl Session {
             project_id: None,
             channel_chat_key: None,
             parent_session_id: None,
+            include_brain: None,
+            read_only: None,
         }
     }
 

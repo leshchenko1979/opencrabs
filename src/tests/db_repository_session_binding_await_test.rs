@@ -41,6 +41,8 @@ async fn bind(db: &Database, session: Uuid, chat: &str, thread: Option<i32>) -> 
             project_id: None,
             channel_chat_key: None,
             parent_session_id: None,
+            include_brain: None,
+            read_only: None,
         })
         .await
         .expect("Failed to create session row");

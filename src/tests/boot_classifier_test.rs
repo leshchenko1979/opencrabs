@@ -54,6 +54,8 @@ async fn bind_session(db: &Database, session: Uuid, chat: &str, thread: Option<i
             project_id: None,
             channel_chat_key: None,
             parent_session_id: None,
+            include_brain: None,
+            read_only: None,
         })
         .await
         .unwrap();

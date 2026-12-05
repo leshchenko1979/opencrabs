@@ -184,6 +184,8 @@ async fn test_resolve_cron_session_scope() {
         project_id: None,
         channel_chat_key: None,
         parent_session_id: None,
+        include_brain: None,
+        read_only: None,
     };
     assert_eq!(
         resolve_cron_session_scope(&pool, Some(&plain_session), "telegram").await,
@@ -234,6 +236,8 @@ async fn test_resolve_cron_session_scope() {
         project_id: None,
         channel_chat_key: None,
         parent_session_id: None,
+        include_brain: None,
+        read_only: None,
     };
     assert_eq!(
         resolve_cron_session_scope(&pool, Some(&cron_session), "cron").await,
@@ -260,6 +264,8 @@ async fn test_resolve_cron_session_scope() {
         project_id: None,
         channel_chat_key: None,
         parent_session_id: None,
+        include_brain: None,
+        read_only: None,
     };
     // The job row is gone, so WHAT it declared is unknowable — not "it
     // declared nothing". Telling those apart is the point of #332's reason.
@@ -329,6 +335,8 @@ async fn test_resolve_cron_session_scope_targetless_job_is_nowhere() {
         project_id: None,
         channel_chat_key: None,
         parent_session_id: None,
+        include_brain: None,
+        read_only: None,
     };
 
     assert_eq!(
@@ -376,6 +384,8 @@ async fn seed_bound_session(
         project_id: None,
         channel_chat_key: None,
         parent_session_id: None,
+        include_brain: None,
+        read_only: None,
     };
     crate::db::repository::SessionRepository::new(pool.clone())
         .create(&session)
@@ -647,6 +657,8 @@ async fn resolve_cron_session_scope_is_binding_aware() {
         project_id: None,
         channel_chat_key: None,
         parent_session_id: None,
+        include_brain: None,
+        read_only: None,
     };
 
     assert_eq!(

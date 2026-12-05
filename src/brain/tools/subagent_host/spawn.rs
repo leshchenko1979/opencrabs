@@ -327,14 +327,26 @@ impl Tool for SpawnAgentTool {
         // back to the lane that owns it in one query — instead of notifying a
         // black hole or being reconstructed from a status file a restart may
         // have replaced.
+        // The child's frozen grant goes onto its own row, not just the
+        // in-memory `SubAgent`: after a restart the row is the only durable
+        // record of what the child was allowed, and "how many children ran with
+        // the workspace brain" becomes one query instead of a string-match
+        // against a child's first message.
         let session_service = crate::services::SessionService::new(service_context.clone());
         let child_session = session_service
-            .create_session_with_provider(
+            .create_child_session(
                 Some(format!("subagent: {}", label)),
                 None,
                 None,
                 None,
-                Some(context.session_id),
+                context.session_id,
+                include_brain,
+                // The DECLARED grant, not `effective_read_only`: the plan-gate
+                // strip is re-derived on every registry build so a child whose
+                // parent leaves Editing later regains write access (#1079).
+                // Persisting the stripped value would freeze a temporary
+                // restriction into the child's permanent record.
+                read_only,
             )
             .await
             .map_err(|e| ToolError::Execution(format!("Failed to create child session: {}", e)))?;

@@ -53,6 +53,8 @@ async fn seed(db: &Database, thread: i32) -> Uuid {
             project_id: None,
             channel_chat_key: None,
             parent_session_id: None,
+            include_brain: None,
+            read_only: None,
         })
         .await
         .expect("create session");

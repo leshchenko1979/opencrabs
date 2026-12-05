@@ -123,8 +123,9 @@ impl SessionRepository {
                 conn.execute(
                     "INSERT INTO sessions (id, title, model, provider_name, created_at, updated_at,
                                           archived_at, token_count, total_cost, working_directory,
-                                          auto_title_attempted, project_id, parent_session_id)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                                          auto_title_attempted, project_id, parent_session_id,
+                                          include_brain, read_only)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                     params![
                         s.id.to_string(),
                         s.title,
@@ -139,6 +140,10 @@ impl SessionRepository {
                         s.auto_title_attempted,
                         s.project_id.map(|id| id.to_string()),
                         s.parent_session_id.map(|id| id.to_string()),
+                        // #192 follow-up: the child's grant, recorded on its
+                        // own row. `None` for a top-level session.
+                        s.include_brain.map(|v| v as i64),
+                        s.read_only.map(|v| v as i64),
                     ],
                 )
             })
@@ -174,8 +179,8 @@ impl SessionRepository {
                     "INSERT INTO sessions (id, title, model, provider_name, created_at, updated_at,
                                            archived_at, token_count, total_cost, working_directory,
                                            auto_title_attempted, project_id, channel_chat_key,
-                                           parent_session_id)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                                           parent_session_id, include_brain, read_only)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
                      ON CONFLICT(channel_chat_key) WHERE channel_chat_key IS NOT NULL AND archived_at IS NULL DO NOTHING",
                     params![
                         cloned.id.to_string(),
@@ -192,8 +197,11 @@ impl SessionRepository {
                         cloned.project_id.map(|id| id.to_string()),
                         cloned.channel_chat_key,
                         // A channel session is never a spawned child; the
-                        // parent column is for `spawn_agent`'s child rows.
+                        // parent column is for `spawn_agent`'s child rows, and
+                        // so are the grant columns below.
                         None::<String>,
+                        None::<i64>,
+                        None::<i64>,
                     ],
                 )
             })
