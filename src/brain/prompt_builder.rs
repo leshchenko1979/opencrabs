@@ -293,10 +293,13 @@ This matters most on a shared instance — one crab serving several people and p
 ///
 /// # Why AGENTS.md rule 26 is deliberately NOT gated this way
 ///
-/// Rule 26 (3,532 B of 32,852, 10.8% of AGENTS.md) is never wrong for a child:
-/// of 416 surviving child sessions, 404 are lean (97.1%) and never see AGENTS.md
-/// at all, and the 12 that do (`include_brain: true`) still hold no
-/// `spawn_agent`. The premise that a nested child "sees a law it cannot use" is
+/// Rule 26 (~3.5 KB, about a tenth of AGENTS.md) is never wrong for a child:
+/// children are overwhelmingly lean — measured 2026-12-04, 404 of 416 surviving
+/// child sessions never see AGENTS.md at all — and the few that do
+/// (`include_brain: true`) still hold no `spawn_agent`. Those counts are a dated
+/// snapshot of a live store that grows and prunes; the durable half is
+/// structural, not statistical: a child's registry cannot hold the tool. The
+/// premise that a nested child "sees a law it cannot use" is
 /// wrong for the prompt — the prompt is already correct — and the real defect
 /// was a stale comment on `ALWAYS_EXCLUDED`, corrected in that file. A
 /// marker-stripping loader for the brain file would also silently eat content
