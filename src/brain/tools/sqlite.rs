@@ -85,12 +85,16 @@ pub(crate) const BUDGET_SENTINEL: &str = "\u{0}sqlite-budget-exceeded";
 /// Turns a `rusqlite` error into a message, recognising the engine's own
 /// interrupt so an overrun reads as a budget overrun rather than a syntax error.
 fn engine_error(e: &rusqlite::Error, what: &str) -> String {
-    if let rusqlite::Error::SqliteFailure(err, _) = e {
-        if err.code == rusqlite::ErrorCode::OperationInterrupted {
-            return BUDGET_SENTINEL.to_string();
+    match e {
+        // The engine aborted the statement because the deadline passed. Report
+        // the budget overrun, not the raw `SQLITE_INTERRUPT`.
+        rusqlite::Error::SqliteFailure(err, _)
+            if err.code == rusqlite::ErrorCode::OperationInterrupted =>
+        {
+            BUDGET_SENTINEL.to_string()
         }
+        _ => format!("{what}: {e}"),
     }
-    format!("{what}: {e}")
 }
 
 /// Default number of rows returned when the caller does not ask.
