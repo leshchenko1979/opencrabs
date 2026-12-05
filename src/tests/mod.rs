@@ -486,6 +486,7 @@ pub mod model_refresh_test;
 pub mod native_provider_timeout_test;
 pub mod new_session_pane_binding_test;
 pub mod nudge_text_test;
+pub mod parent_preamble_gate_test;
 pub mod pending_request_age_test;
 pub mod pending_request_thread_test;
 pub mod pending_resume_no_reinsert_test;

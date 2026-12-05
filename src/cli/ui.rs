@@ -250,7 +250,33 @@ pub(crate) async fn spawn_cron_scheduler_for_profile(profile_name: String) {
             let service_context = ServiceContext::new(db.pool().clone());
             let provider = crate::brain::provider::create_provider(&config).await?;
             let home = crate::config::opencrabs_home();
-            let mut system_brain = BrainLoader::new(home.clone()).build_core_brain(None);
+            // Wire the tool registry into the daemon's factory — WITHOUT this the
+            // cron agents got an empty registry and every job ran toolless
+            // ("Tool not found: bash"). The interactive path sets this via
+            // `set_tool_registry`; the daemon builds its own factory, so it must
+            // populate and wire the registry here too.
+            //
+            // Built BEFORE the brain so the seed's delegation tail can be read
+            // from the same registry the cron agents will run with, rather than
+            // assumed.
+            let tool_registry = Arc::new(crate::brain::tools::registry::ToolRegistry::new());
+            // `true` = headless (#129): cron sessions are one-shot processes
+            // whose only user-visible output is the deliver_to delivery — the
+            // final message. session_notify/suggest_options stay unregistered
+            // and the headless preamble rides on the factory's shared brain.
+            let subagent_manager = crate::cli::tool_setup::register_core_agent_tools(
+                &tool_registry,
+                &db,
+                &config,
+                true,
+            );
+            // Headless-safe runtime tools (dynamic tools.toml tools, tool_manage,
+            // browser) so secondary-profile cron jobs match the primary profile's
+            // functional tool set. Channel-send tools are intentionally NOT here
+            // (no live channel state in the daemon — delivery uses `deliver_to`).
+            crate::cli::tool_setup::register_runtime_tools(&tool_registry, &config);
+            let mut system_brain = BrainLoader::new(home.clone())
+                .build_core_brain(None, tool_registry.has_tool("spawn_agent"));
             // Headless-only preamble (#129): a cron job's deliver_to carries
             // only the final message — inject the self-containedness law.
             system_brain.push_str(crate::cli::tool_setup::HEADLESS_PREAMBLE);
@@ -272,22 +298,6 @@ pub(crate) async fn spawn_cron_scheduler_for_profile(profile_name: String) {
             // #129: this factory builds agents ONLY for cron execution —
             // headless backstop flag on every agent it creates.
             factory.set_headless(true);
-            // Wire the tool registry into the daemon's factory — WITHOUT this the
-            // cron agents got an empty registry and every job ran toolless
-            // ("Tool not found: bash"). The interactive path sets this via
-            // `set_tool_registry`; the daemon builds its own factory, so it must
-            // populate and wire the registry here too.
-            let tool_registry = Arc::new(crate::brain::tools::registry::ToolRegistry::new());
-            // `true` = headless (#129): cron sessions are one-shot processes
-            // whose only user-visible output is the deliver_to delivery — the
-            // final message. session_notify/suggest_options stay unregistered
-            // and the headless preamble rides on the factory's shared brain.
-            let subagent_manager = crate::cli::tool_setup::register_core_agent_tools(&tool_registry, &db, &config, true);
-            // Headless-safe runtime tools (dynamic tools.toml tools, tool_manage,
-            // browser) so secondary-profile cron jobs match the primary profile's
-            // functional tool set. Channel-send tools are intentionally NOT here
-            // (no live channel state in the daemon — delivery uses `deliver_to`).
-            crate::cli::tool_setup::register_runtime_tools(&tool_registry, &config);
             factory.set_tool_registry(tool_registry);
             factory.set_subagent_manager(subagent_manager);
             let scheduler = crate::cron::CronScheduler::new(
@@ -639,7 +649,8 @@ async fn cmd_chat_inner(
     // NOT in the LLM context. Injecting it here put unrelated tool-failure
     // stats into every session's system prompt (and into the context token
     // count) for no benefit to the conversation.
-    let mut system_brain = brain_loader.build_core_brain(Some(&runtime_info));
+    let mut system_brain =
+        brain_loader.build_core_brain(Some(&runtime_info), tool_registry.has_tool("spawn_agent"));
 
     // Lazy-tools mode: the model only sees the CORE tool schemas + `tool_search`.
     // Tell it explicitly so it reaches for `tool_search` instead of assuming a

@@ -30,11 +30,22 @@
 /// without this strip.
 pub const ALWAYS_EXCLUDED: &[&str] = &[
     "spawn_agent",
-    // The three parent-side verbs. A child has no children of its own, so
-    // `tell`, `cancel` and `status` could only ever fail — and a tool that can
-    // only fail is schema noise on every child request. (`status` also renders
-    // the ledger, which a child must not read for a SIBLING; it is scoped by
-    // parent session, so a child holding it would see nothing new anyway.)
+    // The three parent-side verbs. A child is never the PARENT of the agents it
+    // could name: `tell`, `cancel` and `status` all resolve through the manager
+    // scoped to a parent session, so a child's copies could only ever reach a
+    // SIBLING or fail — and a tool that can only fail is schema noise on every
+    // child request. (`status` also renders the ledger; it is scoped by parent
+    // session, so a child holding it would see nothing new anyway.)
+    //
+    // NOT because a child can never spawn. Under `allow_nested` (#1195) it can,
+    // and this list is not what decides that: `spawn_agent` is stripped here
+    // UNCONDITIONALLY, so a nested-enabled child holds no `spawn_agent` at all
+    // and the `allow_nested` check in `subagent_host/spawn.rs` is a second,
+    // execute-time refusal that only a session which DOES hold the tool can
+    // reach. The two are deliberately independent — the registry strip keeps
+    // the tool out of a child's schema, and the execute-time check catches a
+    // call that arrives through some other route. Do not read this list as the
+    // nesting policy; it is a registration filter.
     "tell",
     "cancel",
     "status",

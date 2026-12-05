@@ -46,6 +46,10 @@ async fn register_core_agent_tools_populates_registry_with_cron_tools() {
         "memory_search",
         "config_manager",
         "tool_search",
+        // `spawn_agent` sits OUTSIDE the `!headless` blocks, so a headless cron
+        // job still holds it — and therefore still owes its prompt the
+        // parent-only delegation tail (capability-gated preamble).
+        "spawn_agent",
     ] {
         assert!(
             registry.has_tool(name),
@@ -85,5 +89,34 @@ async fn register_runtime_tools_adds_dynamic_and_browser_tools() {
     assert!(
         !registry.has_tool("telegram_send"),
         "telegram_send must not be registered by the headless runtime helpers"
+    );
+}
+
+/// The capability-gated preamble reads `has_tool("spawn_agent")` off the
+/// registry, so the gate is only as good as this registration. `spawn_agent`
+/// sits OUTSIDE the `!headless` blocks on purpose: a headless cron job is still
+/// a spawning parent and must still be shown the delegation law. If a later
+/// change moved it under `if !headless`, the preamble would silently lose
+/// 1.7 KB of delegation rules for every cron session — no test failure, just a
+/// parent that stopped delegating.
+#[tokio::test]
+async fn headless_registration_still_yields_spawn_agent() {
+    let db = Database::connect_in_memory().await.expect("in-memory db");
+    db.run_migrations().await.expect("migrations");
+    let config = Config::default();
+
+    let registry = Arc::new(ToolRegistry::new());
+    let _subagent_manager = register_core_agent_tools(&registry, &db, &config, true);
+
+    assert!(
+        registry.has_tool("spawn_agent"),
+        "a headless session must still hold spawn_agent — the delegation \
+         preamble is gated on this exact read"
+    );
+    // The interactive-only pair IS gated, so this also proves the `true` above
+    // reached the filter rather than being ignored.
+    assert!(
+        !registry.has_tool("session_notify"),
+        "headless must still exclude the interactive-only tools"
     );
 }

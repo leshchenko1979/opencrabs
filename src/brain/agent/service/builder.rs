@@ -69,6 +69,16 @@ struct BrainRebuildInner {
     /// `Arc` is cloned elsewhere (channel factory sets headless after
     /// `with_brain_rebuild`) — every clone observes the flip.
     headless: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Whether this session holds `spawn_agent`, and therefore whether the
+    /// parent-only delegation tail of the preamble is owed to it. Read from
+    /// the tool REGISTRY (`with_tool_registry`), never from a policy guess, so
+    /// the law and the roster cannot disagree. Shared atomically for the same
+    /// reason as `headless`: the registry is attached after
+    /// `with_brain_rebuild`, so every clone of the handle must observe the
+    /// flip. Initialised `false` — failing closed means a parent briefly
+    /// missing delegation law (recoverable), never a child told to spawn
+    /// (not recoverable).
+    can_spawn_agent: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Live working-directory handle shared with tool execution. `/cd` mutates
     /// it, so reading it each render lets the project-directive scan follow the
     /// current directory instead of the frozen startup path baked into
@@ -117,6 +127,11 @@ impl BrainRebuild {
                 core,
                 lazy_tools,
                 headless: Arc::new(std::sync::atomic::AtomicBool::new(headless)),
+                // The registry has not been attached yet at construction
+                // (channels/factory.rs attaches it after
+                // `with_brain_rebuild`), so a read here would gate nothing.
+                // `with_tool_registry` resolves it from the registry instead.
+                can_spawn_agent: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 live_cwd,
                 cache: std::sync::RwLock::new(BrainCache {
                     mtime,
@@ -146,6 +161,27 @@ impl BrainRebuild {
         cache.mtime = std::time::SystemTime::UNIX_EPOCH;
     }
 
+    /// Flip the parent-preamble gate on this handle: `true` when this session
+    /// holds `spawn_agent`, `false` when it does not. Called via
+    /// `AgentService::with_tool_registry`, which is where the registry becomes
+    /// known (the channel factory attaches it AFTER `with_brain_rebuild`, so a
+    /// construction-time read would see no registry and gate nothing).
+    ///
+    /// Any cached render made under the OLD flag is invalidated so the next
+    /// render rebuilds with the new tail instead of returning the stale render
+    /// verbatim on the warm path — exactly the `set_headless` contract.
+    pub fn set_can_spawn_agent(&mut self, can_spawn_agent: bool) {
+        self.inner
+            .can_spawn_agent
+            .store(can_spawn_agent, std::sync::atomic::Ordering::SeqCst);
+        // A cached render made under the OLD flag is now wrong — drop it so
+        // the next render rebuilds with the new tail. No clone fork: the
+        // atomic flag is shared, so every handle clone observes the flip;
+        // only the cache needs clearing.
+        let mut cache = self.inner.cache.write().expect("brain cache lock poisoned");
+        cache.mtime = std::time::SystemTime::UNIX_EPOCH;
+    }
+
     /// The system brain for this turn. Returns the cached render unless a
     /// brain file changed, the working directory changed (`/cd`), or a project
     /// directive file was added/edited/removed. In any of those cases it
@@ -168,10 +204,16 @@ impl BrainRebuild {
             }
         }
         let runtime_info = self.effective_runtime_info(cwd.as_deref());
+        // Read the capability ONCE so both builders see the same value: the
+        // delegation tail and the tool roster must not be able to disagree
+        // within a single render.
+        let can_spawn_agent = i.can_spawn_agent.load(std::sync::atomic::Ordering::SeqCst);
         let mut brain = if i.core {
-            i.loader.build_core_brain(runtime_info.as_ref())
+            i.loader
+                .build_core_brain(runtime_info.as_ref(), can_spawn_agent)
         } else {
-            i.loader.build_system_brain(runtime_info.as_ref())
+            i.loader
+                .build_system_brain(runtime_info.as_ref(), can_spawn_agent)
         };
         if i.lazy_tools {
             brain.push_str(&crate::brain::tools::catalog::tool_access_prompt(
@@ -1300,8 +1342,20 @@ impl AgentService {
         self
     }
 
-    /// Set the tool registry
+    /// Set the tool registry, and resolve the parent-preamble capability from
+    /// it.
+    ///
+    /// The registry is attached AFTER `with_brain_rebuild` on every channel
+    /// path (`channels/factory.rs`), so this is the only moment the capability
+    /// is knowable: a construction-time read would see no registry and gate
+    /// nothing, silently. The gate keys on `has_tool("spawn_agent")` — the same
+    /// authority the model's roster uses — so the delegation law and the tool
+    /// list cannot disagree. A handle with no registry yet stays `false`
+    /// (closed), which is the safe direction.
     pub fn with_tool_registry(mut self, registry: Arc<ToolRegistry>) -> Self {
+        if let Some(rebuild) = self.brain_rebuild.as_mut() {
+            rebuild.set_can_spawn_agent(registry.has_tool("spawn_agent"));
+        }
         self.tool_registry = registry;
         self
     }

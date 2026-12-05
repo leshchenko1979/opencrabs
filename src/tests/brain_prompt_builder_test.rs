@@ -31,7 +31,7 @@ fn core_brain_lists_user_commands_and_skills() {
         "commands.toml",
         "[[commands]]\nname = \"/deploy\"\ndescription = \"Build and ship to prod\"\nprompt = \"deploy now\"\n",
     );
-    let brain = loader(&dir).build_core_brain(None);
+    let brain = loader(&dir).build_core_brain(None, true);
 
     // In lazy-tools mode this index is the only way the agent learns a
     // runtime-added command/skill exists — it must be injected inline.
@@ -58,7 +58,7 @@ fn core_brain_lists_user_commands_and_skills() {
 #[test]
 fn test_core_brain_contains_preamble() {
     let dir = TempDir::new().unwrap();
-    let brain = loader(&dir).build_core_brain(None);
+    let brain = loader(&dir).build_core_brain(None, true);
     assert!(
         brain.contains("You are OpenCrabs"),
         "preamble must always be present"
@@ -71,7 +71,7 @@ fn test_core_brain_forbids_tests_writing_the_live_config() {
     // only in an on-demand brain file: an agent writing a test must see it
     // before it reaches for the wizard's save without a home override.
     let dir = TempDir::new().unwrap();
-    let brain = loader(&dir).build_core_brain(None);
+    let brain = loader(&dir).build_core_brain(None, true);
     assert!(
         brain.contains("TESTS NEVER WRITE THE LIVE CONFIG OR KEYS"),
         "the live-config test rule must be in the preamble"
@@ -90,7 +90,7 @@ fn preamble_states_table_rendering_mechanics() {
     // row on its own line, no inline label. Sentinel so this guidance can't be
     // silently dropped in a future edit.
     let dir = TempDir::new().unwrap();
-    let brain = loader(&dir).build_core_brain(None);
+    let brain = loader(&dir).build_core_brain(None, true);
     assert!(
         brain.contains("WRITE TABLES SO THEY RENDER"),
         "preamble must state the table-rendering mechanics"
@@ -105,7 +105,7 @@ fn preamble_states_table_rendering_mechanics() {
 fn test_soul_md_is_injected_in_core() {
     let dir = TempDir::new().unwrap();
     write(&dir, "SOUL.md", "Be helpful and precise.");
-    let brain = loader(&dir).build_core_brain(None);
+    let brain = loader(&dir).build_core_brain(None, true);
     assert!(
         brain.contains("Be helpful and precise."),
         "SOUL.md must be injected in core brain"
@@ -116,7 +116,7 @@ fn test_soul_md_is_injected_in_core() {
 fn test_user_md_is_injected_in_core() {
     let dir = TempDir::new().unwrap();
     write(&dir, "USER.md", "Name: Alice\nRole: Engineer");
-    let brain = loader(&dir).build_core_brain(None);
+    let brain = loader(&dir).build_core_brain(None, true);
     assert!(
         brain.contains("Name: Alice"),
         "USER.md must be injected in core brain"
@@ -131,7 +131,7 @@ fn test_user_md_is_injected_in_core() {
 #[test]
 fn test_identity_md_not_injected_in_core_brain() {
     let dir = TempDir::new().unwrap();
-    let brain = loader(&dir).build_core_brain(None);
+    let brain = loader(&dir).build_core_brain(None, true);
     assert!(!brain.contains("I am OpenCrabs the crab."),);
 }
 
@@ -139,7 +139,7 @@ fn test_identity_md_not_injected_in_core_brain() {
 fn test_memory_md_not_injected_in_core_brain() {
     let dir = TempDir::new().unwrap();
     write(&dir, "MEMORY.md", "SECRET_PROJECT_NOTES: do not leak.");
-    let brain = loader(&dir).build_core_brain(None);
+    let brain = loader(&dir).build_core_brain(None, true);
     assert!(
         !brain.contains("SECRET_PROJECT_NOTES"),
         "MEMORY.md content must NOT be injected inline — only listed in the memory index"
@@ -153,7 +153,7 @@ fn test_agents_md_injected_in_core_brain() {
     // turn and survive compaction, not merely listed in the on-demand index.
     let dir = TempDir::new().unwrap();
     write(&dir, "AGENTS.md", "WORKSPACE_RULE: always commit");
-    let brain = loader(&dir).build_core_brain(None);
+    let brain = loader(&dir).build_core_brain(None, true);
     assert!(
         brain.contains("WORKSPACE_RULE"),
         "AGENTS.md content MUST be injected inline (always-loaded hard rules)"
@@ -167,7 +167,7 @@ fn test_tools_md_not_injected_in_core_brain() {
     // index so the agent retrieves it via `load_brain_file` when relevant.
     let dir = TempDir::new().unwrap();
     write(&dir, "TOOLS.md", "TOOL_NOTE: use cargo test");
-    let brain = loader(&dir).build_core_brain(None);
+    let brain = loader(&dir).build_core_brain(None, true);
     assert!(
         !brain.contains("TOOL_NOTE"),
         "TOOLS.md content must NOT be injected inline (it is contextual)"
@@ -182,7 +182,7 @@ fn test_tools_md_not_injected_in_core_brain() {
 fn test_security_md_not_injected_in_core_brain() {
     let dir = TempDir::new().unwrap();
     write(&dir, "SECURITY.md", "POLICY: never expose keys");
-    let brain = loader(&dir).build_core_brain(None);
+    let brain = loader(&dir).build_core_brain(None, true);
     assert!(
         !brain.contains("POLICY: never expose keys"),
         "SECURITY.md content must NOT be injected inline"
@@ -193,7 +193,7 @@ fn test_security_md_not_injected_in_core_brain() {
 fn test_code_md_not_injected_in_core_brain() {
     let dir = TempDir::new().unwrap();
     write(&dir, "CODE.md", "RULE: use snake_case");
-    let brain = loader(&dir).build_core_brain(None);
+    let brain = loader(&dir).build_core_brain(None, true);
     assert!(
         !brain.contains("RULE: use snake_case"),
         "CODE.md content must NOT be injected inline"
@@ -208,7 +208,7 @@ fn test_code_md_not_injected_in_core_brain() {
 fn test_memory_index_present_when_contextual_files_exist() {
     let dir = TempDir::new().unwrap();
     write(&dir, "MEMORY.md", "some notes");
-    let brain = loader(&dir).build_core_brain(None);
+    let brain = loader(&dir).build_core_brain(None, true);
     assert!(
         brain.contains("Available Context Files"),
         "memory index section must appear when contextual files exist"
@@ -223,7 +223,7 @@ fn test_memory_index_present_when_contextual_files_exist() {
 fn test_memory_index_lists_existing_files_only() {
     let dir = TempDir::new().unwrap();
     // MEMORY.md does NOT exist
-    let brain = loader(&dir).build_core_brain(None);
+    let brain = loader(&dir).build_core_brain(None, true);
     // The dynamic "Available Context Files" index must not OFFER MEMORY.md as
     // loadable when it's absent. Match the index-entry format (`- **MEMORY.md**`)
     // rather than the bare name, since the preamble's brain-file ownership map
@@ -240,7 +240,7 @@ fn test_memory_index_absent_when_no_contextual_files_exist() {
     // Only SOUL.md and USER.md — no contextual files
     write(&dir, "SOUL.md", "I am a crab.");
     write(&dir, "USER.md", "Name: Alice");
-    let brain = loader(&dir).build_core_brain(None);
+    let brain = loader(&dir).build_core_brain(None, true);
     assert!(
         !brain.contains("Available Context Files"),
         "memory index must be absent when no contextual files exist"
@@ -258,7 +258,7 @@ fn test_memory_index_absent_when_no_contextual_files_exist() {
 fn test_memory_index_exposes_brain_directory_path() {
     let dir = TempDir::new().unwrap();
     write(&dir, "MEMORY.md", "notes");
-    let brain = loader(&dir).build_core_brain(None);
+    let brain = loader(&dir).build_core_brain(None, true);
     let dir_str = dir.path().display().to_string();
     assert!(
         brain.contains(&format!("Brain directory: {}/", dir_str))
@@ -274,7 +274,7 @@ fn test_memory_index_lists_user_created_md_files() {
     let dir = TempDir::new().unwrap();
     write(&dir, "MEMORY.md", "notes");
     write(&dir, "custom.md", "some user-created notes");
-    let brain = loader(&dir).build_core_brain(None);
+    let brain = loader(&dir).build_core_brain(None, true);
     assert!(
         brain.contains("custom.md"),
         "user-created .md files must be discoverable in the index"
@@ -291,7 +291,7 @@ fn test_memory_index_lists_user_created_md_files() {
 fn test_load_guidance_tells_agent_when_to_retrieve() {
     let dir = TempDir::new().unwrap();
     write(&dir, "MEMORY.md", "notes");
-    let brain = loader(&dir).build_core_brain(None);
+    let brain = loader(&dir).build_core_brain(None, true);
     // Agent must know WHEN to call load_brain_file
     assert!(
         brain.contains("Load proactively when"),
@@ -309,7 +309,7 @@ fn test_runtime_info_included_in_core_brain() {
         provider: Some("anthropic".to_string()),
         working_directory: Some("/home/user/project".to_string()),
     };
-    let brain = loader(&dir).build_core_brain(Some(&info));
+    let brain = loader(&dir).build_core_brain(Some(&info), true);
     assert!(brain.contains("claude-sonnet-4-6"));
     assert!(brain.contains("anthropic"));
     assert!(brain.contains("/home/user/project"));
@@ -327,7 +327,7 @@ fn test_agents_md_follows_soul_md() {
     write(&dir, "SOUL.md", "PERSONALITY_MARKER_UNIQUE_12345");
     write(&dir, "AGENTS.md", "AGENTS_MARKER_UNIQUE_67890");
     write(&dir, "USER.md", "Name: Alice");
-    let brain = loader(&dir).build_core_brain(None);
+    let brain = loader(&dir).build_core_brain(None, true);
     let agents_pos = brain
         .find("AGENTS_MARKER_UNIQUE_67890")
         .expect("AGENTS.md must be in prompt");
@@ -364,7 +364,7 @@ fn volatile_sections_follow_the_static_brain_and_runtime_info_is_last() {
         provider: Some("test-provider".to_string()),
         working_directory: Some(proj.to_string_lossy().to_string()),
     };
-    let brain = loader(&dir).build_system_brain(Some(&info));
+    let brain = loader(&dir).build_system_brain(Some(&info), true);
 
     // Every section header, in render order. A section header is a line that
     // opens with "--- " and closes with "---" (the preamble carries none).
@@ -418,7 +418,7 @@ fn volatile_sections_follow_the_static_brain_and_runtime_info_is_last() {
 #[test]
 fn test_skills_section_absent_from_core_brain() {
     let dir = TempDir::new().unwrap();
-    let brain = loader(&dir).build_core_brain(None);
+    let brain = loader(&dir).build_core_brain(None, true);
     assert!(
         !brain.contains("--- Available Skills ---"),
         "skills section must NOT appear in core brain (moved to on-demand via TOOLS.md pointer)"
@@ -428,7 +428,7 @@ fn test_skills_section_absent_from_core_brain() {
 #[test]
 fn test_skills_section_absent_from_full_brain() {
     let dir = TempDir::new().unwrap();
-    let brain = loader(&dir).build_system_brain(None);
+    let brain = loader(&dir).build_system_brain(None, true);
     assert!(
         !brain.contains("--- Available Skills ---"),
         "skills section must NOT appear in full brain (moved to on-demand via TOOLS.md pointer)"
@@ -444,7 +444,7 @@ fn test_full_brain_injects_bounded_files_but_never_memory() {
     write(&dir, "USER.md", "Name: Alice");
     write(&dir, "SECURITY.md", "no exfiltration");
     write(&dir, "MEMORY.md", "long term memory content");
-    let brain = loader(&dir).build_system_brain(None);
+    let brain = loader(&dir).build_system_brain(None, true);
     assert!(
         brain.contains("Name: Alice"),
         "full brain must include USER.md"
@@ -486,8 +486,8 @@ fn test_core_brain_is_smaller_than_full_brain_when_contextual_files_exist() {
     );
     write(&dir, "BOOT.md", "startup steps\n".repeat(100).as_str());
 
-    let core_len = loader(&dir).build_core_brain(None).len();
-    let full_len = loader(&dir).build_system_brain(None).len();
+    let core_len = loader(&dir).build_core_brain(None, true).len();
+    let full_len = loader(&dir).build_system_brain(None, true).len();
 
     assert!(
         core_len < full_len,
@@ -503,7 +503,7 @@ fn test_core_brain_is_smaller_than_full_brain_when_contextual_files_exist() {
 fn test_build_prompt_no_files() {
     let dir = TempDir::new().unwrap();
     let loader = BrainLoader::new(dir.path().to_path_buf());
-    let prompt = loader.build_system_brain(None);
+    let prompt = loader.build_system_brain(None, true);
 
     // Should contain brain preamble even with no brain files
     assert!(prompt.contains("You are OpenCrabs"));
@@ -516,7 +516,7 @@ fn test_build_prompt_with_soul() {
     std::fs::write(dir.path().join("SOUL.md"), "I am a helpful crab.").unwrap();
 
     let loader = BrainLoader::new(dir.path().to_path_buf());
-    let prompt = loader.build_system_brain(None);
+    let prompt = loader.build_system_brain(None, true);
 
     assert!(prompt.contains("You are OpenCrabs"));
     assert!(prompt.contains("I am a helpful crab."));
@@ -532,7 +532,7 @@ fn test_build_prompt_with_runtime_info() {
         provider: Some("anthropic".to_string()),
         working_directory: Some("/home/user/project".to_string()),
     };
-    let prompt = loader.build_system_brain(Some(&info));
+    let prompt = loader.build_system_brain(Some(&info), true);
 
     assert!(prompt.contains("claude-sonnet-4-20250514"));
     assert!(prompt.contains("anthropic"));
@@ -545,7 +545,7 @@ fn test_skips_empty_files() {
     std::fs::write(dir.path().join("SOUL.md"), "  \n  ").unwrap();
 
     let loader = BrainLoader::new(dir.path().to_path_buf());
-    let prompt = loader.build_system_brain(None);
+    let prompt = loader.build_system_brain(None, true);
 
     // Should NOT contain SOUL.md section header for empty content
     // (the filename may appear in BRAIN_PREAMBLE tool docs, so check for the section format)
@@ -730,5 +730,74 @@ fn preamble_advertises_run_code_but_not_execute_code() {
         "execute_code must not be advertised: it cannot chain tool calls, so it competes \
          with run_code for the same job. Re-advertising it needs a stated reason, not a \
          re-added line."
+    );
+}
+
+// ── capability-gated parent preamble ─────────────────────────────────────────
+// The delegation tail is owed only to a session that holds `spawn_agent`. Both
+// builders take the flag, so both must gate identically — a gate added to one
+// and forgotten on the other would leave the leak half-closed.
+
+#[test]
+fn parent_preamble_is_absent_without_the_capability() {
+    let dir = TempDir::new().unwrap();
+    for brain in [
+        loader(&dir).build_core_brain(None, false),
+        loader(&dir).build_system_brain(None, false),
+    ] {
+        assert!(
+            !brain.contains("Sub-agents ride the same rails"),
+            "a session without spawn_agent must not be told about the sub-agent roster"
+        );
+        assert!(
+            !brain.contains("never a longer timeout"),
+            "a session without spawn_agent must not be told to delegate long work"
+        );
+        // The universal LARGE FILES block still rides: a child writes files too.
+        assert!(
+            brain.contains("LARGE FILES ARE WRITTEN IN PARTS"),
+            "the file-splitting block is universal and must survive the gate"
+        );
+    }
+}
+
+#[test]
+fn parent_preamble_is_present_with_the_capability() {
+    let dir = TempDir::new().unwrap();
+    for brain in [
+        loader(&dir).build_core_brain(None, true),
+        loader(&dir).build_system_brain(None, true),
+    ] {
+        assert!(
+            brain.contains("Sub-agents ride the same rails"),
+            "a session holding spawn_agent is owed the sub-agent roster"
+        );
+        assert!(
+            brain.contains("never a longer timeout"),
+            "a session holding spawn_agent is owed the delegation rule"
+        );
+        assert!(
+            brain.contains("LARGE FILES ARE WRITTEN IN PARTS"),
+            "the universal block is unaffected by the gate"
+        );
+    }
+}
+
+#[test]
+fn the_gated_tail_sits_after_the_universal_body() {
+    // Assembly order is load-bearing for the provider prefix cache: the gate
+    // may only APPEND, never reorder, or every turn with the flag on would
+    // rewrite the cached prefix.
+    let dir = TempDir::new().unwrap();
+    let brain = loader(&dir).build_core_brain(None, true);
+    let universal = brain
+        .find("LARGE FILES ARE WRITTEN IN PARTS")
+        .expect("universal block present");
+    let gated = brain
+        .find("Sub-agents ride the same rails")
+        .expect("gated tail present");
+    assert!(
+        universal < gated,
+        "the parent-only tail must follow the universal body"
     );
 }

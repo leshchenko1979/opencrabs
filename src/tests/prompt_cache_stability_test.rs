@@ -49,8 +49,8 @@ fn runtime_info_carries_date_only() {
     // #153: system prompt carries date-only. The block must render a YYYY-MM-DD
     // line without volatile time-of-day (seconds absent).
     for brain in [
-        loader().1.build_system_brain(Some(&runtime_info())),
-        loader().1.build_core_brain(Some(&runtime_info())),
+        loader().1.build_system_brain(Some(&runtime_info()), true),
+        loader().1.build_core_brain(Some(&runtime_info()), true),
     ] {
         assert!(
             brain.contains("Current date:"),
@@ -77,8 +77,8 @@ fn cached_prefix_and_suffix_are_byte_stable_with_date_only() {
     // Under date-only timestamps, both prefix and suffix are byte-identical
     // across builds within the same day.
     let (_dir, loader) = loader();
-    let a = loader.build_system_brain(Some(&runtime_info()));
-    let b = loader.build_system_brain(Some(&runtime_info()));
+    let a = loader.build_system_brain(Some(&runtime_info()), true);
+    let b = loader.build_system_brain(Some(&runtime_info()), true);
     let (prefix_a, suffix_a) = split_runtime_suffix(&a);
     let (prefix_b, suffix_b) = split_runtime_suffix(&b);
     assert_eq!(
@@ -106,7 +106,7 @@ fn split_boundary_keeps_session_lines_in_suffix_and_constants_cached() {
     // working directory, date) ride in the uncached suffix; per-INSTANCE
     // constants (Known paths, compiled features) stay in the cached prefix.
     let (_dir, loader) = loader();
-    let brain = loader.build_system_brain(Some(&runtime_info()));
+    let brain = loader.build_system_brain(Some(&runtime_info()), true);
     let (prefix, suffix) = split_runtime_suffix(&brain);
     let suffix = suffix.expect("runtime block present");
 

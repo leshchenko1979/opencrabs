@@ -593,13 +593,20 @@ async fn resolve_job_agent(
         current
     );
 
+    // The delegation tail follows the registry the job will actually run with
+    // — read BEFORE the profile scope, because the factory's registry is not
+    // reachable inside the sync closure.
+    let has_spawn_agent = factory
+        .tool_registry()
+        .is_some_and(|r| r.has_tool("spawn_agent"));
+
     // Materialize config + brain from the foreign profile's home.
     // with_profile_home sets a sync scope just for these two loads.
     let (config, brain, home) = crate::config::profile::with_profile_home(profile, || {
         let config = Config::load()?;
         let home = crate::config::opencrabs_home();
-        let brain =
-            crate::brain::prompt_builder::BrainLoader::new(home.clone()).build_core_brain(None);
+        let brain = crate::brain::prompt_builder::BrainLoader::new(home.clone())
+            .build_core_brain(None, has_spawn_agent);
         anyhow::Ok((config, brain, home))
     })?;
 

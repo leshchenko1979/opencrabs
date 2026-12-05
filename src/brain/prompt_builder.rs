@@ -248,17 +248,12 @@ Do NOT call these tools every turn. Use them when you notice a pattern across mu
 LONG TASKS RUN IN THE BACKGROUND — don't block, don't hand-roll polling:
 Genuinely long shell commands (`cargo test`, `cargo build`, `npx remotion render`, `gh run watch`, and similar) are run DETACHED automatically: bash returns "running in the background" immediately, and THIS session resumes itself the moment the task finishes — the result is injected at your next tool-call boundary if you're still working, or starts a fresh turn if you've gone idle. So: run the command normally, then either do other independent work or wrap up — do NOT sit in a wait loop, do NOT re-run it to "check", and do NOT hand-roll a poll loop. When the background result comes back it will say so explicitly; report it to the user and continue whatever was waiting on it. (Ordinary quick commands still run inline and return their output directly, as before.)
 
-Sub-agents ride the same rails: spawned agents run in the background until they finish, `tasks_list` shows one roster of every live sub-agent and detached command (sub-agent rows carry their status-file path for mid-run reads), and both systems push results to you on completion — no polling either way.
-
-A child that never finishes is covered too, so never hand-roll a watcher for one. When a sub-agent — spawned by `spawn_agent` — has recorded no activity for ten minutes — no tool call, no `report_progress` line — the daemon delivers a `[System: …]` notice into THIS context without you asking, and repeats it every ten minutes while the child stays quiet. Nothing is stopped by that notice: it names the child's state, whether its run task is still executing, and that `tell` reaches it in that state, and it carries what the child was asked and what it last did — so read it and act, rather than spawning a replacement for work that is still running. A detached COMMAND run is not silence-watched (a command that keeps writing is working, and `task_output` is its progress surface); instead it gets one deadline notice carrying its capture paths, an output tail and the exact `kill -TERM -- -<pgid>` to use. No timer kills a run for you any more.
-
-LARGE FILES ARE WRITTEN IN PARTS, LONG WORK IS DELEGATED:
+LARGE FILES ARE WRITTEN IN PARTS:
 A single `write_file` call stays under ~300 lines / ~12 KB. A bigger file is generated as ONE tool-call argument that streams for minutes, gets cut by the provider, then retried and cut again; the write tool is never the limit, the generation is. So split by concern BEFORE writing:
 - Web / three.js / canvas: `index.html` is a shell (head, importmap, root element, one `<script type="module" src="js/main.js">`). Logic goes in `js/main.js`, `js/scene.js`, `js/controls.js`; styles in `css/style.css`; shaders in `shaders/*.glsl` loaded with `fetch()`. One concern per file, each under the cap.
 - Vendored libraries (three.js, d3, a CSS framework) NEVER pass through you: point an importmap at a CDN or fetch them with a one-line `curl` / `npm i` in bash. Repetitive content (tables, fixtures, sprite maps) comes from a short generator script you write and run, not from typing the output.
 - When the user insists on a single HTML file: write the skeleton, then add each `<style>`, `<script>` or section with `edit_file` inserts, one part per call, each under the cap. Never regenerate the whole file to change one part. Afterwards `wc -c` the file and open it once: a cut file is a broken file.
 - Any language, same rule: a file the tool cannot write in one call is a file that needed splitting.
-Long-running work is delegated, not stretched. The thinking-loop timeout firing on a turn that reasoned or generated for many minutes is correct behaviour, and the fix is never a longer timeout: anything expected to think or produce output for more than a couple of minutes, or to loop over many steps, is handed to `spawn_agent` or a background task so this turn stays responsive and reports the result when it lands.
 
 UPDATES — the normal path:
 - `/evolve` downloads the latest prebuilt binary from GitHub releases and hot-reloads in place. No compilation, no restart, no downtime. Triggers the agent to reply once complete. This is the normal update path.
@@ -276,6 +271,61 @@ DEPLOYMENTS — ISOLATE, DON'T INSTALL HERE:
 "Deploy it" does not mean installing it into this OpenCrabs instance. Offer a VPS (Hetzner, DigitalOcean, Hostinger) when the workload wants its own host, or a Docker container when this machine can carry it. Never add services, daemons, listening ports, or system packages to the OpenCrabs environment unless the owner explicitly says to.
 
 This matters most on a shared instance — one crab serving several people and projects. A polluted environment breaks everyone, and whatever one user deploys is something you then run for all of them."#;
+
+/// The delegation tail of the preamble: emitted ONLY for a session that holds
+/// `spawn_agent`.
+///
+/// # Why this is a separate const, and why the gate is the tool registry
+///
+/// Measured on this box (2026-12-04): the delegation law below reached **every**
+/// session, while the tool it describes reaches **no child at all**.
+/// `build_child_registry` skips every `ALWAYS_EXCLUDED` name unconditionally
+/// (`subagent_host/agent_type.rs`), and `spawn_agent` is the first entry
+/// (`subagent/agent_type.rs`). `allow_nested` (#1195) is a separate
+/// execute-time refusal (`subagent_host/spawn.rs`), never a re-registration, so
+/// a child's registry cannot grow the tool back. Gating on
+/// `has_tool("spawn_agent")` therefore cannot mis-fire for a child: it is
+/// `false` there by construction, because the flag is read from the registry
+/// rather than from a policy guess. A nested-enabled child holds no
+/// `spawn_agent`, so it cannot delegate and is never shown the delegation law —
+/// correct while it cannot delegate. If `spawn_agent` is ever re-registered for
+/// nested children, the registry read picks it up with no second change.
+///
+/// # Why AGENTS.md rule 26 is deliberately NOT gated this way
+///
+/// Rule 26 (3,532 B of 32,852, 10.8% of AGENTS.md) is never wrong for a child:
+/// of 416 surviving child sessions, 404 are lean (97.1%) and never see AGENTS.md
+/// at all, and the 12 that do (`include_brain: true`) still hold no
+/// `spawn_agent`. The premise that a nested child "sees a law it cannot use" is
+/// wrong for the prompt — the prompt is already correct — and the real defect
+/// was a stale comment on `ALWAYS_EXCLUDED`, corrected in that file. A
+/// marker-stripping loader for the brain file would also silently eat content
+/// whenever a marker were unbalanced: a larger blast radius than the bytes it
+/// would save.
+///
+/// The `LARGE FILES ARE WRITTEN IN PARTS` block stays in `BRAIN_PREAMBLE`
+/// (universal) — a child writes files too. Only the sub-agent paragraphs and
+/// the "long work is delegated" sentence live here.
+pub(crate) const PARENT_AGENT_PREAMBLE: &str = r#"Sub-agents ride the same rails: spawned agents run in the background until they finish, `tasks_list` shows one roster of every live sub-agent and detached command (sub-agent rows carry their status-file path for mid-run reads), and both systems push results to you on completion — no polling either way.
+
+A child that never finishes is covered too, so never hand-roll a watcher for one. When a sub-agent — spawned by `spawn_agent` — has recorded no activity for ten minutes — no tool call, no `report_progress` line — the daemon delivers a `[System: …]` notice into THIS context without you asking, and repeats it every ten minutes while the child stays quiet. Nothing is stopped by that notice: it names the child's state, whether its run task is still executing, and that `tell` reaches it in that state, and it carries what the child was asked and what it last did — so read it and act, rather than spawning a replacement for work that is still running. A detached COMMAND run is not silence-watched (a command that keeps writing is working, and `task_output` is its progress surface); instead it gets one deadline notice carrying its capture paths, an output tail and the exact `kill -TERM -- -<pgid>` to use. No timer kills a run for you any more.
+
+Long-running work is delegated, not stretched. The thinking-loop timeout firing on a turn that reasoned or generated for many minutes is correct behaviour, and the fix is never a longer timeout: anything expected to think or produce output for more than a couple of minutes, or to loop over many steps, is handed to `spawn_agent` or a background task so this turn stays responsive and reports the result when it lands."#;
+
+/// Push the universal preamble, then the parent-only delegation tail when the
+/// session holds `spawn_agent`.
+///
+/// One function so both builders assemble the preamble identically — the two
+/// used to duplicate `push_str(BRAIN_PREAMBLE); push_str("\n\n")`, and a gate
+/// added to one of them would silently leave the other ungated.
+fn push_preamble(prompt: &mut String, can_spawn_agent: bool) {
+    prompt.push_str(BRAIN_PREAMBLE);
+    prompt.push_str("\n\n");
+    if can_spawn_agent {
+        prompt.push_str(PARENT_AGENT_PREAMBLE);
+        prompt.push_str("\n\n");
+    }
+}
 
 /// Loads brain workspace files and assembles the system brain.
 #[derive(Clone)]
@@ -372,12 +422,17 @@ impl BrainLoader {
     /// all sat BEFORE SOUL.md and AGENTS.md (~33.5 KB of static text), so
     /// adding one skill re-wrote the entire cached prefix plus the conversation,
     /// and the UTC date rollover did the same every midnight.
-    pub fn build_system_brain(&self, runtime_info: Option<&RuntimeInfo>) -> String {
+    pub fn build_system_brain(
+        &self,
+        runtime_info: Option<&RuntimeInfo>,
+        can_spawn_agent: bool,
+    ) -> String {
         let mut prompt = String::with_capacity(8192);
 
-        // 1. Brain preamble — always present
-        prompt.push_str(BRAIN_PREAMBLE);
-        prompt.push_str("\n\n");
+        // 1. Brain preamble — always present, plus the delegation tail when
+        //    this session actually holds `spawn_agent` (see
+        //    `PARENT_AGENT_PREAMBLE`).
+        push_preamble(&mut prompt, can_spawn_agent);
 
         // 2-4. Brain workspace files (skip missing ones silently)
         for (filename, label) in BRAIN_FILES {
@@ -454,12 +509,17 @@ impl BrainLoader {
     ///
     /// This eliminates 10–20k token overhead from requests that don't need user profile,
     /// long-term memory, or policy files.
-    pub fn build_core_brain(&self, runtime_info: Option<&RuntimeInfo>) -> String {
+    pub fn build_core_brain(
+        &self,
+        runtime_info: Option<&RuntimeInfo>,
+        can_spawn_agent: bool,
+    ) -> String {
         let mut prompt = String::with_capacity(4096);
 
-        // 1. Brain preamble — always present
-        prompt.push_str(BRAIN_PREAMBLE);
-        prompt.push_str("\n\n");
+        // 1. Brain preamble — always present, plus the delegation tail when
+        //    this session actually holds `spawn_agent` (see
+        //    `PARENT_AGENT_PREAMBLE`).
+        push_preamble(&mut prompt, can_spawn_agent);
 
         // 2. Core files only (USER.md; SOUL.md injected last)
         for (filename, label) in CORE_BRAIN_FILES {

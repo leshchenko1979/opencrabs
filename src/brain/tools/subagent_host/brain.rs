@@ -23,7 +23,12 @@ pub fn child_system_brain(
     };
     let brain_path = BrainLoader::resolve_path();
     let loader = BrainLoader::new(brain_path);
-    Some(loader.build_core_brain(Some(&runtime_info)))
+    // A child NEVER holds `spawn_agent` — `build_child_registry` strips every
+    // `ALWAYS_EXCLUDED` name unconditionally, and `spawn_agent` is the first
+    // entry. So the parent-only delegation tail is off here by construction,
+    // even for `include_brain: true`: telling a child how to spawn children is
+    // the exact leak this gate exists to stop.
+    Some(loader.build_core_brain(Some(&runtime_info), false))
 }
 
 /// Constructs the full prompt delivered to a child agent, stacking capability and context notes.

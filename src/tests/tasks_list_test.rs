@@ -178,7 +178,7 @@ fn detached_status_file_written_then_finished() {
 fn prompt_builder_keeps_subagent_background_contract() {
     let dir = TempDir::new().unwrap();
     let prompt = crate::brain::prompt_builder::BrainLoader::new(dir.path().to_path_buf())
-        .build_system_brain(None);
+        .build_system_brain(None, true);
     assert!(
         prompt.contains("spawned agents run in the background"),
         "subagent background contract missing from system prompt"
