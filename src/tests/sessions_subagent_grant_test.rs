@@ -152,8 +152,10 @@ async fn a_child_grant_is_identifiable_from_its_row() {
             None,
             None,
             parent.id,
-            true,
-            false,
+            crate::services::session::ChildGrant {
+                include_brain: true,
+                read_only: false,
+            },
         )
         .await
         .unwrap();
@@ -187,8 +189,10 @@ async fn the_two_grants_are_independently_recorded() {
             None,
             None,
             parent.id,
-            false,
-            true,
+            crate::services::session::ChildGrant {
+                include_brain: false,
+                read_only: true,
+            },
         )
         .await
         .unwrap();
@@ -199,8 +203,10 @@ async fn the_two_grants_are_independently_recorded() {
             None,
             None,
             parent.id,
-            true,
-            false,
+            crate::services::session::ChildGrant {
+                include_brain: true,
+                read_only: false,
+            },
         )
         .await
         .unwrap();

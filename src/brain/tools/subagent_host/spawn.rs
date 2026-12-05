@@ -340,13 +340,15 @@ impl Tool for SpawnAgentTool {
                 None,
                 None,
                 context.session_id,
-                include_brain,
                 // The DECLARED grant, not `effective_read_only`: the plan-gate
                 // strip is re-derived on every registry build so a child whose
                 // parent leaves Editing later regains write access (#1079).
                 // Persisting the stripped value would freeze a temporary
                 // restriction into the child's permanent record.
-                read_only,
+                crate::services::session::ChildGrant {
+                    include_brain,
+                    read_only,
+                },
             )
             .await
             .map_err(|e| ToolError::Execution(format!("Failed to create child session: {}", e)))?;

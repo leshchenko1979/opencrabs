@@ -47,7 +47,10 @@ async fn main() {
         provider: Some(producer.name().to_string()),
         working_directory: None,
     };
-    let system_brain = loader.build_core_brain(Some(&rt));
+    // `false`: this harness registers no tools, so it holds no `spawn_agent`
+    // and must not be told to delegate to one. The delegation law is gated on
+    // that capability, not on being a top-level session.
+    let system_brain = loader.build_core_brain(Some(&rt), false);
     let sys = Some(system_brain.as_str());
     println!(
         "\nProducer: {} / {}   Judge panel: {} model(s)   System brain: {} chars\n",

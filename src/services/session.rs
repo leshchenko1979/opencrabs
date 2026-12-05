@@ -11,6 +11,19 @@ use anyhow::{Context, Result};
 use chrono::Utc;
 use uuid::Uuid;
 
+/// The capability grant a spawned child was created with (#1173).
+///
+/// Bundled rather than passed as two more `bool` parameters: the constructor
+/// below would otherwise carry eight arguments, one past clippy's limit, and
+/// two adjacent booleans are the shape that gets swapped by accident.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChildGrant {
+    /// Whether the child runs with the workspace brain files.
+    pub include_brain: bool,
+    /// Whether the child's toolset is restricted.
+    pub read_only: bool,
+}
+
 /// Service for managing sessions
 #[derive(Clone)]
 pub struct SessionService {
@@ -79,8 +92,7 @@ impl SessionService {
         model: Option<String>,
         working_directory: Option<String>,
         parent_session_id: Uuid,
-        include_brain: bool,
-        read_only: bool,
+        grant: ChildGrant,
     ) -> Result<Session> {
         self.insert_session(
             title,
@@ -88,7 +100,7 @@ impl SessionService {
             model,
             working_directory,
             Some(parent_session_id),
-            Some((include_brain, read_only)),
+            Some(grant),
         )
         .await
     }
@@ -101,7 +113,7 @@ impl SessionService {
         model: Option<String>,
         working_directory: Option<String>,
         parent_session_id: Option<Uuid>,
-        grant: Option<(bool, bool)>,
+        grant: Option<ChildGrant>,
     ) -> Result<Session> {
         let repo = SessionRepository::new(self.context.pool());
 
@@ -120,8 +132,8 @@ impl SessionService {
             project_id: None,
             channel_chat_key: None,
             parent_session_id,
-            include_brain: grant.map(|(include_brain, _)| include_brain),
-            read_only: grant.map(|(_, read_only)| read_only),
+            include_brain: grant.map(|g| g.include_brain),
+            read_only: grant.map(|g| g.read_only),
         };
 
         repo.create(&session)
