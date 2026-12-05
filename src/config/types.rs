@@ -1682,6 +1682,25 @@ pub struct RetentionConfig {
     /// `0` keeps finished commands forever.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command_runs: Option<u32>,
+
+    /// Days an inbound channel attachment FILE is kept (#1196).
+    ///
+    /// Every file sent or forwarded in a chat channel is written to
+    /// `<home>/channel_attachments/<platform>/` (`crate::channels::persist_channel_attachment`)
+    /// and nothing ever deleted one: measured on the `ops` profile at 3a4b4999,
+    /// **47 MB / 328 files**, the oldest **133 days** old. This is the one
+    /// retention surface where a window buys real disk back — the bytes live on
+    /// the filesystem, not in the database, so the sweeps that bound the
+    /// metadata-heavy stores do nothing for it.
+    ///
+    /// Age is each file's own **mtime**, never its name: the store is keyed by a
+    /// unix-millisecond prefix plus a sanitized sender filename, and a Telegram
+    /// file id carries no date at all.
+    ///
+    /// `0` (the default) keeps them forever, so an upgrade deletes nothing —
+    /// the same contract every sibling window keeps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_attachments: Option<u32>,
 }
 
 /// Per-run cgroup scoping for detached jobs (#776).
@@ -1925,6 +1944,14 @@ impl RetentionConfig {
     pub const DEFAULT_TOOL_OUTPUT_FILES_DAYS: u32 = 7;
     /// Historical default for [`Self::command_runs`].
     pub const DEFAULT_COMMAND_RUNS_DAYS: u32 = 2;
+    /// Historical default for [`Self::channel_attachments`] (#1196): `0` =
+    /// keep forever, so an upgrade never deletes a user's files.
+    ///
+    /// This one is the constraint the whole leg is built around. Nothing ever
+    /// pruned `channel_attachments/` before this key existed, so any non-zero
+    /// default would delete files on the first sweep after an upgrade — a
+    /// silent data loss with no way to restore what was removed.
+    pub const DEFAULT_CHANNEL_ATTACHMENTS_DAYS: u32 = 0;
 
     /// Resolve one ROW prune: the specific key, then the deprecated flat key,
     /// then `default_days` (only when non-zero), then the historical default.
@@ -2595,6 +2622,27 @@ impl AgentConfig {
     pub fn command_run_retention_days(&self) -> u32 {
         self.retention
             .resolve_command_files(self.retention.command_runs)
+    }
+
+    /// Days an inbound channel attachment file is kept (#1196).
+    ///
+    /// Resolves `[agent.retention].channel_attachments` ->
+    /// `[agent.retention].default_days` -> `0`. `0` keeps them forever, which
+    /// is both the historical behaviour and the only safe default: this store
+    /// had no prune at all, so any other default would delete files the first
+    /// time an upgraded binary swept.
+    ///
+    /// It follows the ROW cascade rather than the file-purge one on purpose:
+    /// unlike [`Self::tool_output_retention_days`], this leg runs on the 24 h
+    /// sweep (not at startup) and is the operator's one lever on the store's
+    /// size, so an explicit `default_days` — which is itself opt-in, `0` by
+    /// default — is meant to reach it.
+    pub fn channel_attachment_retention_days(&self) -> u32 {
+        self.retention.resolve_row(
+            self.retention.channel_attachments,
+            None,
+            RetentionConfig::DEFAULT_CHANNEL_ATTACHMENTS_DAYS,
+        )
     }
 }
 

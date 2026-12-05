@@ -2810,6 +2810,11 @@ subagent_sessions = 7   # days a spawned sub-agent's session is kept. Nothing re
                         # for it, while a finished command's record is read once, by the boot pass, and never
                         # again. A host running ~4,900 commands/day held 30,112 status files and 58,455 captures
                         # on the 7-day window, half of them already past two days. 0 keeps them forever.
+# channel_attachments = 0  # days an inbound channel attachment FILE is kept (#1196). Every file sent or forwarded
+                        # in a chat channel lands in <home>/channel_attachments/<platform>/ and nothing deleted one:
+                        # 47 MB / 328 files on the ops profile, the oldest 133 days. Age is each file's own mtime
+                        # (Telegram file ids carry no date), read one level per platform subdir. 0 (the default)
+                        # keeps them forever, so an upgrade deletes nothing.
 
 # ── Provider registry ─────────────────────────────────────────────────────────
 # Optional discovery service that can add providers automatically. Opt-in: the

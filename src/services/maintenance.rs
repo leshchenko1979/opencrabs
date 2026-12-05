@@ -315,6 +315,15 @@ pub struct MaintenanceReport {
     /// distinction #838 added for the prune legs, applied to the one leg that
     /// moves files rather than rows.
     pub status_files_removed: usize,
+    /// Number of inbound channel attachment files removed by the retention leg
+    /// (#1196).
+    ///
+    /// `0` means either the window is unset (the default — keep forever) or
+    /// nothing in the store was old enough. The leg is the only deleter of
+    /// `<home>/channel_attachments/`, a store that had no prune at all before
+    /// this counter existed: 47 MB / 328 files on the `ops` profile, the oldest
+    /// 133 days.
+    pub channel_attachments_pruned: usize,
     /// Memory GC report (if memory store is available).
     pub memory_gc: Option<crate::memory::MemoryGcReport>,
     /// Whether the bulk memory GC was skipped because the freelist was already
@@ -394,6 +403,106 @@ where
             (0, false)
         }
     }
+}
+
+/// Delete channel attachments older than `retention_days` from `base` (#1196).
+///
+/// `base` is the store root — `<home>/channel_attachments/` in production,
+/// a tempdir in tests — so the leg is testable without redirecting `$HOME`.
+/// Layout is `<base>/<platform>/<file>`, one level of platform subdirectories
+/// and no deeper: the writers put every attachment in a platform dir
+/// ([`crate::channels::persist_channel_attachment_in`]), and a deeper walk
+/// would let this leg reach into a store that is not its own.
+///
+/// **Age is the file's own mtime, never its name.** The names carry a unix
+/// millisecond prefix plus a sender-supplied filename, and a Telegram file id
+/// carries no date at all, so parsing a name would either be wrong or be a
+/// second, drifting clock.
+///
+/// **`retention_days == 0` returns `Ok(0)`** before touching the filesystem.
+/// That guard is the whole safety story: this store had no deleter before this
+/// leg, so an upgrade that defaulted to any window would delete a user's files
+/// on the first sweep. `0` is the default and it means keep forever.
+///
+/// Best-effort per entry, like every other leg: an unreadable entry or a failed
+/// `remove_file` is warned about and the walk continues, so one bad file cannot
+/// cost the rest of the sweep. Only a failure to READ the root itself is
+/// propagated — that is the one error that says the leg did not run at all, and
+/// `prune_leg` turns it into a counted `failed_legs`. A missing root is not a
+/// failure: nothing has been sent in a chat channel yet, so there is nothing to
+/// prune.
+pub(crate) fn prune_channel_attachments_in(
+    base: &std::path::Path,
+    retention_days: u32,
+) -> Result<usize> {
+    if retention_days == 0 {
+        return Ok(0);
+    }
+
+    let max_age = Duration::from_secs(
+        u64::from(retention_days) * crate::services::prune::SECS_PER_DAY.unsigned_abs(),
+    );
+    let platforms = match std::fs::read_dir(base) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => {
+            return Err(e).with_context(|| {
+                format!("Failed to scan {} for aged attachments", base.display())
+            });
+        }
+    };
+
+    let now = std::time::SystemTime::now();
+    let mut removed = 0usize;
+
+    for platform in platforms.flatten() {
+        if !platform.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let files = match std::fs::read_dir(platform.path()) {
+            Ok(files) => files,
+            // A platform dir that vanished mid-walk (another sweep, a manual
+            // `rm -rf`) is not an error worth failing the leg over.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                tracing::warn!(
+                    "channel_attachments: scan {} failed: {e}",
+                    platform.path().display()
+                );
+                continue;
+            }
+        };
+
+        for file in files.flatten() {
+            // lstat-based, so a symlink is skipped rather than followed to a
+            // target outside the store.
+            if !file.file_type().is_ok_and(|kind| kind.is_file()) {
+                continue;
+            }
+            // A metadata or mtime read that fails skips THIS file and keeps the
+            // walk going (#1196 requirement: one unreadable file must not cost
+            // the leg).
+            let aged = file
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .ok()
+                .and_then(|modified| now.duration_since(modified).ok())
+                .is_some_and(|age| age > max_age);
+            if !aged {
+                continue;
+            }
+
+            let path = file.path();
+            match std::fs::remove_file(&path) {
+                Ok(()) => removed += 1,
+                Err(e) => {
+                    tracing::warn!("channel_attachments: remove {} failed: {e}", path.display())
+                }
+            }
+        }
+    }
+
+    Ok(removed)
 }
 
 impl MaintenanceService {
@@ -688,6 +797,37 @@ impl MaintenanceService {
         report.status_files_removed += evicted_files;
         report.failed_legs += usize::from(!evict_ok);
 
+        // 1g. Prune aged channel attachments (#1196)
+        //
+        // Every file sent or forwarded in a chat channel lands in
+        // `<home>/channel_attachments/<platform>/` (`crate::channels::persist_channel_attachment`)
+        // and nothing ever removed one: measured on the `ops` profile at
+        // 3a4b4999, **47 MB / 328 files**, the oldest **133 days**. Ten legs ran
+        // around it and none looked at this directory, so the only thing that
+        // bounded it was nothing at all.
+        //
+        // This is the one retention surface where a window buys real disk back:
+        // the attachment BYTES live here, not in the database, so bounding the
+        // metadata-heavy stores does nothing for it.
+        //
+        // `0` (the default) keeps them forever, so an upgrade deletes nothing —
+        // the same contract every sibling window keeps, and the one that matters
+        // most here because this store had no deleter at all before the leg.
+        //
+        // Deliberately NOT `spawn_blocking`, for the same reason as the status
+        // leg above: the sweep runs on its own housekeeping thread with a
+        // current-thread runtime, and this walk is one `read_dir` per platform
+        // subdirectory.
+        let (removed, ok) = prune_leg("channel attachments", async {
+            prune_channel_attachments_in(
+                &crate::channels::channel_attachments_dir(),
+                config.agent.channel_attachment_retention_days(),
+            )
+        })
+        .await;
+        report.channel_attachments_pruned = removed;
+        report.failed_legs += usize::from(!ok);
+
         // 2. Memory Store GC & Vacuum
         //
         // Two separate lock acquisitions on purpose: merging them would hold the
@@ -789,6 +929,7 @@ impl MaintenanceService {
             feedback_ledger_success_pruned = report.feedback_ledger_success_pruned,
             usage_ledger_pruned = report.usage_ledger_pruned,
             status_files_removed = report.status_files_removed,
+            channel_attachments_pruned = report.channel_attachments_pruned,
             rowids_renumbered = report.rowids_renumbered,
             memory_vacuumed = report.memory_vacuumed,
             memory_gc_skipped = report.memory_gc_skipped,

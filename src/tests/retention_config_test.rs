@@ -318,3 +318,37 @@ fn feedback_ledger_success_defaults_off_and_never_inherits_default_days() {
     assert_eq!(separate.feedback_ledger_retention_days(), 90);
     assert_eq!(separate.feedback_ledger_success_retention_days(), 7);
 }
+
+/// #1196: `channel_attachments` is NEW, so its historical default is `0` — and
+/// that default is the load-bearing part of the whole leg. Nothing ever deleted
+/// a file from `<home>/channel_attachments/` before this key existed, so any
+/// other default would destroy a user's files on the first sweep after an
+/// upgrade. It resolves like the other row prunes and MAY inherit
+/// `default_days`; there is no legacy flat key to shadow it.
+#[test]
+fn channel_attachments_defaults_off_and_honours_its_key() {
+    assert_eq!(
+        AgentConfig::default().channel_attachment_retention_days(),
+        0,
+        "an untouched config must keep every attachment forever"
+    );
+    assert_eq!(parse("").channel_attachment_retention_days(), 0);
+
+    let explicit = parse("[retention]\nchannel_attachments = 30\n");
+    assert_eq!(explicit.channel_attachment_retention_days(), 30);
+
+    let zeroed = parse("[retention]\nchannel_attachments = 0\n");
+    assert_eq!(
+        zeroed.channel_attachment_retention_days(),
+        0,
+        "an explicit 0 means retain forever, not 'fall through to a default'"
+    );
+
+    // It is a ROW prune, so the generic fallback applies when the key is unset.
+    let with_default = parse("[retention]\ndefault_days = 30\n");
+    assert_eq!(with_default.channel_attachment_retention_days(), 30);
+
+    // ...but an explicit key still beats it.
+    let both = parse("[retention]\ndefault_days = 30\nchannel_attachments = 365\n");
+    assert_eq!(both.channel_attachment_retention_days(), 365);
+}

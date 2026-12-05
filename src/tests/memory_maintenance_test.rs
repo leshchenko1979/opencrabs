@@ -11,8 +11,8 @@ use crate::services::context::ServiceContext;
 use crate::services::maintenance::{
     MAINTENANCE_CONTENDED_RETRY, MAX_CONSECUTIVE_FAILURE_RETRIES, MEMORY_RECLAIM_TICK,
     MaintenanceService, MaintenanceTiming, RECLAIM_WARMUP_OFFSET, SWEEP_WARMUP, SweepOutcome,
-    enter_maintenance, leave, next_sweep_delay, note_subagent_catchup_done, reclaim_is_due,
-    take_subagent_catchup, try_enter,
+    enter_maintenance, leave, next_sweep_delay, note_subagent_catchup_done,
+    prune_channel_attachments_in, reclaim_is_due, take_subagent_catchup, try_enter,
 };
 use crate::services::session::SessionService;
 use tempfile::tempdir;
@@ -740,5 +740,167 @@ async fn test_prune_expired_feedback_ledger_success_bounds_only_tool_success() {
             .iter()
             .any(|(et, ts)| et == "tool_success" && ts == &old_iso),
         "every 120-day-old tool_success row must be gone"
+    );
+}
+
+// ── #1196: the channel-attachment retention leg ──────────────────────────────
+//
+// `channel_attachments/<platform>/` had no deleter at all (47 MB / 328 files on
+// the `ops` profile, the oldest 133 days). The leg is driven here through the
+// base-dir-parameterised helper, so every arm runs in a tempdir with no `$HOME`
+// redirection and no process-global flag.
+
+/// Write `name` under `base/<platform>/`, backdating its mtime by `age`.
+fn write_aged_attachment(
+    base: &std::path::Path,
+    platform: &str,
+    name: &str,
+    age: std::time::Duration,
+) -> std::path::PathBuf {
+    let dir = base.join(platform);
+    std::fs::create_dir_all(&dir).expect("create platform dir");
+    let path = dir.join(name);
+    let file = std::fs::File::create(&path).expect("create attachment");
+    let modified = std::time::SystemTime::now()
+        .checked_sub(age)
+        .expect("clock is sane");
+    file.set_modified(modified).expect("backdate mtime");
+    path
+}
+
+fn attachment_days(n: u64) -> std::time::Duration {
+    std::time::Duration::from_secs(n * 24 * 60 * 60)
+}
+
+/// The single most important constraint: `0` — which is also the default —
+/// deletes nothing, whatever the age. This store had no prune before the leg,
+/// so a window that applied itself on upgrade would destroy a user's files.
+#[test]
+fn channel_attachments_zero_days_deletes_nothing() {
+    let home = tempdir().expect("tempdir");
+    let base = home.path().join("channel_attachments");
+    let tg = write_aged_attachment(
+        &base,
+        "telegram",
+        "1700000000000-photo.jpg",
+        attachment_days(1000),
+    );
+    let slack = write_aged_attachment(
+        &base,
+        "slack",
+        "1700000000001-report.pdf",
+        attachment_days(1000),
+    );
+
+    let removed = prune_channel_attachments_in(&base, 0).expect("a zero window must not error");
+
+    assert_eq!(removed, 0, "0 days must disable the leg");
+    assert!(tg.exists(), "0 must never age out a Telegram attachment");
+    assert!(slack.exists(), "0 must never age out a Slack attachment");
+}
+
+/// A window of N days removes exactly the files older than N days, per platform
+/// subdirectory, and leaves the rest.
+#[test]
+fn channel_attachments_window_removes_only_files_past_it() {
+    let home = tempdir().expect("tempdir");
+    let base = home.path().join("channel_attachments");
+    let old_tg = write_aged_attachment(
+        &base,
+        "telegram",
+        "1700000000000-old.jpg",
+        attachment_days(90),
+    );
+    let old_slack =
+        write_aged_attachment(&base, "slack", "1700000000001-old.pdf", attachment_days(45));
+    let within_tg = write_aged_attachment(
+        &base,
+        "telegram",
+        "1700000000002-new.jpg",
+        attachment_days(5),
+    );
+    let within_slack =
+        write_aged_attachment(&base, "slack", "1700000000003-new.pdf", attachment_days(1));
+
+    let removed = prune_channel_attachments_in(&base, 30).expect("leg must succeed");
+
+    assert_eq!(removed, 2, "exactly the two files older than 30 days");
+    assert!(
+        !old_tg.exists(),
+        "a 90-day-old attachment is past a 30-day window"
+    );
+    assert!(
+        !old_slack.exists(),
+        "a 45-day-old attachment is past a 30-day window"
+    );
+    assert!(
+        within_tg.exists(),
+        "a 5-day-old attachment is inside the window"
+    );
+    assert!(
+        within_slack.exists(),
+        "a 1-day-old attachment is inside the window"
+    );
+}
+
+/// A file written now always survives, however tight the window.
+#[test]
+fn channel_attachments_fresh_file_survives() {
+    let home = tempdir().expect("tempdir");
+    let base = home.path().join("channel_attachments");
+    let fresh = write_aged_attachment(
+        &base,
+        "telegram",
+        "1700000000000-fresh.jpg",
+        attachment_days(0),
+    );
+
+    let removed = prune_channel_attachments_in(&base, 1).expect("leg must succeed");
+
+    assert_eq!(removed, 0, "nothing was old enough");
+    assert!(fresh.exists(), "a file written now must never be reaped");
+}
+
+/// A store that does not exist yet is a no-op, not a failure: a profile that
+/// has never received a chat attachment must not report a broken leg.
+#[test]
+fn channel_attachments_missing_dir_returns_zero_without_error() {
+    let home = tempdir().expect("tempdir");
+    let base = home.path().join("channel_attachments");
+    assert!(!base.exists(), "fixture precondition: no store on disk");
+
+    let removed = prune_channel_attachments_in(&base, 7).expect("a missing store is not an error");
+    assert_eq!(removed, 0);
+}
+
+/// One level only: an aged file inside a nested subdirectory belongs to some
+/// other owner, so the leg must not reach into it.
+#[test]
+fn channel_attachments_does_not_recurse_below_the_platform_dir() {
+    let home = tempdir().expect("tempdir");
+    let base = home.path().join("channel_attachments");
+    let aged = write_aged_attachment(
+        &base,
+        "telegram",
+        "1700000000000-top.jpg",
+        attachment_days(90),
+    );
+    let nested = write_aged_attachment(
+        &base.join("telegram"),
+        "nested",
+        "1700000000001-deep.jpg",
+        attachment_days(90),
+    );
+
+    let removed = prune_channel_attachments_in(&base, 30).expect("leg must succeed");
+
+    assert_eq!(
+        removed, 1,
+        "only the file directly under the platform dir counts"
+    );
+    assert!(!aged.exists(), "the aged file at platform depth must go");
+    assert!(
+        nested.exists(),
+        "a nested subdirectory has its own owner; the leg must not recurse into it"
     );
 }
