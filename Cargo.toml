@@ -59,7 +59,10 @@ crossterm = { version = "0.29", features = ["event-stream"] }
 # takes them the other way round, deadlocking two concurrent closes of the
 # same database file (#1982).
 deadpool-sqlite = { version = "0.14", features = ["rt_tokio_1"] }
-rusqlite = { version = "0.40", features = ["bundled"] }
+# `hooks` (an empty feature, no new dependency) enables `progress_handler`,
+# which is the only way to interrupt a running statement from inside the
+# engine. Without it a pathological scan can only be abandoned, not stopped.
+rusqlite = { version = "0.40", features = ["bundled", "hooks"] }
 rusqlite_migration = "2.6"
 
 # Cron scheduling

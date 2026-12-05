@@ -31,6 +31,7 @@ use crate::brain::tools::sqlite::{DEFAULT_ROWS, MAX_ROWS, SqliteTool};
 use crate::brain::tools::r#trait::{Tool, ToolCapability, ToolExecutionContext};
 use rusqlite::Connection;
 use serde_json::{Value, json};
+use std::time::Duration;
 use tempfile::TempDir;
 
 fn tool() -> SqliteTool {
@@ -618,4 +619,70 @@ fn the_schema_names_both_required_fields_and_the_limit() {
         "`limit` is advertised: {schema}"
     );
     assert_eq!(tool().name(), "sqlite");
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// The deadline is enforced INSIDE the engine, not by walking away
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// The budget must stop the statement, not merely stop waiting for it.
+///
+/// This calls `run_query` directly, so the async `timeout` in `execute` is out
+/// of the picture entirely: the only thing that can end this query is SQLite's
+/// own `progress_handler`. Unbounded, the statement generates 50 million rows
+/// and takes ~18s, so a regression here does not fail politely — it hangs until
+/// the test harness kills it, which is the loudest possible signal.
+#[test]
+fn the_engine_interrupts_a_query_that_overruns_its_budget() {
+    use crate::brain::tools::sqlite::{BUDGET_SENTINEL, parse, run_query};
+
+    let (dir, path) = fixture();
+    let input = json!({
+        "path": path,
+        "query": "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x < 50000000) \
+                  SELECT count(*) FROM c"
+    });
+    let parsed = parse(&input).expect("the recursive read validates");
+
+    let started = std::time::Instant::now();
+    let outcome = run_query(
+        parsed,
+        std::path::Path::new(&path),
+        Duration::from_millis(100),
+    );
+    let elapsed = started.elapsed();
+
+    assert_eq!(
+        outcome,
+        Err(BUDGET_SENTINEL.to_string()),
+        "the overrun must be reported as the budget sentinel, not as a syntax error"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "the statement must be interrupted near its budget, not left to finish; took {elapsed:?}"
+    );
+    drop(dir);
+}
+
+/// A query that finishes inside its budget is untouched by the handler.
+///
+/// The complement of the test above: installing a deadline must not cost a
+/// normal read its result. Without this, an interrupt that fired too eagerly
+/// would still pass the overrun test.
+#[test]
+fn a_query_within_its_budget_still_returns_rows() {
+    use crate::brain::tools::sqlite::{parse, run_query};
+
+    let (dir, path) = fixture();
+    let input = json!({ "path": path, "query": "SELECT id, body FROM notes ORDER BY id" });
+    let parsed = parse(&input).expect("validates");
+
+    let out = run_query(parsed, std::path::Path::new(&path), Duration::from_secs(30))
+        .expect("a fast read must succeed");
+    let envelope: Value = serde_json::from_str(&out).expect("JSON envelope");
+    assert_eq!(
+        envelope["row_count"], 3,
+        "all three fixture rows: {envelope}"
+    );
+    drop(dir);
 }

@@ -64,13 +64,34 @@ use tokio::time::timeout;
 /// which budgets the whole `run_code` program: one pathological statement must
 /// not consume the program's entire budget.
 ///
-/// Honest limitation: `rusqlite`'s `progress_handler` sits behind the crate's
-/// `hooks` feature, which this build does not enable, so there is no
-/// in-engine interrupt. The cap therefore bounds the TOOL CALL, not the
-/// statement: on expiry the blocking thread finishes its scan in the background
-/// and its result is discarded. The row cap is what keeps that bounded in the
-/// ordinary case.
+/// This is a real cap, not a walk-away. `rusqlite`'s `progress_handler` (the
+/// crate's `hooks` feature, an empty flag with no extra dependency) is installed
+/// on the connection, and returning `true` from it makes the ENGINE abort the
+/// statement. A scan that overruns is stopped inside SQLite — the thread does
+/// not keep running with its result discarded.
 pub const SQLITE_TIMEOUT_SECS: u64 = 30;
+
+/// Approximate number of SQLite VM instructions between two calls of the
+/// interrupt check. Small enough that an overrun is noticed in milliseconds,
+/// large enough that the check is not itself the cost of the query.
+const INTERRUPT_CHECK_OPS: std::os::raw::c_int = 10_000;
+
+/// Marker returned when the ENGINE aborted the statement because the deadline
+/// passed. A sentinel rather than a typed error keeps `run_query`'s signature a
+/// plain `Result<String, String>`; `execute` is the only reader and turns it
+/// into the message the model sees.
+pub(crate) const BUDGET_SENTINEL: &str = "\u{0}sqlite-budget-exceeded";
+
+/// Turns a `rusqlite` error into a message, recognising the engine's own
+/// interrupt so an overrun reads as a budget overrun rather than a syntax error.
+fn engine_error(e: &rusqlite::Error, what: &str) -> String {
+    if let rusqlite::Error::SqliteFailure(err, _) = e {
+        if err.code == rusqlite::ErrorCode::OperationInterrupted {
+            return BUDGET_SENTINEL.to_string();
+        }
+    }
+    format!("{what}: {e}")
+}
 
 /// Default number of rows returned when the caller does not ask.
 pub const DEFAULT_ROWS: usize = 200;
@@ -105,7 +126,10 @@ pub struct SqliteTool;
 
 /// One validated call, with the path still unresolved (resolution needs the
 /// execution context's working directory).
-struct Parsed {
+///
+/// `pub(crate)` so the deadline test can build one via [`parse`] and call
+/// [`run_query`] directly; the fields stay private.
+pub(crate) struct Parsed {
     /// The path as the model wrote it — resolved in `execute`, reported verbatim
     /// in errors so the model sees its own string.
     raw_path: String,
@@ -120,7 +144,7 @@ struct Parsed {
 /// [`ToolError::InvalidInput`] for a missing or empty `path`/`query`, a
 /// non-array `params`, a parameter that is not a scalar, or a statement the
 /// keyword gate refuses.
-fn parse(input: &Value) -> Result<Parsed> {
+pub(crate) fn parse(input: &Value) -> Result<Parsed> {
     let obj = input
         .as_object()
         .ok_or_else(|| ToolError::InvalidInput("sqlite input must be a JSON object".into()))?;
@@ -382,7 +406,11 @@ fn skip_block_comment(chars: &[char], mut i: usize) -> usize {
 /// # Errors
 /// A `String` describing the failure — open, prepare or step — with the path or
 /// the SQLite message the model needs to act on.
-fn run_query(parsed: Parsed, path: &Path) -> std::result::Result<String, String> {
+pub(crate) fn run_query(
+    parsed: Parsed,
+    path: &Path,
+    budget: Duration,
+) -> std::result::Result<String, String> {
     // Gate two: the engine itself cannot write, cannot create the file, and
     // refuses a write PRAGMA. URI is enabled so a `file:…?mode=ro` form works;
     // NO_MUTEX is sound because this connection never leaves this one thread.
@@ -393,6 +421,18 @@ fn run_query(parsed: Parsed, path: &Path) -> std::result::Result<String, String>
             | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(|e| format!("could not open `{}` read-only: {e}", path.display()))?;
+
+    // The in-engine deadline. `progress_handler` fires every `num_ops` VM
+    // instructions; returning `true` makes SQLite abort the statement itself,
+    // so an overrun scan stops here rather than being abandoned mid-flight.
+    // The interrupt surfaces as `SQLITE_INTERRUPT`, which is mapped to the
+    // budget message below — no shared flag needed.
+    let deadline = std::time::Instant::now() + budget;
+    conn.progress_handler(
+        INTERRUPT_CHECK_OPS,
+        Some(move || std::time::Instant::now() >= deadline),
+    )
+    .map_err(|e| format!("could not install the query deadline: {e}"))?;
 
     let mut stmt = conn
         .prepare(&parsed.query)
@@ -407,13 +447,13 @@ fn run_query(parsed: Parsed, path: &Path) -> std::result::Result<String, String>
     let limit = parsed.limit;
     let mut rows = stmt
         .query(rusqlite::params_from_iter(parsed.params))
-        .map_err(|e| format!("the statement could not be executed: {e}"))?;
+        .map_err(|e| engine_error(&e, "the statement could not be executed"))?;
 
     let mut out: Vec<Value> = Vec::new();
     while out.len() < limit {
         let Some(row) = rows
             .next()
-            .map_err(|e| format!("reading a row failed: {e}"))?
+            .map_err(|e| engine_error(&e, "reading a row failed"))?
         else {
             break;
         };
@@ -433,7 +473,7 @@ fn run_query(parsed: Parsed, path: &Path) -> std::result::Result<String, String>
     // `limit` rows.
     let truncated = if out.len() == limit {
         rows.next()
-            .map_err(|e| format!("reading a row failed: {e}"))?
+            .map_err(|e| engine_error(&e, "reading a row failed"))?
             .is_some()
     } else {
         false
@@ -579,18 +619,25 @@ impl Tool for SqliteTool {
             )));
         }
 
-        let work = tokio::task::spawn_blocking(move || run_query(parsed, &path));
+        let budget = Duration::from_secs(SQLITE_TIMEOUT_SECS);
+        let work = tokio::task::spawn_blocking(move || run_query(parsed, &path, budget));
 
         match timeout(Duration::from_secs(SQLITE_TIMEOUT_SECS), work).await {
             // The blocking task ran to completion.
             Ok(Ok(Ok(text))) => Ok(ToolResult::success(text)),
+            // The ENGINE stopped it on the deadline.
+            Ok(Ok(Err(message))) if message == BUDGET_SENTINEL => Ok(ToolResult::error(format!(
+                "the query exceeded its {SQLITE_TIMEOUT_SECS}s budget and was interrupted. \
+                 Narrow it — add a WHERE clause or a lower `limit` — and retry."
+            ))),
             // The task ran and the query failed.
             Ok(Ok(Err(message))) => Ok(ToolResult::error(message)),
             // The task panicked — report it as a tool failure, not a crash.
             Ok(Err(join)) => Ok(ToolResult::error(format!("the query task failed: {join}"))),
-            // Our own deadline. See SQLITE_TIMEOUT_SECS: there is no in-engine
-            // interrupt in this build, so the thread finishes in the background
-            // and its result is discarded.
+            // Backstop only: the engine interrupt above normally fires first and
+            // stops the statement inside SQLite. This arm catches a thread that is
+            // blocked somewhere the progress handler cannot run (a lock wait), and
+            // is deliberately the same message so the model sees one story.
             Err(_) => Ok(ToolResult::error(format!(
                 "the query exceeded its {SQLITE_TIMEOUT_SECS}s budget and was abandoned. Narrow \
                  it — add a WHERE clause or a lower `limit` — and retry."
