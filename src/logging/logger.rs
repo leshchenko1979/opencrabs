@@ -595,6 +595,130 @@ fn sweep_aged_files(dir: &std::path::Path, max_age: std::time::Duration) -> usiz
     removed
 }
 
+/// The `<home>/tmp` subdirectories that HAVE their own sweep leg, and so must
+/// never be reported as leaks: `files` and the loose files in `tmp/` itself are
+/// aged out by `sweep_aged_files`, `runs` and `detached` by
+/// `work_status::sweep_stale_runs_in`. Anything else under `tmp/` is swept by
+/// nobody — `sweep_aged_files` skips directories rather than recursing — and is
+/// what `warn_unswept_tmp_subdirs` exists to make visible (#1194).
+const SWEPT_TMP_SUBDIRS: [&str; 3] = ["files", "runs", "detached"];
+
+/// Whether `name` is a subdirectory of `<home>/tmp` that no sweep leg owns.
+///
+/// Pure, so the decision can be pinned without a filesystem or a subscriber.
+/// A non-UTF-8 name cannot equal any of [`SWEPT_TMP_SUBDIRS`] and is therefore
+/// reported: an unnameable directory is exactly the kind of thing that would
+/// otherwise sit there forever, and a false report here costs one log line.
+pub(crate) fn is_unswept_tmp_subdir(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .is_none_or(|name| !SWEPT_TMP_SUBDIRS.contains(&name))
+}
+
+/// The most recent mtime reachable in ONE level of `dir`: the directory's own
+/// mtime, or the newest mtime among its direct children, whichever is later.
+///
+/// The directory's own mtime moves only when an entry is created, removed or
+/// renamed inside it — not when an existing file's contents change — so it
+/// understates the age of a directory something is still appending to. The
+/// newest direct child is therefore the better liveness signal, and this is a
+/// liveness question: a directory that looks dead is what we report.
+///
+/// One `readdir` plus one `symlink_metadata` per direct child, and nothing
+/// deeper: this must never become the recursion the sweep deliberately avoids.
+/// `symlink_metadata` is lstat, so a symlink is measured rather than followed
+/// to a target outside `tmp/`. A child whose mtime cannot be read is skipped; a
+/// directory whose mtime cannot be read at all yields `None` (reported as
+/// unknown age rather than guessed).
+pub(crate) fn newest_activity(dir: &std::path::Path) -> Option<std::time::SystemTime> {
+    let mut newest = std::fs::symlink_metadata(dir)
+        .and_then(|meta| meta.modified())
+        .ok();
+
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let Ok(modified) =
+                std::fs::symlink_metadata(entry.path()).and_then(|meta| meta.modified())
+            else {
+                continue;
+            };
+            if newest.is_none_or(|current| modified > current) {
+                newest = Some(modified);
+            }
+        }
+    }
+
+    newest
+}
+
+/// `age` in the coarsest unit that still says something useful.
+fn describe_age(age: std::time::Duration) -> String {
+    let secs = age.as_secs();
+    if secs >= 86_400 {
+        format!("{:.1} days", secs as f64 / 86_400.0)
+    } else if secs >= 3_600 {
+        format!("{:.1} hours", secs as f64 / 3_600.0)
+    } else {
+        format!("{secs}s")
+    }
+}
+
+/// Warn, once per directory, about every subdirectory of `<home>/tmp` that no
+/// sweep leg owns (#1194).
+///
+/// The set of `tmp/` subdirectories is open-ended: any tool, probe or lane that
+/// writes `<home>/tmp/<anything>/` creates a directory that
+/// `sweep_aged_files` skips forever, because it does not recurse. Measured on
+/// ops at `3a4b4999`: `tmp/mmap-probe` (1.5 GB) survived ~12 maintenance sweeps
+/// over three days and `tmp/probe858` survived 18 days, with nothing in the log
+/// to say so.
+///
+/// Log only — no deletion, no recursion, no rename. The remedy (an explicit
+/// leg, or moving the writer out of `tmp/`) needs a human decision about
+/// liveness, which is why the three known names are exempt and everything else
+/// is merely reported.
+pub(crate) fn warn_unswept_tmp_subdirs(home_tmp: &std::path::Path) {
+    let entries = match std::fs::read_dir(home_tmp) {
+        Ok(entries) => entries,
+        // No `tmp/` yet is normal, not a leak.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => {
+            tracing::warn!(
+                "Failed to scan {} for unswept temp subdirectories: {e}",
+                home_tmp.display()
+            );
+            return;
+        }
+    };
+
+    let now = std::time::SystemTime::now();
+
+    for entry in entries.flatten() {
+        // `is_dir` is lstat-based, so a symlink to a directory is not reported
+        // as one: this pass only ever describes real subdirectories.
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        if !is_unswept_tmp_subdir(&entry.file_name()) {
+            continue;
+        }
+
+        let path = entry.path();
+        // `unknown age` rather than a guess: a directory whose mtimes cannot be
+        // read is still worth reporting, and inventing an age would misstate how
+        // long the leak has been there.
+        let age =
+            match newest_activity(&path).and_then(|modified| now.duration_since(modified).ok()) {
+                Some(age) => describe_age(age),
+                None => "unknown age".to_string(),
+            };
+        tracing::warn!(
+            "Unswept temp directory {} (newest activity {age} ago): no sweep leg reclaims it — \
+             add an explicit one, or move its writer out of tmp/",
+            path.display()
+        );
+    }
+}
+
 /// Clean up orphaned temp files older than `max_age_days`, across every
 /// directory OpenCrabs writes throwaway files into:
 ///
@@ -623,6 +747,21 @@ fn sweep_aged_files(dir: &std::path::Path, max_age: std::time::Duration) -> usiz
 /// the two directories that DO have their own owner are listed above explicitly,
 /// for exactly that reason.
 ///
+/// # Unswept subdirectories are reported, not deleted (#1194)
+///
+/// Because directories are skipped rather than recursed, the set of `tmp/`
+/// subdirectories is open-ended and anything outside the three known names is
+/// immortal. `warn_unswept_tmp_subdirs` closes the observability half: it reads
+/// `<home>/tmp` once per call, and warns about each subdirectory
+/// that is not `files`, `runs` or `detached`, naming it and its newest activity.
+/// Nothing is deleted and nothing is recursed into — the three known names need
+/// liveness-aware legs, not mtime sweeps, and an unknown directory may too. The
+/// point is that a leak appears in the log on the first sweep instead of
+/// surviving indefinitely (`tmp/mmap-probe`, 1.5 GB, went unreported across ~12
+/// sweeps), leaving the remedy — an explicit leg, or moving the writer out of
+/// `tmp/` — to whoever reads the line. This report is the one thing here that
+/// runs even when `max_age_days` is `0`: it reads only.
+///
 /// # Two windows (#849)
 ///
 /// `max_age_days` governs everything above EXCEPT a finished detached command's
@@ -640,22 +779,40 @@ fn sweep_aged_files(dir: &std::path::Path, max_age: std::time::Duration) -> usiz
 /// call site so the meaning of `0` is a property of the sweep, and every
 /// caller gets it. `command_run_days == 0` means "keep finished commands
 /// forever", which the runs leg expresses as a cutoff at `UNIX_EPOCH`.
+/// `0` silences the deletion, not the leak report: that report deletes nothing,
+/// so it sits outside the zero-window branch — an operator who disabled the
+/// purge is the one most likely to have a directory growing unswept.
 ///
 /// Infallible by design: a startup purge must never be the reason startup
 /// fails, and every individual failure is warned about rather than swallowed.
 pub fn cleanup_old_temp_files(max_age_days: u64, command_run_days: u64) -> usize {
-    if max_age_days == 0 {
-        return 0;
-    }
-
-    let max_age = std::time::Duration::from_secs(max_age_days * 24 * 60 * 60);
-
     // Profile-aware: purge the active profile's tmp tree (where save_to_temp
     // writes), not the default root — otherwise a profile's temp files never
     // get cleaned.
     let home_tmp = crate::config::opencrabs_home().join("tmp");
+
+    let removed = if max_age_days == 0 {
+        0
+    } else {
+        sweep_temp_legs(&home_tmp, max_age_days, command_run_days)
+    };
+
+    // The leak report runs AFTER the legs and OUTSIDE the zero-window branch: it
+    // deletes nothing, so `0` ("delete nothing") must not silence it, and the
+    // operator who disabled the purge is the one most likely to have a directory
+    // growing unswept.
+    warn_unswept_tmp_subdirs(&home_tmp);
+
+    removed
+}
+
+/// Run the deletion legs of the temp purge over `home_tmp`; `max_age_days` is
+/// guaranteed non-zero by the caller (see [`cleanup_old_temp_files`]).
+fn sweep_temp_legs(home_tmp: &std::path::Path, max_age_days: u64, command_run_days: u64) -> usize {
+    let max_age = std::time::Duration::from_secs(max_age_days * 24 * 60 * 60);
+
     let mut removed = sweep_aged_files(&home_tmp.join("files"), max_age);
-    removed += sweep_aged_files(&home_tmp, max_age);
+    removed += sweep_aged_files(home_tmp, max_age);
     removed += sweep_aged_files(
         std::path::Path::new(crate::brain::agent::service::tool_loop::TOOL_OUTPUT_DIR),
         max_age,
