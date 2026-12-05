@@ -123,6 +123,41 @@ fn command_runs_resolves_on_its_own_key_and_never_inherits_default_days() {
     assert_eq!(zeroed.command_run_retention_days(), 0);
 }
 
+/// #1193: the archived `session_context` store window is a key of its own, and
+/// an untouched config keeps archived stores forever.
+///
+/// `0` is the whole upgrade guarantee: the sweep's ORPHAN arm deletes
+/// unconditionally (nothing can address such a store again), but an archived
+/// session can be unarchived, so its store may only go once an operator has
+/// named a window.
+#[test]
+fn context_store_archived_resolves_and_defaults_to_keep_forever() {
+    assert_eq!(
+        AgentConfig::default().context_store_archived_retention_days(),
+        0,
+        "an untouched config must keep archived stores forever"
+    );
+    assert_eq!(
+        parse("").context_store_archived_retention_days(),
+        0,
+        "an absent [retention] section must not start deleting stores"
+    );
+
+    let explicit = parse("[retention]\ncontext_store_archived = 30\n");
+    assert_eq!(explicit.context_store_archived_retention_days(), 30);
+
+    // A literal 0 is a real value here: keep forever, not "unset".
+    let zeroed = parse("[retention]\ncontext_store_archived = 0\n");
+    assert_eq!(zeroed.context_store_archived_retention_days(), 0);
+
+    // It rides the same cascade as the row prunes: an unnamed key inherits
+    // `default_days`, and an explicit one beats it.
+    let generic = parse("[retention]\ndefault_days = 45\n");
+    assert_eq!(generic.context_store_archived_retention_days(), 45);
+    let specific = parse("[retention]\ndefault_days = 45\ncontext_store_archived = 10\n");
+    assert_eq!(specific.context_store_archived_retention_days(), 10);
+}
+
 /// A specific key beats a generic fallback on BOTH sides of the split, so a
 /// legacy key already on disk is never silently overridden by `default_days`.
 #[test]

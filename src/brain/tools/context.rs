@@ -166,11 +166,22 @@ struct ContextInput {
 }
 
 fn get_store_path(context: &ToolExecutionContext) -> PathBuf {
-    let dir = crate::config::opencrabs_home()
-        .join("agents")
-        .join("session");
+    let dir = store_dir();
     let _ = std::fs::create_dir_all(&dir);
     dir.join(format!("context_{}.json", context.session_id))
+}
+
+/// #1193: the directory every `context_<session-uuid>.json` store lives in.
+///
+/// One owner for the location: the writer ([`get_store_path`]), the read-side
+/// path ([`store_path_for`]) and the maintenance sweep that ages the stores out
+/// all resolve it here, so a moved directory cannot leave the sweep looking in
+/// a place nothing writes to. Does NOT create the directory — the sweep must
+/// treat a missing one as "nothing to do", not as a side effect.
+pub(crate) fn store_dir() -> PathBuf {
+    crate::config::opencrabs_home()
+        .join("agents")
+        .join("session")
 }
 
 /// #1190: the store path for a session, for readers outside this tool.
@@ -179,10 +190,7 @@ fn get_store_path(context: &ToolExecutionContext) -> PathBuf {
 /// read-side path, and the compaction continuation must never have a
 /// filesystem side effect on its account.
 pub(crate) fn store_path_for(session_id: &str) -> PathBuf {
-    crate::config::opencrabs_home()
-        .join("agents")
-        .join("session")
-        .join(format!("context_{session_id}.json"))
+    store_dir().join(format!("context_{session_id}.json"))
 }
 
 /// #1190: `(facts, decisions, variables)` counts for a session's store.

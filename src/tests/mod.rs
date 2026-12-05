@@ -297,6 +297,7 @@ pub mod context_parallel_mutation_test;
 pub mod context_provider_anchor_test;
 pub mod context_simple_path_cleaned_test;
 pub mod context_store_concurrent_save_test;
+pub mod context_store_gc_test;
 pub mod context_store_stamp_test;
 pub mod context_window_test;
 pub mod core_tool_names_test;

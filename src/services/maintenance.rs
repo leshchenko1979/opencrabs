@@ -324,6 +324,23 @@ pub struct MaintenanceReport {
     /// this counter existed: 47 MB / 328 files on the `ops` profile, the oldest
     /// 133 days.
     pub channel_attachments_pruned: usize,
+    /// Number of `session_context` store files removed (#1193).
+    ///
+    /// Both arms land here: orphaned stores (no `sessions` row) and archived
+    /// stores past the dedicated window. `status_files_removed`'s pattern — the
+    /// count lives in the report so "the leg ran and found nothing" stays
+    /// distinguishable from "the leg never ran".
+    pub context_stores_pruned: usize,
+    /// Number of `session_context` store files the leg deliberately left in
+    /// place (#1193).
+    ///
+    /// Reported beside [`Self::context_stores_pruned`] because the interesting
+    /// number is the RATIO: a leg that deletes nothing on a host with 83 stores
+    /// is a different event from a leg that found no stores at all, and only
+    /// this pair tells them apart. Counts every store that was neither orphaned
+    /// nor past the archived window — i.e. live sessions, plus archived
+    /// sessions still inside their window.
+    pub context_stores_kept: usize,
     /// Memory GC report (if memory store is available).
     pub memory_gc: Option<crate::memory::MemoryGcReport>,
     /// Whether the bulk memory GC was skipped because the freelist was already
@@ -618,6 +635,134 @@ impl MaintenanceService {
             .context("Failed to prune expired usage ledger")
     }
 
+    /// Age out `session_context` store files (#1193). Returns
+    /// `(removed, kept)`.
+    ///
+    /// `session_context` writes one JSON store per session at
+    /// `<home>/agents/session/context_<uuid>.json` and nothing ever deleted
+    /// one. Three arms, and the split is the whole safety argument:
+    ///
+    /// - **orphan** — the filename carries the session uuid, so a store is
+    ///   matched against `sessions` WITHOUT parsing a single JSON file. A store
+    ///   whose id has no row can never be read again: the path is derived from
+    ///   the session id, and `unarchive_session` cannot resurrect a row that
+    ///   does not exist. Deleted unconditionally — no horizon.
+    /// - **archived** — `sessions.archived_at` is set.
+    ///   `SessionService::unarchive_session` is a supported product path, so an
+    ///   archived session can legitimately come back and its store must survive
+    ///   the whole window: an eager delete would destroy data the product
+    ///   supports recovering. `archived_at` is one clock, `archived_days` the
+    ///   second — the same two-clock shape as the detached-status legs
+    ///   (`1f` / `1b`).
+    /// - **live** — never touched, whatever the window says.
+    ///
+    /// `archived_days == 0` disables the ARCHIVED arm only, not the leg. An
+    /// orphan is unreachable by construction, so `0` (keep archived forever) is
+    /// the default and an upgrade deletes nothing but the already-dead.
+    ///
+    /// One statement, joined in memory: the population is small (83 files /
+    /// 466,906 B measured on `ops`), and a per-file query would be 83 round
+    /// trips for an answer the filename already contains.
+    ///
+    /// A missing store directory is `Ok((0, 0))`, not an error: a profile that
+    /// never used `session_context` has nothing to sweep, and `store_dir()`
+    /// deliberately does not create it.
+    pub(crate) async fn prune_context_stores(&self, archived_days: u32) -> Result<(usize, usize)> {
+        let dir = crate::brain::tools::context::store_dir();
+        let rows = self
+            .context
+            .pool()
+            .get()
+            .await
+            .context("Failed to get connection for the context store sweep")?
+            .interact(|conn| {
+                let mut stmt = conn.prepare("SELECT id, archived_at FROM sessions")?;
+                stmt.query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()
+            })
+            .await
+            .map_err(crate::db::interact_err)?
+            .context("Failed to list sessions for the context store sweep")?;
+
+        let sessions: std::collections::HashMap<String, Option<i64>> = rows.into_iter().collect();
+
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0)),
+            Err(e) => {
+                return Err(e).with_context(|| format!("Failed to read {}", dir.display()));
+            }
+        };
+
+        // `archived_at` is INTEGER unix seconds, so the cutoff is the INTEGER
+        // helper — the ISO8601 one belongs to `feedback_ledger`.
+        let cutoff = crate::services::prune::day_cutoff(archived_days);
+        let mut removed = 0usize;
+        let mut kept = 0usize;
+
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) => {
+                    tracing::warn!(
+                        "Maintenance: skipping unreadable entry in {}: {e}",
+                        dir.display()
+                    );
+                    continue;
+                }
+            };
+            // A directory is not a store; the `archive/` sibling lives here too.
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let Some(session_id) = name
+                .strip_prefix("context_")
+                .and_then(|rest| rest.strip_suffix(".json"))
+            else {
+                continue;
+            };
+
+            let doomed = match sessions.get(session_id) {
+                // Orphan: nothing can address this store again.
+                None => true,
+                // Live session.
+                Some(None) => false,
+                // Archived: only past the dedicated window, and never when the
+                // window is `0` (keep forever).
+                Some(Some(archived_at)) => archived_days > 0 && *archived_at < cutoff,
+            };
+
+            if !doomed {
+                kept += 1;
+                continue;
+            }
+
+            match std::fs::remove_file(entry.path()) {
+                Ok(()) => removed += 1,
+                // Not fatal: the file stays and the next sweep retries. Say so
+                // rather than dropping it silently.
+                Err(e) => tracing::warn!(
+                    "Maintenance: failed to remove context store {}: {e}",
+                    entry.path().display()
+                ),
+            }
+        }
+
+        if removed > 0 || kept > 0 {
+            tracing::debug!(
+                removed,
+                kept,
+                archived_days,
+                "Maintenance: context store sweep"
+            );
+        }
+        Ok((removed, kept))
+    }
+
     /// Run one complete maintenance cycle across databases, with the default
     /// knobs.
     pub async fn run_maintenance(&self) -> Result<MaintenanceReport> {
@@ -828,6 +973,46 @@ impl MaintenanceService {
         report.channel_attachments_pruned = removed;
         report.failed_legs += usize::from(!ok);
 
+        // 1h. Age out `session_context` stores (#1193)
+        //
+        // `session_context` writes one JSON store per session at
+        // `<home>/agents/session/context_<uuid>.json` and nothing ever deleted
+        // one — measured on `ops` at `3a4b4999`: 83 files / 466,906 B, oldest
+        // 198 days, of which 20 belonged to sessions that could never read them
+        // again (8 with no `sessions` row at all, 12 archived).
+        //
+        // Three arms, and the split is the whole point:
+        //
+        // - ORPHAN (no `sessions` row with that id) — deleted unconditionally.
+        //   The store path is derived from the session id, so nothing can ever
+        //   address the file again; no horizon can add anything.
+        // - ARCHIVED — deleted only once `archived_at` is older than the
+        //   dedicated window. `SessionService::unarchive_session` exists, so an
+        //   archived session can legitimately come back and must find its store
+        //   intact: an eager delete would destroy data the product supports
+        //   recovering. Two clocks, the same shape as `1f` / `1b`.
+        // - LIVE — never touched, whatever the window says.
+        //
+        // The filename carries the session uuid, so the leg reads the id from
+        // the path and asks the DB once for the whole `(id, archived_at)` set.
+        // Parsing the stores themselves would be 83 JSON reads for information
+        // the path already holds.
+        //
+        // Like `1f`, NOT `spawn_blocking`: the sweep already runs on its own
+        // housekeeping thread, and `opencrabs_home()` inside the leg resolves
+        // through the task-local profile override, which a blocking hop drops.
+        let mut context_stores_kept = 0usize;
+        let archived_days = config.agent.context_store_archived_retention_days();
+        let (removed, ok) = prune_leg("context store files", async {
+            let (removed, kept) = self.prune_context_stores(archived_days).await?;
+            context_stores_kept = kept;
+            Ok(removed)
+        })
+        .await;
+        report.context_stores_pruned = removed;
+        report.context_stores_kept = context_stores_kept;
+        report.failed_legs += usize::from(!ok);
+
         // 2. Memory Store GC & Vacuum
         //
         // Two separate lock acquisitions on purpose: merging them would hold the
@@ -930,6 +1115,8 @@ impl MaintenanceService {
             usage_ledger_pruned = report.usage_ledger_pruned,
             status_files_removed = report.status_files_removed,
             channel_attachments_pruned = report.channel_attachments_pruned,
+            context_stores_pruned = report.context_stores_pruned,
+            context_stores_kept = report.context_stores_kept,
             rowids_renumbered = report.rowids_renumbered,
             memory_vacuumed = report.memory_vacuumed,
             memory_gc_skipped = report.memory_gc_skipped,

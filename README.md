@@ -2815,6 +2815,11 @@ subagent_sessions = 7   # days a spawned sub-agent's session is kept. Nothing re
                         # 47 MB / 328 files on the ops profile, the oldest 133 days. Age is each file's own mtime
                         # (Telegram file ids carry no date), read one level per platform subdir. 0 (the default)
                         # keeps them forever, so an upgrade deletes nothing.
+# context_store_archived = 0  # days an ARCHIVED session's session_context store survives (#1193). The sweep
+                        # deletes a store whose session id has no sessions row at all unconditionally -- nothing
+                        # can ever address it again -- but an archived session can be unarchived, so its store
+                        # goes only past this window. A live session's store is never touched. 0 (the default)
+                        # keeps archived stores forever, so upgrading deletes nothing. Inherits default_days.
 
 # ── Provider registry ─────────────────────────────────────────────────────────
 # Optional discovery service that can add providers automatically. Opt-in: the

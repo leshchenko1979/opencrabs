@@ -1604,7 +1604,10 @@ pub struct RetentionConfig {
     /// Never applied to [`Self::tool_output_files`] — that purge runs at
     /// startup and deletes files rather than rows — nor to
     /// [`Self::feedback_ledger_success`], which refines a window that already
-    /// has its own fallback.
+    /// has its own fallback. It IS applied to [`Self::context_store_archived`]
+    /// (#1193), exactly as it is to the row prunes: that key's own default of
+    /// `0` is what keeps an untouched config at keep-forever, and an operator
+    /// who set a generic window gets the same bound on archived context stores.
     #[serde(default)]
     pub default_days: u32,
 
@@ -1701,6 +1704,30 @@ pub struct RetentionConfig {
     /// the same contract every sibling window keeps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel_attachments: Option<u32>,
+
+    /// Days an ARCHIVED session's `session_context` store survives (#1193).
+    ///
+    /// `session_context` writes one JSON store per session
+    /// (`<home>/agents/session/context_<uuid>.json`) and nothing deleted one:
+    /// measured on `ops` at `3a4b4999`, 83 files / 466,906 B, of which 20
+    /// belonged to sessions that could never read them again.
+    ///
+    /// This window governs only the ARCHIVED arm. An orphaned store — one whose
+    /// session id has no `sessions` row at all — needs no window and is deleted
+    /// unconditionally: the store path is derived from the session id, so
+    /// nothing can ever address it again. A LIVE session's store is never
+    /// touched, whatever this says.
+    ///
+    /// The archived arm cannot be eager for a reason the product states: an
+    /// archived session can be restored (`SessionService::unarchive_session`),
+    /// and its store must survive that. So `archived_at` is one clock and this
+    /// window is the second — the same two-clock shape as the detached-status
+    /// legs (`1f` / `1b`).
+    ///
+    /// Historical default: `0` — keep archived stores forever, so an upgrade
+    /// deletes nothing that is not already unreachable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_store_archived: Option<u32>,
 }
 
 /// Per-run cgroup scoping for detached jobs (#776).
@@ -1952,6 +1979,9 @@ impl RetentionConfig {
     /// default would delete files on the first sweep after an upgrade — a
     /// silent data loss with no way to restore what was removed.
     pub const DEFAULT_CHANNEL_ATTACHMENTS_DAYS: u32 = 0;
+    /// Historical default for [`Self::context_store_archived`] (#1193): `0` =
+    /// keep archived stores forever, so an upgrade deletes nothing.
+    pub const DEFAULT_CONTEXT_STORE_ARCHIVED_DAYS: u32 = 0;
 
     /// Resolve one ROW prune: the specific key, then the deprecated flat key,
     /// then `default_days` (only when non-zero), then the historical default.
@@ -2642,6 +2672,27 @@ impl AgentConfig {
             self.retention.channel_attachments,
             None,
             RetentionConfig::DEFAULT_CHANNEL_ATTACHMENTS_DAYS,
+        )
+    }
+
+    /// Days an ARCHIVED session's `session_context` store is kept (#1193).
+    ///
+    /// Resolves `[agent.retention].context_store_archived` ->
+    /// `[agent.retention].default_days` (only when non-zero) -> 0, the same
+    /// cascade [`Self::message_retention_days`] and
+    /// [`Self::feedback_ledger_retention_days`] use. There is no legacy flat
+    /// key: this surface is new, so any value on disk came from this key and
+    /// nothing else can shadow it.
+    ///
+    /// `0` keeps archived stores forever, so an upgrade deletes nothing. The
+    /// leg's OTHER arm — a store whose session id has no `sessions` row at all —
+    /// is unconditional and does not consult this: nothing can ever address such
+    /// a store again, so it needs no horizon.
+    pub fn context_store_archived_retention_days(&self) -> u32 {
+        self.retention.resolve_row(
+            self.retention.context_store_archived,
+            None,
+            RetentionConfig::DEFAULT_CONTEXT_STORE_ARCHIVED_DAYS,
         )
     }
 }
