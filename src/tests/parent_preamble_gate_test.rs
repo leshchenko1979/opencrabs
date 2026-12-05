@@ -57,12 +57,19 @@ impl Tool for StubSpawnAgent {
 /// cache-invalidation path in `set_can_spawn_agent` is observable: with an
 /// empty dir `brain_files_mtime()` already returns `UNIX_EPOCH`, which equals
 /// the reset value and would mask a missing invalidation.
+///
+/// The body is a unique token on purpose. Asserting a word like "personality"
+/// would pass on the `--- SOUL.md (personality) ---` label alone, i.e. even if
+/// the file body never loaded — a vacuous pass on "a disk render happened".
 fn brain_dir() -> TempDir {
     let dir = TempDir::new().unwrap();
-    std::fs::write(dir.path().join("SOUL.md"), "--- SOUL.md ---\npersonality\n").unwrap();
+    std::fs::write(dir.path().join("SOUL.md"), SOUL_BODY).unwrap();
     touch(&dir, 1_000_000_000);
     dir
 }
+
+/// Unique to the temp brain, so `contains(SOUL_BODY)` proves the file was read.
+const SOUL_BODY: &str = "PROMPT_GATE_SOUL_BODY";
 
 /// Stamp `SOUL.md` with a known mtime, so a render made before this call is
 /// stale and the next `render()` reads disk instead of serving the seed.
@@ -156,7 +163,7 @@ async fn flipping_the_flag_invalidates_the_cached_render() {
     // Force a disk render first (the seed is served until a file changes).
     touch(&dir, 1_000_000_060);
     let closed = rebuild.render();
-    assert!(closed.contains("personality"));
+    assert!(closed.contains(SOUL_BODY));
     assert!(!closed.contains(TAIL), "flag is false at construction");
 
     // Flip true. If the cache were not dropped, the warm path would return the
@@ -182,10 +189,12 @@ async fn flipping_the_flag_invalidates_the_cached_render() {
 /// on the tool, never on `headless`.
 ///
 /// That `register_core_agent_tools(headless = true)` really does yield
-/// `spawn_agent` is pinned next door, in
-/// `cron_tool_registry_test::headless_registration_still_yields_spawn_agent`
-/// — the registration helper starts the #1056 silence watchdog, which has no
-/// business in a prompt-assembly unit test.
+/// `spawn_agent` is pinned by the end-to-end test at the bottom of this file,
+/// and next door in
+/// `cron_tool_registry_test::headless_registration_still_yields_spawn_agent`.
+/// The stub is used HERE so the pure gate logic is readable without a real
+/// registration in the way; the end-to-end test pays the registration cost
+/// once, deliberately.
 #[tokio::test]
 async fn headless_with_spawn_agent_still_gets_the_delegation_law() {
     let dir = brain_dir();
@@ -220,4 +229,54 @@ async fn headless_without_spawn_agent_gets_no_delegation_law() {
         .with_headless(true);
     let rendered = svc.brain_rebuild().expect("handle").render();
     assert!(!rendered.contains(TAIL), "got:\n{rendered}");
+}
+
+/// Step 6, end to end and with NO stub: a registry built by the real
+/// `register_core_agent_tools(headless = true)`, resolved through the real
+/// `with_tool_registry`, rendered by the real builder.
+///
+/// The stub tests above prove the BOOL gates the paragraph — that is step 3.
+/// This one proves the thing step 6 exists for: that a headless session really
+/// does hold `spawn_agent`, so the premise feeding the gate is true, and that
+/// the delegation law therefore reaches a cron session. Both halves in one
+/// function on purpose: the registration and the render are one claim, and
+/// splitting them is how a later change to either half goes unnoticed.
+///
+/// This is the leg that reddens if someone moves `SpawnAgentTool` inside a
+/// `!headless` block. Nothing else in the tree would: the preamble would just
+/// silently lose the delegation law for every cron session.
+#[tokio::test]
+async fn a_real_headless_registry_carries_the_delegation_law_end_to_end() {
+    let db = Database::connect_in_memory().await.expect("in-memory db");
+    db.run_migrations().await.expect("migrations");
+    let config = crate::config::Config::default();
+
+    let registry = Arc::new(ToolRegistry::new());
+    let _manager = crate::cli::tool_setup::register_core_agent_tools(&registry, &db, &config, true);
+
+    // The premise the gate reads. `spawn_agent` is registered OUTSIDE both
+    // `!headless` blocks, so a cron job is still a spawning parent.
+    assert!(
+        registry.has_tool("spawn_agent"),
+        "headless registration must still yield spawn_agent"
+    );
+    // And the interactive-only pair really was filtered, which proves the
+    // `true` above reached the filter instead of being ignored — without this
+    // the test would pass against a registration that took no headless flag.
+    assert!(
+        !registry.has_tool("session_notify"),
+        "headless must still exclude the interactive-only tools"
+    );
+
+    // Now the real builder path: `with_tool_registry` is where
+    // `set_can_spawn_agent(has_tool(..))` is reached.
+    let dir = brain_dir();
+    let svc = service(&dir).await.with_tool_registry(registry);
+    let rendered = svc.brain_rebuild().expect("handle").render();
+
+    assert!(
+        rendered.contains(TAIL),
+        "a headless session holding spawn_agent must be shown the delegation \
+         law — this is the regression step 6 exists to catch, got:\n{rendered}"
+    );
 }

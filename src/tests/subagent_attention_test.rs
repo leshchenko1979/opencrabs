@@ -211,9 +211,23 @@ fn the_round_boundary_park_notifies_through_the_throttle() {
 
 #[test]
 fn every_child_prompt_carries_the_answer_channel() {
-    // Two prompt construction sites: the original spawn and every resume. A
-    // resumed child is just as able to park as a fresh one, and a child that
-    // has been told it has no answer channel guesses instead of asking.
+    // The answer channel is the whole point of #859: a child that has been
+    // told it has no way to report a blocker guesses instead of asking.
+    //
+    // There used to be two hand-built prompt sites (spawn and resume) and this
+    // test pinned the constant's literal in BOTH. The stacking now lives in
+    // `brain::stack_child_prompt`, so the invariant is stronger and is stated
+    // as such: ONE site owns the constant, and both callers must go through
+    // it. Pinning the literal per caller would fail on a correct refactor
+    // while passing on a caller that quietly stopped appending the block.
+    let brain = std::fs::read_to_string(repo_path("src/brain/tools/subagent_host/brain.rs"))
+        .expect("cannot read brain.rs");
+    assert!(
+        brain.contains("SUBAGENT_ANSWER_CHANNEL"),
+        "brain.rs: the answer-channel block is no longer appended to the child \
+         prompt - the answer channel is the whole point of #859"
+    );
+
     for rel in [
         "src/brain/tools/subagent_host/spawn.rs",
         "src/brain/tools/subagent_host/resume_run.rs",
@@ -221,9 +235,10 @@ fn every_child_prompt_carries_the_answer_channel() {
         let src = std::fs::read_to_string(repo_path(rel))
             .unwrap_or_else(|e| panic!("cannot read {rel}: {e}"));
         assert!(
-            src.contains("SUBAGENT_ANSWER_CHANNEL"),
-            "{rel}: child prompt no longer tells the child it can report a \
-             blocker - the answer channel is the whole point of #859"
+            src.contains("stack_child_prompt"),
+            "{rel}: builds the child prompt by hand again - spawn and resume \
+             must both stack through brain::stack_child_prompt, or one of them \
+             will drift out of the answer channel"
         );
     }
 
