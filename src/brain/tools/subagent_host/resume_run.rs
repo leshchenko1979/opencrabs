@@ -49,17 +49,6 @@ pub(crate) async fn resume_child(
     model: Option<&str>,
     context: &ToolExecutionContext,
 ) -> Result<ToolResult> {
-    // #129: a resumed child is still a headless session — re-assert the
-    // final-message law on every resume (the original spawn's preamble was
-    // consumed by the first run's context).
-    let prompt = format!(
-        "{}{}\n\n{prompt}",
-        crate::cli::tool_setup::HEADLESS_PREAMBLE.trim_start_matches('\n'),
-        // #859: same channel as the original spawn — a resumed child is
-        // just as able to park for an answer as a fresh one.
-        crate::cli::tool_setup::SUBAGENT_ANSWER_CHANNEL.trim_start_matches('\n')
-    );
-
     // #852: an agent that outlived the process is absent from the map but
     // present on disk, so resolve BEFORE the state gate. Rehydration restores
     // the agent's frozen grant from its status file, which is what keeps this
@@ -253,6 +242,31 @@ pub(crate) async fn resume_child(
                  registry rebuilt restricted (#1173)"
             );
         }
+
+        // #129: a resumed child is still a headless session — re-assert the
+        // final-message law on every resume (the original spawn's preamble was
+        // consumed by the first run's context). #859: same answer channel too — a
+        // resumed child is just as able to park for an answer as a fresh one.
+        //
+        // The READ-ONLY capability note is re-asserted as well, because this path
+        // used to DROP it: a restricted child resumed after a restart was handed a
+        // prompt whose only mention of its toolset was the absence of tools, which
+        // reads as a broken registry rather than a grant.
+        //
+        // Stacked HERE, below `resolve` and below the grant read, and that ordering
+        // is the whole point: a child that outlived the process is rehydrated BY
+        // `resolve`, so reading its grant any earlier returns `None` and silently
+        // drops the note — the very bug this block exists to fix.
+        //
+        // The LEAN-BRAIN note is deliberately NOT re-asserted. The child's own
+        // context already carries whichever note its first turn received, and
+        // inventing the opposite on resume could contradict it — a resumed
+        // `include_brain: true` child would be told it has no brain files while
+        // holding them. `include_brain` is therefore passed as `true` here: it only
+        // suppresses the lean note, and the real value is applied to the brain
+        // itself by `child_system_brain` just below.
+        let notes = brain::child_prompt(grant.read_only, true, "");
+        let prompt = brain::stack_child_prompt(&notes, prompt);
 
         let include_brain = manager.get_include_brain(agent_id).unwrap_or(false);
         let system_brain = brain::child_system_brain(

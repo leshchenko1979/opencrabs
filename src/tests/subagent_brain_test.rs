@@ -66,6 +66,60 @@ fn prompt_stacking_included_brain() {
     assert!(prompt.ends_with("Implement feature"));
 }
 
+/// `stack_child_prompt` is the ONE ordering both spawn and resume use, so pin
+/// it here rather than through either call site: notes first, then the headless
+/// law, then the answer channel, then the task LAST and byte-exact.
+#[test]
+fn stack_child_prompt_orders_notes_law_channel_then_task() {
+    use crate::brain::tools::subagent::brain::stack_child_prompt;
+    use crate::cli::tool_setup::{HEADLESS_PREAMBLE, SUBAGENT_ANSWER_CHANNEL};
+
+    let task = "Review the PR and report the riskiest hunk.";
+    let notes = child_prompt(true, false, "");
+    let stacked = stack_child_prompt(&notes, task);
+
+    let notes_at = stacked
+        .find(READ_ONLY_CAPABILITY_NOTE.trim())
+        .expect("notes");
+    let headless_at = stacked.find("## Headless session").expect("headless law");
+    let channel_at = stacked.find("Talking to the parent").expect("channel");
+    let task_at = stacked.find(task).expect("task");
+
+    assert!(
+        notes_at < headless_at && headless_at < channel_at && channel_at < task_at,
+        "order must be notes → headless → channel → task, got:\n{stacked}"
+    );
+
+    // The task is appended verbatim, which is what let the length-subtraction
+    // and its slice arithmetic go away.
+    assert!(
+        stacked.ends_with(task),
+        "the task must be byte-exact at the tail, got:\n{stacked}"
+    );
+    // Both universal blocks still reach the child.
+    assert!(stacked.contains(HEADLESS_PREAMBLE.trim_start_matches('\n')));
+    assert!(stacked.contains(SUBAGENT_ANSWER_CHANNEL.trim_start_matches('\n')));
+}
+
+/// Resume used to build the same stack by hand and DROPPED the notes, so a
+/// read-only child restarted mid-run was never told its toolset was restricted.
+/// The reconstructed note is the one thing resume must re-assert.
+#[test]
+fn resume_note_carries_the_read_only_grant() {
+    use crate::brain::tools::subagent::brain::stack_child_prompt;
+
+    let notes = child_prompt(true, true, "");
+    let resumed = stack_child_prompt(&notes, "continue");
+    assert!(
+        resumed.contains(READ_ONLY_CAPABILITY_NOTE.trim()),
+        "a read-only child resumed after a restart must still be told so"
+    );
+    // The lean note is deliberately NOT re-asserted on resume: the child's own
+    // context already carries whichever note its first turn got.
+    assert!(!resumed.contains(LEAN_BRAIN_CONTEXT_NOTE.trim()));
+    assert!(resumed.ends_with("continue"));
+}
+
 #[test]
 fn brain_status_label_reporting() {
     assert_eq!(

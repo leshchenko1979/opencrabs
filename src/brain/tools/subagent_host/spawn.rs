@@ -615,22 +615,12 @@ impl Tool for SpawnAgentTool {
         // #145: stacked capability + lean context note via child_prompt.
         // #129 (owner ruling A): a sub-agent is a headless session — the
         // self-containedness preamble rides on EVERY spawned child prompt,
-        // below the capability note and the context note, above the task
-        // (child_prompt emits notes-then-task, so the preamble slots
-        // between them; byte-exact task preserved).
-        let stacked = brain::child_prompt(effective_read_only, include_brain, &prompt);
-        let notes_len = stacked.len() - prompt.len();
-        let full_prompt = format!(
-            "{}{}{}{}",
-            &stacked[..notes_len],
-            crate::cli::tool_setup::HEADLESS_PREAMBLE.trim_start_matches('\n'),
-            // #859: the preamble just told this child it cannot ask anyone
-            // anything. It can — its parent is one `report_progress` away —
-            // and without this line a blocked child guesses instead of
-            // parking. Slotted beside the preamble, above the task.
-            crate::cli::tool_setup::SUBAGENT_ANSWER_CHANNEL.trim_start_matches('\n'),
-            &stacked[notes_len..]
-        );
+        // below the capability note and the context note, above the task.
+        // `stack_child_prompt` owns that order for spawn AND resume, and
+        // appends the task verbatim, so the task is byte-exact by
+        // construction.
+        let notes = brain::child_prompt(effective_read_only, include_brain, "");
+        let full_prompt = brain::stack_child_prompt(&notes, &prompt);
 
         // #1185: the plan whose delegation this child must RELEASE when it
         // exits, gated exactly like the SET above — a delegation that was never
