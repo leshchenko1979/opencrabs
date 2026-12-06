@@ -62,7 +62,7 @@ concurrency:
   # Keyed on the EXPERIMENT AXES too, not just the ref: two dispatches that
   # differ in linker or LTO are different experiments and must not cancel
   # each other. Same-axis re-dispatch still cancels, which is what we want.
-  group: forge-exp-${{ inputs.ref || github.ref_name }}-${{ inputs.linker }}-lto${{ inputs.forge_lto || 'auto' }}-${{ inputs.single_shot && 'single' || 'split' }}
+  group: forge-exp-${{ inputs.ref || github.ref_name }}-${{ inputs.linker }}-lto${{ inputs.forge_lto || 'auto' }}-${{ inputs.single_shot && 'single' || 'split' }}-${{ inputs.forge_version }}
   cancel-in-progress: true
 
 permissions:
