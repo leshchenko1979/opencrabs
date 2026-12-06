@@ -12,49 +12,59 @@
 //! what is pinned is the behaviour callers get: the window decides what goes,
 //! `0` disables the purge, subdirectories and symlinks are skipped rather than
 //! followed, and a target that cannot be scanned warns instead of aborting.
+//!
+//! ## The spill leg is per-test now, not host-wide (#930)
+//!
+//! The spill dir used to be a compile-time absolute path
+//! (`/tmp/opencrabs/tool_output`) shared by every profile on the host, and this
+//! module serialised access to it with a `static` mutex. That lock could not
+//! work: a `static` is PER PROCESS, while both runners this repo gates with
+//! (`cargo nextest`, `forge test --fast`) run ONE TEST PER PROCESS. Two tests
+//! therefore swept the same real directory concurrently, and a sibling's sweep
+//! could unlink this test's aged spill file between its `write_aged` and its
+//! count assertion — `aged_files_are_reaped_in_every_swept_dir` reading 2 where
+//! it wanted 3. The guard's own doc comment named that symptom and prescribed
+//! the lock as the remedy, which is what made it a defect rather than a flake:
+//! a guard that cannot guard is worse than no guard, because the claim of
+//! protection hides the race.
+//!
+//! `tool_loop::tool_output_dir()` removes the sharing instead of guarding it.
+//! Under `cfg(test)` with a home override active it resolves to
+//! `<home>/spill/tool_output`, so each test's spill dir is as private as its
+//! `tmp/` legs — and the leg is still swept, still counted, and still the thing
+//! this module exists to pin. Production is unchanged: it resolves to the fixed
+//! `/tmp/opencrabs/tool_output` for every caller, including a cron job or a
+//! spawned sub-agent running under a foreign profile's home override.
 
 use crate::config::profile::with_home_override;
 use crate::logging::cleanup_old_temp_files;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-/// The spill dir is a compile-time absolute path shared by every profile on the
-/// host, so its leg cannot be redirected into a tempdir the way the home legs
-/// can. Collateral is prevented by the numbers instead: this module's spill
-/// files are aged 1000 days and the windows it passes are 900 days, so nothing
-/// a real session wrote (minutes old) is ever eligible. A long window is used
-/// in every test that may touch that path, and the exact-count assertions are
-/// confined to tests that cannot see it.
-const SPILL_DIR: &str = crate::brain::agent::service::tool_loop::TOOL_OUTPUT_DIR;
+/// The spill dir for THIS test, inside the test's own home.
+///
+/// The module used to treat the spill dir as a compile-time absolute path
+/// (`tool_loop::TOOL_OUTPUT_DIR`, `/tmp/opencrabs/tool_output`) shared by every
+/// profile and every test on the host, and to serialise access to it with a
+/// `static` mutex. A `static` mutex is PER PROCESS: under a process-per-test
+/// runner (`cargo nextest`, `forge test --fast`) it serialises nothing, so a
+/// sibling test's `cleanup_old_temp_files` could unlink this test's aged spill
+/// file between its `write_aged` and its count assertion — the exact
+/// `the purge reports every file it removed, got 2` panic (#930).
+///
+/// `tool_loop::tool_output_dir()` removes the sharing instead of guarding it:
+/// under `cfg(test)` with a home override active it resolves to
+/// `<home>/spill/tool_output`, so each test's spill dir is as private as its
+/// `tmp/` legs, and the leg is still swept and still counted. The lock is gone
+/// with the sharing it could not protect; see the module doc.
+fn spill_dir(home: &Path) -> PathBuf {
+    home.join("spill").join("tool_output")
+}
 
 const DAY: u64 = 24 * 60 * 60;
 
 fn days(n: u64) -> Duration {
     Duration::from_secs(n * DAY)
-}
-
-/// The spill dir is shared by every test in this module, so the home legs'
-/// isolation trick — one tempdir each — does not cover it: each test sweeps the
-/// same real directory. This lock serializes them.
-///
-/// Without it, one test's sweep can remove another test's aged spill file
-/// between that test's write and its assertion, which turns the count
-/// assertions into coin flips: `aged_files_are_reaped_in_every_swept_dir` would
-/// read 2 where it wants 3, and
-/// `a_failed_unlink_is_counted_out_but_does_not_abort_the_sweep` would count
-/// removals it never made. Both would fail intermittently for no defect at all,
-/// which is worse than failing for a real one.
-static SPILL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-/// Hold the spill lock for the rest of the calling test.
-///
-/// A poisoned lock is recovered rather than propagated: the test that panicked
-/// has already reported its own failure, and failing every later test on the
-/// strength of it would bury the real one.
-fn spill_guard() -> std::sync::MutexGuard<'static, ()> {
-    SPILL_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Write `name` into `dir` (created if needed), backdating its mtime by `age`.
@@ -67,27 +77,50 @@ fn write_aged(dir: &Path, name: &str, age: Duration) -> PathBuf {
     path
 }
 
-/// A spill-dir filename unique to this process, so a parallel test binary and a
-/// live session's own output can never be confused for it.
-fn spill_name(tag: &str) -> String {
-    format!("test-345-{tag}-{}.log", std::process::id())
+/// Assert the implementation agrees with [`spill_dir`], and return the path.
+///
+/// This is the guard that can actually guard. The deleted `SPILL_LOCK` was a
+/// comment claiming protection that did not exist, so a silent drift between
+/// where this test writes and where the sweep reads would have re-armed the
+/// race with nothing noticing. Called INSIDE the home override, it fails loudly
+/// instead — the spill leg is host-shared again, and the count assertions below
+/// are coin flips again.
+fn spill_dir_in_effect(home: &Path) -> PathBuf {
+    let expected = spill_dir(home);
+    let actual = crate::brain::agent::service::tool_loop::tool_output_dir();
+    assert_eq!(
+        actual, expected,
+        "the test must write where the sweep reads: tool_output_dir() no longer \
+         redirects under a home override, so the spill leg is host-shared again (#930)"
+    );
+    expected
 }
 
 #[test]
 fn aged_files_are_reaped_in_every_swept_dir() {
-    let _spill = spill_guard();
     let home = tempfile::tempdir().expect("tempdir");
     let tmp = home.path().join("tmp");
+
+    // The two home legs, written before the sweep as usual.
+    let upload = write_aged(&tmp.join("files"), "tg_photo_345.jpg", days(1000));
+    let scratch = write_aged(&tmp, "loose-345.bin", days(1000));
 
     // One aged file in each of the three roots the purge claims to cover, all
     // swept by a single call — the point of the change is that no root is left
     // without an owner.
-    let spill = write_aged(Path::new(SPILL_DIR), &spill_name("aged"), days(1000));
-    let upload = write_aged(&tmp.join("files"), "tg_photo_345.jpg", days(1000));
-    let scratch = write_aged(&tmp, "loose-345.bin", days(1000));
-
-    let removed = with_home_override(home.path().to_path_buf(), || {
-        cleanup_old_temp_files(900, 900)
+    //
+    // The spill file is written INSIDE the override, because that is what makes
+    // the spill dir this test's own (#930): `spill_dir_in_effect` asserts the
+    // implementation agrees, so a regression to the host-shared
+    // `/tmp/opencrabs/tool_output` fails here with the reason rather than
+    // somewhere downstream as a mystery count.
+    let (spill, removed) = with_home_override(home.path().to_path_buf(), || {
+        let spill = write_aged(
+            &spill_dir_in_effect(home.path()),
+            "aged-345.log",
+            days(1000),
+        );
+        (spill, cleanup_old_temp_files(900, 900))
     });
 
     for path in [&spill, &upload, &scratch] {
@@ -97,29 +130,31 @@ fn aged_files_are_reaped_in_every_swept_dir() {
             path.display()
         );
     }
-    assert!(
-        removed >= 3,
+    // Exact, and legitimately so: all three roots are inside this test's own
+    // tempdir, so no other test can contribute a removal or steal one (#930).
+    assert_eq!(
+        removed, 3,
         "the purge reports every file it removed, got {removed}"
     );
 }
 
 #[test]
 fn fresh_files_are_kept() {
-    let _spill = spill_guard();
     let home = tempfile::tempdir().expect("tempdir");
     let tmp = home.path().join("tmp");
 
-    let spill = write_aged(Path::new(SPILL_DIR), &spill_name("fresh"), days(0));
     let upload = write_aged(&tmp.join("files"), "fresh-upload-345.jpg", days(0));
     let scratch = write_aged(&tmp, "fresh-loose-345.bin", days(0));
 
-    with_home_override(home.path().to_path_buf(), || {
-        cleanup_old_temp_files(900, 900)
+    let spill = with_home_override(home.path().to_path_buf(), || {
+        let spill = write_aged(&spill_dir_in_effect(home.path()), "fresh-345.log", days(0));
+        let _ = cleanup_old_temp_files(900, 900);
+        spill
     });
 
-    // No count assertion here: a sibling test in this binary may legitimately
-    // have a stale spill file in flight, and the property under test is which
-    // files SURVIVE, not how many went.
+    // Still no count assertion: the property under test is which files
+    // SURVIVE, not how many went, and pinning a number here would re-couple
+    // this test to how many legs the sweep happens to have.
     for path in [&spill, &upload, &scratch] {
         assert!(
             path.exists(),
@@ -131,7 +166,6 @@ fn fresh_files_are_kept() {
 
 #[test]
 fn the_shipped_default_window_is_seven_days() {
-    let _spill = spill_guard();
     // The window is the only load-bearing number in the change: 7 days bounds
     // the spill dir, and it is what an unconfigured install gets. Pin it to the
     // config field so a later default edit cannot drift from this test.
@@ -153,7 +187,6 @@ fn the_shipped_default_window_is_seven_days() {
 
 #[test]
 fn a_zero_window_disables_the_purge() {
-    let _spill = spill_guard();
     // `age > max_age` is satisfied by every file that was not written this
     // instant, so a zero window would wipe the directories rather than spare
     // them. The guard is what makes `0` mean "off", and it is asserted here
@@ -172,7 +205,6 @@ fn a_zero_window_disables_the_purge() {
 
 #[test]
 fn subdirectories_are_skipped_and_do_not_abort_the_sweep() {
-    let _spill = spill_guard();
     let home = tempfile::tempdir().expect("tempdir");
     let tmp = home.path().join("tmp");
 
@@ -216,7 +248,6 @@ fn subdirectories_are_skipped_and_do_not_abort_the_sweep() {
 
 #[test]
 fn symlinks_are_skipped_and_never_followed() {
-    let _spill = spill_guard();
     let home = tempfile::tempdir().expect("tempdir");
     let tmp = home.path().join("tmp");
     std::fs::create_dir_all(&tmp).expect("create tmp");
@@ -244,7 +275,6 @@ fn symlinks_are_skipped_and_never_followed() {
 
 #[test]
 fn a_sweep_target_that_cannot_be_scanned_is_not_fatal() {
-    let _spill = spill_guard();
     // `<home>/tmp` as a regular FILE: the root leg gets NotADirectory and the
     // `files` leg gets NotFound. A startup purge must warn and carry on — it
     // must not fail the boot, and it must not delete what it could not read.
@@ -252,8 +282,8 @@ fn a_sweep_target_that_cannot_be_scanned_is_not_fatal() {
     let tmp = home.path().join("tmp");
     std::fs::write(&tmp, "not a directory").expect("write");
 
-    // No count assertion: the spill leg is a real directory here and may
-    // legitimately contribute.
+    // No count assertion: the property is that the unscannable target is left
+    // alone, not how many other legs contributed.
     with_home_override(home.path().to_path_buf(), || {
         cleanup_old_temp_files(900, 900)
     });
@@ -267,7 +297,6 @@ fn a_sweep_target_that_cannot_be_scanned_is_not_fatal() {
 
 #[test]
 fn missing_directories_are_not_an_error() {
-    let _spill = spill_guard();
     // A fresh profile has no `tmp` tree at all. Nothing to sweep is the normal
     // first-boot case, not a failure.
     let home = tempfile::tempdir().expect("tempdir");
@@ -278,11 +307,18 @@ fn missing_directories_are_not_an_error() {
         !home.path().join("tmp").join("files").exists(),
         "the purge must not create what it sweeps"
     );
+    // The spill leg is inside this home now (#930), so "must not create what it
+    // sweeps" covers it too — asserted on the PARENT, because a leaf-only check
+    // would pass while `spill/` was manufactured beside it.
+    assert!(
+        !home.path().join("spill").exists(),
+        "the spill leg must not create its tree either: {}",
+        home.path().join("spill").display()
+    );
 }
 
 #[test]
 fn a_failed_unlink_is_counted_out_but_does_not_abort_the_sweep() {
-    let _spill = spill_guard();
     // One entry cannot be removed — its parent is read-only — while a control
     // file in the next directory can. The sweep must report only what it
     // actually removed and must still reach the control: one failure may
@@ -329,7 +365,6 @@ fn a_failed_unlink_is_counted_out_but_does_not_abort_the_sweep() {
 /// still be reaped by the purge that kept the leg.
 #[test]
 fn the_runs_leg_is_swept_by_its_single_owner() {
-    let _spill = spill_guard();
     // `work_status::runs_dir()` consults the thread-local test override BEFORE
     // the home, and the test runner reuses threads. A stale override leaked by
     // another test in this binary would point the sweep at an unrelated
@@ -349,8 +384,10 @@ fn the_runs_leg_is_swept_by_its_single_owner() {
         "an aged capture must be swept by the purge that owns the leg: {}",
         capture.display()
     );
-    assert!(
-        removed >= 1,
+    // Exact: the home is this test's own, so the only removable entry in any
+    // leg is the capture written above (#930).
+    assert_eq!(
+        removed, 1,
         "the purge reports the capture it removed, got {removed}"
     );
 }

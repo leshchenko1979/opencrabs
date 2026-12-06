@@ -248,10 +248,10 @@ fn the_sweep_entry_point_emits_the_report() {
     //
     // The window is deliberately huge (100_000 days): the purge stays ENABLED,
     // so the real code path runs and emits, while `age > max_age` is false for
-    // every file in existence — including anything in the host-shared
-    // tool-output spill dir, which this test therefore cannot delete. That dir
-    // is shared by every profile on the host and by sibling tests, so a
-    // realistic window here would be a cross-test race for no extra coverage.
+    // every file in existence. Under this override the spill leg resolves to
+    // this tempdir's own spill dir (#930), which does not exist and so
+    // contributes nothing either way; a realistic window here would still buy
+    // no extra coverage, because this test is about the REPORT, not the sweep.
     let home = tempfile::tempdir().expect("tempdir");
     let tmp = home.path().join("tmp");
     aged_dir(&tmp.join("probe858"), Duration::from_secs(18 * 86_400));

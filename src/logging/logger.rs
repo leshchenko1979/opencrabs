@@ -727,9 +727,14 @@ pub(crate) fn warn_unswept_tmp_subdirs(home_tmp: &std::path::Path) {
 ///   the per-channel cleanup spawns.
 /// - `<home>/tmp` — loose scratch files written beside those subdirectories,
 ///   which a `files/`-only read left behind forever.
-/// - `/tmp/opencrabs/tool_output` — tool results spilled to disk when a result
-///   exceeds the inline budget. A fixed absolute path shared by every profile
-///   on the host, hence swept by path rather than by home.
+/// - the tool-output spill dir — tool results spilled to disk when a result
+///   exceeds the inline budget. Production resolves it to a fixed absolute path,
+///   `/tmp/opencrabs/tool_output`, shared by every profile on the host, hence
+///   swept by path rather than by home; a test build under a home override
+///   resolves it to that home's own spill dir instead
+///   (`tool_loop::tool_output_dir`, #930). Either way the leg is swept and
+///   counted, so the retention tests can assert an exact count without racing a
+///   sibling process's sweep of a host-shared directory.
 /// - `<home>/tmp/runs` — captured run streams and their `.cap` markers (#692).
 ///   Reached through `work_status::sweep_stale_runs`, NOT through a bare
 ///   `sweep_aged_files` call, because a run writes continuously and a plain
@@ -813,8 +818,13 @@ fn sweep_temp_legs(home_tmp: &std::path::Path, max_age_days: u64, command_run_da
 
     let mut removed = sweep_aged_files(&home_tmp.join("files"), max_age);
     removed += sweep_aged_files(home_tmp, max_age);
+    // `tool_output_dir()`, not the constant: production resolves to the fixed
+    // `/tmp/opencrabs/tool_output`, while a test build under a home override
+    // resolves to that home's own spill dir (#930) — which is what lets the
+    // retention tests assert an exact count instead of racing a sibling's sweep
+    // of the host-shared directory.
     removed += sweep_aged_files(
-        std::path::Path::new(crate::brain::agent::service::tool_loop::TOOL_OUTPUT_DIR),
+        &crate::brain::agent::service::tool_loop::tool_output_dir(),
         max_age,
     );
 
