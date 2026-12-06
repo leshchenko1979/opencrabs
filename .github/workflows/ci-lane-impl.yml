@@ -348,6 +348,14 @@ jobs:
           # env var, so both jobs must present the same values for those or the
           # hashes diverge and nothing is shared — see the note in
           # fork-trunk-gate.yml, which sets the same env for exactly that reason.
+          # ONE WRITER: the trunk gate's `test` job. Feature-branch runs
+          # consume; they do not save a second lineage that could evict the
+          # main-lineage entry on a 10 GB shared repo (ceiling reached
+          # 2026-12-06, 12 of 13 entries on dead branches).
+          # save-if semantics VERIFIED from the action's source (restore.ts):
+          # a present-but-false save-if SKIPS SAVING but still RESTORES, so
+          # the consumer side of this bargain is intact.
+          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'pull_request' }}
           shared-key: ci-target
 
       - name: Install Forge (codegen backend)
