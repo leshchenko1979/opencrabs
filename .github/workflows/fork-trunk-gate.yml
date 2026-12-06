@@ -121,13 +121,17 @@ jobs:
     name: main passes nextest
     runs-on: ubuntu-latest
     # The JOB ceiling must exceed the sum of its own steps' declared caps:
-    # nextest 40 + Doctests 20 = 60, plus ~3 min of setup. At 45 the job's own
-    # clock killed it mid-doctests on every slow run — measured twice
-    # (2026-12-02 run 46927410025, 2026-12-03 run 47202587613 attempt 1).
-    # A job killed by its own clock reports CANCELLED with no verdict, so the
-    # tip of main sits build-green and gate-unverified and nothing re-runs it.
-    # Factory issue #311.
-    timeout-minutes: 65
+    # nextest 40 + Doctests 35 = 75, plus ~3 min of setup = 78, so 80.
+    # That invariant is the point of this number, and it has been violated twice
+    # by raising only half of it: at 45 the job's own clock killed it mid-doctests
+    # on every slow run — measured twice (2026-12-02 run 46927410025, 2026-12-03
+    # run 47202587613 attempt 1) — and a job killed by its own clock reports
+    # CANCELLED with no verdict, so the tip of main sits build-green and
+    # gate-unverified and nothing re-runs it.
+    # Factory #311 raised 45 -> 65 for the nextest cap; factory #320 raised
+    # 65 -> 80 in the SAME change that lifted the Doctests cap to 35. Move the
+    # steps and this number together or the ceiling stops being a backstop.
+    timeout-minutes: 80
     steps:
       - uses: actions/checkout@v5
 
@@ -140,13 +144,48 @@ jobs:
           toolchain: 1.100.0
 
       - name: Install nextest
+        # PINNED (factory #326). `@nextest` is not a version: the action resolves
+        # `cargo-nextest@latest` at run time, so the toolchain deciding this
+        # gate's verdict drifted with the calendar while the PR-lane gate stayed
+        # on a fixed release. The two gates run the same command on the same sha,
+        # so a difference in nextest itself is one more way for them to disagree
+        # for no reason. 0.9.152 is the version the PR lane pins and was measured
+        # on (ci-lane-impl.yml:1055-1063). Re-pin deliberately, as its own
+        # reviewable commit, and move BOTH files together.
         uses: taiki-e/install-action@nextest
+        with:
+          tool: cargo-nextest@0.9.152
+
+      - name: Configure nextest profile (slow-timeout)
+        # THE MISSING BACKSTOP (factory #326). The step cap below did not fire on
+        # either hang: attempt 1 ran 55m14s and attempt 2 past 54m, because a
+        # step cap is enforced by the runner process and cannot fire on a runner
+        # that has stopped reporting ("the hosted runner lost communication with
+        # the server"). A per-TEST bound lives inside nextest, so it survives the
+        # failure class the step cap cannot cover: a hung test is TERMINATED AND
+        # NAMED instead of hanging the suite with no evidence.
+        # Mirrors the PR-lane step verbatim (ci-lane-impl.yml:1065-1078) — the
+        # same sha passed that gate in 18m42s, and the watchdog is the mechanism
+        # it had and this gate did not.
+        run: |
+          mkdir -p .config
+          printf '%s\n' \
+            '[profile.default]' \
+            '# A HUNG test is TERMINATED AND NAMED instead of hanging the suite for' \
+            '# 45 minutes with no evidence. terminate-after=5 x period=120s => 10 min' \
+            '# ceiling per test, well above the slowest known healthy test (the' \
+            '# rate-limit deadline test, ~60-120s).' \
+            'slow-timeout = { period = "120s", terminate-after = 5 }' \
+            > .config/nextest.toml
+          cat .config/nextest.toml
 
       - name: cargo nextest run
         # `--cargo-profile ci`, NOT `--profile ci`: nextest's `--profile` selects
         # a NEXTEST profile (a config section) and would look for `[profile.ci]`
         # in .config/nextest.toml, where it is not. The carrier learned this the
-        # hard way; the flag is copied deliberately.
+        # hard way; the flag is copied deliberately. It also means the
+        # `[profile.default]` section written by the step above IS the profile in
+        # force here.
         timeout-minutes: 40
         run: cargo nextest run --locked --cargo-profile ci --no-default-features --features "$FEATURES"
 
@@ -154,5 +193,13 @@ jobs:
         # nextest runs libtest binaries only and NEVER runs doctests, so without
         # this step those examples silently stop being tested. The carrier closes
         # the same gap with the same step.
-        timeout-minutes: 20
+        # CAP 20 -> 35 (factory #320). The duration was trending up monotonically
+        # and had already crossed the old cap: 708s (59%), 1128s (94%), then
+        # 1212s = 20.2 min (101%, killed 12s over) on run 47268411837. A cap
+        # 12s under the measurement buys nothing, and the overrun is not noise —
+        # three data points, one direction. 35 min leaves ~73% headroom over the
+        # worst measurement while staying inside the job wall this file states.
+        # This is a DELAY, not a fix: whatever raised the doctest cost is still
+        # in place and should be investigated separately.
+        timeout-minutes: 35
         run: cargo test --locked --doc --no-default-features --features "$FEATURES"
