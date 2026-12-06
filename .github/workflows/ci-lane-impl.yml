@@ -45,7 +45,7 @@ name: CI lane impl
 #
 # TOOLCHAIN DECISION (implementation step 4): the Rust install step is resolved
 # ONCE here for both families, in the `dtolnay/rust-toolchain@master` form with
-# an explicit `toolchain: 1.100.0` — NOT `@stable`, and not a bare
+# an explicit `toolchain: 1.100.1` — NOT `@stable`, and not a bare
 # `rust-toolchain.toml` read. Why: `@stable` always resolves the latest stable
 # and would IGNORE a future version pin added to the tree, so a pin could never
 # take effect; the `@master` + explicit `toolchain:` form is what pr-checks.yml
@@ -65,6 +65,31 @@ name: CI lane impl
 # falsifies that the day a new release lands, turning a local `oc-fmt --check`
 # clean into a false clean against the gate. Advancing this pin means bumping
 # BOTH this file and the `/opt/rustfmt-*` install in the same change.
+#
+# FORGE MIGRATION 2026-12-06 — WHY THE PIN IS NOW 1.100.1 AND NOT 1.100.0.
+# The carrier build (`linux-amd64`) and the PR-lane test gate
+# (`pr-gates-nextest`) now compile with Forge (0xtlt/forge, a drop-in rustc
+# codegen backend). Forge's PREBUILT PLUGIN LINKS AGAINST ONE EXACT RUSTC
+# BUILD: stable 1.100.1. When the active rustc does not match the plugin,
+# Forge does NOT fail — it prints `forge: warning:` and silently compiles
+# that crate (or, with no matching plugin, everything) with LLVM. A green run
+# would then measure LLVM while claiming Forge. So the pin is 1.100.1 at every
+# install site, and every forge step ALSO carries `RUSTUP_TOOLCHAIN: "1.100.1"`
+# (RUSTUP_TOOLCHAIN outranks the tree's `rust-toolchain.toml`, which pins
+# `channel = "stable"` and would otherwise select a newer stable).
+# `forge doctor` runs in the install step and exits non-zero on a plugin/rustc
+# mismatch, and a dependency-free ENGAGEMENT PROBE hard-fails if any
+# `forge: warning:` appears — so a mismatch cannot pass silently.
+#
+# CLIPPY CANNOT RUN ON FORGE (hard constraint, do not "fix" this). Forge's
+# dispatch table passes `cargo-*` subcommands to cargo UNCHANGED, so
+# `forge clippy` would spawn a real `cargo clippy` that compiles with LLVM
+# anyway. The `lint` job therefore stays on stock LLVM + `cargo clippy`.
+# Same for `cargo fmt` (rustfmt, no compilation at all).
+#
+# `FORGE_LTO: "0"` is required on every forge step. mold + Forge's DEFAULT
+# whole-program LTO is the ONE known-broken cell: duplicate strong symbols.
+# mold stays as the linker; LTO is turned off explicitly.
 # COST, stated because it is real: the pin moves the `Swatinem/rust-cache` key,
 # so the first run after it is a COLD build — the exact condition behind the
 # 45-minute cap stalls. State of the bounding machinery after the 2026-11-20
@@ -187,11 +212,13 @@ env:
   RUST_BACKTRACE: 1
   CARGO_INCREMENTAL: 0
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-  # THE PIN, MADE AUTHORITATIVE (2026-11-20). Every job below installs 1.100.0
-  # via `dtolnay/rust-toolchain@master` + `toolchain: 1.100.0`, and that action
-  # finishes with `rustup default 1.100.0` -- which the tree's
-  # `rust-toolchain.toml` (`channel = "stable"`) then OVERRIDES. CI's own log
-  # says it verbatim (run 44779316077):
+  # THE PIN, MADE AUTHORITATIVE (2026-11-20). Every job below installs an
+  # explicit version via `dtolnay/rust-toolchain@master` + `toolchain:` (1.100.1
+  # for the forge jobs, 1.100.0 for `lint` — see the FORGE MIGRATION note at the
+  # top and the `lint` job's own env), and that action finishes with
+  # `rustup default <ver>` -- which the tree's `rust-toolchain.toml`
+  # (`channel = "stable"`) then OVERRIDES. CI's own log says it verbatim
+  # (run 44779316077):
   #   "info: note that the toolchain 'stable-x86_64-unknown-linux-gnu' is
   #    currently in use (overridden by
   #    '/home/runner/work/opencrabs/opencrabs/rust-toolchain.toml')"
@@ -202,11 +229,19 @@ env:
   # both sides run the same release).
   # rustup precedence is: +arg > RUSTUP_TOOLCHAIN > directory override >
   # rust-toolchain.toml > default. `RUSTUP_TOOLCHAIN` is therefore the ONLY
-  # lever above the tree's own file, and it pins the fmt, clippy, build and
-  # nextest jobs at once instead of patching four action invocations.
+  # lever above the tree's own file, and it pins the build and test jobs at
+  # once instead of patching each action invocation.
   # Do NOT "fix" this by editing rust-toolchain.toml to 1.100.0: that file is
   # upstream's and the sync force-pushes over it.
-  RUSTUP_TOOLCHAIN: "1.100.0"
+  #
+  # THIS IS 1.100.1, BUT THE `lint` JOB IS NOT (2026-12-06). The forge jobs
+  # need 1.100.1 (see the FORGE MIGRATION note above); the `lint` job runs
+  # rustfmt, whose output is release-specific and must match the box's
+  # /opt/rustfmt-1.100.0 byte-for-byte, so it carries its own job-level
+  # `env: RUSTUP_TOOLCHAIN: "1.100.0"` that OVERRIDES this value (job env beats
+  # workflow env). Setting this to 1.100.0 to "match the box" would break the
+  # forge jobs; removing the lint job's override would break the fmt contract.
+  RUSTUP_TOOLCHAIN: "1.100.1"
 
 jobs:
   # ------------------------------------------------------------------ gates --
@@ -271,7 +306,12 @@ jobs:
     # post-verify exit 1). Pin the OLDEST image we support; bump it only when
     # the host itself moves.
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    # 60, NOT 45 (2026-12-06, forge migration). This job now BUILDS AND TESTS:
+    # build 30 + test 15 + doctest 10 = 55 min of declared step caps, and a job
+    # cap below their sum means the job clock kills a leg mid-run and archives
+    # an empty log (the #331 class). The job cap is the backstop ABOVE the sum,
+    # never the primary guard.
+    timeout-minutes: 60
     steps:
       - name: Sync from origin
         uses: actions/checkout@v5
@@ -288,16 +328,76 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.100.0
+          toolchain: 1.100.1
           components: rustfmt, clippy
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
-          # Pins the pre-rename job-id key: rust-cache keys on the JOB ID, so
-          # without this the 801 MB warm entry is orphaned and ship compiles cold.
-          shared-key: build
+          # `ci-target` is DELIBERATELY THE SAME KEY as fork-trunk-gate.yml's
+          # `test` job (change C.2). This job and that one are the same compile
+          # configuration (ci profile, same shipped feature set) and both run on
+          # every landing, so they were compiling the same tree twice, cold.
+          # One shared lineage makes the trunk gate's recompile incremental.
+          #
+          # VERIFIED, not assumed: rust-cache v2's config.ts uses `shared-key`
+          # INSTEAD OF the job-based key (`if (sharedKey) { key += sharedKey }
+          # else { ...key += GITHUB_JOB }`), so the key no longer contains the
+          # job id. It ALSO hashes every CARGO*/RUST*/CC*/CFLAGS*/CXX*/CMAKE*
+          # env var, so both jobs must present the same values for those or the
+          # hashes diverge and nothing is shared — see the note in
+          # fork-trunk-gate.yml, which sets the same env for exactly that reason.
+          shared-key: ci-target
+
+      - name: Install Forge (codegen backend)
+        # `forge doctor` is the install-time gate: it exits 1 when the plugin
+        # does not match the active rustc, so a mismatched install dies HERE
+        # instead of silently compiling everything with LLVM.
+        run: |
+          set -o pipefail
+          curl -fsSL https://raw.githubusercontent.com/0xtlt/forge/main/install.sh | sh
+          echo "$HOME/.forge/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.forge/bin:$PATH"
+          forge --version
+          forge doctor
+
+      - name: "Control: prove the Forge backend actually engages"
+        # THE POSITIVE CONTROL, and it is load-bearing. A green `forge build`
+        # proves nothing on its own: when the plugin is missing, built for
+        # another rustc, or the target is unsupported, forge falls back to LLVM
+        # and still exits 0. Without this step a full-LLVM run would be reported
+        # as a Forge result. So compile one trivial crate and require that NO
+        # `forge: warning:` line appears — that warning is forge's own signal
+        # that it handed a crate to LLVM. If it appears here, on a crate with no
+        # dependencies, the backend is not engaged and the run is meaningless.
+        # Copied from forge-experiment.yml (the arm that measured the numbers
+        # this migration rests on). HARD FAILURE, never a warning.
+        env:
+          RUSTUP_TOOLCHAIN: "1.100.1"
+          FORGE_LTO: "0"
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/forge-probe && mkdir -p /tmp/forge-probe/src
+          cd /tmp/forge-probe
+          cat > Cargo.toml <<'EOF'
+          [package]
+          name = "forge-probe"
+          version = "0.0.0"
+          edition = "2021"
+          [dependencies]
+          EOF
+          printf 'fn main() { println!("{}", 6 * 7); }\n' > src/main.rs
+          cargo generate-lockfile -q
+          forge build --locked 2>&1 | tee /tmp/forge-probe.log
+          echo '--- probe output ---'
+          cat /tmp/forge-probe.log
+          if grep -q 'forge: warning:' /tmp/forge-probe.log; then
+            echo "::error::Forge FELL BACK TO LLVM on a dependency-free probe crate — the backend is not engaged, so any timing from this run measures LLVM, not Forge."
+            exit 1
+          fi
+          ./target/debug/forge-probe
+          echo "::notice::control passed — Forge compiled the probe with no LLVM fallback"
 
       - name: "Guard: feature set is non-empty (single source: quick-build-linux.yml)"
         # The callee's `features` default is empty on purpose (no second copy of
@@ -360,14 +460,21 @@ jobs:
           echo "fork_version: '$FV' (derived — Cargo.toml '$VER' + fork-cycle '$CYC' + 1)"
           printf 'OPENCRABS_FORK_VERSION=%s\n' "$FV" >> "$GITHUB_ENV"
 
-      - name: Build ([profile.ci], no tests)
+      - name: Build ([profile.ci], no tests) — Forge backend
         # Sized against THIS step, never the job wall: six consecutive green
-        # runs measured 7.0/8.5/18.8/9.4/15.8/7.2 min (max 18.8m), so 35m is
-        # 1.86x the max and still leaves the 45m job cap ~8 min of slack.
-        timeout-minutes: 35
+        # LLVM runs measured 7.0/8.5/18.8/9.4/15.8/7.2 min (max 18.8m). Forge
+        # measured 665 s (11.1m) on the same tree, so 30m stays ~1.6x the worst
+        # LLVM run and ~2.7x the forge run. Lowered from 35 so build+test+doctest
+        # caps (30+15+10=55) fit inside the 60m job cap.
+        timeout-minutes: 30
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+          # mold + Forge's DEFAULT whole-program LTO is the ONE known-broken
+          # cell (duplicate strong symbols). LTO off, mold stays the linker.
+          FORGE_LTO: "0"
+          # Must match Forge's prebuilt plugin (1.100.1); see the file header.
+          RUSTUP_TOOLCHAIN: "1.100.1"
           # Compile-time identity (#865) — NOT set here. A step-level `env:`
           # BEATS a value written to $GITHUB_ENV by an earlier step, so the old
           # `OPENCRABS_FORK_VERSION: ${{ inputs.fork_version }}` line would have
@@ -378,7 +485,77 @@ jobs:
           # inputs.* is never interpolated INSIDE a run: block (file header rule);
           # it reaches the shell as an env var, so it cannot inject syntax.
           FEATURES: ${{ inputs.features }}
-        run: cargo build --locked --profile ci --no-default-features --features "$FEATURES"
+        run: |
+          set -o pipefail
+          forge build --locked --profile ci --no-default-features --features "$FEATURES" 2>&1 | tee /tmp/forge-build.log
+          RC=${PIPESTATUS[0]}
+          # HOW MUCH ACTUALLY WENT THROUGH FORGE. One `forge: warning:` line per
+          # crate forge handed to LLVM. The probe above already proved the
+          # backend engages; this count is the per-build accounting of it.
+          FALLBACKS=$(grep -c 'forge: warning:' /tmp/forge-build.log || true)
+          echo "FORGE_FALLBACKS=$FALLBACKS" >> "$GITHUB_ENV"
+          {
+            echo "### Forge build"
+            echo ""
+            echo "- \`forge: warning:\` (LLVM fallback) lines: **$FALLBACKS**"
+            echo "- backend: forge (FORGE_LTO=0, mold)"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$RC" -ne 0 ]; then
+            echo "::error::forge build failed (rc=$RC)"
+            exit "$RC"
+          fi
+
+      - name: Run tests (forge, shipped feature set, BLOCKING verdict)
+        # THE DOUBLE-COMPILE REMOVAL. This job used to only BUILD; the trunk
+        # gate's `test` job compiled the SAME configuration again, cold. Running
+        # the tests HERE, right after the build, means the dependency compile
+        # happens ONCE per landing and the test binaries link against the
+        # `target/` this job just produced.
+        #
+        # `--fast` is forge's own runner (each test in its own process, many at
+        # a time) — the same execution model as nextest. Doctests are NOT run
+        # by it; a separate step below covers them.
+        #
+        # TIMEOUT SEMANTICS, verified against forge's CLI docs and its source
+        # (crates/forge-tool/src/test_runner.rs): `--timeout SECS` is a HARD
+        # KILL of one test, and `--slow SECS` only REPORTS a test still running.
+        # nextest's `slow-timeout = { period = "120s", terminate-after = 5 }`
+        # means: warn at 120s, kill at 120 x 5 = 600s. The faithful mapping is
+        # therefore `--slow 120 --timeout 600`, NOT `--timeout 120` (which
+        # would kill a healthy rate-limit test at the warn threshold).
+        timeout-minutes: 15
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+          FORGE_LTO: "0"
+          RUSTUP_TOOLCHAIN: "1.100.1"
+          FEATURES: ${{ inputs.features }}
+        run: |
+          set -o pipefail
+          forge test --locked --profile ci --no-default-features --features "$FEATURES" \
+            --fast --slow 120 --timeout 600 2>&1 | tee /tmp/forge-test.log
+          RC=${PIPESTATUS[0]}
+          FALLBACKS=$(grep -c 'forge: warning:' /tmp/forge-test.log || true)
+          echo "FORGE_TEST_FALLBACKS=$FALLBACKS" >> "$GITHUB_ENV"
+          exit "$RC"
+
+      - name: Doctests (forge; the fast runner does not run them)
+        # `forge test --fast` runs libtest binaries only, exactly as nextest
+        # does; rustdoc compiles doctests separately. Without this step the
+        # executable doc examples silently stop being tested. Runs only when the
+        # suite above is green (GitHub's default `success()` condition).
+        timeout-minutes: 10
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+          FORGE_LTO: "0"
+          RUSTUP_TOOLCHAIN: "1.100.1"
+          FEATURES: ${{ inputs.features }}
+        run: |
+          set -o pipefail
+          forge test --locked --profile ci --no-default-features --features "$FEATURES" --doc 2>&1 | tee /tmp/forge-doctest.log
+          RC=${PIPESTATUS[0]}
+          exit "$RC"
 
       # No `strip` step here: `[profile.ci]` inherits `[profile.release]`, whose
       # `strip = true` (Cargo.toml on the gated tree) cargo already applies to
@@ -452,6 +629,21 @@ jobs:
     name: PR-lane gates (${{ inputs.ref }}${{ inputs.fix && ' — FIX MODE' || inputs.lockregen && ' — LOCK REGEN' || inputs.lockupdate && ' — LOCK UPDATE' || inputs.swap && ' — SWAP MODE' || inputs.fast && ' — FAST' || '' }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    # THE ONE JOB THAT IS NOT ON 1.100.1 (2026-12-06). The workflow-level
+    # `RUSTUP_TOOLCHAIN` is 1.100.1 because the forge jobs need it, and
+    # RUSTUP_TOOLCHAIN outranks everything else — so without this override it
+    # would silently win HERE too, dragging `cargo fmt` onto 1.100.1. The
+    # sanctioned local rustfmt is 1.100.0 / commit `0ef1bc3860`
+    # (/opt/rustfmt-1.100.0, owner order 2026-11-19) and `editor.md §Box law`
+    # requires local and CI formatting to agree BYTE-FOR-BYTE, which only holds
+    # on the same release. rustfmt output is not stable across releases, so
+    # 1.100.1 here would turn a local `oc-fmt --check` clean into a false clean
+    # against this gate. Nothing here compiles with forge (clippy is stock LLVM
+    # by hard constraint, fmt does not compile at all), so the forge pin has no
+    # claim on this job. Job-level `env` beats workflow-level `env` in GitHub
+    # Actions, which is what makes this an override rather than a wish.
+    env:
+      RUSTUP_TOOLCHAIN: "1.100.0"
     steps:
       - uses: actions/checkout@v5
         with:
@@ -500,7 +692,7 @@ jobs:
 
       # Toolchain resolved in ONE place — see the TOOLCHAIN DECISION note in the
       # file header. This is the form pr-checks.yml already used, unchanged.
-      - name: Install Rust (pinned 1.100.0, see TOOLCHAIN DECISION)
+      - name: Install Rust (pinned 1.100.0 — fmt must match the box, see this job's `env`)
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.100.0
@@ -1030,13 +1222,13 @@ jobs:
           echo "::error::cannot read quick-build-linux.yml from '$PRIMARY_REF' or '$FALLBACK_REF' — refusing to gate against an undeclared feature set"
           exit 1
 
-      - name: Install Rust (pinned 1.100.0, see TOOLCHAIN DECISION)
+      - name: Install Rust (pinned 1.100.1, see TOOLCHAIN DECISION)
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.100.0
+          toolchain: 1.100.1
           # No `components:` here, unlike the linux-amd64 and lint jobs: this job
           # runs neither rustfmt nor clippy, so installing them is pure setup
-          # cost. nextest and doctests need only the compiler.
+          # cost. The forge test runner and doctests need only the compiler.
 
       - uses: swatinem/rust-cache@v2
         with:
@@ -1070,32 +1262,56 @@ jobs:
           sudo sysctl -w kernel.yama.ptrace_scope=0 || true
           echo "ptrace_scope=$(cat /proc/sys/kernel/yama/ptrace_scope 2>/dev/null || echo unknown)"
 
-      - name: Install cargo-nextest
-        # PINNED (2026-11-21, factory #126). `@nextest` is not a version: the
-        # action resolves `cargo-nextest@latest` at run time, so the toolchain
-        # that decides every PR's verdict drifted with the calendar, and a bad
-        # release would fail every dispatch at once with no commit to revert.
-        # 0.9.152 is the version measured on this gate (run 44811338854).
-        # Re-pin deliberately as its own reviewable commit.
-        uses: taiki-e/install-action@nextest
-        with:
-          tool: cargo-nextest@0.9.152
-
-      - name: Configure nextest profile (slow-timeout)
-        # The `[profile.default.junit]` half went with the artifact it fed. The
-        # slow-timeout is load-bearing: it turns a hung test into a NAMED
-        # 10-minute failure instead of a 45-minute silence.
+      - name: Install Forge (codegen backend)
+        # `forge doctor` is the install-time gate: it exits 1 when the plugin
+        # does not match the active rustc, so a mismatched install dies HERE
+        # instead of silently compiling everything with LLVM.
         run: |
-          mkdir -p .config
-          printf '%s\n' \
-            '[profile.default]' \
-            '# A HUNG test is TERMINATED AND NAMED instead of hanging the suite for' \
-            '# 45 minutes with no evidence. terminate-after=5 x period=120s => 10 min' \
-            '# ceiling per test, well above the slowest known healthy test (the' \
-            '# rate-limit deadline test, ~60-120s).' \
-            'slow-timeout = { period = "120s", terminate-after = 5 }' \
-            > .config/nextest.toml
-          cat .config/nextest.toml
+          set -o pipefail
+          curl -fsSL https://raw.githubusercontent.com/0xtlt/forge/main/install.sh | sh
+          echo "$HOME/.forge/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.forge/bin:$PATH"
+          forge --version
+          forge doctor
+
+      - name: "Control: prove the Forge backend actually engages"
+        # HARD FAILURE, never a warning. A green `forge test` proves nothing on
+        # its own: a missing/mismatched plugin makes forge compile with LLVM and
+        # still exit 0. Compile one dependency-free crate through forge and
+        # require that NO `forge: warning:` line appears.
+        # Copied from forge-experiment.yml (the arm that measured the numbers
+        # this migration rests on).
+        env:
+          RUSTUP_TOOLCHAIN: "1.100.1"
+          FORGE_LTO: "0"
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/forge-probe && mkdir -p /tmp/forge-probe/src
+          cd /tmp/forge-probe
+          cat > Cargo.toml <<'EOF'
+          [package]
+          name = "forge-probe"
+          version = "0.0.0"
+          edition = "2021"
+          [dependencies]
+          EOF
+          printf 'fn main() { println!("{}", 6 * 7); }\n' > src/main.rs
+          cargo generate-lockfile -q
+          forge build --locked 2>&1 | tee /tmp/forge-probe.log
+          echo '--- probe output ---'
+          cat /tmp/forge-probe.log
+          if grep -q 'forge: warning:' /tmp/forge-probe.log; then
+            echo "::error::Forge FELL BACK TO LLVM on a dependency-free probe crate — the backend is not engaged, so any timing from this run measures LLVM, not Forge."
+            exit 1
+          fi
+          ./target/debug/forge-probe
+          echo "::notice::control passed — Forge compiled the probe with no LLVM fallback"
+
+      # nextest is GONE from this job (2026-12-06, forge migration): the verdict
+      # now comes from `forge test --fast`, which uses the same execution model
+      # (each test in its own process, many at a time) without a second tool.
+      # The `Configure nextest profile` step went with it: its slow-timeout is
+      # now expressed as forge's own `--slow`/`--timeout` pair on the test step.
 
       - name: "Diagnose: resource envelope"
         if: ${{ inputs.diagnose }}
@@ -1141,7 +1357,7 @@ jobs:
           du -sh "$HOME/.cargo/registry" 2>/dev/null || true
           echo "===== DIAG pre-test END ====="
 
-      - name: Run tests under nextest (shipped feature set, BLOCKING verdict)
+      - name: Run tests (forge, shipped feature set, BLOCKING verdict)
         # Step timeout INSIDE the 45-min job cap so a stall still leaves a log
         # (a job-cap cancel archives a 22-byte empty zip; #331).
         #
@@ -1197,6 +1413,10 @@ jobs:
           # Keep these step-scoped: rust-cache hashes job-level CARGO_* values.
           CARGO_PROFILE_CI_STRIP: "false"
           CARGO_BUILD_JOBS: "3"
+          # Forge: LTO off (mold + default LTO is the one broken cell) and the
+          # toolchain the prebuilt plugin links against.
+          FORGE_LTO: "0"
+          RUSTUP_TOOLCHAIN: "1.100.1"
           STALLWATCH_SECS: "480"
           STALLWATCH_PROGRESS_SECS: "780"
           STALLWATCH_SILENCE_SECS: "900"
@@ -1534,9 +1754,22 @@ jobs:
           # costs one `rm` and keeps every future report-shaped output honest.
           rm -rf target/nextest
           # tee so B and C have a file; PIPESTATUS[0], never $? (see above).
-          cargo nextest run --locked --cargo-profile ci \
+          #
+          # FORGE, NOT NEXTEST (2026-12-06). `--fast` is forge's own runner:
+          # each test in its own process, many at a time — nextest's execution
+          # model, so the verdict means the same thing. Its `        PASS [   0.004s] x`
+          # lines still match STALLWATCH predicate B's regex (which accepts
+          # both the libtest `... ok` and the bracketed `PASS [ <dur>s]` shape).
+          #
+          # TIMEOUT: nextest's `slow-timeout = { period = 120s, terminate-after = 5 }`
+          # warned at 120 s and killed at 600 s. forge's `--slow SECS` only
+          # REPORTS (the warn), and `--timeout SECS` is the HARD KILL, so the
+          # faithful pair is `--slow 120 --timeout 600`. Using `--timeout 120`
+          # would kill a healthy rate-limit test at the WARN threshold.
+          # (Verified against forge's docs/cli.md and test_runner.rs.)
+          forge test --locked --profile ci \
             --no-default-features --features "$FEATURES" \
-            --verbose 2>&1 | tee "$STALLWATCH_LOG"
+            --fast --slow 120 --timeout 600 --no-fail-fast 2>&1 | tee "$STALLWATCH_LOG"
           RC=${PIPESTATUS[0]}
           if [ -n "$STALLWATCH" ]; then
             kill "$STALLWATCH" 2>/dev/null || true
@@ -1583,7 +1816,7 @@ jobs:
           du -sh target 2>/dev/null || true
           echo "===== DIAG post-test END ====="
 
-      - name: Doctests (nextest does not run them)
+      - name: Doctests (forge --fast does not run them)
         # nextest runs libtest binaries only; rustdoc compiles doctests separately.
         # Without this step the executable doc examples silently stop being tested.
         # It runs only when the suite above is GREEN (GitHub's default `success()`
@@ -1596,8 +1829,10 @@ jobs:
           # $GITHUB_ENV from the resolve step (one resolution per job).
           CARGO_PROFILE_CI_STRIP: "false"
           CARGO_BUILD_JOBS: "3"
+          FORGE_LTO: "0"
+          RUSTUP_TOOLCHAIN: "1.100.1"
         run: |
-          cargo test --locked --profile ci \
+          forge test --locked --profile ci \
             --no-default-features --features "$FEATURES" --doc
 
       # NO JUNIT UPLOAD (deleted 2026-11-22): nothing ever downloaded it — 157
