@@ -1,83 +1,24 @@
 name: PR-lane gates
 
-# PR-lane gates — the pre-merge gate for a branch: fmt, clippy over
-# `--all-features`, nextest over the SHIPPED feature set, then doctests.
+# Thin caller of ci-lane-impl.yml with `mode: gate`. The gate body — cargo
+# flags, steps, caps — lives there; do not fork it here, or the flags every
+# dispatch must carry identically drift immediately.
 #
-# WHY IT EXISTS: a PR-head branch has not passed fork main, so the carrier gates
-# job never sees it, and this box cannot run cargo. This workflow is the only
-# place the gates can run BEFORE the branch merges.
+# Fires on PUSH to non-main branches, never `pull_request`. A save-if gated on
+# `github.event_name == 'pull_request'` is therefore false on every run, and
+# `main` never executes these jobs, so such a key could never be warmed.
 #
-# ---------------------------------------------------------------------------
-# PUSH TRIGGER (2026-12-01). This file now lives on `main` and fires on a push
-# to any branch EXCEPT main. That is what makes the gate autonomous: a `push`
-# event runs the workflow file from the PUSHED ref's own tree, so the file had
-# to be on main for branches cut from main to inherit it. Before this, every
-# gate was dispatched by hand.
+# Concurrency, two arms: push keys on the REF (a further push makes the old
+# verdict worthless); dispatch keys on the GATED ref, NOT github.ref_name —
+# every dispatch lands on the carrier, so a ref_name key put all lanes in one
+# kill-group and each new dispatch cancelled the previous lane's gate
+# (2026-08-30, 4 runs mutually cancelled). cancel-in-progress stays a VARIABLE
+# so `no_cancel` still protects an immutable-sha re-run.
 #
-# main is deliberately EXCLUDED: `fork-trunk-gate.yml` already runs clippy,
-# nextest and doctests on every push to main, and `oc-ship --from-main` enters
-# at LEG4 without reading a gate — so including main here would run a second
-# full suite per landing for a verdict nothing consumes.
-#
-# `concurrency` cancels a superseded run on the same ref: a branch's head moved,
-# so the old verdict is worth nothing. That is the `push` arm ONLY. The dispatch
-# arm keeps its own group and its `no_cancel` escape, because an immutable
-# 40-hex sha re-dispatch is a DUPLICATE, not a supersede, and cancelling it
-# SIGTERMs a live suite (receipt run 35279942039).
-#
-# THE JOB NAME CARRIES THE 40-HEX. On a push there is no `-f ref` input, so the
-# caller passes `github.sha` — which IS the tested sha, so no `source_ref`
-# plumbing is needed. `oc-ship`'s LEG1 identity scan reads that token out of the
-# job name (`oc_job_sha`, exact compare, #153); a job name without it is not
-# evidence and the scan counts it as unpinned.
-# ---------------------------------------------------------------------------
-#
-# INVOCATION (dispatch arm — `--ref` mandatory, and the carrier copy still
-# serves this until the build shell also moves to main):
-#   plain gate  gh workflow run pr-checks.yml --ref ci/quick-build-linux -f ref=<branch-or-sha>
-#   fix         ... -f fix=true         -> `fmt-fix` artifact (cargo fmt --all diff); gate steps skipped
-#   lockregen   ... -f lockregen=true   -> `regen-lock` artifact (cargo metadata minimal re-resolve:
-#                                          survivors keep their locked version, zero semver churn)
-#   lockupdate  ... -f lockupdate=true  -> `updated-lock` artifact (real `cargo update`; requirements untouched)
-#   lock_pins   ... -f lockupdate=true -f lock_pins='pkg@ver ...'  holds named crates back after the update
-#                                          (prerelease-caret trap: ^2.0.0-rc0 admits the release)
-#   swap        ... -f swap=true        -> mirrors build-leg gate 4 (Session-Id trailer) BEFORE the gates
-#   fast        ... -f fast=true        -> fmt + clippy only, no tests
-#   diagnose    ... -f diagnose=true    -> resource envelope before AND after the test leg; both reads are
-#                                          required (a pre-only memory.peak describes whatever ran earlier)
-#   no_cancel   ... -f no_cancel=true   -> never supersede an in-flight run on this ref (immutable 40-hex shas:
-#                                          a same-sha re-dispatch is a DUPLICATE, and cancelling it SIGTERMs a
-#                                          live suite — receipt run 35279942039)
-#
-# EVERY MODE ABOVE IS LIVE, MEASURED (2026-11-22, over the 3001 pr-checks runs on record since 2026-08-27):
-# fix 8, lockregen 2, lockupdate 3, swap 12, fast 265, diagnose 298 (runs whose probe step actually executed).
-# The three lock/fix counts are corroborated independently by their artifact inventory (8 fmt-fix, 2 regen-lock,
-# 3 updated-lock). NONE of them is zero-invocation: do not delete one on that claim without re-running the count.
-#
-# `test_threads` / `hangdump` are RETIRED (2026-11-20 — the libtest leg they configured is gone) and read by
-# nothing. They stay DECLARED, and are relayed NOWHERE, because a removed workflow_dispatch input is a hard
-# 422 for every caller that still passes it: `oc-prchecks --test-threads 2` was passed on 64 of the 240
-# dispatches 2026-11-19..22 (latest run 44957812717) and `-f hangdump=true` on 4 (latest run 44738529406).
-# The no-op is load-bearing exactly at the dispatch boundary, which is why the declaration lives here and not
-# in ci-lane-impl.yml (deleted there 2026-11-22 — 0 references).
-#
-# THE BODY IS NOT HERE: it lives in ci-lane-impl.yml (`workflow_call`); this file keeps the trigger, the
-# inputs and the concurrency group. The caller job's `name:` is pinned to the short token `gate` (not an
-# expression): under workflow_call every job renders "<caller> / <called>", and run_built_sha takes the FIRST
-# .jobs[].name that decodes to a 40-hex sha — a caller name carrying a run sha would shadow the real job name.
-#
-# DUAL HOME, NAMED NOT SILENT (2026-12-01). This file and ci-lane-impl.yml now exist on BOTH `main` (the
-# push arm) and `ci/quick-build-linux` (the build shell's `uses: ./` resolves against the CARRIER's commit,
-# so the carrier needs its own copy until the build shell moves to main). Two copies drift, and that is a
-# real hazard: a dispatch and a push could run different gate bodies. The collapse step is the one that
-# moves `quick-build-linux.yml` to main — at that point the carrier copies are deleted and there is one
-# home. Until then: EDIT BOTH, or the verdict depends on which path ran it.
-#
-# NO UPSTREAM-PARITY RULE (owner order 2026-11-20: "we are a standalone telegram-oriented fork"). These gates
-# are sized against THIS fork's tree and its own history. They mirror no upstream workflow, a green run here
-# predicts nothing about another repo, and nothing here should be "corrected" to match one.
-#
-# Revert = delete this file from main and drop the `push:` trigger.
+# On a push the gated ref is `github.sha`, which puts the 40-hex into the
+# callee's job name (`PR-lane gates (<sha>)`) — the token oc-ship's LEG1
+# identity scan matches exactly.
+
 on:
   push:
     # Feature branches only. main is covered by fork-trunk-gate.yml and by

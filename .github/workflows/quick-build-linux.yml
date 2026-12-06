@@ -1,71 +1,17 @@
 name: Quick Linux Build
 
-# Super-quick Linux amd64 binary. Feature set is a constant declared in THIS
-# file (its `default:`) — the single source of truth for what we ship, not any
-# skill doc. No tests, no matrix, no multi-platform.
+# The carrier: builds the shippable Linux amd64 binary. The feature set is the
+# `default:` below — the single source of truth for what we ship, not any doc.
 #
-# ---------------------------------------------------------------------------
-# THIS FILE NOW LIVES ON `main` AND FIRES ON THE LANDING (2026-12-01).
+# Thin caller of ci-lane-impl.yml with `mode: build`. Fires on push to `main`.
+# `fork_version` is DERIVED on the runner from committed state (see `Resolve
+# binary identity`), never from a host-side counter — the old baseline.json
+# only existed on the ops host, so the build was unreproducible from the repo.
 #
-# It used to live only on the `ci/quick-build-linux` carrier branch, and every
-# build was a `gh workflow run --ref ci/quick-build-linux` dispatch issued by
-# `oc-build` from the ops host. That made the build a step somebody had to
-# REMEMBER, and it left `fork_version` hostage to a counter (`baseline.json`)
-# that only exists on this host.
-#
-# A push trigger in a file that is not on the ref being pushed never fires —
-# the same structural fact that made pr-checks.yml un-PR-triggerable. So the
-# file had to move here first, and the two dispatch-only inputs had to be
-# answered for a push event, which cannot carry `-f`:
-#
-#   features      -> moved into this file as the `default:` below. It is a
-#                    constant; there was never a reason for a caller to choose.
-#   fork_version  -> DERIVED on the runner. See `Resolve binary identity`.
-#
-# WHY A PUSH TRIGGER IS SAFE HERE NOW, having been ruled unsafe before: the
-# old objection was that a push event cannot supply the four inputs, so the
-# trigger would either fail Gate 1 SHAPE or build a binary whose version does
-# not match its release. Both are answered: `source_ref` falls back to
-# `github.sha` (a real 40-hex, satisfying Gate 1), and `fork_version` is
-# computed from committed state instead of host state.
-#
-# THE TRIGGER IS ONLY HALF THE CHANGE. A build that finishes at t+17 still
-# waits for the shipper's next 15-minute tick, and then the tick IS the latency
-# floor — the trigger saves the dispatch, not the wait.
-# THE WAKE IS HOST-SIDE, NOT A workflow_run: BLOCK: a workflow_run workflow
-# runs on GitHub's runners and cannot reach the host session that ships.
-# The wake is the shipper's own watchdog (`tools/ship/oc-ship-watch --probe
-# --apply --wake`, cron */15). CORRECTION (factory #308): it does NOT read
-# completed push runs of THIS workflow, and it does not "wake the lane that
-# owns the sha" — both were claimed here and neither is what the code does.
-# It reads the LEDGER and the two tips: when no chain is stale, none is
-# running, and trunk is ahead of `deployed.sha`, the probe DISPATCHES the
-# chain itself (`oc-ship --from-main <tip>`, detached) and stamps the
-# dispatch. So the tick is the latency floor by design, and this file ships
-# the trigger while the watchdog ships the ARM. A run-completion wake would
-# buy the 0-15 min back and is not implemented; if it is ever wanted, it goes
-# in oc-ship-watch (which has the attribution machinery) and NOT here — a
-# `workflow_run: completed` arm remains impossible for the reach reason above.
-# ---------------------------------------------------------------------------
-#
-# THE CARRIER DISPATCH ARM IS NOT DEAD and is not removed: a re-build of a sha
-# whose push run is gone, and every pre-migration chain, still needs it. It is
-# now the EXCEPTION — `oc-build` adopts a push run when one exists and
-# dispatches only when none does.
-#
-# CARRIER LANE SPLIT (owner-approved 2026-09-21): this file is a THIN SHELL.
-# The `gates` and `build` job bodies live in ci-lane-impl.yml (`on:
-# workflow_call`) because this file and pr-checks.yml carried ~90% of the same
-# gate body and the two had begun to drift. This shell keeps ONLY its name, its
-# triggers, its inputs and its concurrency group — plus one caller job that
-# maps them into the shared body.
-#
-# DISPATCH FORM, when you do need it (the `--ref` is still mandatory there,
-# because a workflow_dispatch resolves the file from the default branch):
-#   gh workflow run quick-build-linux.yml --ref main \
-#     -f source_ref=<FULL-40-hex-sha> -f features=<comma-set>
-#
-# Revert = delete this file from main and restore the carrier-only copy.
+# THE WAKE IS HOST-SIDE, not a workflow_run: workflow_run runs on GitHub's
+# runners and cannot reach the host session that ships. The wake is the
+# shipper's watchdog (tools/ship/oc-ship-watch --probe --apply --wake, */15),
+# which does NOT read completed push runs of this workflow.
 
 on:
   push:

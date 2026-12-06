@@ -1,75 +1,21 @@
 name: Fork trunk gate
 
-# Post-merge gate for the fork's `main` (ship ontology Phase 0, 2026-11-30).
+# The POST-MERGE gate on `main`. `oc-swap` reads this workflow BY NAME for the
+# landing sha and refuses to ship without a green run (`trunk-gate-absent`) —
+# do NOT delete this file or rename the workflow.
 #
-# WHY THE FMT LEG LIVES HERE NOW (2026-12-01). `fork-fmt-net.yml` was DELETED
-# and its single job folded in as the `fmt` job below. The reasoning that once
-# justified two files was that the fmt net was "deliberately narrow" and cheap
-# enough that nobody would disable it — while a second job there would duplicate
-# the carrier and rot. The fold preserves both halves of that: the fmt job stays
-# ONE job, ONE step, seconds of runner time, no matrix, and it is not duplicated
-# from the carrier (the carrier's `cargo fmt --all -- --check` at
-# ci-lane-impl.yml:478 gates the PR lane; this one gates the trunk, which the
-# carrier never sees). What the split cost was a second workflow file, a second
-# concurrency group and a second toolchain pin to keep in step — three things to
-# drift for no gain. One file gating one push is the smaller surface.
+# Jobs: `lint` (clippy --all-features, rustc 1.100.0), `fmt` (rustfmt 1.100.0,
+# byte-identical to /opt/rustfmt-1.100.0), `test` (forge test + doctests).
 #
-# The deleted file's own record, kept because it is why a trunk gate exists at
-# all: measured 2026-11-21, pushing 50c820772 to main created ZERO runs, and the
-# one workflow on main carrying `on: push` (upstream's `ci.yml`) is
-# `disabled_manually` — which is how 520 hunks across 206 files accumulated
-# invisibly until a human dispatched a run (factory #123).
+# The `test` job duplicates the carrier's suite deliberately: it re-proves
+# `main` on the exact landed sha, which the carrier cannot do (it runs
+# pre-merge on a branch ref). Its compile is a cache HIT off the carrier's
+# `ci-target` dir, so it pays link+execute, and it is off the critical path
+# (measured: trunk 15.7 min vs carrier 23.2 min on the same sha).
 #
-# WHAT IT IS FOR. The ship ontology's invariants describe a TRUNK VERDICT: a red
-# trunk holds the swap, and a queued manifest's carried verdict is only safe
-# because the trunk is re-proved after landing. Until this file existed, "main is
-# green" was a remembered claim, not a checked one — the only post-merge net was
-# fmt-only, and every lint/test gate lives on the `ci/quick-build-linux` carrier,
-# dispatch-driven, so nothing ran when a commit reached main.
-#
-# WHAT IT IS NOT. It is not the carrier and does not replace it. The carrier is
-# dispatch-driven, carries the full matrix, and is the authority for PR-lane
-# gating. This runs on every push to main and answers one question: did the tree
-# that just landed compile, lint and pass?
-#
-# DELIBERATELY SIMPLE. No stallwatch, no sccache, no cache tuning, no matrix.
-# Those are hard-won on the carrier for the carrier's workload (a dispatch that
-# may sit queued for an hour behind another run); a push-triggered gate that runs
-# for minutes does not need them, and copying them would be the same rot the fmt
-# net warns about. If this ever needs a watchdog, add it then, with the
-# measurement that justifies it.
-#
-# TOOLCHAIN. Pinned to 1.100.1 with `dtolnay/rust-toolchain@master` + explicit
-# `toolchain:`, exactly as ci-lane-impl.yml does. A floating
-# toolchain would report drift the carrier gate does not have. Advancing the pin
-# means bumping all three files in the same change.
-#
-# WHY 1.100.1 AND NOT 1.100.0 (2026-12-06, forge migration). Forge's prebuilt
-# codegen plugin links against ONE exact rustc build, stable 1.100.1. On a
-# mismatch forge does not fail: it prints `forge: warning:` and compiles with
-# LLVM, so a green run would measure LLVM while claiming Forge. `RUSTUP_TOOLCHAIN`
-# is also set in the workflow env, because rustup's precedence puts it ABOVE the
-# tree's `rust-toolchain.toml` (`channel = "stable"`), which would otherwise
-# select a newer stable. This file does not itself compile with forge (see the
-# `lint` job note), but it shares a cache lineage with a job that does, so the
-# pins must agree.
-#
-# CACHE (added 2026-12-06, owner order). This file had NO cache on either job,
-# so every landing paid a COLD compile of the same tree the carrier had just
-# built. Both jobs now restore `Swatinem/rust-cache`, and the `test` job
-# deliberately shares the carrier's `ci-target` key so its compile is a cache
-# HIT rather than a second cold build.
-#
-# WHY `shared-key` AND NOT JUST THE DEFAULT. rust-cache v2 composes its key as
-# `<prefix-key>-<shared-key|key+job-id>-<os>-<arch>-<rust env hash>-<lock hash>`
-# (src/config.ts). `shared-key` is used INSTEAD OF the job-id component
-# (`if (sharedKey) key += sharedKey; else { ...; key += GITHUB_JOB }`), so a
-# shared key does cross job ids — that part works. What ALSO has to match is the
-# environment hash, which folds in every `CARGO*`/`CC*`/`CFLAGS*`/`CXX*`/`CMAKE*`/
-# `RUST*` variable. That is why the `env:` block below carries the same
-# CARGO_*/RUST_* values as ci-lane-impl.yml, and why the test steps set the same
-# linker/rustflags: a differing flag changes cargo's fingerprint, and cargo then
-# rebuilds everything even though the cache was restored.
+# CACHE: this file is the ONE writer of the `ci-target` and clippy lineages
+# (`save-if: true`). Every other consumer restores only — a second writer
+# overwrites the lineage with whichever job finished last.
 
 on:
   push:
