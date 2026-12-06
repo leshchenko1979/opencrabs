@@ -571,7 +571,10 @@ jobs:
             echo "source_ref=${{ inputs.source_ref }}"
             echo "features=${{ inputs.features }}"
             echo "cargo_profile=ci"
-            echo "lto=thin codegen_units=16"
+            echo "codegen_backend=forge"
+            echo "forge_lto=${FORGE_LTO:-unset} (0 = forge whole-program LTO OFF; [profile.ci] still declares lto=thin)"
+            echo "codegen_units=16"
+            echo "linker=clang -fuse-ld=mold"
             rustc -vV | grep -E '^(host|release):'
           } > build-flags.txt
 
