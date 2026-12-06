@@ -336,8 +336,20 @@ jobs:
           RUSTUP_TOOLCHAIN: "1.100.1"
         run: |
           set -o pipefail
-          forge test --locked --profile ci --no-default-features --features "$FEATURES" \
-            --fast --slow 120 --timeout 600 2>&1 | tee /tmp/forge-test.log
+          # Outer fence (run 47663700916 postmortem): the runner died at 52min
+          # with the log lost ("hosted runner lost communication"), not a test
+          # verdict. The coreutils fence kills the forge process group at 36min
+          # so the log SURVIVES and the step fails with evidence instead of a
+          # logless runner death. 36 < 40 (the step cap) so the fence fires
+          # first. Hang class: owner diagnosis + #884 (fork) — the libtest
+          # futex wedge, stuck set moving run to run; a wedged harness can
+          # outlive even forge's per-test --timeout 600 supervisor.
+          # `-j 4` is a PIN, not a cure: on `forge test` it is --test-threads
+          # (docs line 138), whose default is already the core count (4 on
+          # GitHub-hosted x64). Pinned so a runner-size change cannot ramp it.
+          timeout --kill-after=60s 36m \
+            forge test --locked --profile ci --no-default-features --features "$FEATURES" \
+              --fast -j 4 --slow 120 --timeout 600 2>&1 | tee /tmp/forge-test.log
           RC=${PIPESTATUS[0]}
           FALLBACKS=$(grep -c 'forge: warning:' /tmp/forge-test.log || true)
           echo "forge: warning: (LLVM fallback) lines: $FALLBACKS"

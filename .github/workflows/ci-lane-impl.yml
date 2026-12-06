@@ -523,7 +523,10 @@ jobs:
         # means: warn at 120s, kill at 120 x 5 = 600s. The faithful mapping is
         # therefore `--slow 120 --timeout 600`, NOT `--timeout 120` (which
         # would kill a healthy rate-limit test at the warn threshold).
-        timeout-minutes: 15
+        # 15 -> 45 (run 47663700916 postmortem): the healthy step ran 15m08s
+        # green — eight seconds under the old kill line; any cache-miss run
+        # would have killed a green step. 45 stays under the job's 60.
+        timeout-minutes: 45
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
@@ -532,8 +535,23 @@ jobs:
           FEATURES: ${{ inputs.features }}
         run: |
           set -o pipefail
-          forge test --locked --profile ci --no-default-features --features "$FEATURES" \
-            --fast --slow 120 --timeout 600 2>&1 | tee /tmp/forge-test.log
+          # Outer fence (run 47663700916 postmortem): the runner died at 52min
+          # with the log lost ("hosted runner lost communication"), not a test
+          # verdict. coreutils timeout kills the forge process group at 42min
+          # while tee is still alive, so the log SURVIVES and the step fails
+          # with evidence instead of a logless runner death. 42 < 45 (the
+          # step's timeout-minutes) so the fence fires first.
+          # Hang class: owner diagnosis + #884 (fork) — the libtest futex
+          # wedge; the stuck set moves run to run, and a wedged harness can
+          # outlive even forge's per-test --timeout 600 supervisor (cf forge#118
+          # listing slowness). The fence is the outer cover: a named 42min
+          # failure with a full log beats a logless runner death.
+          # `-j 4` is a PIN, not a cure: on `forge test` it is --test-threads
+          # (docs line 138), whose default is already the core count (4 on
+          # GitHub-hosted x64). Pinned so a runner-size change cannot ramp it.
+          timeout --kill-after=60s 42m \
+            forge test --locked --profile ci --no-default-features --features "$FEATURES" \
+              --fast -j 4 --slow 120 --timeout 600 2>&1 | tee /tmp/forge-test.log
           RC=${PIPESTATUS[0]}
           FALLBACKS=$(grep -c 'forge: warning:' /tmp/forge-test.log || true)
           echo "FORGE_TEST_FALLBACKS=$FALLBACKS" >> "$GITHUB_ENV"
