@@ -30,15 +30,22 @@ name: Quick Linux Build
 # computed from committed state instead of host state.
 #
 # THE TRIGGER IS ONLY HALF THE CHANGE. A build that finishes at t+17 still
-# waits for the shipper's next 15-minute tick unless its completion wakes the
-# shipper, and then the tick is the latency floor and the trigger is cosmetic.
+# waits for the shipper's next 15-minute tick, and then the tick IS the latency
+# floor — the trigger saves the dispatch, not the wait.
 # THE WAKE IS HOST-SIDE, NOT A workflow_run: BLOCK: a workflow_run workflow
-# runs on GitHub's runners and cannot reach the host session that ships. The
-# wake is the shipper's own watchdog (tools/ship/oc-ship-watch --wake, cron
-# */15): it reads completed push runs of THIS workflow off the API and wakes
-# the lane that owns the sha. This file ships the trigger; the wake lives
-# beside the shipper it serves. (Design note: a `workflow_run: completed`
-# arm here was considered and rejected for exactly that reach limit.)
+# runs on GitHub's runners and cannot reach the host session that ships.
+# The wake is the shipper's own watchdog (`tools/ship/oc-ship-watch --probe
+# --apply --wake`, cron */15). CORRECTION (factory #308): it does NOT read
+# completed push runs of THIS workflow, and it does not "wake the lane that
+# owns the sha" — both were claimed here and neither is what the code does.
+# It reads the LEDGER and the two tips: when no chain is stale, none is
+# running, and trunk is ahead of `deployed.sha`, the probe DISPATCHES the
+# chain itself (`oc-ship --from-main <tip>`, detached) and stamps the
+# dispatch. So the tick is the latency floor by design, and this file ships
+# the trigger while the watchdog ships the ARM. A run-completion wake would
+# buy the 0-15 min back and is not implemented; if it is ever wanted, it goes
+# in oc-ship-watch (which has the attribution machinery) and NOT here — a
+# `workflow_run: completed` arm remains impossible for the reach reason above.
 # ---------------------------------------------------------------------------
 #
 # THE CARRIER DISPATCH ARM IS NOT DEAD and is not removed: a re-build of a sha
