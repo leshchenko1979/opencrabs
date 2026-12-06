@@ -470,6 +470,25 @@ jobs:
             exit 1
           fi
 
+      # PRE-MERGE ATTRIBUTION CHECK (2026-12-06, factory #330). Gate 4 in the
+      # build lane (`order-gates`) reads the tip and requires this trailer, but
+      # `order-gates` runs `if: inputs.mode == 'build'` — i.e. only AFTER the
+      # landing. So a lane could pass this gate, fast-forward onto main, and
+      # discover the missing trailer only from a red carrier run. Measured
+      # 2026-12-06: seven consecutive commits landed unsigned and main was
+      # unshippable for 2h45m (3b11d606 10:20Z -> f007d7fd6).
+      #
+      # Same regex as ORDER gate 4 and the swap-mode mirror below, so a GREEN
+      # here is exactly the condition the build leg will re-check. Deliberately
+      # OUTSIDE the fix/lockregen/lockupdate modes: those build a PATCH or a
+      # lockfile, not a landable commit, and demanding a trailer on a patch
+      # head would red a lane that never intended to land it.
+      - name: Gate 4 pre-merge — Session-Id trailer on the gated ref
+        if: ${{ !inputs.fix && !inputs.lockregen && !inputs.lockupdate }}
+        run: |
+          git log -1 --format=%B "${{ inputs.ref }}" | grep -Eq '^Session-Id:[[:space:]]*[0-9a-fA-F-]{36}' \
+            || { echo "GATE 4 PRE-MERGE FAIL: no Session-Id trailer on ${{ inputs.ref }} (attribution is mandatory at landing; amend the commit with --trailer \"Session-Id: <uuid>\")"; exit 1; }
+
       - name: Gate 4 mirror — Session-Id trailer on the gated ref (swap mode)
         if: ${{ inputs.swap && !inputs.fix && !inputs.lockregen && !inputs.lockupdate }}
         # Mirrors quick-build-linux.yml ORDER gate 4 EXACTLY (same regex), so
