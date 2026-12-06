@@ -6,7 +6,7 @@
 
 use crate::brain::agent::context::AgentContext;
 use crate::brain::agent::service::nudge::PRESSURE_WARN_FLOOR;
-use crate::brain::agent::service::tool_loop::TOOL_OUTPUT_DIR;
+use crate::brain::agent::service::tool_loop::tool_output_dir;
 use crate::brain::provider::{ContentBlock, Role};
 use uuid::Uuid;
 
@@ -123,13 +123,21 @@ async fn spill_and_stub_tool_result(
             }
         })
         .collect();
+    // Same resolution as the inline spill path: the fixed host-wide dir in
+    // production, the calling test's own dir under a home override (#930).
+    let spill_dir = tool_output_dir();
     let file_path = format!(
         "{}/session_{}_{}.log",
-        TOOL_OUTPUT_DIR, session_id, sanitized_id
+        spill_dir.display(),
+        session_id,
+        sanitized_id
     );
 
-    if let Err(e) = tokio::fs::create_dir_all(TOOL_OUTPUT_DIR).await {
-        tracing::warn!("Tier-0 offload: failed to create {TOOL_OUTPUT_DIR}: {e}");
+    if let Err(e) = tokio::fs::create_dir_all(&spill_dir).await {
+        tracing::warn!(
+            "Tier-0 offload: failed to create {}: {e}",
+            spill_dir.display()
+        );
     }
     if let Err(e) = tokio::fs::write(&file_path, content.as_bytes()).await {
         tracing::warn!("Tier-0 offload: failed to write spill {file_path}: {e}");

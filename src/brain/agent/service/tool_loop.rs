@@ -67,6 +67,47 @@ pub(crate) const PREVIEW_TAIL_LINES: usize = 40;
 /// Destination directory for spilled tool output logs.
 pub(crate) const TOOL_OUTPUT_DIR: &str = "/tmp/opencrabs/tool_output";
 
+/// The spill dir to write into for the CURRENT context.
+///
+/// Production resolves to exactly [`TOOL_OUTPUT_DIR`] — a fixed absolute path
+/// shared by every profile on the host, which is why the boot purge sweeps it
+/// by path rather than by home.
+///
+/// **Test builds** resolve to `<home>/spill/tool_output` whenever a profile home
+/// override is active, i.e. whenever the caller is inside `with_home_override`
+/// or `with_profile_home_async`. That gives a test its own spill dir exactly as
+/// it already gets its own home, so two tests can no longer delete each other's
+/// spill files (#930). It has to: `tests::temp_file_retention_test` used to
+/// serialise its spill-dir access with a `static` mutex, and a `static` mutex is
+/// PER PROCESS — under a process-per-test runner (`cargo nextest`,
+/// `forge test --fast`) it serialises nothing, so a sibling test's sweep could
+/// remove this test's aged spill file between its write and its count
+/// assertion. That is the "got 2" panic, and a guard that cannot guard is worse
+/// than no guard because the comment claiming protection hides the race.
+///
+/// The redirect is `cfg(test)` and NOT a production derivation from
+/// `resolve_profile_home()` on purpose. In production a cron job and a spawned
+/// sub-agent legitimately run under a *foreign* profile's home override, so
+/// deriving the spill path from the home would move live spill files into
+/// `~/.opencrabs/profiles/<name>/spill/tool_output` — a directory the boot
+/// purge never reaches (it sweeps the fixed path, and the `<home>/tmp` leg
+/// skips subdirectories), converting a test-isolation bug into an unbounded
+/// production leak.
+///
+/// Not under `<home>/tmp/`: that tree's subdirectories are reported as leaks
+/// unless they are `files`, `runs` or `detached` (`warn_unswept_tmp_subdirs`,
+/// #1194), so a test-only spill dir placed there would manufacture a leak
+/// report that production can never emit.
+pub(crate) fn tool_output_dir() -> std::path::PathBuf {
+    #[cfg(test)]
+    {
+        if let Some(home) = crate::config::profile::profile_home_override() {
+            return home.join("spill").join("tool_output");
+        }
+    }
+    std::path::PathBuf::from(TOOL_OUTPUT_DIR)
+}
+
 const INLINE_PREVIEW_TRUNCATION_SUFFIX: &str =
     "\n\n[... preview truncated to fit inline byte cap ...]";
 
@@ -163,14 +204,23 @@ pub(crate) async fn process_tool_results_capping(
                     }
                 })
                 .collect();
+            // `tool_output_dir()`, not the constant: under a test build with a
+            // home override this is the test's own spill dir (#930), so the
+            // spill a test writes is the one its own sweep can see and count.
+            let spill_dir = tool_output_dir();
             let file_path = format!(
                 "{}/session_{}_{}.log",
-                TOOL_OUTPUT_DIR, session_id, sanitized_id
+                spill_dir.display(),
+                session_id,
+                sanitized_id
             );
 
             // Write full raw content to disk
-            if let Err(e) = tokio::fs::create_dir_all(TOOL_OUTPUT_DIR).await {
-                tracing::warn!("Failed to create tool output dir {TOOL_OUTPUT_DIR}: {e}");
+            if let Err(e) = tokio::fs::create_dir_all(&spill_dir).await {
+                tracing::warn!(
+                    "Failed to create tool output dir {}: {e}",
+                    spill_dir.display()
+                );
             }
             if let Err(e) = tokio::fs::write(&file_path, content.as_bytes()).await {
                 tracing::warn!("Failed to write spilled tool output to {file_path}: {e}");
