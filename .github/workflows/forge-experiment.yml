@@ -45,9 +45,20 @@ on:
         description: "Forge power mode: auto | eco | max."
         required: false
         default: "auto"
+      linker:
+        description: "Linker regime: mold (gate parity) | cc (Forge's own default) | lld."
+        required: false
+        default: "mold"
+      forge_lto:
+        description: "FORGE_LTO: '' = Forge default (derived from profile lto) | 0 | 1."
+        required: false
+        default: ""
 
 concurrency:
-  group: forge-exp-${{ inputs.ref || github.ref_name }}
+  # Keyed on the EXPERIMENT AXES too, not just the ref: two dispatches that
+  # differ in linker or LTO are different experiments and must not cancel
+  # each other. Same-axis re-dispatch still cancels, which is what we want.
+  group: forge-exp-${{ inputs.ref || github.ref_name }}-${{ inputs.linker }}-lto${{ inputs.forge_lto || 'auto' }}
   cancel-in-progress: true
 
 permissions:
@@ -109,7 +120,9 @@ jobs:
         # is comparable and a difference is attributable to codegen, not linking.
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq clang mold
+          # All three regimes installed so `linker:` can switch without an
+          # install change — a timing difference must not be an apt difference.
+          sudo apt-get install -y -qq clang mold lld
           curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C "$HOME/.cargo/bin"
 
       - name: Install Forge
@@ -146,6 +159,7 @@ jobs:
         env:
           RUSTUP_TOOLCHAIN: "1.100.1"
           FORGE_POWER: ${{ inputs.forge_power }}
+          FORGE_LTO: ${{ inputs.forge_lto }}
         run: |
           set -euo pipefail
           rm -rf /tmp/forge-probe && mkdir -p /tmp/forge-probe/src
@@ -174,9 +188,15 @@ jobs:
         # codegen-units=16, strip=true). Timed as its own phase so the build and
         # test legs can be compared separately against the gate.
         env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+          # LINKER IS AN INPUT, NOT A CONSTANT. The first experiment hardcoded
+          # mold on BOTH arms; Forge's own `doctor` validates plain `cc`, and
+          # its duplicate-symbol failure is a strong-vs-COMDAT emission bug that
+          # mold surfaces and GNU ld may tolerate. Holding the linker fixed
+          # across arms is right; assuming WHICH linker is not.
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: ${{ inputs.linker == 'cc' && 'cc' || 'clang' }}
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: ${{ inputs.linker == 'mold' && '-C link-arg=-fuse-ld=mold' || (inputs.linker == 'lld' && '-C link-arg=-fuse-ld=lld' || '') }}
           FORGE_POWER: ${{ inputs.forge_power }}
+          FORGE_LTO: ${{ inputs.forge_lto }}
           # MUST MATCH the toolchain Forge's prebuilt plugin was built for
           # (1.100.1). RUSTUP_TOOLCHAIN outranks rust-toolchain.toml in rustup's
           # precedence, so this beats the repo's `channel = "stable"`. Without it
@@ -213,9 +233,15 @@ jobs:
         # as backend-vs-backend. The BUILD leg above is the clean backend
         # comparison; treat this one as indicative.
         env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+          # LINKER IS AN INPUT, NOT A CONSTANT. The first experiment hardcoded
+          # mold on BOTH arms; Forge's own `doctor` validates plain `cc`, and
+          # its duplicate-symbol failure is a strong-vs-COMDAT emission bug that
+          # mold surfaces and GNU ld may tolerate. Holding the linker fixed
+          # across arms is right; assuming WHICH linker is not.
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: ${{ inputs.linker == 'cc' && 'cc' || 'clang' }}
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: ${{ inputs.linker == 'mold' && '-C link-arg=-fuse-ld=mold' || (inputs.linker == 'lld' && '-C link-arg=-fuse-ld=lld' || '') }}
           FORGE_POWER: ${{ inputs.forge_power }}
+          FORGE_LTO: ${{ inputs.forge_lto }}
           # MUST MATCH the toolchain Forge's prebuilt plugin was built for
           # (1.100.1). RUSTUP_TOOLCHAIN outranks rust-toolchain.toml in rustup's
           # precedence, so this beats the repo's `channel = "stable"`. Without it
@@ -247,9 +273,15 @@ jobs:
         # is uploaded, so a real doctest failure is still visible and nameable.
         continue-on-error: true
         env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+          # LINKER IS AN INPUT, NOT A CONSTANT. The first experiment hardcoded
+          # mold on BOTH arms; Forge's own `doctor` validates plain `cc`, and
+          # its duplicate-symbol failure is a strong-vs-COMDAT emission bug that
+          # mold surfaces and GNU ld may tolerate. Holding the linker fixed
+          # across arms is right; assuming WHICH linker is not.
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: ${{ inputs.linker == 'cc' && 'cc' || 'clang' }}
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: ${{ inputs.linker == 'mold' && '-C link-arg=-fuse-ld=mold' || (inputs.linker == 'lld' && '-C link-arg=-fuse-ld=lld' || '') }}
           FORGE_POWER: ${{ inputs.forge_power }}
+          FORGE_LTO: ${{ inputs.forge_lto }}
           # MUST MATCH the toolchain Forge's prebuilt plugin was built for
           # (1.100.1). RUSTUP_TOOLCHAIN outranks rust-toolchain.toml in rustup's
           # precedence, so this beats the repo's `channel = "stable"`. Without it
@@ -272,6 +304,8 @@ jobs:
         run: |
           {
             echo "## Forge backend experiment"
+            echo
+            echo "Regime: **linker=${{ inputs.linker }}** · **FORGE_LTO=${FORGE_LTO:-<forge default>}** · forge=${{ inputs.forge_version }} · power=${{ inputs.forge_power }}"
             echo
             echo "| phase | seconds |"
             echo "|---|---|"
@@ -341,13 +375,20 @@ jobs:
       - name: Install linker + nextest
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq clang mold
+          # All three regimes installed so `linker:` can switch without an
+          # install change — a timing difference must not be an apt difference.
+          sudo apt-get install -y -qq clang mold lld
           curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C "$HOME/.cargo/bin"
 
       - name: Build (stock rustc + LLVM)
         env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+          # LINKER IS AN INPUT, NOT A CONSTANT. The first experiment hardcoded
+          # mold on BOTH arms; Forge's own `doctor` validates plain `cc`, and
+          # its duplicate-symbol failure is a strong-vs-COMDAT emission bug that
+          # mold surfaces and GNU ld may tolerate. Holding the linker fixed
+          # across arms is right; assuming WHICH linker is not.
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: ${{ inputs.linker == 'cc' && 'cc' || 'clang' }}
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: ${{ inputs.linker == 'mold' && '-C link-arg=-fuse-ld=mold' || (inputs.linker == 'lld' && '-C link-arg=-fuse-ld=lld' || '') }}
         run: |
           set -o pipefail
           START=$(date +%s)
@@ -359,8 +400,13 @@ jobs:
 
       - name: Test (stock rustc + LLVM, nextest)
         env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+          # LINKER IS AN INPUT, NOT A CONSTANT. The first experiment hardcoded
+          # mold on BOTH arms; Forge's own `doctor` validates plain `cc`, and
+          # its duplicate-symbol failure is a strong-vs-COMDAT emission bug that
+          # mold surfaces and GNU ld may tolerate. Holding the linker fixed
+          # across arms is right; assuming WHICH linker is not.
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: ${{ inputs.linker == 'cc' && 'cc' || 'clang' }}
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: ${{ inputs.linker == 'mold' && '-C link-arg=-fuse-ld=mold' || (inputs.linker == 'lld' && '-C link-arg=-fuse-ld=lld' || '') }}
         run: |
           set -o pipefail
           rm -rf target/nextest
@@ -378,6 +424,8 @@ jobs:
         run: |
           {
             echo "## Stock LLVM control (same commit)"
+            echo
+            echo "Regime: **linker=${{ inputs.linker }}** (same as the Forge arm — a timing difference must not be a linker difference)"
             echo
             echo "| phase | seconds |"
             echo "|---|---|"
