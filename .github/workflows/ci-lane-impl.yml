@@ -610,8 +610,29 @@ jobs:
           FEATURES: ${{ inputs.features }}
         run: |
           set -o pipefail
+          T0=$(date +%s)
           forge test --locked --profile ci --no-default-features --features "$FEATURES" --doc 2>&1 | tee /tmp/forge-doctest.log
           RC=${PIPESTATUS[0]}
+          T1=$(date +%s)
+          # DOCTEST ACCOUNTING (2026-12-06). Measured 300 s here against 11 s in
+          # the trunk gate for the IDENTICAL command, env and tree — a 27x gap
+          # that no flag difference explains, so one of the two was doing less
+          # work. Job logs are unreadable from outside this repo (HTTP 404), so
+          # the discriminator goes in the RUN SUMMARY where the next landing can
+          # read it without log access. A doctest leg that reports zero results
+          # is VACUOUS, not fast; a 300 s leg with results is a real compile.
+          DOCTEST_RESULTS=$(grep -Ec '^(test result|running [0-9]+ tests)' /tmp/forge-doctest.log || true)
+          DOCTEST_BYTES=$(wc -c < /tmp/forge-doctest.log || true)
+          {
+            echo "### Doctests (forge)"
+            echo ""
+            echo "| metric | value |"
+            echo "|---|---|"
+            echo "| wall | $((T1-T0)) s |"
+            echo "| result/running lines | $DOCTEST_RESULTS |"
+            echo "| log bytes | $DOCTEST_BYTES |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "DOCTEST_WALL=$((T1-T0)) DOCTEST_RESULTS=$DOCTEST_RESULTS DOCTEST_BYTES=$DOCTEST_BYTES"
           exit "$RC"
 
       # No `strip` step here: `[profile.ci]` inherits `[profile.release]`, whose
@@ -764,11 +785,30 @@ jobs:
         if: ${{ !inputs.fix }}
         with:
           cache-on-failure: true
-          save-if: true # pre-PR branches re-run on fix-forward; warm cache turns the second dispatch into minutes
-          # Pins the pre-rename job-id key (rust-cache keys on the JOB ID), so
-          # the five warm `v0-rust-pr-gates-*` entries holding 3934 MB are not
-          # orphaned. Inventory 2026-11-22.
-          shared-key: pr-gates
+          # ONE CLIPPY LINEAGE, TWO JOBS (2026-12-06). This job and the trunk
+          # gate's `lint` run the BYTE-IDENTICAL command —
+          # `cargo clippy --locked --lib --bins --tests --benches --all-features
+          # -- -D warnings` — on the same rustc (1.100.0), the same features and
+          # the same `[profile.ci]` (dev-derived, `strip = true`), so they
+          # produce the same cargo fingerprint and therefore the same target dir.
+          # PROVEN, not assumed: the live cache inventory showed
+          #   refs/heads/main              v0-rust-trunk-lint-...-87682e61-c1a925b2  855.7 MB
+          #   refs/heads/ci/forge-migration v0-rust-pr-gates-...-87682e61-c1a925b2  855.7 MB
+          # — same env hash, same lock hash, same size; only the shared-key
+          # segment differed. Two keys meant two cold `--all-features` clippy
+          # compiles per landing (measured 897 s on the trunk, 468 s on a PR).
+          #
+          # WHO WRITES: the trunk gate. It is the only job that runs on `main`,
+          # and GitHub scopes cache writes to the ref — so it is the single
+          # writer, exactly as `ci-target` is. This job RESTORES from the default
+          # branch (platform rule: a run reads its own branch, its base, or the
+          # default) and never writes, which keeps the lineage to one entry
+          # instead of one per feature branch. `save-if` is therefore false here
+          # by construction — this job never runs on `main` — and is spelled as
+          # an expression rather than `false` so the intent survives a future
+          # trigger change.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: trunk-lint
 
       - name: Install system deps (pkg-config, ALSA dev, clang)
         if: ${{ !inputs.fix && !inputs.lockregen && !inputs.lockupdate }}

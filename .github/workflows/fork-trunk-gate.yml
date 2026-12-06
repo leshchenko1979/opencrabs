@@ -146,6 +146,15 @@ jobs:
         # is `dev` with `--all-features`, which is a different cargo fingerprint
         # from the carrier's `ci`/shipped-set build — sharing a key with it
         # would restore a cache cargo then ignores.
+        #
+        # SHARED WITH THE PR LANE (2026-12-06). `ci-lane-impl.yml`'s `lint` job
+        # now carries this same `shared-key: trunk-lint` and is restore-only, so
+        # its `--all-features` clippy starts from THIS job's warm target instead
+        # of a cold 468 s compile. The two run a byte-identical command on the
+        # same rustc/features/profile, and the live inventory proved the keys
+        # already agreed on everything but the shared-key segment
+        # (`…-87682e61-c1a925b2`, 855.7 MB on both refs). THIS job is the single
+        # writer because it is the only one that runs on `main`.
         with:
           cache-on-failure: true
           save-if: true
@@ -377,5 +386,26 @@ jobs:
           RUSTUP_TOOLCHAIN: "1.100.1"
         run: |
           set -o pipefail
+          T0=$(date +%s)
           forge test --locked --profile ci --no-default-features --features "$FEATURES" --doc 2>&1 | tee /tmp/forge-doctest.log
-          exit "${PIPESTATUS[0]}"
+          RC=${PIPESTATUS[0]}
+          T1=$(date +%s)
+          # DOCTEST ACCOUNTING (2026-12-06), mirroring the carrier's step. This
+          # leg measured 11 s where nextest-era runs took 727-1131 s, and the
+          # carrier measured 300 s on the same tree — so this leg is either
+          # genuinely warm or VACUOUS. The counters below decide it without log
+          # access (which 404s from outside the repo). Zero result lines on a
+          # tree with ~40 executable doc fences is a vacuous step, not a fast one.
+          DOCTEST_RESULTS=$(grep -Ec '^(test result|running [0-9]+ tests)' /tmp/forge-doctest.log || true)
+          DOCTEST_BYTES=$(wc -c < /tmp/forge-doctest.log || true)
+          {
+            echo "### Doctests (forge)"
+            echo ""
+            echo "| metric | value |"
+            echo "|---|---|"
+            echo "| wall | $((T1-T0)) s |"
+            echo "| result/running lines | $DOCTEST_RESULTS |"
+            echo "| log bytes | $DOCTEST_BYTES |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "DOCTEST_WALL=$((T1-T0)) DOCTEST_RESULTS=$DOCTEST_RESULTS DOCTEST_BYTES=$DOCTEST_BYTES"
+          exit "$RC"
