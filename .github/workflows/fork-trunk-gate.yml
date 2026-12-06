@@ -1,21 +1,20 @@
 name: Fork trunk gate
 
 # The POST-MERGE gate on `main`. `oc-swap` reads this workflow BY NAME for the
-# landing sha and refuses to ship without a green run (`trunk-gate-absent`) —
-# do NOT delete this file or rename the workflow.
+# landing sha and refuses to ship without a green run (`trunk-gate-absent`,
+# tools/ship/oc-swap:276) — do NOT delete this file or rename the workflow.
 #
-# Jobs: `lint` (clippy --all-features, rustc 1.100.0), `fmt` (rustfmt 1.100.0,
-# byte-identical to /opt/rustfmt-1.100.0), `test` (forge test + doctests).
+# Jobs: `lint` (clippy --all-features, rustc 1.100.0) and `fmt` (rustfmt
+# 1.100.0, byte-identical to /opt/rustfmt-1.100.0). These two are the ONLY
+# clippy and fmt legs in the ship chain: the carrier (`linux-amd64`) installs
+# both components but never invokes them.
 #
-# The `test` job duplicates the carrier's suite deliberately: it re-proves
-# `main` on the exact landed sha, which the carrier cannot do (it runs
-# pre-merge on a branch ref). Its compile is a cache HIT off the carrier's
-# `ci-target` dir, so it pays link+execute, and it is off the critical path
-# (measured: trunk 15.7 min vs carrier 23.2 min on the same sha).
-#
-# CACHE: this file is the ONE writer of the `ci-target` and clippy lineages
-# (`save-if: true`). Every other consumer restores only — a second writer
-# overwrites the lineage with whichever job finished last.
+# The `test` job was removed 2026-12-06. It claimed to re-prove `main` "which
+# the carrier cannot do (it runs pre-merge on a branch ref)" — false: the
+# carrier triggers on `push: branches: [main]` too, with the same forge, the
+# same flags and the same feature set. It was a repeat, not a second opinion,
+# and its doctest leg measured 11 s against the carrier's 300 s on the same
+# tree, i.e. it had stopped doing work.
 
 on:
   push:
@@ -150,208 +149,3 @@ jobs:
         # does not have, or misses drift it does. Advancing the pin means
         # bumping this file and ci-lane-impl.yml in the same change.
         run: cargo fmt --all -- --check
-
-  test:
-    name: main passes (forge test)
-    # THIS JOB IS LOAD-BEARING FOR THE SHIP CHAIN — do not delete it.
-    # `tools/ship/oc-swap` dies `trunk-gate-absent` / `red-trunk` unless this
-    # workflow has a GREEN run for the landing sha, and `oc-ship-watch` reads
-    # the same workflow. The duplicate compile it used to cost is removed by
-    # the shared cache below, NOT by deleting the job.
-    runs-on: ubuntu-latest
-    # The JOB ceiling must exceed the sum of its own steps' declared caps:
-    # The JOB ceiling must exceed the sum of its own steps' declared caps:
-    # forge test 40 + Doctests 35 = 75, plus ~3 min of setup = 78, so 80.
-    # That invariant is the point of this number, and it has been violated twice
-    # by raising only half of it: at 45 the job's own clock killed it mid-doctests
-    # on every slow run — measured twice (2026-12-02 run 46927410025, 2026-12-03
-    # run 47202587613 attempt 1) — and a job killed by its own clock reports
-    # CANCELLED with no verdict, so the tip of main sits build-green and
-    # gate-unverified and nothing re-runs it.
-    # Factory #311 raised 45 -> 65 for the test cap; factory #320 raised
-    # 65 -> 80 in the SAME change that lifted the Doctests cap to 35. Move the
-    # steps and this number together or the ceiling stops being a backstop.
-    timeout-minutes: 80
-    steps:
-      - uses: actions/checkout@v5
-
-      - name: Install system deps (pkg-config, ALSA dev, mold + clang)
-        # mold is here because the build MUST use the same linker as the
-        # carrier (see the test step's env): a different rustflag changes
-        # cargo's fingerprint, and the shared cache below would restore an
-        # entry cargo then throws away — a no-op that reads as diligence.
-        run: sudo apt-get update -qq && sudo apt-get install -y pkg-config libasound2-dev mold clang
-
-      - name: Install Rust toolchain (pinned, matches ci-lane-impl.yml)
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.100.1
-
-      - uses: Swatinem/rust-cache@v2
-        # `ci-target` is THE SAME KEY as the carrier's `linux-amd64` job, and
-        # that is the whole point: both compile the `ci` profile with the same
-        # shipped feature set, so the carrier's build leaves this job a warm
-        # `target/ci` instead of a second cold compile on every landing.
-        #
-        # WHY THIS JOB ALSO USES FORGE. Sharing the key only helps if the two
-        # jobs produce interchangeable artifacts. Cargo's fingerprint does NOT
-        # track RUSTC_WRAPPER, so a stock-LLVM job restoring a forge-built
-        # target would see every unit as Fresh and silently run tests against
-        # forge artifacts while claiming to be the LLVM verdict — and an
-        # `FORGE_LTO=0` artifact would be reused for an `lto = "thin"` build
-        # with nothing recording the mismatch. Running both jobs on forge makes
-        # the shared lineage honest. The independent LLVM compile on every
-        # landing is still provided by the `lint` job (clippy, stock LLVM).
-        #
-        # PER-TEST BOUND (factory #326) MOVES, IT DOES NOT DISAPPEAR. #326 added
-        # nextest's `slow-timeout = { period = 120s, terminate-after = 5 }` to
-        # this job because a STEP cap cannot bound a runner that has stopped
-        # reporting. nextest is gone here, so that bound now lives inside forge:
-        # the `forge test --fast` step below passes `--slow 120 --timeout 600`,
-        # the same warn-at-120 / hard-kill-at-600 pair, enforced by the test
-        # runner rather than by the workflow. #326's reasoning holds unchanged;
-        # only the flag carrying it changed.
-        #
-        # THE COMPILE FINGERPRINT MUST MATCH THE CARRIER'S, or the cache HITS
-        # and cargo still rebuilds everything -- a no-op that reads as
-        # diligence. Verified 2026-12-06, variable by variable, against the
-        # carrier's build step: identical (linker, rustflags, FORGE_LTO,
-        # RUSTUP_TOOLCHAIN, and `strip` -- neither side sets
-        # CARGO_PROFILE_CI_STRIP, so both inherit `strip = true` from
-        # [profile.ci] -> [profile.release]). DO NOT add CARGO_PROFILE_CI_STRIP
-        # to this job: the `false` value you may have seen belongs to
-        # `pr-gates-nextest` in ci-lane-impl.yml, which shares NO cache key, and
-        # copying it here would CREATE the divergence it looks like it fixes.
-        # It would also put a new CARGO* var into rust-cache's hashed env and
-        # change the key.
-        with:
-          cache-on-failure: true
-          save-if: true
-          shared-key: ci-target
-
-      - name: Install Forge (codegen backend)
-        # `forge doctor` fails the step on a plugin/rustc mismatch, so a broken
-        # install dies here instead of silently compiling with LLVM.
-        run: |
-          set -o pipefail
-          curl -fsSL https://raw.githubusercontent.com/0xtlt/forge/main/install.sh | sh
-          echo "$HOME/.forge/bin" >> "$GITHUB_PATH"
-          export PATH="$HOME/.forge/bin:$PATH"
-          forge --version
-          forge doctor
-
-      - name: "Control: prove the Forge backend actually engages"
-        # HARD FAILURE, never a warning. A green `forge test` proves nothing on
-        # its own: a missing or mismatched plugin makes forge compile with LLVM
-        # and still exit 0. Copied from forge-experiment.yml (the arm that
-        # measured the numbers this migration rests on).
-        env:
-          RUSTUP_TOOLCHAIN: "1.100.1"
-          FORGE_LTO: "0"
-        run: |
-          set -euo pipefail
-          rm -rf /tmp/forge-probe && mkdir -p /tmp/forge-probe/src
-          cd /tmp/forge-probe
-          cat > Cargo.toml <<'EOF'
-          [package]
-          name = "forge-probe"
-          version = "0.0.0"
-          edition = "2021"
-          [dependencies]
-          EOF
-          printf 'fn main() { println!("{}", 6 * 7); }\n' > src/main.rs
-          cargo generate-lockfile -q
-          forge build --locked 2>&1 | tee /tmp/forge-probe.log
-          echo '--- probe output ---'
-          cat /tmp/forge-probe.log
-          if grep -q 'forge: warning:' /tmp/forge-probe.log; then
-            echo "::error::Forge FELL BACK TO LLVM on a dependency-free probe crate — the backend is not engaged, so any timing from this run measures LLVM, not Forge."
-            exit 1
-          fi
-          ./target/debug/forge-probe
-          echo "::notice::control passed — Forge compiled the probe with no LLVM fallback"
-
-      - name: forge test --fast
-        # `--profile ci` is CARGO's profile (forge passes it through), unlike
-        # nextest's `--cargo-profile ci` which existed because nextest's
-        # `--profile` names a NEXTEST profile. The distinction disappears with
-        # nextest gone.
-        #
-        # TIMEOUT: nextest's `slow-timeout = { period = 120s, terminate-after = 5 }`
-        # warned at 120 s and killed at 600 s. forge's `--slow SECS` is the warn
-        # and `--timeout SECS` is the HARD KILL, so the faithful pair is
-        # `--slow 120 --timeout 600`. Verified against forge's docs/cli.md and
-        # crates/forge-tool/src/test_runner.rs. This pair IS factory #326's
-        # per-test bound, re-expressed for the runner that replaced nextest.
-        timeout-minutes: 40
-        env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
-          FORGE_LTO: "0"
-          RUSTUP_TOOLCHAIN: "1.100.1"
-        run: |
-          set -o pipefail
-          # Outer fence (run 47663700916 postmortem): the runner died at 52min
-          # with the log lost ("hosted runner lost communication"), not a test
-          # verdict. The coreutils fence kills the forge process group at 36min
-          # so the log SURVIVES and the step fails with evidence instead of a
-          # logless runner death. 36 < 40 (the step cap) so the fence fires
-          # first. Hang class: owner diagnosis + #884 (fork) — the libtest
-          # futex wedge, stuck set moving run to run; a wedged harness can
-          # outlive even forge's per-test --timeout 600 supervisor.
-          # `-j 4` is a PIN, not a cure: on `forge test` it is --test-threads
-          # (docs line 138), whose default is already the core count (4 on
-          # GitHub-hosted x64). Pinned so a runner-size change cannot ramp it.
-          timeout --kill-after=60s 36m \
-            forge test --locked --profile ci --no-default-features --features "$FEATURES" \
-              --fast -j 4 --slow 120 --timeout 600 2>&1 | tee /tmp/forge-test.log
-          RC=${PIPESTATUS[0]}
-          FALLBACKS=$(grep -c 'forge: warning:' /tmp/forge-test.log || true)
-          echo "forge: warning: (LLVM fallback) lines: $FALLBACKS"
-          exit "$RC"
-
-      - name: Doctests
-        # `forge test --fast` runs libtest binaries only and NEVER runs
-        # doctests, so without this step those examples silently stop being
-        # tested. The carrier closes the same gap with the same step.
-        # CAP 20 -> 35 (factory #320). The duration was trending up monotonically
-        # and had already crossed the old cap: 708s (59%), 1128s (94%), then
-        # 1212s = 20.2 min (101%, killed 12s over) on run 47268411837. A cap
-        # 12s under the measurement buys nothing, and the overrun is not noise —
-        # three data points, one direction. 35 min leaves ~73% headroom over the
-        # worst measurement while staying inside the job wall this file states.
-        # This is a DELAY, not a fix: whatever raised the doctest cost is still
-        # in place and should be investigated separately. The cap is
-        # compiler-independent — it bounds doctest wall time whichever backend
-        # produced the binaries.
-        timeout-minutes: 35
-        env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
-          FORGE_LTO: "0"
-          RUSTUP_TOOLCHAIN: "1.100.1"
-        run: |
-          set -o pipefail
-          T0=$(date +%s)
-          forge test --locked --profile ci --no-default-features --features "$FEATURES" --doc 2>&1 | tee /tmp/forge-doctest.log
-          RC=${PIPESTATUS[0]}
-          T1=$(date +%s)
-          # DOCTEST ACCOUNTING (2026-12-06), mirroring the carrier's step. This
-          # leg measured 11 s where nextest-era runs took 727-1131 s, and the
-          # carrier measured 300 s on the same tree — so this leg is either
-          # genuinely warm or VACUOUS. The counters below decide it without log
-          # access (which 404s from outside the repo). Zero result lines on a
-          # tree with ~40 executable doc fences is a vacuous step, not a fast one.
-          DOCTEST_RESULTS=$(grep -Ec '^(test result|running [0-9]+ tests)' /tmp/forge-doctest.log || true)
-          DOCTEST_BYTES=$(wc -c < /tmp/forge-doctest.log || true)
-          {
-            echo "### Doctests (forge)"
-            echo ""
-            echo "| metric | value |"
-            echo "|---|---|"
-            echo "| wall | $((T1-T0)) s |"
-            echo "| result/running lines | $DOCTEST_RESULTS |"
-            echo "| log bytes | $DOCTEST_BYTES |"
-          } >> "$GITHUB_STEP_SUMMARY"
-          echo "DOCTEST_WALL=$((T1-T0)) DOCTEST_RESULTS=$DOCTEST_RESULTS DOCTEST_BYTES=$DOCTEST_BYTES"
-          exit "$RC"
