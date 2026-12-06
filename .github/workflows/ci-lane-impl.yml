@@ -81,11 +81,42 @@ name: CI lane impl
 # mismatch, and a dependency-free ENGAGEMENT PROBE hard-fails if any
 # `forge: warning:` appears — so a mismatch cannot pass silently.
 #
-# CLIPPY CANNOT RUN ON FORGE (hard constraint, do not "fix" this). Forge's
-# dispatch table passes `cargo-*` subcommands to cargo UNCHANGED, so
-# `forge clippy` would spawn a real `cargo clippy` that compiles with LLVM
-# anyway. The `lint` job therefore stays on stock LLVM + `cargo clippy`.
-# Same for `cargo fmt` (rustfmt, no compilation at all).
+# CLIPPY DOES NOT USE FORGE'S CODEGEN BACKEND — verified 2026-12-06 against
+# Forge's own CLI reference (docs/cli.md, "Cargo commands"), which has FOUR
+# tiers, not two:
+#
+#   build, run, rustc, install   -> Forge backend + store + parallel frontend
+#   test, bench                  -> Forge backend (panic=unwind) + store + -Zthreads
+#   check, clippy                -> store + parallel frontend, NO machine code
+#   clean, fmt, metadata, cargo-* plugins -> passed to cargo unchanged
+#
+# So `forge clippy` is NOT pass-through: it runs the real clippy driver and
+# keeps the store and -Zthreads. What it cannot do is generate code with the
+# Forge backend, because clippy stops at analysis and never emits machine
+# code — there is no backend slot for Forge to fill. (An earlier version of
+# this comment claimed clippy went through to cargo unchanged. That was wrong
+# and is corrected here rather than deleted, because the conclusion it
+# supported is still right for a different reason.)
+#
+# WHY `lint` STAYS ON STOCK LLVM + `cargo clippy` ANYWAY (2026-12-06):
+#   1. NO GAIN. Clippy emits no code, so the backend has nothing to accelerate;
+#      the store would hold analysis units nothing else reads.
+#   2. A TOOLCHAIN TRAP, and this is the decisive one. Forge's selection order
+#      (docs_cli.md, "Toolchain selection") is: FORGE_CARGO/FORGE_RUSTC ->
+#      `forge +tc` -> RUSTUP_TOOLCHAIN **only when it names a nightly or
+#      matches an installed plugin** -> the project's rust-toolchain.toml when
+#      an installed plugin matches -> rustup default when a plugin matches ->
+#      ... The `lint` job pins RUSTUP_TOOLCHAIN=1.100.0. Prebuilt plugins ship
+#      for stable 1.100.1 and nightly-2026-11-13, so 1.100.0 is neither a
+#      nightly nor a plugin build: rule 3 DOES NOT APPLY, and the pin that
+#      keeps `cargo fmt` byte-identical to /opt/rustfmt-1.100.0 is simply not
+#      consulted. Selection falls through to the later rules — which is why
+#      this is a trap rather than a preference: the job would keep believing
+#      it runs 1.100.0. Routing lint through forge needs FORGE_RUSTC (rule 1,
+#      unconditional) or a plugin built for 1.100.0.
+#   3. `cargo fmt` is rustfmt only: no compilation at all, nothing to route.
+# Keeping lint stock also keeps its rustfmt byte-identical to the box's
+# /opt/rustfmt-1.100.0 (see the TOOLCHAIN DECISION note above).
 #
 # `FORGE_LTO: "0"` is required on every forge step. mold + Forge's DEFAULT
 # whole-program LTO is the ONE known-broken cell: duplicate strong symbols.
@@ -1262,6 +1293,20 @@ jobs:
       - uses: swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+          # DELIBERATELY NOT `shared-key: ci-target` (considered 2026-12-06,
+          # rejected on evidence). This job compiles the same feature set and
+          # profile as the carrier, so sharing the key LOOKS free. It is not:
+          # this job sets `CARGO_PROFILE_CI_STRIP: "false"` on both cargo steps
+          # while the carrier and trunk test job inherit `strip = true` from
+          # [profile.ci] -> [profile.release]. Cargo puts `strip` INSIDE the
+          # unit fingerprint -- verified in cargo's own source, not inferred:
+          # `Profile::comparable()` hashes `(self.incremental, self.panic,
+          # self.strip)`, and `profile_hash` is hashed into `Fingerprint`
+          # (compiler/fingerprint/mod.rs). A shared key would therefore HIT and
+          # cargo would still rebuild every unit: the exact no-op the trunk
+          # gate's cache comment warns about, paid for with a second writer on
+          # the lineage. Left job-scoped; the save is cheap now that the pool
+          # was pruned to 2 entries / 1.59 GB (2026-12-06).
           save-if: true
 
       - name: Install system deps (pkg-config, ALSA dev, mold + clang, gdb)
