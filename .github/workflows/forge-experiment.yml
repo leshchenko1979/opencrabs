@@ -53,12 +53,16 @@ on:
         description: "FORGE_LTO: '' = Forge default (derived from profile lto) | 0 | 1."
         required: false
         default: ""
+      single_shot:
+        description: "true = skip the separate build step so the test step is ONE compile, exactly like the real gate (cargo nextest run compiles then runs)."
+        type: boolean
+        default: false
 
 concurrency:
   # Keyed on the EXPERIMENT AXES too, not just the ref: two dispatches that
   # differ in linker or LTO are different experiments and must not cancel
   # each other. Same-axis re-dispatch still cancels, which is what we want.
-  group: forge-exp-${{ inputs.ref || github.ref_name }}-${{ inputs.linker }}-lto${{ inputs.forge_lto || 'auto' }}
+  group: forge-exp-${{ inputs.ref || github.ref_name }}-${{ inputs.linker }}-lto${{ inputs.forge_lto || 'auto' }}-${{ inputs.single_shot && 'single' || 'split' }}
   cancel-in-progress: true
 
 permissions:
@@ -184,6 +188,7 @@ jobs:
           echo "::notice::control passed — Forge compiled the probe with no LLVM fallback"
 
       - name: Build (Forge backend)
+        if: ${{ !inputs.single_shot }}
         # COPIED FROM ci-lane-impl.yml. --profile ci inherits release (lto=thin,
         # codegen-units=16, strip=true). Timed as its own phase so the build and
         # test legs can be compared separately against the gate.
@@ -305,7 +310,7 @@ jobs:
           {
             echo "## Forge backend experiment"
             echo
-            echo "Regime: **linker=${{ inputs.linker }}** · **FORGE_LTO=${FORGE_LTO:-<forge default>}** · forge=${{ inputs.forge_version }} · power=${{ inputs.forge_power }}"
+            echo "Regime: **linker=${{ inputs.linker }}** · **FORGE_LTO=${FORGE_LTO:-<forge default>}** · **mode=${{ inputs.single_shot && 'single-shot' || 'split-build' }}** · forge=${{ inputs.forge_version }} · power=${{ inputs.forge_power }}"
             echo
             echo "| phase | seconds |"
             echo "|---|---|"
@@ -381,6 +386,7 @@ jobs:
           curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C "$HOME/.cargo/bin"
 
       - name: Build (stock rustc + LLVM)
+        if: ${{ !inputs.single_shot }}
         env:
           # LINKER IS AN INPUT, NOT A CONSTANT. The first experiment hardcoded
           # mold on BOTH arms; Forge's own `doctor` validates plain `cc`, and
