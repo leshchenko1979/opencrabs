@@ -256,6 +256,19 @@ jobs:
         # the same warn-at-120 / hard-kill-at-600 pair, enforced by the test
         # runner rather than by the workflow. #326's reasoning holds unchanged;
         # only the flag carrying it changed.
+        #
+        # THE COMPILE FINGERPRINT MUST MATCH THE CARRIER'S, or the cache HITS
+        # and cargo still rebuilds everything -- a no-op that reads as
+        # diligence. Verified 2026-12-06, variable by variable, against the
+        # carrier's build step: identical (linker, rustflags, FORGE_LTO,
+        # RUSTUP_TOOLCHAIN, and `strip` -- neither side sets
+        # CARGO_PROFILE_CI_STRIP, so both inherit `strip = true` from
+        # [profile.ci] -> [profile.release]). DO NOT add CARGO_PROFILE_CI_STRIP
+        # to this job: the `false` value you may have seen belongs to
+        # `pr-gates-nextest` in ci-lane-impl.yml, which shares NO cache key, and
+        # copying it here would CREATE the divergence it looks like it fixes.
+        # It would also put a new CARGO* var into rust-cache's hashed env and
+        # change the key.
         with:
           cache-on-failure: true
           save-if: true
