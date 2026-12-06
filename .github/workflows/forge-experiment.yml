@@ -1,0 +1,386 @@
+name: Forge backend experiment
+
+# MANUAL ONLY (workflow_dispatch). This is an EXPERIMENT, not a gate: it never
+# runs on push or PR, and its verdict authorises nothing. It exists to answer one
+# question — does opencrabs compile and pass its tests under the Forge codegen
+# backend, and how long does that take versus stock rustc+LLVM?
+#
+# Forge (0xtlt/forge) is a drop-in rustc codegen backend that lowers MIR to its
+# own SSA IR and emits x86-64 directly, with no libLLVM. `forge` is a CLI that
+# wraps cargo; anything it cannot compile yet falls back to LLVM one crate at a
+# time with a `forge: warning:` line naming the crate.
+#
+# WHY THE COMMANDS ARE DUPLICATED instead of calling ci-lane-impl.yml:
+# pr-checks.yml's header explicitly REJECTS a second caller of that body ("it
+# would duplicate the whole gate body and fork the cargo flags every dispatch of
+# this lane must carry identically"). So this lane is standalone BY DESIGN — and
+# standalone is exactly why it must not drift: the cargo invocations below are
+# copied from ci-lane-impl.yml and MUST be mirrored when that file changes.
+#
+# BASELINE, measured from six green `pr-checks` runs on the fork (the
+# `PR-lane nextest` job, which is the blocking verdict):
+#   15.9m  17.9m  19.8m  20.6m  22.5m  29.8m
+# Pass `baseline=true` to ALSO build+test the same commit with stock LLVM in the
+# same run, which removes cross-run variance from the comparison.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Full 40-hex sha or branch to compile. EMPTY = the dispatched ref."
+        required: false
+        default: ""
+      features:
+        description: "Cargo feature set. EMPTY = resolve the shipped set from quick-build-linux.yml."
+        required: false
+        default: ""
+      baseline:
+        description: "true = also run a stock-LLVM build+test of the same commit, as a paired control."
+        type: boolean
+        default: false
+      forge_version:
+        description: "Forge release tag (e.g. v0.1.0), or 'latest' / 'nightly'."
+        required: false
+        default: "latest"
+      forge_power:
+        description: "Forge power mode: auto | eco | max."
+        required: false
+        default: "auto"
+
+concurrency:
+  group: forge-exp-${{ inputs.ref || github.ref_name }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  # ── The experiment ────────────────────────────────────────────────────────
+  forge:
+    name: forge backend (experiment)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          fetch-depth: 1
+
+      - name: Resolve feature set
+        # Same single source of truth as the gate: the `features.default` block
+        # in quick-build-linux.yml. An explicit input wins. A failed parse FAILS
+        # rather than silently gating an empty set (`cargo build --features ""`
+        # ships a binary with no channels).
+        env:
+          EXPLICIT: ${{ inputs.features }}
+        run: |
+          if [ -n "$EXPLICIT" ]; then
+            echo "FEATURES=$EXPLICIT" >> "$GITHUB_ENV"
+            echo "feature set (explicit input): $EXPLICIT"
+            exit 0
+          fi
+          SET=$(awk '
+            { match($0, /^ */); ind = RLENGTH }
+            inblk == 0 && $0 ~ /^[[:space:]]*features:[[:space:]]*$/ { inblk = 1; base = ind; next }
+            inblk && ind <= base && $0 !~ /^[[:space:]]*$/ { exit }
+            inblk && $0 ~ /^[[:space:]]*default:/ { sub(/^[[:space:]]*default:[[:space:]]*/, ""); gsub(/^["\047]|["\047]$/, ""); print; exit }
+          ' .github/workflows/quick-build-linux.yml)
+          case "$SET" in
+            "") echo "::error::quick-build-linux.yml carries no parseable features default"; exit 1 ;;
+            *[!A-Za-z0-9,_-]*) echo "::error::unexpected feature set '$SET'"; exit 1 ;;
+          esac
+          echo "FEATURES=$SET" >> "$GITHUB_ENV"
+          echo "feature set (quick-build-linux.yml): $SET"
+
+      - name: Install toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          # 1.100.1, NOT `stable`: Forge's prebuilt plugin is built against that
+          # exact rustc. See RUSTUP_TOOLCHAIN in the compile steps.
+          toolchain: 1.100.1
+
+      - name: Install linker + nextest
+        # Same linker regime as the gate (clang driver, mold), so the link phase
+        # is comparable and a difference is attributable to codegen, not linking.
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang mold
+          curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C "$HOME/.cargo/bin"
+
+      - name: Install Forge
+        env:
+          FORGE_VERSION: ${{ inputs.forge_version }}
+        run: |
+          set -o pipefail
+          curl -fsSL https://raw.githubusercontent.com/0xtlt/forge/main/install.sh | sh
+          # install.sh prints the PATH line to add; add it here so every later
+          # step sees `forge`. The binary and both plugins live in ~/.forge.
+          echo "$HOME/.forge/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.forge/bin:$PATH"
+          forge --version
+          # A broken install must fail HERE, not as a confusing compile error.
+          forge doctor
+
+      - name: Record compiler identity
+        run: |
+          echo '=== rustc' ; rustc -vV
+          echo '=== cargo' ; cargo -V
+          echo '=== forge' ; forge --version
+          echo '=== forge doctor' ; forge doctor || true
+          echo '=== nproc/mem' ; nproc; free -g | head -2
+
+      - name: "Control: prove the Forge backend actually engages"
+        # THE POSITIVE CONTROL, and it is load-bearing. A green `forge build`
+        # proves nothing on its own: when the plugin is missing, built for
+        # another rustc, or the target is unsupported, forge falls back to LLVM
+        # and still exits 0. Without this step a full-LLVM run would be reported
+        # as a Forge result. So compile one trivial crate and require that NO
+        # `forge: warning:` line appears — that warning is forge's own signal
+        # that it handed a crate to LLVM. If it appears here, on a crate with no
+        # dependencies, the backend is not engaged and the run is meaningless.
+        env:
+          RUSTUP_TOOLCHAIN: "1.100.1"
+          FORGE_POWER: ${{ inputs.forge_power }}
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/forge-probe && mkdir -p /tmp/forge-probe/src
+          cd /tmp/forge-probe
+          cat > Cargo.toml <<'EOF'
+          [package]
+          name = "forge-probe"
+          version = "0.0.0"
+          edition = "2021"
+          [dependencies]
+          EOF
+          printf 'fn main() { println!("{}", 6 * 7); }\n' > src/main.rs
+          cargo generate-lockfile -q
+          forge build --locked 2>&1 | tee /tmp/forge-probe.log
+          echo '--- probe output ---'
+          cat /tmp/forge-probe.log
+          if grep -q 'forge: warning:' /tmp/forge-probe.log; then
+            echo "::error::Forge FELL BACK TO LLVM on a dependency-free probe crate — the backend is not engaged, so any timing from this run measures LLVM, not Forge."
+            exit 1
+          fi
+          ./target/debug/forge-probe
+          echo "::notice::control passed — Forge compiled the probe with no LLVM fallback"
+
+      - name: Build (Forge backend)
+        # COPIED FROM ci-lane-impl.yml. --profile ci inherits release (lto=thin,
+        # codegen-units=16, strip=true). Timed as its own phase so the build and
+        # test legs can be compared separately against the gate.
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+          FORGE_POWER: ${{ inputs.forge_power }}
+          # MUST MATCH the toolchain Forge's prebuilt plugin was built for
+          # (1.100.1). RUSTUP_TOOLCHAIN outranks rust-toolchain.toml in rustup's
+          # precedence, so this beats the repo's `channel = "stable"`. Without it
+          # a newer stable rustc is selected, the plugin does not match it, and
+          # Forge silently compiles EVERYTHING with LLVM — a green run that
+          # measured nothing. `forge doctor` fails the install step in that case.
+          RUSTUP_TOOLCHAIN: "1.100.1" 
+        run: |
+          set -o pipefail
+          START=$(date +%s)
+          forge build --locked --profile ci --no-default-features --features "$FEATURES" 2>&1 | tee /tmp/forge-build.log
+          RC=${PIPESTATUS[0]}
+          END=$(date +%s)
+          echo "FORGE_BUILD_SECS=$((END-START))" >> "$GITHUB_ENV"
+          echo "build phase: $((END-START))s (rc=$RC)"
+          # HOW MUCH ACTUALLY WENT THROUGH FORGE. One `forge: warning:` line per
+          # crate it handed back to LLVM, so the count is a direct measure of
+          # backend coverage on THIS crate. Zero is not proof of full coverage
+          # (it is proof of no reported fallback), so the raw log is uploaded too.
+          FALLBACKS=$(grep -c 'forge: warning:' /tmp/forge-build.log || true)
+          echo "FORGE_FALLBACKS=$FALLBACKS" >> "$GITHUB_ENV"
+          echo "crates fell back to LLVM: $FALLBACKS"
+          exit $RC
+
+      - name: Test (Forge backend)
+        # WHY `forge test --fast` AND NOT `forge nextest`: forge's own dispatch
+        # table says `cargo-*` plugins are "Passed to cargo unchanged", so
+        # `forge nextest run` would spawn a plain `cargo nextest` and compile the
+        # test binaries with LLVM — the leg would measure the wrong backend and
+        # report a Forge result it never produced. `forge test --fast` is
+        # documented to build the test binaries through the Forge backend.
+        # CAVEAT, stated because it affects the comparison: this is forge's own
+        # runner, NOT nextest, so the test-leg timing is runner-vs-runner as well
+        # as backend-vs-backend. The BUILD leg above is the clean backend
+        # comparison; treat this one as indicative.
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+          FORGE_POWER: ${{ inputs.forge_power }}
+          # MUST MATCH the toolchain Forge's prebuilt plugin was built for
+          # (1.100.1). RUSTUP_TOOLCHAIN outranks rust-toolchain.toml in rustup's
+          # precedence, so this beats the repo's `channel = "stable"`. Without it
+          # a newer stable rustc is selected, the plugin does not match it, and
+          # Forge silently compiles EVERYTHING with LLVM — a green run that
+          # measured nothing. `forge doctor` fails the install step in that case.
+          RUSTUP_TOOLCHAIN: "1.100.1" 
+        run: |
+          set -o pipefail
+          rm -rf target/nextest
+          START=$(date +%s)
+          forge test --locked --profile ci --no-default-features --features "$FEATURES" \
+            --fast --no-fail-fast --junit /tmp/forge-junit.xml 2>&1 | tee /tmp/forge-test.log
+          RC=${PIPESTATUS[0]}
+          END=$(date +%s)
+          echo "FORGE_TEST_SECS=$((END-START))" >> "$GITHUB_ENV"
+          echo "forge test --fast: $((END-START))s (rc=$RC)"
+          # PIPESTATUS[0], never $? — a pipeline's last command is tee.
+          exit $RC
+
+      - name: Doctests (Forge backend)
+        # REPORT-ONLY, deliberately. nextest runs libtest binaries only and never
+        # runs doctests, so the gate runs them separately. But `forge test --doc`
+        # is not a documented forge shape (its `--fast` runner is forge's own, and
+        # `--doc` is a cargo flag), so a non-zero here could mean "flag
+        # unsupported" rather than "a doctest failed". Turning an unsupported flag
+        # into a job-level red would make an otherwise clean compile+test result
+        # ambiguous, which is the opposite of what this experiment is for. The log
+        # is uploaded, so a real doctest failure is still visible and nameable.
+        continue-on-error: true
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+          FORGE_POWER: ${{ inputs.forge_power }}
+          # MUST MATCH the toolchain Forge's prebuilt plugin was built for
+          # (1.100.1). RUSTUP_TOOLCHAIN outranks rust-toolchain.toml in rustup's
+          # precedence, so this beats the repo's `channel = "stable"`. Without it
+          # a newer stable rustc is selected, the plugin does not match it, and
+          # Forge silently compiles EVERYTHING with LLVM — a green run that
+          # measured nothing. `forge doctor` fails the install step in that case.
+          RUSTUP_TOOLCHAIN: "1.100.1" 
+        run: |
+          set -o pipefail
+          START=$(date +%s)
+          forge test --locked --profile ci --no-default-features --features "$FEATURES" --doc 2>&1 | tee /tmp/forge-doctest.log
+          RC=${PIPESTATUS[0]}
+          END=$(date +%s)
+          echo "FORGE_DOCTEST_SECS=$((END-START))" >> "$GITHUB_ENV"
+          echo "doctest phase: $((END-START))s (rc=$RC, report-only)"
+          exit 0
+
+      - name: Verdict
+        if: ${{ always() }}
+        run: |
+          {
+            echo "## Forge backend experiment"
+            echo
+            echo "| phase | seconds |"
+            echo "|---|---|"
+            echo "| build | ${FORGE_BUILD_SECS:-n/a} |"
+            echo "| test (\`forge test --fast\`, forge runner) | ${FORGE_TEST_SECS:-n/a} |"
+            echo "| doctest (report-only) | ${FORGE_DOCTEST_SECS:-n/a} |"
+            echo
+            echo "Crates reported as falling back to LLVM: **${FORGE_FALLBACKS:-n/a}**"
+            echo
+            echo "Baseline (\`PR-lane nextest\`, six green \`pr-checks\` runs): 15.9m / 17.9m / 19.8m / 20.6m / 22.5m / 29.8m."
+            echo
+            echo "**The BUILD row is the clean backend-vs-backend comparison.** The test row"
+            echo "uses forge's own runner, so it differs by runner as well as backend — and a"
+            echo "test phase far below the baseline is suspicious, not good: check"
+            echo "\`forge-test.log\` for an empty test set before reading it as a speedup."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: forge-experiment-logs
+          path: |
+            /tmp/forge-build.log
+            /tmp/forge-test.log
+            /tmp/forge-junit.xml
+            /tmp/forge-doctest.log
+          if-no-files-found: warn
+
+  # ── Optional paired control: same commit, stock LLVM ──────────────────────
+  baseline:
+    name: stock LLVM (paired control)
+    if: ${{ inputs.baseline }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          fetch-depth: 1
+
+      - name: Resolve feature set
+        env:
+          EXPLICIT: ${{ inputs.features }}
+        run: |
+          if [ -n "$EXPLICIT" ]; then
+            echo "FEATURES=$EXPLICIT" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          SET=$(awk '
+            { match($0, /^ */); ind = RLENGTH }
+            inblk == 0 && $0 ~ /^[[:space:]]*features:[[:space:]]*$/ { inblk = 1; base = ind; next }
+            inblk && ind <= base && $0 !~ /^[[:space:]]*$/ { exit }
+            inblk && $0 ~ /^[[:space:]]*default:/ { sub(/^[[:space:]]*default:[[:space:]]*/, ""); gsub(/^["\047]|["\047]$/, ""); print; exit }
+          ' .github/workflows/quick-build-linux.yml)
+          [ -n "$SET" ] || { echo "::error::no features default"; exit 1; }
+          echo "FEATURES=$SET" >> "$GITHUB_ENV"
+
+      - name: Install toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          # SAME toolchain as the Forge job — otherwise the control differs by
+          # compiler version as well as backend, and the comparison means nothing.
+          toolchain: 1.100.1
+
+      - name: Install linker + nextest
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang mold
+          curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C "$HOME/.cargo/bin"
+
+      - name: Build (stock rustc + LLVM)
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+        run: |
+          set -o pipefail
+          START=$(date +%s)
+          cargo build --locked --profile ci --no-default-features --features "$FEATURES" 2>&1 | tee /tmp/llvm-build.log
+          RC=${PIPESTATUS[0]}
+          END=$(date +%s)
+          echo "LLVM_BUILD_SECS=$((END-START))" >> "$GITHUB_ENV"
+          exit $RC
+
+      - name: Test (stock rustc + LLVM, nextest)
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+        run: |
+          set -o pipefail
+          rm -rf target/nextest
+          START=$(date +%s)
+          cargo nextest run --locked --cargo-profile ci \
+            --no-default-features --features "$FEATURES" \
+            --verbose 2>&1 | tee /tmp/llvm-nextest.log
+          RC=${PIPESTATUS[0]}
+          END=$(date +%s)
+          echo "LLVM_NEXTEST_SECS=$((END-START))" >> "$GITHUB_ENV"
+          exit $RC
+
+      - name: Verdict
+        if: ${{ always() }}
+        run: |
+          {
+            echo "## Stock LLVM control (same commit)"
+            echo
+            echo "| phase | seconds |"
+            echo "|---|---|"
+            echo "| build | ${LLVM_BUILD_SECS:-n/a} |"
+            echo "| nextest | ${LLVM_NEXTEST_SECS:-n/a} |"
+          } >> "$GITHUB_STEP_SUMMARY"
