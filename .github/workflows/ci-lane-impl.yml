@@ -1088,7 +1088,6 @@ jobs:
   # 2026-09-17 SIGTERM storm (3/3 killed vs 0/5-0/6 without). Removed from the
   # whole gate 2026-11-21; this job must not reintroduce it.
   pr-gates-nextest:
-  pr-gates-nextest:
     if: ${{ inputs.mode == 'gate' && !inputs.fix && !inputs.lockregen && !inputs.lockupdate && !inputs.fast }}
     name: PR-lane nextest (blocking verdict)
     runs-on: ubuntu-latest
