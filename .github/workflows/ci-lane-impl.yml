@@ -609,7 +609,7 @@ jobs:
     # prefix — but the day something does, a name that varies by mode is the
     # trap. A cosmetic misnomer is cheaper than a parser surprise.
     if: ${{ inputs.mode == 'gate' || inputs.mode == 'build' }}
-    name: PR-lane gates (${{ inputs.ref }}${{ inputs.fix && ' — FIX MODE' || inputs.lockregen && ' — LOCK REGEN' || inputs.lockupdate && ' — LOCK UPDATE' || inputs.swap && ' — SWAP MODE' || inputs.fast && ' — FAST' || '' }})
+    name: PR-lane gates (${{ inputs.mode == 'build' && (inputs.source_ref || github.sha) || inputs.ref || github.sha }}${{ inputs.fix && ' — FIX MODE' || inputs.lockregen && ' — LOCK REGEN' || inputs.lockupdate && ' — LOCK UPDATE' || inputs.swap && ' — SWAP MODE' || inputs.fast && ' — FAST' || '' }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
     # THE ONE JOB THAT IS NOT ON 1.100.1 (2026-12-06). The workflow-level
