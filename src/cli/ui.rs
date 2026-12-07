@@ -1305,19 +1305,32 @@ async fn cmd_chat_inner(
     // survives 24 h would otherwise never prune at all, so the startup prune
     // stays; but it records that it ran, and the sweep's first cycle after a
     // boot hands the prune back to it instead of enumerating the same rows.
-    match crate::services::SessionService::new(service_context.clone())
-        .prune_expired_subagent_sessions(config.agent.subagent_session_ttl_days())
-        .await
-    {
-        Ok(0) => crate::services::maintenance::note_subagent_catchup_done(),
-        Ok(n) => {
-            tracing::info!("Pruned {n} expired sub-agent session(s)");
-            crate::services::maintenance::note_subagent_catchup_done();
+    //
+    // #1200: DETACHED from the boot thread. Measured on the ops profile
+    // 2026-12-07, this call held thread 01 silent for 83 s (13 sessions,
+    // 6.4 s each) while every other thread idled, and the identical 13 purge
+    // transactions take 0.83 s warm against 83 s cold — the cost is the
+    // starved disk, not the work. Detaching cannot race the handover it feeds:
+    // the sweep's first attempt is SWEEP_WARMUP (1800 s) away, so this
+    // finishes long before the flag is consumed, and a slow prune now delays
+    // nothing a user can see. Telegram comes up 83 s sooner.
+    let prune_ttl_days = config.agent.subagent_session_ttl_days();
+    let prune_ctx = service_context.clone();
+    tokio::spawn(async move {
+        match crate::services::SessionService::new(prune_ctx)
+            .prune_expired_subagent_sessions(prune_ttl_days)
+            .await
+        {
+            Ok(0) => crate::services::maintenance::note_subagent_catchup_done(),
+            Ok(n) => {
+                tracing::info!("Pruned {n} expired sub-agent session(s)");
+                crate::services::maintenance::note_subagent_catchup_done();
+            }
+            // Leave the flag clear on failure, so the sweep still owns the prune
+            // and a failed catch-up is not mistaken for a completed one.
+            Err(e) => tracing::warn!("Sub-agent session sweep failed: {e:#}"),
         }
-        // Leave the flag clear on failure, so the sweep still owns the prune
-        // and a failed catch-up is not mistaken for a completed one.
-        Err(e) => tracing::warn!("Sub-agent session sweep failed: {e:#}"),
-    }
+    });
 
     // Spawn periodic maintenance sweep (#241). The period and every other
     // timing value live in `MaintenanceTiming`, which asserts the ordering
