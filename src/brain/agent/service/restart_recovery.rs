@@ -106,7 +106,35 @@ fn clear_channel_expectation(session_id: Uuid) {
 /// Returns whether it went out immediately. A parked report is not lost: it
 /// leaves on the next [`claim_session`] for that session, or on
 /// [`flush_parked`] when the grace period ends.
-pub fn deliver_or_park(session_id: Uuid, msg: QueuedUserMessage) -> bool {
+///
+/// CHILD REDIRECT (#192). This is the leg the notify queue's redelivery pass
+/// offers parked rows through — it does NOT go through
+/// `session_routes::deliver_to_session` — so a redirect written only into that
+/// function would route new pushes correctly while every already-parked row
+/// kept parking forever. That is exactly the measured defect: 5 pushes sat in
+/// `notify_queue` for 49h addressed to a `subagent:` session, re-offered on
+/// every boot, because a child owns no channel and nothing ever claims one.
+/// Both legs now resolve the target through
+/// [`super::session_routes::redirect_child_target`], the single place the rule
+/// lives.
+pub fn deliver_or_park(session_id: Uuid, mut msg: QueuedUserMessage) -> bool {
+    // Frame the provenance before the route lookup so the recipient can tell
+    // this was addressed to a child, reusing the #19 convention rather than
+    // inventing a second one. Done only when a redirect actually happens.
+    let original = session_id;
+    let (session_id, hops) = super::session_routes::redirect_child_target(session_id);
+    if hops > 0 {
+        tracing::info!(
+            target: "background_task",
+            "Redirecting a parked push: its addressee {original} is a spawned child, so it \
+             belongs to the lane that spawned it, session {session_id} ({hops} hop(s))"
+        );
+        msg.context_text = format!(
+            "[redirected — originally for session {original}, which is a spawned child \
+             session with no surface of its own] {}",
+            msg.context_text
+        );
+    }
     if let Some(route) = super::session_routes::session_route(session_id) {
         route(session_id, msg);
         return true;
@@ -1225,6 +1253,17 @@ pub async fn recover(local: Option<MessageEnqueueCallback>) -> usize {
             target: "background_task",
             "Boot status reconcile: finalized={finalized} stale command status file(s)"
         );
+    }
+
+    // Seed the child→parent redirect map from the DATABASE before the notify
+    // queue is drained (#192). The stale rows that motivate this fix were
+    // written by a previous process, so nothing in memory knows those children
+    // are children — without this seed the pass below re-parks every one of
+    // them and the fix changes nothing. Deliberately before `redeliver_persisted`
+    // and best-effort: a failed seed degrades to today's behaviour (park),
+    // never to a lost or misrouted push.
+    if let Some(pool) = crate::db::global_pool() {
+        super::session_routes::seed_child_parents(pool).await;
     }
 
     // Finally the durable notify queue (#111): pushes parked in memory by a

@@ -308,6 +308,170 @@ pub(super) fn session_is_channel_bound(session_id: Uuid) -> bool {
     }
 }
 
+/// Parent of every session known to be a SPAWNED CHILD (#192).
+///
+/// A child session owns no channel: `spawn_agent` creates it with no binding
+/// and nothing ever claims a route for it, so every delivery addressed TO a
+/// child parks forever and is re-offered at each boot (measured: 5 pushes to
+/// one `subagent:` session, 49h, `notify_queue.rs:377`). The ADDRESS is not
+/// wrong — a lane reporting to the child it spawned is a real thing to do —
+/// the ROUTING is: a child has no surface of its own, so its traffic belongs
+/// to the lane that spawned it. That is exactly the rule
+/// `restart_recovery::deliver_revived_agent_outcome` already applies to a
+/// revived child's outcome ("the child has no channel binding: the default
+/// surface route would drop the result where nobody reads it").
+///
+/// Populated from two places, and both are load-bearing:
+///
+/// - **At spawn** ([`register_child_parent`], called from
+///   `subagent_host::spawn`), so a live child's traffic redirects from its
+///   first turn.
+/// - **At boot** ([`seed_child_parents`]), because the rows this fixes were
+///   written by a PREVIOUS process. Without the seed the map starts empty and
+///   every stale row parks again — the fix would look correct and change
+///   nothing, which is a failure mode this module has produced before.
+///
+/// Never evicted, like [`SESSION_ROUTES`]: a stale entry costs one HashMap
+/// slot and cannot misroute, because a session uuid is never reused. The map
+/// is bounded by the children the database knows about plus those spawned
+/// since boot.
+static CHILD_PARENTS: Mutex<Option<HashMap<Uuid, Uuid>>> = Mutex::new(None);
+
+/// Record that `child` was spawned by `parent` (#192).
+///
+/// Idempotent: re-registering the same pair replaces it, which is what a
+/// resumed child needs.
+pub fn register_child_parent(child: Uuid, parent: Uuid) {
+    // A self-parent would make the redirect below a one-hop no-op at best and
+    // an infinite loop at worst; refuse it here rather than guard twice.
+    if child == parent {
+        tracing::warn!(
+            target: "background_task",
+            "Refusing to record session {child} as its own parent; its traffic would have \
+             nowhere to go"
+        );
+        return;
+    }
+    match CHILD_PARENTS.lock() {
+        Ok(mut guard) => {
+            guard.get_or_insert_with(HashMap::new).insert(child, parent);
+        }
+        Err(e) => tracing::error!(
+            target: "background_task",
+            "Could not record session {child} as a child of {parent}: its deliveries will \
+             park instead of reaching the spawning lane: {e}"
+        ),
+    }
+}
+
+/// The session that spawned `session_id`, when `session_id` is a child.
+///
+/// `None` for a top-level session, which is what makes the redirect in
+/// [`deliver_to_session`] a single hop in the normal case: a parent is
+/// top-level by construction, so `child_parent_of(parent)` is `None` and the
+/// chain stops. Nested children (`allow_nested`, #1195) are the reason the
+/// caller still bounds the walk with a hop cap rather than assuming one step.
+pub(crate) fn child_parent_of(session_id: Uuid) -> Option<Uuid> {
+    match CHILD_PARENTS.lock() {
+        Ok(guard) => guard.as_ref()?.get(&session_id).copied(),
+        Err(e) => {
+            // Fail OPEN: an unreadable registry must not stop a delivery that
+            // would otherwise work. The message parks, which is the outcome it
+            // had before this registry existed — never a new loss.
+            tracing::error!(
+                target: "background_task",
+                "Could not read the child-parent registry for session {session_id}: {e}"
+            );
+            None
+        }
+    }
+}
+
+/// Seed [`CHILD_PARENTS`] from the `sessions` table, so children spawned by a
+/// PREVIOUS process are still recognised as children (#192).
+///
+/// Returns how many pairs were registered. Runs at boot, before the notify
+/// queue's redelivery pass: the stale rows that motivate this fix were written
+/// by a process that has since exited, so nothing in memory remembers those
+/// children and only the database can say what they are.
+///
+/// `sessions.parent_session_id` is the authoritative record — `spawn_agent`
+/// writes it on the child's own row — so this is a plain read, never a
+/// reconstruction from a title prefix or a status file.
+///
+/// Best-effort: a read failure logs and returns 0. The redirect then covers
+/// only children spawned in THIS process, which is strictly better than the
+/// status quo (nothing covered) and never worse.
+pub async fn seed_child_parents(pool: &crate::db::Pool) -> usize {
+    let rows: Vec<(String, String)> = match pool.get().await {
+        Ok(conn) => match conn
+            .interact(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT id, parent_session_id FROM sessions \
+                     WHERE parent_session_id IS NOT NULL",
+                )?;
+                let mapped = stmt.query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?;
+                mapped.collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .await
+        {
+            Ok(Ok(rows)) => rows,
+            Ok(Err(e)) => {
+                tracing::warn!(
+                    target: "background_task",
+                    "Could not read child sessions to seed the parent redirect: stale pushes \
+                     for them will park again this boot: {e}"
+                );
+                return 0;
+            }
+            Err(e) => {
+                tracing::warn!(
+                    target: "background_task",
+                    "Could not run the child-session seed query: stale pushes for children will \
+                     park again this boot: {e}"
+                );
+                return 0;
+            }
+        },
+        Err(e) => {
+            tracing::warn!(
+                target: "background_task",
+                "Could not get a connection to seed the child-parent registry: {e}"
+            );
+            return 0;
+        }
+    };
+    let mut seeded = 0usize;
+    for (child, parent) in rows {
+        let (Ok(child), Ok(parent)) = (Uuid::parse_str(&child), Uuid::parse_str(&parent)) else {
+            // A malformed id in either column is not a reason to abandon the
+            // other rows.
+            continue;
+        };
+        register_child_parent(child, parent);
+        seeded += 1;
+    }
+    if seeded > 0 {
+        tracing::info!(
+            target: "background_task",
+            "Seeded {seeded} child-session parent(s): deliveries addressed to a child now \
+             redirect to the lane that spawned it"
+        );
+    }
+    seeded
+}
+
+/// Test-only reset for the process-global [`CHILD_PARENTS`].
+///
+/// Callers must hold `restart_recovery::test_guard()` — the single domain every
+/// route-touching suite already takes — rather than a lock of their own.
+#[cfg(test)]
+pub fn clear_child_parents() {
+    *CHILD_PARENTS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 /// What happened to a message handed to [`deliver_to_session`].
 ///
 /// A bare bool used to be enough, because the only two outcomes were "went
@@ -367,13 +531,62 @@ pub enum Delivery {
 /// against the FINAL target: a redirect landing on a mid-turn occupant is
 /// still gated by the sender's original intent.
 pub fn deliver_to_session(session_id: Uuid, msg: QueuedUserMessage, interrupt: bool) -> Delivery {
-    // Channel-ownership gate, outermost (fork #17). Occupied → redirect to
-    // the occupant (fork #19), with provenance framing once per chain and a
-    // hop cap so a replacing chain (A replaced B replaced C…) cannot loop.
+    // Two redirect gates, in this order: the CHILD redirect first (#192), then
+    // the channel-ownership gate (fork #17/#19). Child-first is what makes a
+    // child's traffic reach a lane that can actually own a channel; the
+    // reverse order would ask an unbound child for channel ownership, get
+    // `Unknown`, and fall straight through to the park that is the bug.
+    //
+    // They share one hop budget and one frame-once rule rather than each
+    // carrying its own: both can fire in a single delivery (a child whose
+    // parent has since lost its channel), and two independent counters would
+    // allow up to 2× the intended walk.
     const REDIRECT_HOP_CAP: usize = 3;
-    let mut target = session_id;
-    let mut hops: usize = 0;
     let mut msg = msg;
+    // The durable twin's identity, captured BEFORE any redirect rewrites the
+    // text (#439/#366). `clear_on_delivery` matches a row on (session, text),
+    // and both change under a redirect — clearing under the FINAL target with
+    // the FRAMED text would match nothing and leave the row to be re-offered
+    // at the next boot, which is the duplicate this module keeps closing. When
+    // no redirect happens these are identical to the delivery target, so the
+    // unredirected path is byte-for-byte unchanged.
+    let clear_session = session_id;
+    let clear_msg = msg.clone();
+
+    // Child redirect (#192). `spawn_agent` gives a child no channel binding
+    // and nothing ever claims a route for it, so a message addressed to one
+    // parked forever and was re-offered at every boot (measured: 5 pushes to
+    // one `subagent:` session, 49h). The spawning lane is where that report
+    // belongs — the same rule `restart_recovery::deliver_revived_agent_outcome`
+    // applies to a revived child's outcome.
+    //
+    // The walk itself lives in [`redirect_child_target`] so the redelivery leg
+    // (`restart_recovery::deliver_or_park`) applies the SAME rule: a fix in
+    // this function alone would route new pushes correctly and leave every
+    // already-parked row parking forever, which is precisely the measured bug.
+    let (mut target, child_hops) = redirect_child_target(session_id);
+    let mut hops: usize = child_hops;
+    if child_hops > 0 {
+        tracing::info!(
+            target: "background_task",
+            "Redirecting delivery for session {session_id}: it is a spawned child, so its \
+             traffic belongs to the lane that spawned it, session {target} \
+             ({child_hops} hop(s))"
+        );
+        // Provenance framing, reusing the #19 convention rather than inventing
+        // a second one: the recipient must be able to tell that this was
+        // addressed to a child and redirected to it. Framed once, against the
+        // ORIGINAL target, so a multi-hop chain cannot stack frames.
+        msg.context_text = format!(
+            "[redirected — originally for session {session_id}, which is a spawned child \
+             session with no surface of its own] {}",
+            msg.context_text
+        );
+    }
+
+    // Channel-ownership gate (fork #17). Occupied → redirect to the occupant
+    // (fork #19), with provenance framing once per chain and a hop cap so a
+    // replacing chain (A replaced B replaced C…) cannot loop.
     loop {
         if let Some(probe) = channel_owner_probe(target)
             && let ChannelOwnership::Occupied { occupant } = probe()
@@ -396,11 +609,13 @@ pub fn deliver_to_session(session_id: Uuid, msg: QueuedUserMessage, interrupt: b
                 "Redirecting delivery for session {target}: its channel is occupied by \
                  session {occupant} (hop {hops}); delivering to the new owner"
             );
-            if hops == 1 {
+            if child_hops == 0 && hops == 1 {
                 // Provenance framing (#19): the successor must know this
                 // message was written for the session that lost the
                 // channel, not for itself. Framed once, against the ORIGINAL
-                // target, so a multi-hop chain does not stack frames.
+                // target, so a multi-hop chain does not stack frames. The
+                // `child_hops == 0` guard is what keeps the two frames from
+                // stacking when a child redirect already framed this message.
                 msg.context_text = format!(
                     "[redirected — originally for session {session_id}, which no longer \
                      owns this channel] {}",
@@ -435,7 +650,16 @@ pub fn deliver_to_session(session_id: Uuid, msg: QueuedUserMessage, interrupt: b
         // reads a clone — cheap against a row that would otherwise outlive its
         // own delivery and be re-pushed at every boot.
         route(target, msg.clone());
+        // Both identities, not just the final one (#192): a redirected push
+        // has its durable row filed under the ORIGINAL addressee with the
+        // UNFRAMED text, and the redirect changed both — so clearing only
+        // `(target, msg)` would leave that row to be re-offered at the next
+        // boot. `clear_session == target` when nothing redirected, so this is
+        // one call in the ordinary case.
         super::notify_queue::clear_on_delivery(target, &msg);
+        if clear_session != target {
+            super::notify_queue::clear_on_delivery(clear_session, &clear_msg);
+        }
         return if hops > 0 {
             Delivery::Redirected { to: target }
         } else {
@@ -466,7 +690,13 @@ pub fn deliver_to_session(session_id: Uuid, msg: QueuedUserMessage, interrupt: b
             // and the same order binds (#439/#366, shape A): issue the
             // delivery, then clear the row that delivery replaces.
             route(target, msg.clone());
+            // Same dual-identity clear as the `session_route` arm above
+            // (#192): the durable row is filed under the original addressee
+            // with the unframed text, and a redirect changes both.
             super::notify_queue::clear_on_delivery(target, &msg);
+            if clear_session != target {
+                super::notify_queue::clear_on_delivery(clear_session, &clear_msg);
+            }
             if hops > 0 {
                 Delivery::Redirected { to: target }
             } else {
@@ -502,6 +732,52 @@ pub fn deliver_to_session(session_id: Uuid, msg: QueuedUserMessage, interrupt: b
         }
     }
 }
+
+/// The session a push addressed to `session_id` should actually go to, when
+/// that address is a spawned child (#192).
+///
+/// THE ONE PLACE this decision is made. Two delivery legs exist and they do
+/// NOT share a code path — the live path goes through
+/// [`deliver_to_session`], while the notify queue's redelivery pass offers
+/// parked rows through `restart_recovery::deliver_or_park` — so a redirect
+/// written into only one of them reproduces this exact bug: the measured rows
+/// arrived via the redelivery leg, and a live-path-only fix would leave them
+/// parking forever while every new push was routed correctly. Both callers
+/// consult this function instead of each carrying a copy of the rule.
+///
+/// Returns `(final_target, hops)`. `hops == 0` means no redirect: the caller
+/// is addressing a top-level session, or a child whose parent is unknown (a
+/// row written before the seed ran, or a child the database never recorded).
+/// Never panics and never loops: the walk is bounded by
+/// [`CHILD_REDIRECT_HOP_CAP`], which exists for nested children
+/// (`allow_nested`, #1195) where a child's parent is itself a child.
+pub(crate) fn redirect_child_target(session_id: Uuid) -> (Uuid, usize) {
+    let mut target = session_id;
+    let mut hops = 0usize;
+    // A top-level session has no `parent_session_id`, so `child_parent_of`
+    // returns `None` and this exits after ONE hop in the normal case. The cap
+    // is cycle insurance for the nested case, not the expected path.
+    while let Some(parent) = child_parent_of(target) {
+        // Self-edge and cap both refuse rather than spin. A self-edge is
+        // already refused at registration, but a poisoned row or a future
+        // writer must not be able to turn this into an infinite walk.
+        if parent == target || hops >= CHILD_REDIRECT_HOP_CAP {
+            break;
+        }
+        hops += 1;
+        target = parent;
+    }
+    (target, hops)
+}
+
+/// Cycle insurance for the child→parent walk (#192).
+///
+/// Deliberately its own constant rather than a reuse of `REDIRECT_HOP_CAP`:
+/// the channel-ownership chain and the child-parent chain are independent
+/// walks that can interleave (a child whose parent lost its channel), and one
+/// cap shared between them would let a long ownership chain consume the
+/// child walk's budget and vice versa.
+const CHILD_REDIRECT_HOP_CAP: usize = 3;
 
 /// The surface that owns `session_id`'s completions, if one claimed it.
 pub fn session_route(session_id: Uuid) -> Option<MessageEnqueueCallback> {

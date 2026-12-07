@@ -356,6 +356,18 @@ impl Tool for SpawnAgentTool {
         let child_session_id = child_session.id;
         let agent_id = SubAgentManager::generate_id();
 
+        // Record the child→parent edge in the delivery router (#192), BEFORE
+        // the child can run. A child session owns no channel, so anything
+        // addressed to it must be redirected to the lane that spawned it —
+        // otherwise the push parks forever and is re-offered at every boot
+        // (measured: 5 pushes to one `subagent:` session, 49h). Registering
+        // here covers a child spawned in THIS process; `seed_child_parents`
+        // covers the ones a previous process left behind.
+        crate::brain::agent::service::session_routes::register_child_parent(
+            child_session_id,
+            context.session_id,
+        );
+
         // Record the delegation on the PLAN (#1182), before the child can run.
         // The stamp has to exist before the child's first `plan` call, or that
         // call sees "no delegation recorded" and refuses a child that was
