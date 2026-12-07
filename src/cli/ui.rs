@@ -1314,9 +1314,18 @@ async fn cmd_chat_inner(
     // the sweep's first attempt is SWEEP_WARMUP (1800 s) away, so this
     // finishes long before the flag is consumed, and a slow prune now delays
     // nothing a user can see. Telegram comes up 83 s sooner.
+    //
+    // #1203: the spawn is delayed, because spawning is not the same as letting
+    // it run. Started at once, this prune competed with the boot path's own
+    // writes (restart recovery -> `pending_requests`), and on a starved disk it
+    // held the write lock past that write's 30 s `busy_timeout`: the boot then
+    // logged `restart recovery DISABLED` and did not resume interrupted turns.
+    // See `SUBAGENT_PRUNE_WARMUP` for the 7-boot measurement and why the delay
+    // is free here.
     let prune_ttl_days = config.agent.subagent_session_ttl_days();
     let prune_ctx = service_context.clone();
     tokio::spawn(async move {
+        tokio::time::sleep(crate::services::maintenance::SUBAGENT_PRUNE_WARMUP).await;
         match crate::services::SessionService::new(prune_ctx)
             .prune_expired_subagent_sessions(prune_ttl_days)
             .await

@@ -60,6 +60,26 @@ pub const MEMORY_RECLAIM_TICK: Duration = Duration::from_secs(300);
 /// sweep waits 30 min before its first attempt.
 pub const SWEEP_WARMUP: Duration = Duration::from_secs(1800);
 
+/// Delay before the detached startup sub-agent prune may begin (#1203).
+///
+/// The prune is spawned off the boot thread (#1200), but spawning it is not the
+/// same as letting it run: the boot path is itself writing (restart recovery,
+/// `pending_requests`), and WAL admits one writer. Started at once, the prune's
+/// 11 DELETEs per session across N sessions held the write lock long enough
+/// that the boot path burned its whole 30 s `busy_timeout` and failed with
+/// `database is locked` — which **disables restart recovery for that run**, so
+/// interrupted turns from the previous run are not resumed. Measured on `ops`
+/// 2026-12-07 across 7 boots: 0 occurrences in the 3 boots before the detach,
+/// 4 boots of `Failed to purge` after, and `restart recovery DISABLED` in 3 of
+/// them, the last 30.5 s after its prune warn (exactly the timeout).
+///
+/// The wait is generous because it costs nothing: this leg is the CATCH-UP
+/// sweep for a daemon that never survives 24 h (#842), and its flag is not
+/// consumed until [`SWEEP_WARMUP`] (1800 s), so 180 s still finishes first by
+/// an order of magnitude. A slow profile needs it: `default` took 2m47s to
+/// reach Telegram on a cold disk.
+pub const SUBAGENT_PRUNE_WARMUP: Duration = Duration::from_secs(180);
+
 /// How often the 24 h sweep wakes once it has run (#844).
 ///
 /// This was a bare `86400` at the spawn call site in `cli::ui`, i.e. the
