@@ -45,18 +45,19 @@ fn msg(text: &str) -> QueuedUserMessage {
     }
 }
 
+/// The shape every delivery route in this suite has: it is handed a target and
+/// a queued message and returns nothing. Named so clippy's `type_complexity`
+/// limit does not turn a test helper's signature into a lint failure.
+type RecordingRoute = Arc<dyn Fn(Uuid, QueuedUserMessage) + Send + Sync>;
+
 /// A route that records every text it receives, so a test can assert on the
 /// exact bytes the recipient saw — the framed text, not the original.
-fn recording_route() -> (
-    Arc<dyn Fn(Uuid, QueuedUserMessage) + Send + Sync>,
-    Arc<AtomicUsize>,
-) {
+fn recording_route() -> (RecordingRoute, Arc<AtomicUsize>) {
     let seen = Arc::new(AtomicUsize::new(0));
     let counter = seen.clone();
-    let route: Arc<dyn Fn(Uuid, QueuedUserMessage) + Send + Sync> =
-        Arc::new(move |_id: Uuid, _queued: QueuedUserMessage| {
-            counter.fetch_add(1, Ordering::SeqCst);
-        });
+    let route: RecordingRoute = Arc::new(move |_id: Uuid, _queued: QueuedUserMessage| {
+        counter.fetch_add(1, Ordering::SeqCst);
+    });
     (route, seen)
 }
 
