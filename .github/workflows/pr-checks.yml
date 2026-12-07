@@ -21,8 +21,10 @@ name: PR-lane gates
 
 on:
   push:
-    # Feature branches only. main is covered by fork-trunk-gate.yml and by
-    # --from-main, which reads no gate (see the header).
+    # Feature branches only. main is covered by the carrier
+    # (quick-build-linux.yml, whose linux-amd64 job runs the blocking tests and
+    # whose lint sibling proves clippy+fmt) and by --from-main, which reads no
+    # gate (see the header).
     branches-ignore:
       - main
     # DOCS-ONLY SKIP, mirroring shipchain_docs_only() (oc-ship:982-1007).

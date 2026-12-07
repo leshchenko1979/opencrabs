@@ -242,23 +242,30 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
-          # `ci-target` is DELIBERATELY THE SAME KEY as fork-trunk-gate.yml's
-          # `test` job (change C.2). This job and that one are the same compile
-          # configuration (ci profile, same shipped feature set) and both run on
-          # every landing, so they were compiling the same tree twice, cold.
-          # One shared lineage makes the trunk gate's recompile incremental.
+          # `ci-target` IS THE SHARED KEY, and the ONLY job that SAVES it is
+          # this one on a push to main (see `save-if` below). Before the trunk
+          # gate was retired (2026-12-07) two jobs ran this same compile
+          # configuration on every landing and `ci-target` let the second one
+          # reuse the first's target dir; with the trunk gate gone there is no
+          # second reader, so the key now exists purely to keep the LINEAGE
+          # stable across landings — same key, so each landing restores the
+          # previous one's warm target dir instead of minting a fresh variant.
           #
           # VERIFIED, not assumed: rust-cache v2's config.ts uses `shared-key`
           # INSTEAD OF the job-based key (`if (sharedKey) { key += sharedKey }
-          # else { ...key += GITHUB_JOB }`), so the key no longer contains the
-          # job id. It ALSO hashes every CARGO*/RUST*/CC*/CFLAGS*/CXX*/CMAKE*
-          # env var, so both jobs must present the same values for those or the
-          # hashes diverge and nothing is shared — see the note in
-          # fork-trunk-gate.yml, which sets the same env for exactly that reason.
-          # ONE WRITER: the trunk gate's `test` job. Feature-branch runs
-          # consume; they do not save a second lineage that could evict the
-          # main-lineage entry on a 10 GB shared repo (ceiling reached
-          # 2026-12-06, 12 of 13 entries on dead branches).
+          # else { ...key += GITHUB_JOB }`), so the key does not contain the job
+          # id. It ALSO hashes every CARGO*/RUST*/CC*/CFLAGS*/CXX*/CMAKE* env
+          # var, so any tuning change that lands in the JOB environment mints a
+          # new variant — which is why this job's tuning vars are step-scoped
+          # where they exist.
+          #
+          # ONE WRITER FOR THIS KEY: `linux-amd64`, whose `save-if` below
+          # admits `refs/heads/main` and pull_request. The other two cache users
+          # hold their OWN lineages and cannot evict it — `lint` saves under
+          # `trunk-lint`, and `pr-gates-nextest` declares no `shared-key` at all,
+          # so its key carries its job id. That separation matters on a 10 GB
+          # shared repo (ceiling reached 2026-12-06, 12 of 13 entries on dead
+          # branches).
           # save-if semantics VERIFIED from the action's source (restore.ts):
           # a present-but-false save-if SKIPS SAVING but still RESTORES, so
           # the consumer side of this bargain is intact.
@@ -582,7 +589,26 @@ jobs:
   # `pr-gates-nextest` prefix). The DISPLAY name below is untouched and MUST
   # stay so: it embeds the gated ref and the mode suffix, and tools parse it.
   lint:
-    if: ${{ inputs.mode == 'gate' }}
+    # RUNS IN BOTH MODES (2026-12-07). This job used to be gate-only, and the
+    # separate `fork-trunk-gate.yml` workflow carried the post-merge clippy+fmt
+    # proof on `main`. That workflow is RETIRED: the trunk gate was a second
+    # workflow proving an unfixed sha (a moving-target `push: branches: [main]`
+    # run) while the carrier's `linux-amd64` job proves the sha it BUILDS and
+    # SHIPS. One authoritative run per landing beats two overlapping ones.
+    #
+    # This job is where main's clippy+fmt now live, and it costs NOTHING on the
+    # critical path: it is a SIBLING of `linux-amd64` with no `needs:`, so it
+    # runs CONCURRENTLY with the 23-minute build and lands long before it
+    # (measured ~468 s warm on a PR). Removing a job that runs in parallel is
+    # only ever a saving; adding one is free.
+    #
+    # The DISPLAY NAME is left byte-identical, including the `PR-lane gates`
+    # prefix, even in build mode where no PR is involved. That is deliberate:
+    # oc-gate / oc-ship / oc-fanout all decode the sha with `oc_job_sha()`,
+    # which is name-AGNOSTIC (first 40-hex token), so nothing parses the
+    # prefix — but the day something does, a name that varies by mode is the
+    # trap. A cosmetic misnomer is cheaper than a parser surprise.
+    if: ${{ inputs.mode == 'gate' || inputs.mode == 'build' }}
     name: PR-lane gates (${{ inputs.ref }}${{ inputs.fix && ' — FIX MODE' || inputs.lockregen && ' — LOCK REGEN' || inputs.lockupdate && ' — LOCK UPDATE' || inputs.swap && ' — SWAP MODE' || inputs.fast && ' — FAST' || '' }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -601,10 +627,26 @@ jobs:
     # Actions, which is what makes this an override rather than a wish.
     env:
       RUSTUP_TOOLCHAIN: "1.100.0"
+      # WHICH TREE THIS JOB GATES. Gate mode names a branch (`inputs.ref`,
+      # which pr-checks.yml always sets); build mode names the 40-hex
+      # `source_ref` the carrier is building. Both are the SAME question — "the
+      # tree this run is about" — so they are coalesced once here instead of
+      # `inputs.ref` being read at call sites that are all wrong in build mode.
+      #
+      # MODE IS THE FIRST PREDICATE, and that is not stylistic: `inputs.ref`
+      # declares `default: main`, so `inputs.ref || ...` would resolve to the
+      # STRING `main` on every build-mode call — a dispatch build of a named sha
+      # would then gate whatever main holds instead of the tree being shipped.
+      # (Caught on review of this very edit; the input is never empty, only
+      # irrelevant.)
+      #
+      # `github.sha` is the last fallback and it is the CORRECT one: on a push
+      # that is the landing sha itself, exactly what the build leg proves.
+      GATED_REF: ${{ inputs.mode == 'build' && (inputs.source_ref || github.sha) || inputs.ref || github.sha }}
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: ${{ inputs.ref }}
+          ref: ${{ env.GATED_REF }}
 
       - name: "Guard: lock_pins requires lockupdate"
         # `lock_pins` is read only inside the lock-update step, so pins passed in
@@ -635,8 +677,8 @@ jobs:
       - name: Gate 4 pre-merge — Session-Id trailer on the gated ref
         if: ${{ !inputs.fix && !inputs.lockregen && !inputs.lockupdate }}
         run: |
-          git log -1 --format=%B "${{ inputs.ref }}" | grep -Eq '^Session-Id:[[:space:]]*[0-9a-fA-F-]{36}' \
-            || { echo "GATE 4 PRE-MERGE FAIL: no Session-Id trailer on ${{ inputs.ref }} (attribution is mandatory at landing; amend the commit with --trailer \"Session-Id: <uuid>\")"; exit 1; }
+          git log -1 --format=%B "$GATED_REF" | grep -Eq '^Session-Id:[[:space:]]*[0-9a-fA-F-]{36}' \
+            || { echo "GATE 4 PRE-MERGE FAIL: no Session-Id trailer on $GATED_REF (attribution is mandatory at landing; amend the commit with --trailer \"Session-Id: <uuid>\")"; exit 1; }
 
       - name: Gate 4 mirror — Session-Id trailer on the gated ref (swap mode)
         if: ${{ inputs.swap && !inputs.fix && !inputs.lockregen && !inputs.lockupdate }}
@@ -644,8 +686,8 @@ jobs:
         # a swap-mode RED here equals the build-leg refusal — caught minutes
         # earlier, before a wasted build dispatch.
         run: |
-          git log -1 --format=%B "${{ inputs.ref }}" | grep -Eq '^Session-Id:[[:space:]]*[0-9a-fA-F-]{36}' \
-            || { echo "GATE 4 MIRROR FAIL: no Session-Id trailer on ${{ inputs.ref }} (swap heads must be trailer-signed; for merge heads land an empty trailer-signed marker commit — fleet-directives 2026-09-03)"; exit 1; }
+          git log -1 --format=%B "$GATED_REF" | grep -Eq '^Session-Id:[[:space:]]*[0-9a-fA-F-]{36}' \
+            || { echo "GATE 4 MIRROR FAIL: no Session-Id trailer on $GATED_REF (swap heads must be trailer-signed; for merge heads land an empty trailer-signed marker commit — fleet-directives 2026-09-03)"; exit 1; }
 
       # Toolchain resolved in ONE place — see the TOOLCHAIN DECISION note in the
       # file header. This is the form pr-checks.yml already used, unchanged.
@@ -661,28 +703,30 @@ jobs:
         if: ${{ !inputs.fix }}
         with:
           cache-on-failure: true
-          # ONE CLIPPY LINEAGE, TWO JOBS (2026-12-06). This job and the trunk
-          # gate's `lint` run the BYTE-IDENTICAL command —
+          # ONE CLIPPY LINEAGE, ONE JOB, TWO MODES (2026-12-07). This job runs
+          # in BOTH modes now that the trunk gate is retired, always with the
+          # BYTE-IDENTICAL command —
           # `cargo clippy --locked --lib --bins --tests --benches --all-features
           # -- -D warnings` — on the same rustc (1.100.0), the same features and
-          # the same `[profile.ci]` (dev-derived, `strip = true`), so they
-          # produce the same cargo fingerprint and therefore the same target dir.
-          # PROVEN, not assumed: the live cache inventory showed
-          #   refs/heads/main              v0-rust-trunk-lint-...-87682e61-c1a925b2  855.7 MB
-          #   refs/heads/ci/forge-migration v0-rust-pr-gates-...-87682e61-c1a925b2  855.7 MB
-          # — same env hash, same lock hash, same size; only the shared-key
-          # segment differed. Two keys meant two cold `--all-features` clippy
-          # compiles per landing (measured 897 s on the trunk, 468 s on a PR).
+          # the same `[profile.ci]` (dev-derived, `strip = true`), so both modes
+          # produce the same cargo fingerprint and share one target dir.
           #
-          # WHO WRITES: the trunk gate. It is the only job that runs on `main`,
-          # and GitHub scopes cache writes to the ref — so it is the single
-          # writer, exactly as `ci-target` is. This job RESTORES from the default
-          # branch (platform rule: a run reads its own branch, its base, or the
-          # default) and never writes, which keeps the lineage to one entry
-          # instead of one per feature branch. `save-if` is therefore false here
-          # by construction — this job never runs on `main` — and is spelled as
-          # an expression rather than `false` so the intent survives a future
-          # trigger change.
+          # PROVEN when the two lineages were merged (2026-12-06): the live
+          # cache inventory showed `v0-rust-trunk-lint-...-87682e61-c1a925b2`
+          # (refs/heads/main) and `v0-rust-pr-gates-...-87682e61-c1a925b2`
+          # (a feature branch) at 855.7 MB each — same env hash, same lock hash,
+          # same size; only the shared-key segment differed. Two keys meant two
+          # cold `--all-features` clippy compiles per landing (measured 897 s on
+          # the trunk, 468 s on a PR).
+          #
+          # WHO WRITES: this job, and only on `main` — GitHub scopes cache
+          # writes to the ref, so the landing run is the single writer and every
+          # feature-branch run RESTORES from the default branch without saving a
+          # per-branch entry. Before the merge the trunk gate held that role;
+          # with it retired, build mode on `main` inherits it. Gate-mode runs
+          # never match `refs/heads/main` in practice, but the expression is
+          # spelled out rather than `false` so the intent survives a trigger
+          # change.
           save-if: ${{ github.ref == 'refs/heads/main' }}
           shared-key: trunk-lint
 
