@@ -213,12 +213,19 @@ jobs:
     # post-verify exit 1). Pin the OLDEST image we support; bump it only when
     # the host itself moves.
     runs-on: ubuntu-24.04
-    # 60, NOT 45 (2026-12-06, forge migration). This job now BUILDS AND TESTS:
-    # build 30 + test 15 + doctest 10 = 55 min of declared step caps, and a job
+    # 90, NOT 60 (2026-12-07, factory#338). This job BUILDS AND TESTS:
+    # build 30 + test 45 + doctest 10 = 85 min of declared step caps, and a job
     # cap below their sum means the job clock kills a leg mid-run and archives
     # an empty log (the #331 class). The job cap is the backstop ABOVE the sum,
     # never the primary guard.
-    timeout-minutes: 60
+    #
+    # HISTORY, because this wall has now been wrong twice: it was set to 60 on
+    # 2026-12-06 against a 30+15+10=55 sum, and `fd1a2c049b` raised the test cap
+    # 15 -> 45 the same day WITHOUT re-checking the sum. Its own comment read
+    # "45 stays under the job's 60" — true of the step in isolation, false of
+    # the 85 total. The invariant was written twenty lines above the number
+    # that broke it. Any future change to a step cap MUST re-read this block.
+    timeout-minutes: 90
     steps:
       - name: Sync from origin
         uses: actions/checkout@v5
@@ -447,7 +454,9 @@ jobs:
         # would kill a healthy rate-limit test at the warn threshold).
         # 15 -> 45 (run 47663700916 postmortem): the healthy step ran 15m08s
         # green — eight seconds under the old kill line; any cache-miss run
-        # would have killed a green step. 45 stays under the job's 60.
+        # would have killed a green step. 45 is under the 90m job wall, but
+        # note the sum (30+45+10=85) is what the wall must clear, not this
+        # step alone — that distinction is what factory#338 fixed.
         timeout-minutes: 45
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
