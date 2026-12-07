@@ -17,10 +17,10 @@
 
 /// A single-line, human-readable label for `command`.
 ///
-/// Leading `cd <path>` segments are dropped, every remaining segment is kept,
-/// and segments are joined with `"; "` so nothing can fuse across a break.
-/// Returns an empty string for an empty command; callers supply their own
-/// placeholder.
+/// Leading `cd <path>` segments and leading harness wrappers (`timeout`, `nice`,
+/// `nohup`, `env`) are dropped, every remaining segment is kept, and segments
+/// are joined with `"; "` so nothing can fuse across a break. Returns an empty
+/// string for an empty command; callers supply their own placeholder.
 pub fn command_label(command: &str) -> String {
     label_segments(command).join("; ")
 }
@@ -58,7 +58,187 @@ fn label_segments(command: &str) -> Vec<String> {
         kept = segments.iter().collect();
     }
 
-    kept.iter().map(|s| collapse_whitespace(s)).collect()
+    // A harness wrapper is the same class of preamble as the `cd` and the
+    // leading assignment, and it is worse: it comes first and it is short, so
+    // it wins the label outright (`timeout 120 …`). It cannot be dropped by the
+    // `skip_while` above because it is a PREFIX INSIDE one segment, not a
+    // segment of its own — `timeout 120 python3 -c "…"` splits into a single
+    // segment (#1201).
+    kept.iter()
+        .map(|s| collapse_whitespace(strip_wrapper_prefix(s.as_str())))
+        .collect()
+}
+
+/// Drop a leading run of harness wrappers from ONE segment (#1201).
+///
+/// `timeout [opts] <duration>`, `nice [-n N]`, `nohup`, `env [NAME=value]…`,
+/// repeated (`nohup nice -n 5 timeout 120 cmd`). These say how the command was
+/// run, never what it did, so a label that keeps them spends its whole field on
+/// the harness. Applied per segment, because the wrapper shares a segment with
+/// the command it wraps.
+///
+/// Returns the segment UNCHANGED when stripping would leave it empty: a row
+/// must never render blank, so a bare `timeout 120` still reads as itself.
+fn strip_wrapper_prefix(segment: &str) -> &str {
+    let mut rest = segment.trim_start();
+    let mut stripped = false;
+    while let Some(after) = strip_one_wrapper(rest) {
+        if after.trim().is_empty() {
+            // Nothing but wrappers: the row would go blank, so keep it whole.
+            return segment;
+        }
+        let next = after.trim_start();
+        if next == rest {
+            // No progress (`nice` with a word it cannot classify as its own
+            // argument). Stopping here is what keeps this loop bounded: it runs
+            // on a display path, and a hang there is worse than a wrapper left
+            // in the label.
+            break;
+        }
+        rest = next;
+        stripped = true;
+    }
+    if stripped { rest } else { segment }
+}
+
+/// Strip a single wrapper from the head of `rest`, or `None` when the head is
+/// not a wrapper.
+fn strip_one_wrapper(rest: &str) -> Option<&str> {
+    let (word, after) = split_word(rest)?;
+    match word {
+        "timeout" => strip_timeout(after),
+        "nice" => strip_nice(after),
+        "nohup" => Some(after),
+        // A flag we do not understand (`env -i cmd`) is left whole: the wrapper
+        // may be the only word the row can still read.
+        "env" if after.starts_with('-') => None,
+        "env" => Some(strip_env_assignments(after)),
+        _ => None,
+    }
+}
+
+/// The first whitespace-delimited word of `s` and what follows it, both
+/// trimmed. `None` only for an empty or all-whitespace head.
+fn split_word(s: &str) -> Option<(&str, &str)> {
+    let s = s.trim_start();
+    if s.is_empty() {
+        return None;
+    }
+    match s.find(char::is_whitespace) {
+        Some(i) => Some((&s[..i], s[i..].trim_start())),
+        None => Some((s, "")),
+    }
+}
+
+/// `timeout [-k 5] [-s TERM] [--signal=TERM] <duration> …` — consume the
+/// options, require a duration, and hand back the wrapped command.
+///
+/// The duration is required rather than optional: `timeout --help` and a bare
+/// `timeout` are not wrappers around anything, and stripping them would delete
+/// the command the row is about.
+fn strip_timeout(rest: &str) -> Option<&str> {
+    let mut rest = rest;
+    while let Some((word, after)) = split_word(rest) {
+        if !word.starts_with('-') || word == "-" {
+            break;
+        }
+        // `-k 5` and `-s TERM` carry their value as the next word; the
+        // `--signal=TERM` spelling carries it inside the flag.
+        rest = if takes_value(word) {
+            split_word(after)?.1
+        } else {
+            after
+        };
+    }
+    let (duration, after) = split_word(rest)?;
+    if !is_duration_token(duration) {
+        return None;
+    }
+    Some(after)
+}
+
+/// Does this `timeout` flag consume the following word as its value?
+fn takes_value(flag: &str) -> bool {
+    matches!(flag, "-k" | "-s" | "--kill-after" | "--signal")
+}
+
+/// `120`, `90s`, `5m`, `2h`, `1.5` — a `timeout` duration, and nothing else.
+///
+/// Deliberately strict: `-50` and `2>&1` are not durations, and accepting them
+/// would strip a flag or a redirect as if it were the harness's timeout.
+fn is_duration_token(token: &str) -> bool {
+    let body = token
+        .strip_suffix('s')
+        .or_else(|| token.strip_suffix('m'))
+        .or_else(|| token.strip_suffix('h'))
+        .unwrap_or(token);
+    if body.is_empty() {
+        return false;
+    }
+    let mut dots = 0;
+    let mut digits = 0;
+    for c in body.chars() {
+        if c == '.' {
+            dots += 1;
+            if dots > 1 {
+                return false;
+            }
+        } else if c.is_ascii_digit() {
+            digits += 1;
+        } else {
+            return false;
+        }
+    }
+    digits > 0
+}
+
+/// `nice [-n N] …` or `nice -N …` — consume the adjustment, keep the command.
+///
+/// An adjustment is optional, so bare `nice cmd` is a wrapper too. Any OTHER
+/// flag (`nice --help`) is not: there the wrapper is the whole command, and
+/// stripping it would leave the row describing nothing.
+fn strip_nice(rest: &str) -> Option<&str> {
+    let (word, after) = split_word(rest)?;
+    if word == "-n" || word == "--adjustment" {
+        // The value may itself be missing (`nice -n`): keep the empty tail and
+        // let the caller's blank guard hand back the original segment.
+        return Some(split_word(after).map_or(after, |(_, tail)| tail));
+    }
+    if is_nice_adjustment(word) {
+        return Some(after);
+    }
+    if word.starts_with('-') {
+        return None;
+    }
+    Some(rest)
+}
+
+/// `-5`, `-19` — the short form of `nice`'s adjustment.
+fn is_nice_adjustment(word: &str) -> bool {
+    word.len() > 1 && word.starts_with('-') && word[1..].chars().all(|c| c.is_ascii_digit())
+}
+
+/// `env NAME=value NAME=value …` — consume the assignments, keep the command.
+///
+/// Only well-formed single-word assignments are consumed, so `env A="two
+/// words" cmd` is left whole rather than cut through the quoted value.
+fn strip_env_assignments(rest: &str) -> &str {
+    let mut rest = rest;
+    while let Some((word, after)) = split_word(rest) {
+        let Some((name, value)) = word.split_once('=') else {
+            break;
+        };
+        let quoted = value.starts_with('"') || value.starts_with('\'');
+        if !is_shell_name(name)
+            || value.contains("$(")
+            || value.contains('`')
+            || (quoted && !(value.ends_with('"') || value.ends_with('\'')))
+        {
+            break;
+        }
+        rest = after;
+    }
+    rest
 }
 
 /// Total byte cap for a bash label rendered in a channel flow row (#1135).
@@ -350,21 +530,96 @@ fn ends_token(after: &str) -> bool {
     }
 }
 
-/// R1: keep a segment's command word(s) and its LAST argument.
+/// R1: keep a segment's command word(s) and its LAST MEANINGFUL argument.
 ///
 /// Tail-biased on purpose: a filename or a flag identifies the work, the middle
 /// arguments are usually a path already covered by the segment before.
-fn shorten_segment(segment: &str) -> String {
+///
+/// The tail must be a word that actually says something (#1201). A quoted
+/// payload ends in the closing quote, so taking `words.last()` verbatim put a
+/// bare `'` where the identifying argument belonged: `timeout 120 ssh host
+/// 'docker logs …'` shortened to `timeout 120 … '`, which names neither the
+/// command nor an argument. Punctuation is never the part that identifies the
+/// work, so the tail is the last word carrying a letter or a digit. When no
+/// such word exists the `head … tail` shape has nothing to point at, and the
+/// segment is head-truncated instead of being capped by a quote.
+pub(crate) fn shorten_segment(segment: &str) -> String {
     let words: Vec<&str> = segment.split_whitespace().collect();
     if words.len() <= 3 {
         return segment.to_string();
     }
     let head = words[..2].join(" ");
-    let last = words[words.len() - 1];
-    if words[..2].contains(&last) {
-        return segment.to_string();
+    let tail = words[2..]
+        .iter()
+        .rev()
+        .copied()
+        .map(trim_tail_quote)
+        .find(|w| w.chars().any(char::is_alphanumeric));
+    match tail {
+        Some(last) => {
+            if words[..2].contains(&last) {
+                // The tail repeats the head, so `head … tail` would show the
+                // same token twice and still hide the middle.
+                return segment.to_string();
+            }
+            format!("{} … {}", head, last)
+        }
+        // Only punctuation after the head: nothing to point the tail at.
+        None => head_truncate(&words),
     }
-    format!("{} … {}", head, last)
+}
+
+/// Drop the closing QUOTE a quoted payload leaves on its last word (#1201).
+///
+/// `-50'` and `/srv"` carry the quote that closed the argument; a label's last
+/// glyph should be part of the argument, not the syntax around it. Only quotes
+/// are removed — never `)`, `]` or `>` — because a bracket or a redirect can be
+/// part of the argument itself (`print(sys.argv)`, `2>&1`), and cutting one
+/// would leave a tail that reads as broken.
+fn trim_tail_quote(word: &str) -> &str {
+    word.trim_end_matches(['\'', '"'])
+}
+
+/// Byte budget for a head-truncated segment: enough for a command word and one
+/// or two arguments, which is what the cap ladder's rung is for.
+const HEAD_TRUNCATE_BUDGET: usize = 60;
+
+/// Keep a segment's leading words up to a byte budget, marking the cut with `…`.
+///
+/// The fallback for a segment whose every word past the head is punctuation
+/// (#1201). `head … <quote>` would claim an argument exists and then show a
+/// quote instead, which is worse than an honest cut, so the cut is shown for
+/// what it is.
+fn head_truncate(words: &[&str]) -> String {
+    const MARK: &str = " …";
+    // A trailing quote carries no information; dropping it first means the
+    // marker is what ends the label, never a stray `'`.
+    let mut end = words.len();
+    while end > 1 && !words[end - 1].chars().any(char::is_alphanumeric) {
+        end -= 1;
+    }
+    let mut kept: Vec<&str> = Vec::new();
+    let mut len = 0usize;
+    for &w in &words[..end] {
+        let add = if kept.is_empty() {
+            w.len()
+        } else {
+            w.len() + 1
+        };
+        // The marker is paid for out of the same budget, so the result is a
+        // real truncation rather than the whole segment plus a dot.
+        if !kept.is_empty() && len + add + MARK.len() > HEAD_TRUNCATE_BUDGET {
+            break;
+        }
+        len += add;
+        kept.push(w);
+    }
+    if kept.is_empty() {
+        // A single word wider than the whole budget: hand it back whole and let
+        // the ladder clip it, rather than cutting through the token here.
+        return words[0].to_string();
+    }
+    format!("{}{}", kept.join(" "), MARK)
 }
 
 /// R0: remove the parts of a segment that describe delivery, not the work.

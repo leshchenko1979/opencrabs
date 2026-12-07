@@ -10,7 +10,9 @@
 //!
 //! Fixtures use a synthetic home path and carry no user identifiers.
 
-use crate::utils::command_label::{BASH_LABEL_CAP, bash_flow_label, command_label};
+use crate::utils::command_label::{
+    BASH_LABEL_CAP, bash_flow_label, command_label, shorten_segment,
+};
 
 /// The observed shape: enter the directory, then run the real work, separated
 /// by a newline rather than `&&`.
@@ -411,5 +413,257 @@ fn status_source_keeps_the_comment_the_hint_cannot() {
     assert_ne!(
         hint, raw,
         "the hint and the status source must not collapse into one path"
+    );
+}
+
+// ── #1201: the `timeout` wrapper and a closing quote must not eat the row ──
+//
+// Two faults, one row. `timeout 120 ssh host '…'` is ONE segment (the wrapper
+// shares the segment with the command it wraps), so a `skip_while` over
+// segments cannot drop it: `label_segments` needs a per-segment prefix strip.
+// And `shorten_segment` took `words.last()` verbatim, which for a quoted
+// payload is the closing quote — so R1 emitted `timeout 120 … '`, the wrapper
+// plus punctuation with the whole command deleted.
+
+/// The exact shape from the report (2026-12-07): a harness-wrapped ssh call
+/// whose payload is quoted, so the segment's last word is the closing quote.
+const FLOW_TIMEOUT_SSH: &str =
+    "timeout 120 ssh agents-old 'docker logs miidas-manager --since 2h | tail -50'";
+
+/// The last whitespace-separated token of a label, or "" for an empty one.
+fn tail_token(label: &str) -> &str {
+    label.split_whitespace().next_back().unwrap_or("")
+}
+
+#[test]
+fn flow_label_drops_a_timeout_wrapper() {
+    let out = bash_flow_label(FLOW_TIMEOUT_SSH, BASH_LABEL_CAP);
+    assert!(
+        !out.starts_with("timeout"),
+        "the wrapper must not lead the row, got: {out:?}"
+    );
+    assert!(
+        out.contains("ssh agents-old"),
+        "the command under the wrapper must survive, got: {out:?}"
+    );
+    // The reported tail was a bare quote: `timeout 120 … "'"`.
+    assert_ne!(
+        tail_token(&out),
+        "'",
+        "the row must not end on a bare quote, got: {out:?}"
+    );
+    assert!(
+        tail_token(&out).chars().any(char::is_alphanumeric),
+        "the tail must be a recognizable token, got: {out:?}"
+    );
+}
+
+/// The real production path (#1201): `tool_context_hint` is what the flow row
+/// renders, and it was the surface the owner saw `timeout 120 … "'"` on. Testing
+/// `bash_flow_label` alone would leave the hint's own arm uncovered.
+#[test]
+fn the_flow_hint_row_names_the_work_not_the_wrapper() {
+    let input = serde_json::json!({ "command": FLOW_TIMEOUT_SSH });
+    let hint = crate::utils::tool_context_hint("bash", &input);
+    assert!(
+        !hint.starts_with("timeout"),
+        "the row must not open with the harness, got: {hint:?}"
+    );
+    assert!(
+        hint.contains("ssh agents-old"),
+        "the row must name the wrapped command, got: {hint:?}"
+    );
+    // R0 keeps the command verbatim, so its tail may be `-50'` — that is the
+    // real argument. What must never appear is a tail that is NOTHING BUT the
+    // quote, which is what R1 used to emit.
+    assert_ne!(
+        tail_token(&hint),
+        "'",
+        "the row ends on a bare quote: {hint:?}"
+    );
+    assert_ne!(
+        tail_token(&hint),
+        "\"",
+        "the row ends on a bare quote: {hint:?}"
+    );
+    assert!(
+        tail_token(&hint).chars().any(char::is_alphanumeric),
+        "the row's tail must name an argument, got: {hint:?}"
+    );
+}
+
+#[test]
+fn flow_label_r1_keeps_an_alphanumeric_tail_not_the_quote() {
+    // Force R1 by capping below the R0 length: this is the rung that produced
+    // `timeout 120 … '`. Both faults are exercised at once — the wrapper is
+    // gone from the head and the tail is the argument, not the quote.
+    let out = bash_flow_label(FLOW_TIMEOUT_SSH, 40);
+    assert!(
+        out.starts_with("ssh agents-old"),
+        "R1 must lead with the wrapped command, got: {out:?}"
+    );
+    assert!(
+        !out.contains("timeout"),
+        "the wrapper must be stripped before R1 runs, got: {out:?}"
+    );
+    assert!(
+        !out.ends_with('\'') && !out.ends_with('"'),
+        "R1 must not end on a quote, got: {out:?}"
+    );
+    assert!(
+        tail_token(&out).chars().any(char::is_alphanumeric),
+        "R1's tail must name an argument, got: {out:?}"
+    );
+    assert!(out.len() <= 40, "R1 exceeded its cap: {out:?}");
+}
+
+#[test]
+fn every_wrapper_in_a_run_is_stripped() {
+    // `nohup nice -n 5 timeout 90 …` is four words of harness before the work,
+    // and each is a wrapper in its own right. Stripping only the outermost one
+    // would leave `nice -n 5 …` and still hide the command.
+    let out = bash_flow_label(
+        "nohup nice -n 5 timeout 90 python3 -c \"print(1)\"",
+        BASH_LABEL_CAP,
+    );
+    assert!(
+        out.starts_with("python3"),
+        "every wrapper must be stripped, got: {out:?}"
+    );
+    for wrapper in ["nohup", "nice", "timeout"] {
+        assert!(
+            !out.contains(wrapper),
+            "wrapper {wrapper:?} survived: {out:?}"
+        );
+    }
+}
+
+#[test]
+fn a_wrapper_with_flags_and_a_unit_duration_is_stripped() {
+    // `-k 5` takes a value, `--signal=TERM` carries it inline, and `5m` is a
+    // duration with a unit suffix. A strip that only understood `timeout <n>`
+    // would leave all three in the row.
+    for cmd in [
+        "timeout -k 5 120 cargo test --lib --all-features",
+        "timeout --signal=TERM 90s cargo test --lib --all-features",
+        "timeout -s KILL 1.5m cargo test --lib --all-features",
+        "nice -5 cargo test --lib --all-features",
+        "env RUST_LOG=debug RUST_BACKTRACE=1 cargo test --lib --all-features",
+    ] {
+        let out = command_label(cmd);
+        assert!(
+            out.starts_with("cargo test"),
+            "wrapper survived in {cmd:?}: {out:?}"
+        );
+    }
+}
+
+#[test]
+fn a_segment_that_is_only_a_wrapper_still_renders() {
+    // Stripping this leaves nothing at all, and a blank row reads as broken.
+    // The wrapper is the whole command, so it stays as itself.
+    for cmd in ["timeout 120", "nohup", "nice -n 5", "env FOO=1"] {
+        let out = bash_flow_label(cmd, BASH_LABEL_CAP);
+        assert!(
+            !out.is_empty(),
+            "a wrapper-only command rendered blank: {cmd:?}"
+        );
+        let tui = command_label(cmd);
+        assert!(!tui.is_empty(), "the TUI label rendered blank: {cmd:?}");
+    }
+    assert_eq!(
+        bash_flow_label("timeout 120", BASH_LABEL_CAP),
+        "timeout 120"
+    );
+}
+
+#[test]
+fn a_wrapper_word_inside_the_command_is_not_a_wrapper() {
+    // Only a LEADING wrapper is preamble. `cargo test timeout` runs cargo, and
+    // `timeout` there is an argument — stripping it would rename the command.
+    assert_eq!(command_label("cargo test timeout"), "cargo test timeout");
+    assert_eq!(
+        command_label("grep -n timeout src/lib.rs"),
+        "grep -n timeout src/lib.rs"
+    );
+    // `timeout` with no duration is not wrapping anything: `timeout --help`
+    // asks for help, so nothing may be dropped.
+    assert_eq!(command_label("timeout --help"), "timeout --help");
+}
+
+#[test]
+fn shorten_segment_never_tails_on_punctuation() {
+    // The R1 defect in isolation. Every one of these ends in punctuation, and
+    // every one has a recognizable word before it, so the tail must be that
+    // word rather than the quote.
+    // Every case carries MORE THAN THREE words on purpose: `shorten_segment`
+    // hands a segment of three words or fewer back whole, which is the right
+    // call — nothing was shortened, so nothing was replaced by a quote.
+    let cases: [&str; 5] = [
+        "timeout 120 ssh agents-old 'docker logs miidas-manager'",
+        "bash -c \"cargo test --lib --all-features\"",
+        "sh -c 'git log --oneline -1'",
+        "python3 -c \"print('done')\" --verbose",
+        "docker exec api sh -c \"ls -la /srv\"",
+    ];
+    for seg in cases {
+        let out = shorten_segment(seg);
+        assert!(
+            !out.ends_with('\'') && !out.ends_with('"'),
+            "shorten_segment ended on a quote for {seg:?}: {out:?}"
+        );
+        assert!(
+            tail_token(&out).chars().any(char::is_alphanumeric),
+            "shorten_segment's tail names nothing for {seg:?}: {out:?}"
+        );
+    }
+}
+
+#[test]
+fn shorten_segment_head_truncates_when_no_word_names_anything() {
+    // Nothing after the head carries a letter or a digit, so `head … tail` has
+    // no tail to point at. The cut is shown for what it is instead of claiming
+    // an argument exists and then showing a quote.
+    let out = shorten_segment("foo bar -- | ' )");
+    assert!(
+        !out.ends_with('\'') && !out.ends_with('"'),
+        "a punctuation-only tail must not become the label's end: {out:?}"
+    );
+    assert!(
+        out.ends_with('…'),
+        "a head-truncated segment must mark its cut: {out:?}"
+    );
+}
+
+#[test]
+fn shorten_segment_still_keeps_the_head_and_a_duplicate_guard() {
+    // The behaviour the rung was built for is unchanged: head words, an
+    // ellipsis, the identifying argument.
+    assert_eq!(
+        shorten_segment("cargo test --lib --all-features --no-fail-fast"),
+        "cargo test … --no-fail-fast"
+    );
+    // A tail that repeats one of the head words would show the same token twice
+    // and hide the middle, so the segment is left whole.
+    assert_eq!(
+        shorten_segment("git push origin git"),
+        "git push origin git"
+    );
+}
+
+#[test]
+fn the_timeout_strip_does_not_change_the_status_source() {
+    // #488 reads `#` comments out of the redacted command verbatim. The wrapper
+    // strip is display-only and must not reach that path.
+    let cmd = "timeout 120 ssh agents-old 'docker logs miidas-manager --since 2h' 2>&1\n# --- step two ---\ngit log --oneline -1";
+    let input = serde_json::json!({ "command": cmd });
+    let raw = crate::utils::tool_status_source("bash", &input);
+    assert!(
+        raw.contains("timeout 120 ssh agents-old"),
+        "the status source must stay verbatim, got: {raw:?}"
+    );
+    assert!(
+        raw.contains("# --- step two ---"),
+        "the status source must keep the comment, got: {raw:?}"
     );
 }
