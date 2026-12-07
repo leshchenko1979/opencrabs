@@ -195,211 +195,6 @@ jobs:
           git log -1 --format=%B "${{ inputs.source_ref }}" | grep -Eq '^Session-Id:[[:space:]]*[0-9a-fA-F-]{36}' \
             || { echo "GATE SIGNATURE FAIL: no Session-Id trailer on ${{ inputs.source_ref }} (attribution mandatory)"; exit 1; }
 
-      - name: Gate 5 TIMEOUT INVARIANT — job wall is not below the sum of its own step caps
-        # The #331/#338 class, third instance: a job declares `timeout-minutes: W`
-        # while its steps declare caps summing to S > W. The job clock then kills a leg
-        # mid-run and archives an EMPTY log, so the failure reads as a plain RED with
-        # nothing to diagnose. History: factory#311 (trunk gate, 45 below its own steps),
-        # factory#331 (the general class), factory#338 (linux-amd64 60 vs 30+45+10=85 —
-        # the instance fixed on fix/338-job-wall, 361a60a46). This is the GUARD.
-        #
-        # WHICH STEPS COUNT AS BUDGET CONSUMERS — stated, not left implicit: EVERY
-        # step-level `timeout-minutes:` in the job's `steps:` block is summed, with no
-        # exclusions. A step carrying `continue-on-error: true` still occupies the job
-        # clock for its full cap on the path where it does NOT error, and an
-        # `if:`-guarded step still occupies it whenever the condition holds, so neither
-        # is safe to subtract. This is also the definition the invariant is stated with
-        # at this file's `linux-amd64` wall comment ("build 30 + test 15 + doctest 10 =
-        # 55 min of declared step caps"): it sums the steps unconditionally, so the
-        # guard measures the same quantity the prose claims to.
-        #
-        # PER-JOB PAIRING, NEVER A FLAT FILE-WIDE MAX. Each job's wall is compared
-        # against the sum of THAT JOB's own caps. A flat comparison — max(wall) over the
-        # tree vs total(caps) over the tree — is wrong in BOTH directions here: against
-        # the pre-fix blob it compares 60 vs 165, against the FIXED blob 90 vs 165, so it
-        # flags the fixed tree too and cannot pass its own discrimination test. Per-job
-        # gives linux-amd64 on the pre-fix blob and nothing on the fixed one.
-        #
-        # PARSED WITH `re`, NOT PyYAML: the runner may not have PyYAML, and the shape we
-        # need is only two keys at fixed indentation. A 4-space `timeout-minutes:` is
-        # job-level, an 8-space one is step-level. THE JOB WALK IS ANCHORED TO A
-        # TOP-LEVEL `jobs:`, never a flat 2-space regex: `^  [a-z0-9_-]+:$` also matches
-        # `workflow_call:` at this file's line 38, a trigger under `on:` and not a job,
-        # which would invent a phantom job with no wall and either crash on the null or
-        # silently skip it. Caps are counted ONLY inside a job's `steps:` block and
-        # reset at every job boundary, so a `services:` cap or a deeper-nested key is
-        # never miscounted into the job being measured.
-        #
-        # KNOWN COUPLED SURFACE, deliberately NOT fixed here: `tools/harvest/oc-gate:3265`
-        # derives its cancel budget as a flat file-wide max
-        # (`sed ... timeout-minutes ... | sort -n | tail -1`) under a comment stating
-        # "The timeout is per-job and per-workflow" — the INTENT is per-job, the CODE is
-        # the flat max, i.e. this same defect class sitting in this same tree. tools/ is
-        # TOOLSMITH's surface and the discrepancy is already reported to them, so this
-        # gate cites it and does not edit it.
-        #
-        # TWO BUILT-IN CONTROLS, because "no violation" is worthless if the code cannot
-        # produce one. (1) MUTATION CONTROL: the same scan() runs over two generated
-        # fixtures, one with a planted violation (wall 10 < 5+10) and one clean
-        # (wall 30 >= 5+10); if the planted one is not reported, the guard is BLIND and
-        # fails. (2) POSITIVE CONTROL: fewer than 3 real jobs measured fails the gate,
-        # because a parser matching nothing also reports a vacuous zero that is
-        # indistinguishable from a clean tree.
-        run: |
-          python3 - <<'GATE5_PY' || { echo "GATE TIMEOUT FAIL: a job wall is below the sum of its own step caps — the job clock would kill a leg mid-run and archive an empty log (#331/#338)"; exit 1; }
-          import glob, os, re, sys, tempfile
-
-          # A 4-space `timeout-minutes:` is the JOB wall; an 8-space one is a STEP cap.
-          WALL = re.compile(r'^ {4}timeout-minutes:\s*(\d+)\s*(#.*)?$')
-          CAP = re.compile(r'^ {8}timeout-minutes:\s*(\d+)\s*(#.*)?$')
-          # A job header is a 2-space key, but ONLY inside a top-level `jobs:` block.
-          JOB = re.compile(r'^ {2}["\']?([A-Za-z0-9_.-]+)["\']?:\s*$')
-          KEY = re.compile(r'^ {4}["\']?([A-Za-z0-9_.-]+)["\']?:\s*(#.*)?$')
-
-
-          def parse(path):
-              jobs, cur, in_jobs, in_steps = [], None, False, False
-              with open(path, encoding='utf-8', errors='replace') as fh:
-                  for raw in fh:
-                      line = raw.rstrip('\n')
-                      if not line.strip() or line.lstrip().startswith('#'):
-                          continue
-                      if line[0] not in ' \t':
-                          if cur:
-                              jobs.append(cur)
-                              cur = None
-                          in_jobs = line.strip() == 'jobs:'
-                          in_steps = False
-                          continue
-                      if not in_jobs:
-                          continue
-                      m = JOB.match(line)
-                      if m:
-                          if cur:
-                              jobs.append(cur)
-                          cur = {'job': m.group(1), 'wall': None, 'caps': [], 'steps': False}
-                          in_steps = False
-                          continue
-                      if cur is None:
-                          continue
-                      w = WALL.match(line)
-                      if w:
-                          cur['wall'] = int(w.group(1))
-                          continue
-                      if in_steps:
-                          c = CAP.match(line)
-                          if c:
-                              cur['caps'].append(int(c.group(1)))
-                          continue
-                      k = KEY.match(line)
-                      if k and k.group(1) == 'steps':
-                          cur['steps'] = in_steps = True
-              if cur:
-                  jobs.append(cur)
-              return jobs
-
-
-          def scan(root):
-              files = sorted(glob.glob(os.path.join(root, '.github/workflows/*.yml')) +
-                             glob.glob(os.path.join(root, '.github/workflows/*.yaml')))
-              measured, bad = 0, []
-              for f in files:
-                  rel = os.path.relpath(f, root)
-                  for j in parse(f):
-                      if j['wall'] is None or not j['steps'] or not j['caps']:
-                          continue
-                      measured += 1
-                      total = sum(j['caps'])
-                      if total > j['wall']:
-                          bad.append((rel, j['job'], j['wall'], total, j['caps']))
-              return len(files), measured, bad
-
-
-          # MUTATION CONTROL. The guard's own claim ("no violation") is only worth
-          # something if the same code reports a violation when one is PLANTED. These two
-          # fixtures are parsed by the same scan() as the real tree: one is a wall below
-          # its caps, one is a wall above them. A guard that passes the first is blind.
-          FIXTURE_BAD = """name: fixture
-          on: push
-          jobs:
-            walljob:
-              runs-on: ubuntu-latest
-              timeout-minutes: 10
-              steps:
-                - name: a
-                  timeout-minutes: 5
-                - name: b
-                  timeout-minutes: 10
-          """
-
-          FIXTURE_OK = """name: fixture
-          on: push
-          jobs:
-            walljob:
-              runs-on: ubuntu-latest
-              timeout-minutes: 30
-              steps:
-                - name: a
-                  timeout-minutes: 5
-                - name: b
-                  timeout-minutes: 10
-          """
-
-
-          def fixture(text):
-              root = tempfile.mkdtemp(prefix='gate5-')
-              d = os.path.join(root, '.github', 'workflows')
-              os.makedirs(d)
-              with open(os.path.join(d, 'fixture.yml'), 'w', encoding='utf-8') as fh:
-                  fh.write(text)
-              return root
-
-
-          def selftest():
-              _, measured, bad = scan(fixture(FIXTURE_BAD))
-              if len(bad) != 1 or bad[0][1] != 'walljob' or bad[0][2] != 10 or bad[0][3] != 15:
-                  print('SELFTEST FAIL: planted violation (walljob 10 < 5+10) not reported; '
-                        'measured=%d bad=%r -- the guard is BLIND' % (measured, bad))
-                  return 1
-              print('SELFTEST OK: planted violation detected -> job=%s wall=%d sum=%d caps=%s'
-                    % (bad[0][1], bad[0][2], bad[0][3], '+'.join(str(c) for c in bad[0][4])))
-              _, measured, bad = scan(fixture(FIXTURE_OK))
-              if measured != 1 or bad:
-                  print('SELFTEST FAIL: clean fixture (walljob 30 >= 5+10) not clean; '
-                        'measured=%d bad=%r' % (measured, bad))
-                  return 1
-              print('SELFTEST OK: clean fixture reports none (measured=%d)' % measured)
-              return 0
-
-
-          def main(root):
-              rc = selftest()
-              if rc:
-                  return rc
-              nfiles, measured, bad = scan(root)
-              if nfiles == 0:
-                  print('ERROR: no workflow files under %s/.github/workflows' % root)
-                  return 2
-              print('MEASURED %d job(s) with a job wall AND step caps, across %d workflow file(s)'
-                    % (measured, nfiles))
-              if measured < 3:
-                  print('POSITIVE-CONTROL FAIL: only %d qualifying job(s) parsed, need >= 3; '
-                        'a parser that matches nothing reports a vacuous zero' % measured)
-                  return 3
-              for rel, job, wall, total, caps in bad:
-                  print('VIOLATION %s job=%s wall=%d sum=%d caps=%s'
-                        % (rel, job, wall, total, '+'.join(str(c) for c in caps)))
-              if bad:
-                  print('GATE TIMEOUT FAIL: %d job wall(s) below the sum of their own step caps'
-                        % len(bad))
-                  return 1
-              print('OK: no job wall is below the sum of its own step caps')
-              return 0
-
-
-          sys.exit(main(sys.argv[1] if len(sys.argv) > 1 else '.'))
-          GATE5_PY
-
   # JOB ID `linux-amd64` (2026-11-22, was `build`). The DISPLAY name below is
   # untouched: external tools parse it. `shared-key: build` on the cache step
   # keeps the `v0-rust-build-…` key, so the rename orphans no warm entry (the
@@ -902,6 +697,211 @@ jobs:
         run: |
           git log -1 --format=%B "$GATED_REF" | grep -Eq '^Session-Id:[[:space:]]*[0-9a-fA-F-]{36}' \
             || { echo "GATE 4 MIRROR FAIL: no Session-Id trailer on $GATED_REF (swap heads must be trailer-signed; for merge heads land an empty trailer-signed marker commit — fleet-directives 2026-09-03)"; exit 1; }
+
+      - name: Gate 5 TIMEOUT INVARIANT — job wall is not below the sum of its own step caps
+        # The #331/#338 class, third instance: a job declares `timeout-minutes: W`
+        # while its steps declare caps summing to S > W. The job clock then kills a leg
+        # mid-run and archives an EMPTY log, so the failure reads as a plain RED with
+        # nothing to diagnose. History: factory#311 (trunk gate, 45 below its own steps),
+        # factory#331 (the general class), factory#338 (linux-amd64 60 vs 30+45+10=85 —
+        # the instance fixed on fix/338-job-wall, 361a60a46). This is the GUARD.
+        #
+        # WHICH STEPS COUNT AS BUDGET CONSUMERS — stated, not left implicit: EVERY
+        # step-level `timeout-minutes:` in the job's `steps:` block is summed, with no
+        # exclusions. A step carrying `continue-on-error: true` still occupies the job
+        # clock for its full cap on the path where it does NOT error, and an
+        # `if:`-guarded step still occupies it whenever the condition holds, so neither
+        # is safe to subtract. This is also the definition the invariant is stated with
+        # at this file's `linux-amd64` wall comment ("build 30 + test 15 + doctest 10 =
+        # 55 min of declared step caps"): it sums the steps unconditionally, so the
+        # guard measures the same quantity the prose claims to.
+        #
+        # PER-JOB PAIRING, NEVER A FLAT FILE-WIDE MAX. Each job's wall is compared
+        # against the sum of THAT JOB's own caps. A flat comparison — max(wall) over the
+        # tree vs total(caps) over the tree — is wrong in BOTH directions here: against
+        # the pre-fix blob it compares 60 vs 165, against the FIXED blob 90 vs 165, so it
+        # flags the fixed tree too and cannot pass its own discrimination test. Per-job
+        # gives linux-amd64 on the pre-fix blob and nothing on the fixed one.
+        #
+        # PARSED WITH `re`, NOT PyYAML: the runner may not have PyYAML, and the shape we
+        # need is only two keys at fixed indentation. A 4-space `timeout-minutes:` is
+        # job-level, an 8-space one is step-level. THE JOB WALK IS ANCHORED TO A
+        # TOP-LEVEL `jobs:`, never a flat 2-space regex: `^  [a-z0-9_-]+:$` also matches
+        # `workflow_call:` at this file's line 38, a trigger under `on:` and not a job,
+        # which would invent a phantom job with no wall and either crash on the null or
+        # silently skip it. Caps are counted ONLY inside a job's `steps:` block and
+        # reset at every job boundary, so a `services:` cap or a deeper-nested key is
+        # never miscounted into the job being measured.
+        #
+        # KNOWN COUPLED SURFACE, deliberately NOT fixed here: `tools/harvest/oc-gate:3265`
+        # derives its cancel budget as a flat file-wide max
+        # (`sed ... timeout-minutes ... | sort -n | tail -1`) under a comment stating
+        # "The timeout is per-job and per-workflow" — the INTENT is per-job, the CODE is
+        # the flat max, i.e. this same defect class sitting in this same tree. tools/ is
+        # TOOLSMITH's surface and the discrepancy is already reported to them, so this
+        # gate cites it and does not edit it.
+        #
+        # TWO BUILT-IN CONTROLS, because "no violation" is worthless if the code cannot
+        # produce one. (1) MUTATION CONTROL: the same scan() runs over two generated
+        # fixtures, one with a planted violation (wall 10 < 5+10) and one clean
+        # (wall 30 >= 5+10); if the planted one is not reported, the guard is BLIND and
+        # fails. (2) POSITIVE CONTROL: fewer than 3 real jobs measured fails the gate,
+        # because a parser matching nothing also reports a vacuous zero that is
+        # indistinguishable from a clean tree.
+        run: |
+          python3 - <<'GATE5_PY' || { echo "GATE TIMEOUT FAIL: a job wall is below the sum of its own step caps — the job clock would kill a leg mid-run and archive an empty log (#331/#338)"; exit 1; }
+          import glob, os, re, sys, tempfile
+
+          # A 4-space `timeout-minutes:` is the JOB wall; an 8-space one is a STEP cap.
+          WALL = re.compile(r'^ {4}timeout-minutes:\s*(\d+)\s*(#.*)?$')
+          CAP = re.compile(r'^ {8}timeout-minutes:\s*(\d+)\s*(#.*)?$')
+          # A job header is a 2-space key, but ONLY inside a top-level `jobs:` block.
+          JOB = re.compile(r'^ {2}["\']?([A-Za-z0-9_.-]+)["\']?:\s*$')
+          KEY = re.compile(r'^ {4}["\']?([A-Za-z0-9_.-]+)["\']?:\s*(#.*)?$')
+
+
+          def parse(path):
+              jobs, cur, in_jobs, in_steps = [], None, False, False
+              with open(path, encoding='utf-8', errors='replace') as fh:
+                  for raw in fh:
+                      line = raw.rstrip('\n')
+                      if not line.strip() or line.lstrip().startswith('#'):
+                          continue
+                      if line[0] not in ' \t':
+                          if cur:
+                              jobs.append(cur)
+                              cur = None
+                          in_jobs = line.strip() == 'jobs:'
+                          in_steps = False
+                          continue
+                      if not in_jobs:
+                          continue
+                      m = JOB.match(line)
+                      if m:
+                          if cur:
+                              jobs.append(cur)
+                          cur = {'job': m.group(1), 'wall': None, 'caps': [], 'steps': False}
+                          in_steps = False
+                          continue
+                      if cur is None:
+                          continue
+                      w = WALL.match(line)
+                      if w:
+                          cur['wall'] = int(w.group(1))
+                          continue
+                      if in_steps:
+                          c = CAP.match(line)
+                          if c:
+                              cur['caps'].append(int(c.group(1)))
+                          continue
+                      k = KEY.match(line)
+                      if k and k.group(1) == 'steps':
+                          cur['steps'] = in_steps = True
+              if cur:
+                  jobs.append(cur)
+              return jobs
+
+
+          def scan(root):
+              files = sorted(glob.glob(os.path.join(root, '.github/workflows/*.yml')) +
+                             glob.glob(os.path.join(root, '.github/workflows/*.yaml')))
+              measured, bad = 0, []
+              for f in files:
+                  rel = os.path.relpath(f, root)
+                  for j in parse(f):
+                      if j['wall'] is None or not j['steps'] or not j['caps']:
+                          continue
+                      measured += 1
+                      total = sum(j['caps'])
+                      if total > j['wall']:
+                          bad.append((rel, j['job'], j['wall'], total, j['caps']))
+              return len(files), measured, bad
+
+
+          # MUTATION CONTROL. The guard's own claim ("no violation") is only worth
+          # something if the same code reports a violation when one is PLANTED. These two
+          # fixtures are parsed by the same scan() as the real tree: one is a wall below
+          # its caps, one is a wall above them. A guard that passes the first is blind.
+          FIXTURE_BAD = """name: fixture
+          on: push
+          jobs:
+            walljob:
+              runs-on: ubuntu-latest
+              timeout-minutes: 10
+              steps:
+                - name: a
+                  timeout-minutes: 5
+                - name: b
+                  timeout-minutes: 10
+          """
+
+          FIXTURE_OK = """name: fixture
+          on: push
+          jobs:
+            walljob:
+              runs-on: ubuntu-latest
+              timeout-minutes: 30
+              steps:
+                - name: a
+                  timeout-minutes: 5
+                - name: b
+                  timeout-minutes: 10
+          """
+
+
+          def fixture(text):
+              root = tempfile.mkdtemp(prefix='gate5-')
+              d = os.path.join(root, '.github', 'workflows')
+              os.makedirs(d)
+              with open(os.path.join(d, 'fixture.yml'), 'w', encoding='utf-8') as fh:
+                  fh.write(text)
+              return root
+
+
+          def selftest():
+              _, measured, bad = scan(fixture(FIXTURE_BAD))
+              if len(bad) != 1 or bad[0][1] != 'walljob' or bad[0][2] != 10 or bad[0][3] != 15:
+                  print('SELFTEST FAIL: planted violation (walljob 10 < 5+10) not reported; '
+                        'measured=%d bad=%r -- the guard is BLIND' % (measured, bad))
+                  return 1
+              print('SELFTEST OK: planted violation detected -> job=%s wall=%d sum=%d caps=%s'
+                    % (bad[0][1], bad[0][2], bad[0][3], '+'.join(str(c) for c in bad[0][4])))
+              _, measured, bad = scan(fixture(FIXTURE_OK))
+              if measured != 1 or bad:
+                  print('SELFTEST FAIL: clean fixture (walljob 30 >= 5+10) not clean; '
+                        'measured=%d bad=%r' % (measured, bad))
+                  return 1
+              print('SELFTEST OK: clean fixture reports none (measured=%d)' % measured)
+              return 0
+
+
+          def main(root):
+              rc = selftest()
+              if rc:
+                  return rc
+              nfiles, measured, bad = scan(root)
+              if nfiles == 0:
+                  print('ERROR: no workflow files under %s/.github/workflows' % root)
+                  return 2
+              print('MEASURED %d job(s) with a job wall AND step caps, across %d workflow file(s)'
+                    % (measured, nfiles))
+              if measured < 3:
+                  print('POSITIVE-CONTROL FAIL: only %d qualifying job(s) parsed, need >= 3; '
+                        'a parser that matches nothing reports a vacuous zero' % measured)
+                  return 3
+              for rel, job, wall, total, caps in bad:
+                  print('VIOLATION %s job=%s wall=%d sum=%d caps=%s'
+                        % (rel, job, wall, total, '+'.join(str(c) for c in caps)))
+              if bad:
+                  print('GATE TIMEOUT FAIL: %d job wall(s) below the sum of their own step caps'
+                        % len(bad))
+                  return 1
+              print('OK: no job wall is below the sum of its own step caps')
+              return 0
+
+
+          sys.exit(main(sys.argv[1] if len(sys.argv) > 1 else '.'))
+          GATE5_PY
 
       # Toolchain resolved in ONE place — see the TOOLCHAIN DECISION note in the
       # file header. This is the form pr-checks.yml already used, unchanged.
