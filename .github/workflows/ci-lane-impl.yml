@@ -515,6 +515,19 @@ jobs:
           # is VACUOUS, not fast; a 300 s leg with results is a real compile.
           DOCTEST_RESULTS=$(grep -Ec '^(test result|running [0-9]+ tests)' /tmp/forge-doctest.log || true)
           DOCTEST_BYTES=$(wc -c < /tmp/forge-doctest.log || true)
+          # DOCTEST_RESULTS counts LINES, not tests: a vacuous run prints
+          # "running 0 tests" + "test result: ok. 0 passed" and scores 2, exactly
+          # like a real run of 42 -- measured live on 2026-12-08, both scored 2.
+          # So the counts are summed here. DOCTEST_RAN is the vacuity signal: 0
+          # means rustdoc compiled no doc examples at all. IGNORED and FAILED
+          # are broken out because RAN=6 PASSED=3 alone cannot say whether the
+          # other 3 failed or were skipped (```ignore / ```no_run); with RC=0
+          # they were ignored, but the next reader should not have to infer it.
+          # DOCTEST_BYTES separates an empty log (0) from a vacuous one (~135).
+          DOCTEST_RAN=$(grep -Eo '^running [0-9]+ tests' /tmp/forge-doctest.log | grep -Eo '[0-9]+' | awk '{s+=$1} END{print s+0}' || true)
+          DOCTEST_PASSED=$(grep -Eo 'test result: [A-Za-z]+\. [0-9]+ passed' /tmp/forge-doctest.log | grep -Eo '[0-9]+ passed' | grep -Eo '[0-9]+' | awk '{s+=$1} END{print s+0}' || true)
+          DOCTEST_IGNORED=$(grep -Eo 'test result: [A-Za-z]+\. [0-9]+ passed; [0-9]+ failed; [0-9]+ ignored' /tmp/forge-doctest.log | grep -Eo '[0-9]+ ignored' | grep -Eo '[0-9]+' | awk '{s+=$1} END{print s+0}' || true)
+          DOCTEST_FAILED=$(grep -Eo 'test result: [A-Za-z]+\. [0-9]+ passed; [0-9]+ failed' /tmp/forge-doctest.log | grep -Eo '[0-9]+ failed' | grep -Eo '[0-9]+' | awk '{s+=$1} END{print s+0}' || true)
           {
             echo "### Doctests (forge)"
             echo ""
@@ -522,9 +535,17 @@ jobs:
             echo "|---|---|"
             echo "| wall | $((T1-T0)) s |"
             echo "| result/running lines | $DOCTEST_RESULTS |"
+            echo "| doctests run | $DOCTEST_RAN |"
+            echo "| doctests passed | $DOCTEST_PASSED |"
+            echo "| doctests ignored | $DOCTEST_IGNORED |"
+            echo "| doctests failed | $DOCTEST_FAILED |"
             echo "| log bytes | $DOCTEST_BYTES |"
           } >> "$GITHUB_STEP_SUMMARY"
-          echo "DOCTEST_WALL=$((T1-T0)) DOCTEST_RESULTS=$DOCTEST_RESULTS DOCTEST_BYTES=$DOCTEST_BYTES"
+          # The numbers must reach a READER, not just the UI: `$GITHUB_STEP_SUMMARY`
+          # is absent from the REST run object (no `summary_url` key) and
+          # `gh run view --log` is 404 on this repo, so an `::notice::`
+          # annotation is the only surface the API returns (check-runs/<id>/annotations).
+          echo "::notice::DOCTEST_WALL=$((T1-T0)) DOCTEST_RESULTS=$DOCTEST_RESULTS DOCTEST_RAN=$DOCTEST_RAN DOCTEST_PASSED=$DOCTEST_PASSED DOCTEST_IGNORED=$DOCTEST_IGNORED DOCTEST_FAILED=$DOCTEST_FAILED DOCTEST_BYTES=$DOCTEST_BYTES"
           exit "$RC"
 
       # No `strip` step here: `[profile.ci]` inherits `[profile.release]`, whose
@@ -2035,8 +2056,55 @@ jobs:
           FORGE_LTO: "0"
           RUSTUP_TOOLCHAIN: "1.100.1"
         run: |
+          set -o pipefail
+          T0=$(date +%s)
           forge test --locked --profile ci \
-            --no-default-features --features "$FEATURES" --doc
+            --no-default-features --features "$FEATURES" --doc 2>&1 | tee /tmp/forge-doctest.log
+          RC=${PIPESTATUS[0]}
+          T1=$(date +%s)
+          # DOCTEST ACCOUNTING (2026-12-08). Same three numbers the linux-amd64
+          # leg reports, so the two legs are finally comparable: the carrier
+          # leg measures ~300 s for this command while this PR lane measures
+          # ~13 s. Job logs are unreadable from outside this repo (HTTP 404),
+          # so the discriminator goes in the RUN SUMMARY where the next landing
+          # can read it without log access. A doctest leg that reports zero
+          # results is VACUOUS, not fast; a 300 s leg with results is a real
+          # compile. Keeping this identical to the carrier block is deliberate:
+          # differing probes would not be comparable.
+          DOCTEST_RESULTS=$(grep -Ec '^(test result|running [0-9]+ tests)' /tmp/forge-doctest.log || true)
+          DOCTEST_BYTES=$(wc -c < /tmp/forge-doctest.log || true)
+          # DOCTEST_RESULTS counts LINES, not tests: a vacuous run prints
+          # "running 0 tests" + "test result: ok. 0 passed" and scores 2, exactly
+          # like a real run of 42 -- measured live on 2026-12-08, both scored 2.
+          # So the counts are summed here. DOCTEST_RAN is the vacuity signal: 0
+          # means rustdoc compiled no doc examples at all. IGNORED and FAILED
+          # are broken out because RAN=6 PASSED=3 alone cannot say whether the
+          # other 3 failed or were skipped (```ignore / ```no_run); with RC=0
+          # they were ignored, but the next reader should not have to infer it.
+          # DOCTEST_BYTES separates an empty log (0) from a vacuous one (~135).
+          DOCTEST_RAN=$(grep -Eo '^running [0-9]+ tests' /tmp/forge-doctest.log | grep -Eo '[0-9]+' | awk '{s+=$1} END{print s+0}' || true)
+          DOCTEST_PASSED=$(grep -Eo 'test result: [A-Za-z]+\. [0-9]+ passed' /tmp/forge-doctest.log | grep -Eo '[0-9]+ passed' | grep -Eo '[0-9]+' | awk '{s+=$1} END{print s+0}' || true)
+          DOCTEST_IGNORED=$(grep -Eo 'test result: [A-Za-z]+\. [0-9]+ passed; [0-9]+ failed; [0-9]+ ignored' /tmp/forge-doctest.log | grep -Eo '[0-9]+ ignored' | grep -Eo '[0-9]+' | awk '{s+=$1} END{print s+0}' || true)
+          DOCTEST_FAILED=$(grep -Eo 'test result: [A-Za-z]+\. [0-9]+ passed; [0-9]+ failed' /tmp/forge-doctest.log | grep -Eo '[0-9]+ failed' | grep -Eo '[0-9]+' | awk '{s+=$1} END{print s+0}' || true)
+          {
+            echo "### Doctests (forge --fast does not run them)"
+            echo ""
+            echo "| metric | value |"
+            echo "|---|---|"
+            echo "| wall | $((T1-T0)) s |"
+            echo "| result/running lines | $DOCTEST_RESULTS |"
+            echo "| doctests run | $DOCTEST_RAN |"
+            echo "| doctests passed | $DOCTEST_PASSED |"
+            echo "| doctests ignored | $DOCTEST_IGNORED |"
+            echo "| doctests failed | $DOCTEST_FAILED |"
+            echo "| log bytes | $DOCTEST_BYTES |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          # The numbers must reach a READER, not just the UI: `$GITHUB_STEP_SUMMARY`
+          # is absent from the REST run object (no `summary_url` key) and
+          # `gh run view --log` is 404 on this repo, so an `::notice::`
+          # annotation is the only surface the API returns (check-runs/<id>/annotations).
+          echo "::notice::DOCTEST_WALL=$((T1-T0)) DOCTEST_RESULTS=$DOCTEST_RESULTS DOCTEST_RAN=$DOCTEST_RAN DOCTEST_PASSED=$DOCTEST_PASSED DOCTEST_IGNORED=$DOCTEST_IGNORED DOCTEST_FAILED=$DOCTEST_FAILED DOCTEST_BYTES=$DOCTEST_BYTES"
+          exit "$RC"
 
       # NO JUNIT UPLOAD (deleted 2026-11-22): nothing ever downloaded it — 157
       # artifacts on record, zero download-artifact steps in the repo, zero
