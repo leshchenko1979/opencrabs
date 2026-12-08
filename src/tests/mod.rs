@@ -1037,6 +1037,7 @@ pub mod subagent_compaction_preamble_test;
 pub mod subagent_delegate_plan_input_test;
 pub mod subagent_discovery_test;
 pub mod subagent_exit_state_test;
+pub mod subagent_finish_evidence_test;
 pub mod subagent_interrupt_notice_test;
 pub mod subagent_ledger_test;
 pub mod subagent_live_cap_test;

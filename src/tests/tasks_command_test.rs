@@ -90,6 +90,9 @@ fn legacy_record(id: &str, session: &str, label: &str, code: i32) {
             output_bytes: Some(3),
             error: None,
             output_full: None,
+            // #1205: this record predates the field, which is exactly the
+            // shape the case under test reads.
+            evidence: None,
         }),
         grant: None,
         output_out: None,
@@ -97,6 +100,8 @@ fn legacy_record(id: &str, session: &str, label: &str, code: i32) {
         pid: None,
         worktree_branch: None,
         worktree_path: None,
+        // #1206: a pre-#1206 record carries no cut point.
+        worktree_base: None,
         // #1186: the plan this child was delegated, if any. `None` here
         // because this literal is about the field the case under test reads.
         plan_session: None,

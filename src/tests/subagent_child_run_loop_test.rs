@@ -237,6 +237,10 @@ impl Rig {
             status,
             // A resume never cuts a tree, so there is nothing to settle.
             worktree: None,
+            // #1205: no directory to observe, so the git leg stays absent.
+            // These cases are about the roster, the delegation and the exit
+            // classification — never about what the tree looked like.
+            evidence_cwd: None,
             plan_session,
         }
     }
