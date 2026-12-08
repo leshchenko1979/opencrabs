@@ -394,7 +394,7 @@ jobs:
         # LLVM runs measured 7.0/8.5/18.8/9.4/15.8/7.2 min (max 18.8m). Forge
         # measured 665 s (11.1m) on the same tree, so 30m stays ~1.6x the worst
         # LLVM run and ~2.7x the forge run. Lowered from 35 so build+test+doctest
-        # caps (30+15+10=55) fit inside the 60m job cap.
+        # caps (30+45+10=85) fit inside the 90m job cap.
         timeout-minutes: 30
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
