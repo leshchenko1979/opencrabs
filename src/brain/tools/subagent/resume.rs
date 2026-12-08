@@ -115,6 +115,30 @@ pub struct ResumeRun {
     /// is guarded by identity, so passing a session that holds no delegation to
     /// this child is a no-op rather than a mistake.
     pub plan_session: Option<Uuid>,
+    /// The tree this resumed child runs in, rebuilt from its record (#1206).
+    ///
+    /// `None` — the value this field had before #1206 — makes the settle a
+    /// no-op, so every resumed child's tree stayed on disk forever and nothing
+    /// told the parent. Built by [`super::worktree::SubagentWorktree::from_record`]
+    /// from the recorded branch, path and base, and passed ONLY when the child
+    /// actually runs in that tree: `resolve_child_dir` falls back to the
+    /// caller's directory when the recorded tree is gone, and in that case the
+    /// child is not in its tree and there is nothing to settle.
+    ///
+    /// `pub(crate)` rather than `pub` because [`SubagentWorktree`] is
+    /// crate-private: `ResumeRun` is re-exported on the module surface, so a
+    /// `pub` field of a `pub(crate)` type would be `private_interfaces` at
+    /// `-D warnings`. Both the adapter that fills it and the loop that consumes
+    /// it are in this crate, so nothing is lost.
+    ///
+    /// [`SubagentWorktree`]: super::worktree::SubagentWorktree
+    pub(crate) worktree: Option<super::worktree::SubagentWorktree>,
+    /// Where the harness should OBSERVE this round's work (#1205):
+    /// `resolve_child_dir`'s result — the tree when it survives, the caller's
+    /// directory otherwise. Never `std::env::current_dir()`: the daemon's cwd
+    /// is a peer lane's checkout, and stamping its `head_sha` on this child's
+    /// record would be a fabricated observation.
+    pub evidence_cwd: Option<std::path::PathBuf>,
 }
 
 /// Start the resumed round's run loop and install the join handle.
@@ -138,6 +162,8 @@ pub fn start_resume(manager: Arc<SubAgentManager>, run: ResumeRun) {
         cancel_token,
         input_rx,
         plan_session,
+        worktree,
+        evidence_cwd,
     } = run;
 
     // #1080: the resumed round OWNS its status record, exactly as the spawn
@@ -187,8 +213,11 @@ pub fn start_resume(manager: Arc<SubAgentManager>, run: ResumeRun) {
             cancel_token,
             input_rx,
             status,
-            // A resume never cuts a tree, so there is nothing to settle.
-            worktree: None,
+            // A resume never CUTS a tree, but since #1206 it settles the one
+            // its spawn cut: the handle is rebuilt from the record by the
+            // adapter, and `None` still means "the child is not in its tree".
+            worktree,
+            evidence_cwd,
             plan_session,
         },
     );

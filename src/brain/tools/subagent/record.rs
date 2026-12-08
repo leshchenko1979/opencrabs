@@ -31,7 +31,30 @@
 //! the criterion this module exists to satisfy.
 
 use super::manager::SubAgentManager;
-use crate::brain::agent::service::work_status::{WorkState, WorkStatus};
+use crate::brain::agent::service::work_status::{ChildEvidence, WorkState, WorkStatus};
+
+/// Stamp what the harness observed on this round's record (#1205).
+///
+/// Called by the run loop's exit block BEFORE the terminal transition, for both
+/// entry paths and all four exits. It is its own write rather than an argument
+/// to the terminal writer because `mark_completed_on_disk` SKIPS a record that
+/// already reads `Completed` — an evidence stamp folded into that write would
+/// be lost on exactly the path where the round had already settled.
+///
+/// Best-effort, like every other disk write here: a child that finished must not
+/// read as unfinished because one file could not be written, and the evidence is
+/// an observation, not the outcome.
+pub(super) fn stamp_evidence(id: &str, evidence: ChildEvidence) {
+    if let Some(mut status) = WorkStatus::read(id)
+        && let Err(e) = status.stamp_evidence(evidence)
+    {
+        tracing::warn!(
+            target: "subagent",
+            "Sub-agent {id} finished but its evidence could not be written, so the record will \
+             describe the outcome without it: {e}"
+        );
+    }
+}
 
 /// The disk half of a `Running` write.
 ///

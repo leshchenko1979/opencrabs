@@ -47,6 +47,7 @@
 //! nothing) and now pushes an attention notice when it parks. Both are the
 //! spawn path's long-standing behaviour, and both close a silence.
 
+use super::evidence::EvidenceBuilder;
 use super::exit::TurnExit;
 use super::manager::SubAgentManager;
 use super::record;
@@ -58,6 +59,7 @@ use crate::brain::agent::service::work_status::{AgentGrant, WorkStatus};
 use crate::utils::plan_files::release_delegation;
 use futures::FutureExt;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -101,8 +103,20 @@ pub(crate) struct ChildRunSpec {
     /// re-read by the resume one (#1080).
     pub status: ChildStatus,
     /// The child's private checkout, if one was cut. `None` makes the settle a
-    /// no-op, which is what a resumed child has: a resume never cuts a tree.
+    /// no-op — which is what a resumed child had before #1206, when the resume
+    /// adapter passed `None` and every resumed tree stayed forever. It now
+    /// carries a handle rebuilt from the record, so the settle runs on BOTH
+    /// paths.
     pub worktree: Option<SubagentWorktree>,
+    /// The directory the harness should OBSERVE for finish evidence (#1205) —
+    /// where the child actually worked, resolved by the adapter that chose it.
+    ///
+    /// `None` is a real answer and must never be replaced by
+    /// `std::env::current_dir()`: the daemon's cwd on this box is a peer lane's
+    /// checkout, so a fallback there would stamp another lane's `head_sha` on
+    /// this child's record. A fabricated observation is worse than an absent
+    /// one, and an absent one is what every reader already handles.
+    pub evidence_cwd: Option<std::path::PathBuf>,
     /// The plan session this child was delegated (#1182), or `None` for a plain
     /// worker (#1185).
     ///
@@ -268,6 +282,7 @@ pub(crate) async fn run_child_run(manager: Arc<SubAgentManager>, spec: ChildRunS
         input_rx,
         status,
         worktree,
+        evidence_cwd,
         plan_session,
     } = spec;
 
@@ -305,6 +320,17 @@ pub(crate) async fn run_child_run(manager: Arc<SubAgentManager>, spec: ChildRunS
         let mut iteration: usize = 0;
         let total_tool_count = Arc::new(AtomicUsize::new(0));
 
+        // #1205: what the harness OBSERVES about this run, accumulated from the
+        // very same progress callback #1204 installed. One sink for the whole
+        // run, not one per round: a child that parks and is resumed with
+        // `tell` runs several rounds, and the parent asking "what did it do"
+        // means the whole run.
+        //
+        // `std::sync::Mutex`, not tokio's: `observe` is a pure in-memory fold
+        // with no await inside it, so the guard never crosses a suspension
+        // point. The callback is a sync `Fn` and cannot await anyway.
+        let evidence_sink = Arc::new(Mutex::new(EvidenceBuilder::new()));
+
         // Run prompt → wait for input → run again. `break Err(Cancelled)` on
         // a cancel is what lets the exit block classify a shutdown kill
         // instead of recording it `Completed` (#1164).
@@ -316,8 +342,17 @@ pub(crate) async fn run_child_run(manager: Arc<SubAgentManager>, spec: ChildRunS
             // watchdog reported the child's AGE as idle time.
             let agent_id_for_progress = agent_id_clone.clone();
             let tool_count_counter = total_tool_count.clone();
+            let sink_for_progress = evidence_sink.clone();
             let progress_cb: crate::brain::agent::ProgressCallback = Arc::new(
                 move |_sid: Uuid, event: crate::brain::agent::ProgressEvent| {
+                    // #1205: the evidence half. Borrowed BEFORE the event is
+                    // moved into the match below, and deliberately silent on
+                    // failure — a poisoned sink must not stop a child's tool
+                    // calls from stamping progress, which is a live-liveness
+                    // signal (#1145) rather than a record of history.
+                    if let Ok(mut sink) = sink_for_progress.lock() {
+                        sink.observe(&event);
+                    }
                     if let crate::brain::agent::ProgressEvent::ToolStarted { tool_name, .. } = event
                         && let Some(mut st) = WorkStatus::read(&agent_id_for_progress)
                     {
@@ -524,13 +559,63 @@ pub(crate) async fn run_child_run(manager: Arc<SubAgentManager>, spec: ChildRunS
             release_delegation(plan_sid, child_session_id, reason).await;
         }
 
+        // ── #1205: what the harness OBSERVED, gathered and stamped BEFORE
+        // anything settles ────────────────────────────────────────────────
+        //
+        // Placed HERE, above the `match`, for three reasons that are all
+        // ordering constraints rather than style:
+        //
+        // 1. BEFORE `settle_worktree`. The settle REMOVES the tree, so the git
+        //    leg run afterwards would be describing a directory that no longer
+        //    exists — every field absent, and the record would silently claim
+        //    the harness could not look when in fact it looked too late.
+        // 2. BEFORE every terminal transition. `mark_completed_on_disk` SKIPS a
+        //    record that already reads `Completed`, so an evidence stamp folded
+        //    into the terminal write would be lost on exactly the path where
+        //    the round had already settled. Stamping first keeps that guard
+        //    intact instead of special-casing it.
+        // 3. ONCE, outside the four arms. Evidence is equally true of a child
+        //    that died mid-way — arguably more so — so `Stopped` and `CutOff`
+        //    get it too, and no arm can be added later that quietly omits it.
+        //
+        // The base comes off the RECORD (#1206), not off a second `git`
+        // question: it is the worktree's cut point, and it is the one fact the
+        // tree cannot answer about itself.
+        let base_sha = held
+            .as_ref()
+            .and_then(|status| status.worktree_base.clone());
+        // Taken THROUGH the lock rather than by unwrapping the `Arc`: the
+        // child's engine may still hold the callback (some providers keep it
+        // past the turn), so a `try_unwrap` would usually fail. `mem::take`
+        // leaves the sink empty, so an event arriving after this point cannot
+        // mutate a record that was already read. A poisoned lock still yields
+        // its contents — a panic elsewhere must not cost the parent the
+        // evidence for a round that genuinely ran.
+        let builder = match evidence_sink.lock() {
+            Ok(mut guard) => std::mem::take(&mut *guard),
+            Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
+        };
+        let evidence = builder.finish(evidence_cwd.as_deref(), base_sha).await;
+        // Nothing observed and nowhere to look is not an observation: stamping
+        // an all-default record would make `evidence: {}` mean "the harness
+        // looked and saw nothing", which is a different claim from "there was
+        // nothing to see". Absent is the honest shape (see `WorkFinish`).
+        if evidence != crate::brain::agent::service::work_status::ChildEvidence::default() {
+            record::stamp_evidence(&agent_id_clone, evidence);
+        }
+
         // Return the tree, unless the child left work in it. A tree with a
         // commit or an uncommitted edit survives: discarding a child's work
         // silently would be worse than the collisions the isolation exists
         // to prevent. Settle this BEFORE reporting, so a kept tree is named
         // in the result the parent reads rather than only in the log, where
-        // nobody would find it. `None` is a no-op — a resumed child never
-        // cut a tree.
+        // nobody would find it.
+        //
+        // `None` is a no-op, and since #1206 it means something narrower than
+        // it used to: NOT "a resumed child never cut a tree" (it did — the
+        // spawn that preceded the resume) but "this run is not in a tree it
+        // owns", which is what the resume adapter passes when the recorded
+        // tree is gone and the child fell back to the caller's directory.
         let settle_worktree = |outcome: String| -> String {
             match &worktree {
                 Some(wt) => {

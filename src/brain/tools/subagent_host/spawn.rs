@@ -654,6 +654,21 @@ impl Tool for SpawnAgentTool {
         // the runtime's settle block does no plan I/O at all.
         let plan_session = plan_session_override.filter(|_| delegate_plan);
 
+        // #1205: where the harness should OBSERVE this child's work. The tree
+        // when one was cut, else the parent's directory — the child really
+        // worked in both, so both are honest answers.
+        //
+        // Deliberately NOT `std::env::current_dir()`: the daemon's cwd on this
+        // box is a peer lane's checkout, and stamping another lane's `head_sha`
+        // on this child's record is a fabricated observation — worse than an
+        // absent one, which every reader already handles.
+        let evidence_cwd = Some(
+            worktree
+                .as_ref()
+                .map(|w| w.path.clone())
+                .unwrap_or_else(|| context.working_dir()),
+        );
+
         // Everything below this line is the RUNTIME's job (#1111): the durable
         // status record, roster registration before the task starts, the
         // prompt → wait → prompt loop, and the single settle on every exit.
@@ -674,6 +689,7 @@ impl Tool for SpawnAgentTool {
                 full_prompt,
                 grant,
                 worktree,
+                evidence_cwd,
                 model_override,
                 agent_id: agent_id.clone(),
                 plan_session,

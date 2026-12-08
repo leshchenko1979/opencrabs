@@ -162,6 +162,38 @@ pub(crate) async fn resume_child(
         context.working_dir(),
     );
 
+    // #1206: rebuild the handle for the tree this resume CONTINUES, so the
+    // exit block settles it exactly as a spawn exit does. Before this the
+    // resume adapter passed `worktree: None`, which made the settle a no-op on
+    // every resumed child: the tree stayed on disk forever and the parent was
+    // told nothing.
+    //
+    // `from_record`, never `create` — `create` cuts a FRESH tree, which would
+    // abandon exactly the work the resume exists to continue.
+    //
+    // ONLY when the child actually runs in the recorded tree. `resolve_child_dir`
+    // falls back to the caller's directory when the recorded tree is gone, and
+    // in that case the child is not in its tree and there is nothing to settle;
+    // settling a stale registration would be a removal of something this run
+    // never used.
+    //
+    // The BASE is the one field the tree cannot answer for itself, so it comes
+    // off the record. A legacy record has none, which `from_record` turns into
+    // `has_work() == true` — over-cautious on purpose (see its doc): we do not
+    // know, so we keep the tree and say so.
+    let recorded_base = crate::brain::agent::service::work_status::WorkStatus::read(agent_id)
+        .and_then(|status| status.worktree_base);
+    let worktree = match resolved.worktree_path.as_deref() {
+        Some(recorded) if std::path::Path::new(recorded) == child_dir.as_path() => {
+            crate::brain::tools::subagent::worktree::from_record(
+                agent_id,
+                &child_dir,
+                recorded_base.as_deref(),
+            )
+        }
+        _ => None,
+    };
+
     // #1186: the plan this child was delegated, restored from its durable
     // record (#1080 keeps it across the restart that makes the resume
     // necessary).
@@ -363,6 +395,17 @@ pub(crate) async fn resume_child(
             cancel_token,
             input_rx,
             plan_session,
+            // #1206: `Some` when the child runs in the tree its spawn cut, so
+            // a clean resumed tree is returned on exit; `None` when it is not,
+            // which keeps the settle a no-op rather than removing a tree this
+            // round never used.
+            worktree,
+            // #1205: `resolve_child_dir`'s own answer — the tree when it
+            // survives, the caller's directory otherwise. Never
+            // `std::env::current_dir()`: the daemon's cwd is a peer lane's
+            // checkout, and stamping its `head_sha` here would be a fabricated
+            // observation.
+            evidence_cwd: Some(child_dir),
         },
     );
 

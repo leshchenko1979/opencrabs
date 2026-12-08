@@ -138,6 +138,19 @@ pub(crate) fn history_excerpt(output: &str) -> String {
 /// why rather than concluding nothing was ever produced.
 fn durable_record(label: &str, agent_id: &str, state: &str, detail: &str) -> String {
     let path = crate::brain::agent::service::work_status::status_path(agent_id);
+    // #1205: the harness's own account of the round, read back off the record
+    // the run loop stamped moments ago. It rides HERE — the durable record the
+    // parent's transcript keeps — rather than only in the live push, because
+    // the live push is what a compaction erases and this line is exactly what a
+    // later turn needs to avoid re-deriving the work by hand.
+    //
+    // Absent evidence appends NOTHING, so every existing push-shape assertion
+    // keeps passing byte for byte (the design's own requirement).
+    let evidence = crate::brain::agent::service::work_status::WorkStatus::read(agent_id)
+        .and_then(|status| status.finish)
+        .and_then(|finish| finish.evidence)
+        .map(|evidence| evidence_line(&evidence))
+        .unwrap_or_default();
     let days = crate::config::Config::current()
         .agent
         .tool_output_retention_days();
@@ -158,9 +171,61 @@ fn durable_record(label: &str, agent_id: &str, state: &str, detail: &str) -> Str
          agent id: {agent_id}\n\
          status: {state}\n\
          full report: {} (field finish.output_full), {retention}\n\
-         {detail}",
+         {evidence}{detail}",
         path.display()
     )
+}
+
+/// One line describing what the harness OBSERVED (#1205), or an empty string
+/// when there is nothing to say.
+///
+/// Empty rather than "nothing observed": the two would render differently in
+/// every parent's transcript, and an absent observation must add no text at all
+/// (the design's byte-identical requirement). Pure, so the shape is testable
+/// without a run.
+///
+/// Every part is conditional on being KNOWN. `tree clean` is printed only when
+/// `tree_clean` is `Some` — a tree git could not be asked about must not be
+/// described as clean, which is the same lie one layer up from the record's own
+/// `None`.
+pub(crate) fn evidence_line(
+    evidence: &crate::brain::agent::service::work_status::ChildEvidence,
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(head) = evidence.head_sha.as_deref() {
+        // Eight characters, the shortest length git itself documents as
+        // unambiguous for `git show`; the full sha stays on the record.
+        let short: String = head.chars().take(8).collect();
+        parts.push(format!("head {short}"));
+    }
+    if let Some(clean) = evidence.tree_clean {
+        parts.push(if clean {
+            "tree clean".to_string()
+        } else {
+            "tree dirty".to_string()
+        });
+    }
+    if !evidence.commits.is_empty() {
+        parts.push(format!("{} commit(s)", evidence.commits.len()));
+    }
+    if !evidence.files_written.is_empty() {
+        parts.push(format!("{} file(s) written", evidence.files_written.len()));
+    }
+    if !evidence.commands.is_empty() {
+        parts.push(format!("{} command(s)", evidence.commands.len()));
+    }
+    if evidence.tools.failed > 0 {
+        parts.push(format!("{} tool call(s) failed", evidence.tools.failed));
+    }
+    if parts.is_empty() {
+        return String::new();
+    }
+    let truncated = if evidence.truncated {
+        " (lists truncated)"
+    } else {
+        ""
+    };
+    format!("evidence: {}{truncated}\n", parts.join(" \u{00b7} "))
 }
 
 /// Keep the tail of a long output: the conclusion matters more than the
@@ -513,6 +578,13 @@ pub struct ChildLaunch {
     pub grant: AgentGrant,
     /// The child's private checkout, if one was cut.
     pub worktree: Option<SubagentWorktree>,
+    /// Where the harness should OBSERVE this child's work (#1205): the tree
+    /// when one was cut, else the parent's directory — the child really did
+    /// work in both.
+    ///
+    /// Resolved by the HOST half, which is the only place that knows the
+    /// directory the child was given. Never `std::env::current_dir()`.
+    pub evidence_cwd: Option<std::path::PathBuf>,
     /// Provider-specific model override for the child's turns.
     pub model_override: Option<String>,
     /// The agent id the host half already minted and returned to the caller.
@@ -555,6 +627,7 @@ pub fn launch_child(manager: Arc<SubAgentManager>, launch: ChildLaunch) -> Resul
         full_prompt,
         grant,
         worktree,
+        evidence_cwd,
         model_override,
         agent_id,
         plan_session,
@@ -585,7 +658,8 @@ pub fn launch_child(manager: Arc<SubAgentManager>, launch: ChildLaunch) -> Resul
     // Written from the SAME `SubagentWorktree` the child's working
     // directory comes from, never from a second format string.
     if let Some(tree) = worktree.as_ref()
-        && let Err(e) = status.record_worktree(&tree.branch, &tree.path)
+        && let Err(e) =
+            status.record_worktree(&tree.branch, &tree.path, tree.base_commit.as_deref())
     {
         tracing::warn!("Failed to record worktree on status: {e}");
     }
@@ -685,6 +759,7 @@ pub fn launch_child(manager: Arc<SubAgentManager>, launch: ChildLaunch) -> Resul
                 grant: Some(grant),
             },
             worktree,
+            evidence_cwd,
             plan_session,
         },
     );
