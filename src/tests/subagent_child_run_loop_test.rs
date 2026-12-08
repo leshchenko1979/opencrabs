@@ -349,7 +349,7 @@ async fn the_progress_callback_reaches_the_status_record_on_the_resumed_path() {
             rig.spec(
                 FakeRunner::one("the answer").with_tools(vec!["read", "bash"]),
                 ChildStatus::Resumed {
-                    record: Some(record),
+                    record: Some(Box::new(record)),
                 },
                 None,
                 CancellationToken::new(),
@@ -401,7 +401,7 @@ async fn a_failed_resumed_round_settles_its_record() {
             rig.spec(
                 FakeRunner::failing(),
                 ChildStatus::Resumed {
-                    record: Some(record),
+                    record: Some(Box::new(record)),
                 },
                 None,
                 CancellationToken::new(),
@@ -461,7 +461,7 @@ async fn a_cancelled_resumed_round_is_recorded_as_a_stop() {
             rig.spec(
                 FakeRunner::one("half a round"),
                 ChildStatus::Resumed {
-                    record: Some(record),
+                    record: Some(Box::new(record)),
                 },
                 None,
                 cancel,
@@ -550,7 +550,7 @@ async fn a_gated_round_parks_and_notifies_its_parent() {
             rig.spec(
                 runner,
                 ChildStatus::Resumed {
-                    record: Some(previous_round(&rig)),
+                    record: Some(Box::new(previous_round(&rig))),
                 },
                 None,
                 CancellationToken::new(),
@@ -615,7 +615,7 @@ async fn a_shutdown_cut_is_recorded_as_interrupted() {
             rig.spec(
                 FakeRunner::one("the round was cut off"),
                 ChildStatus::Resumed {
-                    record: Some(record),
+                    record: Some(Box::new(record)),
                 },
                 None,
                 cancel,

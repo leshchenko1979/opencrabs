@@ -134,7 +134,14 @@ pub(crate) enum ChildStatus {
     },
     /// The resume path's record, as re-read from disk. `None` means the file was
     /// swept, and the round runs without a disk mirror.
-    Resumed { record: Option<WorkStatus> },
+    ///
+    /// BOXED because a `WorkStatus` is ~500 bytes and inlining it made this
+    /// enum 504 bytes against the `Created` variant's 108 — clippy's
+    /// `large_enum_variant` at `-D warnings`, and correctly so: the spec is
+    /// moved once per run, but the type should not be a foot-gun for whoever
+    /// next puts one in a `Vec`. The indirection costs one allocation on the
+    /// resume path only.
+    Resumed { record: Option<Box<WorkStatus>> },
 }
 
 impl ChildStatus {
@@ -184,7 +191,10 @@ impl ChildStatus {
                     .expect("status file")
                 }))
             }
-            Self::Resumed { mut record } => {
+            Self::Resumed { record } => {
+                // Unboxed once, here: every write below wants the value, not
+                // the indirection, and `begin` runs once per run.
+                let mut record = record.map(|boxed| *boxed);
                 match record.as_mut() {
                     Some(status) => {
                         if let Err(e) = status.begin_round() {

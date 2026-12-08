@@ -153,7 +153,9 @@ pub fn start_resume(manager: Arc<SubAgentManager>, run: ResumeRun) {
     // without a disk mirror. A fabricated file would make the child visible to
     // every disk-based surface as a spawned agent it is not.
     let status = ChildStatus::Resumed {
-        record: WorkStatus::read(&agent_id),
+        // Boxed: see `ChildStatus::Resumed` — the record is ~500 bytes and
+        // inlining it tripped `clippy::large_enum_variant`.
+        record: WorkStatus::read(&agent_id).map(Box::new),
     };
 
     // ── Hand over to the ONE run loop (#1204) ─────────────────────────────

@@ -97,6 +97,9 @@ fn legacy_record(id: &str, session: &str, label: &str, code: i32) {
         pid: None,
         worktree_branch: None,
         worktree_path: None,
+        // #1186: the plan this child was delegated, if any. `None` here
+        // because this literal is about the field the case under test reads.
+        plan_session: None,
     };
     let path = work_status::status_path(id);
     std::fs::write(path, serde_json::to_string_pretty(&status).unwrap()).expect("legacy write");

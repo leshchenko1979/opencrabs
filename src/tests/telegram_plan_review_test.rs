@@ -348,6 +348,9 @@ fn review_clock_anchors_on_the_spawn_stamp() {
         pid: None,
         worktree_branch: None,
         worktree_path: None,
+        // #1186: the plan this child was delegated, if any. `None` here
+        // because this literal is about the field the case under test reads.
+        plan_session: None,
     };
     assert_eq!(
         base.elapsed_secs(),
