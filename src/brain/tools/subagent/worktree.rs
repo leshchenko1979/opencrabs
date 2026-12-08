@@ -33,7 +33,11 @@ pub(crate) struct SubagentWorktree {
     /// asking git for commits "not on a remote" calls every commit work in a
     /// repository that has no remote, so every tree looked worth keeping and
     /// none was ever returned.
-    base_commit: Option<String>,
+    ///
+    /// `pub(crate)` because the spawn adapter records it on the status file
+    /// (#1206) and must read it from THIS handle rather than run a second
+    /// `rev-parse` — two reads of the same tree are two chances to disagree.
+    pub(crate) base_commit: Option<String>,
 }
 
 /// Is `dir` inside a git repository? A worktree cannot be cut otherwise, and
@@ -194,6 +198,85 @@ fn head_commit(dir: &Path) -> Option<String> {
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// The repository root a tree was cut from, read back from the tree itself.
+///
+/// `--git-common-dir` is the one query that answers this for a worktree: it
+/// points at the SHARED `.git` of the repository the tree belongs to (a
+/// worktree's own `.git` is a file naming that directory), so its parent is the
+/// repository root.
+///
+/// Deliberately NOT `--path-format=absolute`: that flag needs git ≥ 2.31, and
+/// this must work on whatever git the host has. A relative answer is resolved
+/// against `dir` here instead — the only directory the answer can be relative
+/// to, since git was asked with `current_dir(dir)`.
+///
+/// `None` when git cannot be asked or refuses, which degrades to "no handle"
+/// rather than to a wrong repository — a wrong `repo` is what would make
+/// `cleanup()` prune the wrong registration.
+fn repo_root(dir: &Path) -> Option<PathBuf> {
+    let out = Command::new("git")
+        .args(["rev-parse", "--git-common-dir"])
+        .current_dir(dir)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let common = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if common.is_empty() {
+        return None;
+    }
+    let common = PathBuf::from(common);
+    let common = if common.is_absolute() {
+        common
+    } else {
+        dir.join(common)
+    };
+    common.parent().map(Path::to_path_buf)
+}
+
+/// Rebuild a handle for a tree this process did not cut (#1206).
+///
+/// A resumed child runs in the tree its spawn cut, but `create()` is the only
+/// other constructor and it cuts a FRESH tree — which would abandon exactly the
+/// work the resume exists to continue. So the handle is derived from the
+/// record: `branch` from [`paths`] (the one definition), `repo` from the tree's
+/// own `--git-common-dir`, and `base_commit` from the persisted
+/// [`WorkStatus::worktree_base`] — the only field of the four that the tree
+/// cannot answer.
+///
+/// Returns `None` when the path is not a directory or the repository cannot be
+/// read. That degrades to today's behaviour (the settle is a no-op) rather than
+/// to a wrong removal: an unreadable tree is not an empty one.
+///
+/// **`recorded_base` is deliberately not guessed.** With `None`, `has_work()`
+/// answers `true` through its `_ => true` arm, so a LEGACY record keeps its
+/// tree and the parent is told there may be changes. That is over-cautious on
+/// purpose: we genuinely do not know, and removing a tree that holds work is
+/// the one outcome worse than keeping an empty one.
+pub(crate) fn from_record(
+    agent_id: &str,
+    recorded_path: &Path,
+    recorded_base: Option<&str>,
+) -> Option<SubagentWorktree> {
+    if !recorded_path.is_dir() {
+        return None;
+    }
+    let repo = repo_root(recorded_path)?;
+    let (branch, _) = paths(agent_id);
+    tracing::info!(
+        "sub-agent worktree: rebuilt handle for {} on branch {branch} (repo {})",
+        recorded_path.display(),
+        repo.display()
+    );
+    Some(SubagentWorktree {
+        path: recorded_path.to_path_buf(),
+        branch,
+        repo,
+        base_commit: recorded_base.map(str::to_string),
+    })
 }
 
 impl SubagentWorktree {

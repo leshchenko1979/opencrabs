@@ -51,6 +51,7 @@
 
 pub(crate) mod agent_type;
 pub(crate) mod child_run;
+pub(crate) mod evidence;
 pub(crate) mod exit;
 pub(crate) mod ledger;
 pub(crate) mod manager;
