@@ -916,6 +916,95 @@ pub struct WorkFinish {
     /// only persisted record. `None` for commands and legacy files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_full: Option<String>,
+    /// What the harness OBSERVED, as opposed to what the child SAID (#1205).
+    ///
+    /// `output_full` is prose: a parent checking whether a child's work landed
+    /// has to re-derive it from the tree, measured at ~40 tool calls on the
+    /// child that built #1204 — whose report was fluent and wrong twice. Every
+    /// fact this carries was already in the harness's hands at exit; it was
+    /// simply thrown away. Absent for commands, for a child that produced no
+    /// observations, and for records written before the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<ChildEvidence>,
+}
+
+/// One shell command a child ran, with the exit status the tool reported
+/// (#1205).
+///
+/// `exit_code` is `Option` because the event stream carries `success` and not
+/// the code: a failed call therefore records `Some(1)`-shaped knowledge as
+/// `None` rather than inventing a number. What matters to a reader is which
+/// command ran; the exit code is the harness's own best observation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandRun {
+    pub command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+}
+
+/// How many tool calls a child made, and how many failed (#1205).
+///
+/// Counts rather than names: a child's tool names are a small closed set, and a
+/// per-tool map would grow the record without answering a question a parent
+/// asks. `started - completed` is the calls that never reported back — a child
+/// killed mid-call, which is exactly what a `CutOff` record should show.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolTally {
+    pub started: u32,
+    pub completed: u32,
+    pub failed: u32,
+}
+
+/// What the harness observed about one child's run, in machine-readable form
+/// (#1205).
+///
+/// Built by the ONE run loop from the `ProgressEvent` stream it already
+/// receives plus three bounded `git` calls in the child's own directory. A
+/// parent reads `head_sha`/`tree_clean`/`commits`/`files_written`/`commands`
+/// off the record instead of re-deriving them from the tree.
+///
+/// Every field is optional or defaulted, and every one of them is an
+/// OBSERVATION: an absent value means the harness could not look, never that
+/// the answer was "no". A `None` `head_sha` is not a child that committed
+/// nothing — it is a child whose directory was not a repository.
+///
+/// **No `tests_run` field, deliberately.** Classifying "is this command a test?"
+/// is a heuristic, and a heuristic baked into a RECORD is wrong by construction
+/// on some inputs. Every command is recorded with its exit code instead; the
+/// claim gate judges.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChildEvidence {
+    /// `git rev-parse HEAD` in the child's directory. `None` when the directory
+    /// is not a repository, or git could not be asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
+    /// The worktree's cut point (#1206), read off the persisted record.
+    /// `None` for a child that ran in the parent's directory, and for a legacy
+    /// record written before the base was persisted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_sha: Option<String>,
+    /// `git status --porcelain` was empty. `None` when it could not be asked —
+    /// an unreadable tree is not a clean one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree_clean: Option<bool>,
+    /// `git rev-list <base>..HEAD`, newest first. Empty when the base is
+    /// unknown: a list of "every commit in the repository" would read as the
+    /// child's work, which is the opposite of the truth.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commits: Vec<String>,
+    /// Paths passed to a write tool, first-seen order, deduped.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files_written: Vec<String>,
+    /// Commands a child ran through `bash`, first-seen order, deduped.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commands: Vec<CommandRun>,
+    #[serde(default)]
+    pub tools: ToolTally,
+    /// A cap was hit, so a list above is a PREFIX of what the child did. Set
+    /// rather than silently truncating: a reader that sees a full-length list
+    /// with this flag knows not to read it as the whole run.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
 }
 
 /// Exit information for a detached command (#1160). Bundled so
@@ -972,6 +1061,7 @@ fn finish_now() -> WorkFinish {
         output_bytes: None,
         error: None,
         output_full: None,
+        evidence: None,
     }
 }
 
@@ -1114,6 +1204,24 @@ pub struct WorkStatus {
     /// Same contract.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_path: Option<String>,
+    /// The commit that worktree was cut from (#1206).
+    ///
+    /// The ONE field of a child's checkout that is not recoverable from the
+    /// tree itself: `path` and `branch` come from `worktree::paths`, `repo`
+    /// from `git rev-parse --git-common-dir`, but the cut point exists nowhere
+    /// on disk once the spawn that read it has exited. Without it a resumed
+    /// child's handle cannot answer "did this tree gain work?", and
+    /// `has_work()`'s `_ => true` arm then reports every clean resumed tree as
+    /// holding changes — a fabricated claim about a clean tree.
+    ///
+    /// Recorded at spawn from the SAME `SubagentWorktree` the child's working
+    /// directory comes from, never from a second `rev-parse` (#960's
+    /// discipline, one field further). `None` for commands, for agents that ran
+    /// in the parent's directory, and for records written before the field
+    /// existed — a legacy record keeps today's over-cautious behaviour rather
+    /// than inventing a base.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_base: Option<String>,
     /// The plan session this agent was DELEGATED (#1182/#1186), if any.
     ///
     /// Persisted because the delegation outlives the process that granted it:
@@ -1159,6 +1267,7 @@ impl WorkStatus {
             pid: None,
             worktree_branch: None,
             worktree_path: None,
+            worktree_base: None,
             plan_session: None,
         };
         status.write()?;
@@ -1197,6 +1306,7 @@ impl WorkStatus {
             pid: paths.pid,
             worktree_branch: None,
             worktree_path: None,
+            worktree_base: None,
             parent_session_id: None,
             plan_session: None,
         };
@@ -1234,6 +1344,7 @@ impl WorkStatus {
             pid: None,
             worktree_branch: None,
             worktree_path: None,
+            worktree_base: None,
             parent_session_id: None,
             plan_session: None,
         });
@@ -1283,15 +1394,28 @@ impl WorkStatus {
         self.write()
     }
 
-    /// Record the private worktree cut for this agent (#960).
+    /// Record the private worktree cut for this agent (#960, #1206).
     ///
     /// Written at spawn, because the tree exists from the child's first turn
     /// and a parent may want to read it while the child is still working. The
-    /// branch and path come from the spawn site's worktree cut
-    /// at the spawn site, so this method stores them without re-deriving them.
-    pub fn record_worktree(&mut self, branch: &str, path: &std::path::Path) -> std::io::Result<()> {
+    /// branch, path and base all come from the spawn site's one worktree cut,
+    /// so this method stores them without re-deriving any of them — a second
+    /// `rev-parse` could disagree with the tree the child actually got.
+    ///
+    /// `base` is `Option<&str>` rather than a `String` because a cut tree whose
+    /// HEAD could not be read is a real (if rare) outcome, and recording a
+    /// guessed base would be worse than recording none: the base is what
+    /// decides keep-vs-remove on a resume (#1206), and a wrong one removes a
+    /// tree that holds work.
+    pub fn record_worktree(
+        &mut self,
+        branch: &str,
+        path: &std::path::Path,
+        base: Option<&str>,
+    ) -> std::io::Result<()> {
         self.worktree_branch = Some(branch.to_string());
         self.worktree_path = Some(path.display().to_string());
+        self.worktree_base = base.map(str::to_string);
         self.write()
     }
 
@@ -1369,6 +1493,9 @@ impl WorkStatus {
         self.state = WorkState::Completed;
         let mut finish = finish_now();
         finish.output_full = Some(output_full);
+        // #1205: the evidence was stamped BEFORE this transition, so it is
+        // carried onto the new stamp rather than dropped by it.
+        self.carry_evidence(&mut finish);
         self.finish = Some(finish);
         self.write()
     }
@@ -1383,7 +1510,9 @@ impl WorkStatus {
     /// unfinished one.
     pub fn mark_cancelled(&mut self) -> std::io::Result<()> {
         self.state = WorkState::Cancelled;
-        self.finish = Some(finish_now());
+        let mut finish = finish_now();
+        self.carry_evidence(&mut finish);
+        self.finish = Some(finish);
         self.write()
     }
 
@@ -1392,6 +1521,7 @@ impl WorkStatus {
         self.state = WorkState::Failed;
         let mut finish = finish_now();
         finish.error = Some(error);
+        self.carry_evidence(&mut finish);
         self.finish = Some(finish);
         self.write()
     }
@@ -1413,8 +1543,40 @@ impl WorkStatus {
         finish.error = Some(format!(
             "OpenCrabs restarted while {subject} was running, so it was killed before finishing"
         ));
+        self.carry_evidence(&mut finish);
         self.finish = Some(finish);
         self.write()
+    }
+
+    /// Record what the harness observed on this round (#1205).
+    ///
+    /// Called BEFORE the terminal transition, so the field is durable whichever
+    /// of the exit paths settles the record — including a path whose terminal
+    /// write is SKIPPED because the record already reads `Completed`
+    /// (`mark_completed_on_disk`'s idempotence guard). Stamping after the
+    /// transition would silently lose the evidence on exactly that path.
+    ///
+    /// A record with no finish yet gets one: `evidence` lives inside
+    /// `WorkFinish`, and inventing a whole terminal stamp here would be a lie
+    /// about the state. `completed_at` on a non-terminal record is never read
+    /// as an outcome — [`is_stale`] short-circuits a live agent before it looks
+    /// at any finish, and every other reader keys off `state`.
+    pub fn stamp_evidence(&mut self, evidence: ChildEvidence) -> std::io::Result<()> {
+        self.finish.get_or_insert_with(finish_now).evidence = Some(evidence);
+        self.write()
+    }
+
+    /// Carry evidence already stamped on this record onto a FRESH terminal
+    /// stamp (#1205).
+    ///
+    /// Every terminal writer builds a new `WorkFinish` from [`finish_now`], so
+    /// without this the evidence [`Self::stamp_evidence`] just made durable
+    /// would be dropped by the very next write — the ordering in the run loop's
+    /// exit block only works if the terminal writers preserve the field.
+    fn carry_evidence(&mut self, finish: &mut WorkFinish) {
+        if let Some(prev) = self.finish.take() {
+            finish.evidence = prev.evidence;
+        }
     }
 
     /// Read the persisted status for a work item, if the file exists.
@@ -1780,6 +1942,9 @@ pub fn migrate_legacy_dir(legacy: &Path) -> usize {
                     // A legacy record predates #786 and never recorded why the
                     // run ended. `None` is "unknown", never "ordinary".
                     cause: None,
+                    // A legacy record predates #1205: nothing observed it, so
+                    // nothing is claimed about it.
+                    evidence: None,
                 };
                 finish.error = old.error.clone();
                 finish
@@ -1797,6 +1962,7 @@ pub fn migrate_legacy_dir(legacy: &Path) -> usize {
             pid: None,
             worktree_branch: None,
             worktree_path: None,
+            worktree_base: None,
             plan_session: None,
         };
         match status.write() {
