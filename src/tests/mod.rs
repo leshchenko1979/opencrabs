@@ -1031,6 +1031,7 @@ pub mod status_resolver_test;
 pub mod subagent_attention_test;
 pub mod subagent_boot_revive_test;
 pub mod subagent_brain_test;
+pub mod subagent_child_run_loop_test;
 pub mod subagent_comm_harmony_test;
 pub mod subagent_compaction_preamble_test;
 pub mod subagent_delegate_plan_input_test;
