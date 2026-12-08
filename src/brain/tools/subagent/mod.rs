@@ -50,11 +50,6 @@
 //! becomes real.
 
 pub(crate) mod agent_type;
-// The one child run loop (#1204). `allow(dead_code)` is TEMPORARY and belongs
-// to this commit only: the module is written and compiles, but nothing calls it
-// until the spawn adapter is rewritten onto `spawn_child_run` (next commit),
-// and CI runs clippy with `-D warnings`. Delete this attribute there.
-#[allow(dead_code)]
 pub(crate) mod child_run;
 pub(crate) mod exit;
 pub(crate) mod ledger;

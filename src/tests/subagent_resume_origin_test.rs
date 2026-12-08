@@ -15,7 +15,13 @@
 //! #852's class of defect, and exactly what `PendingOrigin::SubAgent` exists to
 //! prevent.
 //!
-//! These cases drive the real `ChildRunner::run_turn` against a real insert, and
+//! #1204 collapsed the two methods into one, so a resumed round now rides the
+//! SAME `ChildRunner::run_turn_with_progress` the spawn round does. That is
+//! stronger than the fix this file was written for: the origin is no longer
+//! inherited by a resume-specific method that must remember to pass it, it is
+//! inherited because there is only one call to make.
+//!
+//! These cases drive that one method against a real insert, and
 //! read the row back from `pending_requests` from inside a tool call — the same
 //! mid-turn probe `pending_resume_no_reinsert_test` uses, because a row only
 //! exists WHILE its turn runs. Nothing is asserted against a formatted log line:
@@ -32,6 +38,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use async_trait::async_trait;
 use uuid::Uuid;
 
+use crate::brain::agent::ProgressCallback;
 use crate::brain::agent::service::AgentService;
 use crate::brain::tools::subagent::{ChildRunner, ChildTurn};
 use crate::brain::tools::{Tool, ToolCapability, ToolExecutionContext, ToolRegistry, ToolResult};
@@ -133,8 +140,9 @@ async fn probe_service(
 
 /// A resumed round records `origin = "subagent"`.
 ///
-/// This drives `ChildRunner::run_turn` — the exact method `subagent::resume`
-/// calls for every round of a resumed child — so a regression to
+/// This drives `ChildRunner::run_turn_with_progress` — the one method BOTH entry
+/// paths call since #1204, and the exact one `subagent::resume` drives for every
+/// round of a resumed child — so a regression to
 /// `send_message_with_tools_and_mode` fails here, at the row boot reads.
 #[tokio::test]
 async fn a_resumed_child_turn_is_journalled_as_a_subagent_turn() {
@@ -144,12 +152,21 @@ async fn a_resumed_child_turn_is_journalled_as_a_subagent_turn() {
 
     let (svc, session_id, observed, ran) = probe_service(pool.clone()).await;
 
-    svc.run_turn(ChildTurn {
-        session_id,
-        prompt: "[System: resume] continue the interrupted turn".to_string(),
-        model_override: None,
-        cancel: tokio_util::sync::CancellationToken::new(),
-    })
+    // #1204: the progress callback is a required argument now, not an option
+    // the resume path could leave unset — that omission IS the defect the merge
+    // closes. The stub is empty because this case pins the journal row, not the
+    // progress stream.
+    let progress: ProgressCallback = Arc::new(|_, _| {});
+
+    svc.run_turn_with_progress(
+        ChildTurn {
+            session_id,
+            prompt: "[System: resume] continue the interrupted turn".to_string(),
+            model_override: None,
+            cancel: tokio_util::sync::CancellationToken::new(),
+        },
+        progress,
+    )
     .await
     .expect("the resumed turn runs");
 
@@ -222,18 +239,18 @@ async fn a_normal_user_turn_is_still_journalled_as_a_user_turn() {
     );
 }
 
-// ── 3. The two ChildRunner methods, pinned apart ─────────────────────────
+// ── 3. The ONE ChildRunner method ────────────────────────────────────────
 
-/// The resume method must ride the SAME tracked entry point as the spawn
-/// method, with `progress: None` as the only difference.
+/// The ONE runner method must ride the tracked entry point, with the child's
+/// origin named.
 ///
-/// Behaviour alone cannot see this: a future edit could route `run_turn`
-/// through some third path that happens to insert the right origin today and
-/// stop tomorrow. The #1118 split is deliberate (the resume loop has never had
-/// a progress callback), so the invariant worth pinning is "same call, one
-/// argument different" — not "two methods that agree for now".
+/// Behaviour alone cannot see this: a future edit could route the method through
+/// some third path that happens to insert the right origin today and stop
+/// tomorrow. Before #1204 there were two methods and the invariant worth
+/// pinning was "same call, one argument different"; there is one method now, so
+/// the invariant is the stronger "there is only one call site to get right".
 #[test]
-fn both_child_runner_methods_ride_the_tracked_entry_point() {
+fn the_child_runner_method_rides_the_tracked_entry_point() {
     const RUNNER_SRC: &str = include_str!("../brain/tools/subagent_host/runner.rs");
     // Comment lines are filtered so prose that names a call cannot trip this.
     let code: Vec<&str> = RUNNER_SRC
@@ -245,7 +262,7 @@ fn both_child_runner_methods_ride_the_tracked_entry_point() {
         !code
             .iter()
             .any(|line| line.contains("send_message_with_tools_and_mode(")),
-        "neither ChildRunner method may ride the four-argument shim: it \
+        "the ChildRunner method may not ride the four-argument shim: it \
          hardcodes PendingOrigin::User and channel \"tui\", so a child's turn \
          is journalled as a user turn (#1150 spawn path, #1160 resume path)"
     );
@@ -255,10 +272,10 @@ fn both_child_runner_methods_ride_the_tracked_entry_point() {
         .filter(|line| line.contains("send_message_with_tools_and_callback_tracked("))
         .count();
     assert_eq!(
-        tracked, 2,
-        "both ChildRunner methods must call the tracked entry point, found \
-         {tracked} — the spawn path and the resume path must journal the same \
-         origin or boot cannot tell a revived child from a user turn (#1160)"
+        tracked, 1,
+        "the ONE ChildRunner method must call the tracked entry point, found \
+         {tracked} — a second call site is a second origin to keep in step, \
+         which is what #1204 removed (#1160)"
     );
 
     let subagent_origin = code
@@ -266,7 +283,22 @@ fn both_child_runner_methods_ride_the_tracked_entry_point() {
         .filter(|line| line.contains("PendingOrigin::SubAgent"))
         .count();
     assert_eq!(
-        subagent_origin, 2,
-        "both methods must pass PendingOrigin::SubAgent, found {subagent_origin}"
+        subagent_origin, 1,
+        "the method must pass PendingOrigin::SubAgent, found {subagent_origin}"
+    );
+
+    // The seam itself. A second `run_turn`-shaped method reappearing on the
+    // trait is the split growing back — and with it a path that can silently
+    // stop stamping progress (#1204) or stop naming the origin (#1160).
+    const TRAIT_SRC: &str = include_str!("../brain/tools/subagent/runner.rs");
+    let trait_methods = TRAIT_SRC
+        .lines()
+        .filter(|line| line.trim_start().starts_with("async fn "))
+        .count();
+    assert_eq!(
+        trait_methods, 1,
+        "the ChildRunner trait must declare exactly one method, found \
+         {trait_methods} — two methods is two run paths, and #1204 exists \
+         because they drifted (#1118 superseded)"
     );
 }

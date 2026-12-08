@@ -51,9 +51,7 @@ use super::exit::TurnExit;
 use super::manager::SubAgentManager;
 use super::record;
 use super::runner::{ChildRunner, ChildTurn};
-use super::spawn::{
-    is_deliberate_stop, panic_payload_detail, push_attention, push_result, settle_panicked_child,
-};
+use super::spawn::{panic_payload_detail, push_attention, push_result, settle_panicked_child};
 use super::worktree::SubagentWorktree;
 use crate::brain::agent::error::AgentError;
 use crate::brain::agent::service::work_status::{AgentGrant, WorkStatus};
@@ -170,13 +168,17 @@ impl ChildStatus {
                 grant,
             } => {
                 record::mark_running(manager, &agent_id);
+                // Bound before the call: `new_agent` takes `Option<&str>`, and
+                // `Some(&x.to_string())` would be an `Option<&String>`.
+                let parent_sid = parent_session_id.to_string();
+                let session_sid = child_session_id.to_string();
                 Some(WorkStatus::read(&agent_id).unwrap_or_else(|| {
                     WorkStatus::new_agent(
                         &agent_id,
                         &label,
-                        &child_session_id.to_string(),
+                        &session_sid,
                         &prompt,
-                        Some(&parent_session_id.to_string()),
+                        Some(&parent_sid),
                         grant.as_ref(),
                     )
                     .expect("status file")
@@ -318,7 +320,7 @@ pub(crate) fn spawn_child_run(manager: Arc<SubAgentManager>, spec: ChildRunSpec)
                             model_override: model_override.clone(),
                             cancel: cancel_clone.clone(),
                         },
-                        Some(progress_cb),
+                        progress_cb,
                     )
                     .await;
 
@@ -661,7 +663,7 @@ pub(crate) fn spawn_child_run(manager: Arc<SubAgentManager>, spec: ChildRunSpec)
                 &guard_agent_id,
                 &guard_label,
                 guard_parent.map(|(sid, _)| sid),
-                is_deliberate_stop(&guard_cancel),
+                TurnExit::is_deliberate_stop(&guard_cancel),
                 payload.as_ref(),
             );
             // #1185: the exit block's release was skipped with it. Same guarded

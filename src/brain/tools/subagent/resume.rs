@@ -10,18 +10,24 @@
 //!   rebuild the child's registry from its FROZEN grant, and construct the
 //!   engine. All of that needs the tool framework, so it lives in
 //!   `subagent_host::resume_run`.
-//! * **Runtime (here)** — own the round's durable record, run the
-//!   prompt → wait → prompt loop, and settle every exit exactly once.
+//! * **Runtime (here)** — re-read the round's durable record and hand over.
 //!
-//! [`start_resume`] is the handoff: it takes a plain [`ResumeRun`] — the
-//! child's engine behind the [`runner::ChildRunner`] seam and values, no tool
-//! types — so this module never names the tool framework. The engine type is
-//! the one upward arrow the extraction keeps, and it crosses the seam through
-//! the trait (#1118), never as a concrete name.
+//! [`start_resume`] is the handoff, and since #1204 it is ONLY the handoff: the
+//! prompt → wait → prompt loop, the single exit block and the panic guard moved
+//! to [`super::child_run`], where the spawn path drives the SAME code. This
+//! module keeps what is genuinely the resume path's — the record re-read and
+//! the join handle — and nothing else, so the two paths cannot drift apart
+//! again.
+//!
+//! It takes a plain [`ResumeRun`] — the child's engine behind the
+//! [`runner::ChildRunner`] seam and values, no tool types — so this module
+//! never names the tool framework. The engine type is the one upward arrow the
+//! extraction keeps, and it crosses the seam through the trait (#1118), never
+//! as a concrete name.
 
+use super::child_run::{ChildRunSpec, ChildStatus, spawn_child_run};
 use super::manager::SubAgentManager;
-use super::record;
-use super::runner::{ChildRunner, ChildTurn};
+use super::runner::ChildRunner;
 use crate::brain::agent::service::work_status::WorkStatus;
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -68,8 +74,8 @@ pub(crate) fn resolve_child_dir(
 /// Everything the resumed round needs that the HOST half resolved.
 ///
 /// Deliberately plain: the child's engine behind the [`ChildRunner`] seam, the
-/// identities, and the pieces the exit block settles with. No tool type
-/// appears here — that is the whole point of the seam (#1111).
+/// identities, and the pieces the run loop settles with. No tool type appears
+/// here — that is the whole point of the seam (#1111).
 pub struct ResumeRun {
     /// The rebuilt child engine, holding the grant-restricted registry and
     /// handed over behind the runner seam (#1118).
@@ -96,10 +102,19 @@ pub struct ResumeRun {
     /// sender is already installed on the roster entry by `prepare_resume`.
     ///
     /// Behind a lock for the same reason as `ChildLaunch::input_rx` (#1121):
-    /// the parked branch below and the resumed engine's message-queue callback
-    /// both drain it, and one receiver behind one lock is what keeps a message
-    /// from being consumed twice or lost between them.
+    /// the run loop's parked branch and the resumed engine's message-queue
+    /// callback both drain it, and one receiver behind one lock is what keeps a
+    /// message from being consumed twice or lost between them.
     pub input_rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<String>>>,
+    /// The plan session this child was delegated (#1182), or `None` for a plain
+    /// worker (#1185).
+    ///
+    /// Threaded here for #1186: the resume path never released a delegation, so
+    /// a resumed child that finished left its parent locked out of `plan
+    /// start`/`complete` until the stale window expired. `release_delegation`
+    /// is guarded by identity, so passing a session that holds no delegation to
+    /// this child is a no-op rather than a mistake.
+    pub plan_session: Option<Uuid>,
 }
 
 /// Start the resumed round's run loop and install the join handle.
@@ -122,265 +137,59 @@ pub fn start_resume(manager: Arc<SubAgentManager>, run: ResumeRun) {
         full_prompt,
         cancel_token,
         input_rx,
+        plan_session,
     } = run;
 
     // #1080: the resumed round OWNS its status record, exactly as the spawn
     // task owns its own. Before this, `resume_agent` wrote no `WorkStatus` at
     // all — `grep -c WorkStatus resume.rs` was 0 — so a resumed child kept the
     // PREVIOUS round's `state: Completed` and its `output_full`, and every
-    // disk-based surface (`task_output`, `tasks_list`, `status`)
-    // reported the last round's report as this round's result. That is a silent
-    // wrong answer, not a crash, and it is the class this step removes.
-    let mut resume_status = WorkStatus::read(&agent_id);
-    if resume_status.is_none() {
-        tracing::debug!(
-            "Sub-agent {agent_id} resumed with no status record; the round will not \
-             be mirrored to disk"
-        );
-    }
+    // disk-based surface (`task_output`, `tasks_list`, `status`) reported the
+    // last round's report as this round's result. That is a silent wrong
+    // answer, not a crash, and it is the class this re-read removes.
+    //
+    // Deliberately NOT invented when absent: a resume continues an agent that
+    // already has a record, and one whose file was swept legitimately runs
+    // without a disk mirror. A fabricated file would make the child visible to
+    // every disk-based surface as a spawned agent it is not.
+    let status = ChildStatus::Resumed {
+        record: WorkStatus::read(&agent_id),
+    };
 
-    let cancel_clone = cancel_token.clone();
-    // The task gets its own handle; the one the caller passed in stays alive
-    // for `set_join_handle` below.
-    let task_manager = manager.clone();
-    let agent_id_clone = agent_id.clone();
-    // #1121: `input_rx` is an `Arc<Mutex<_>>` now, shared with the resumed
-    // engine's queue callback; the task below moves the Arc, not the receiver.
-
-    let handle = tokio::spawn(async move {
-        tracing::info!("Sub-agent {} resuming: {}", agent_id_clone, full_prompt);
-
-        // #1080: begin the NEW round on disk before the first turn. This is
-        // what stops the previous round's `output_full` being read as this
-        // round's result, and what puts the record back on the unfinished
-        // schedule so a resume killed by a restart reads `Interrupted` rather
-        // than a completion that predates it.
-        if let Some(status) = resume_status.as_mut()
-            && let Err(e) = status.begin_round()
-        {
-            tracing::warn!(
-                "Sub-agent {} resumed but its status could not be marked running: {e}",
-                agent_id_clone
-            );
-        }
-
-        let mut current_prompt = full_prompt;
-        let mut iteration: usize = 0;
-
-        // Run prompt → wait for input → run again loop
-        let final_output = loop {
-            iteration += 1;
-            let result = child_service
-                .run_turn(ChildTurn {
-                    session_id,
-                    prompt: current_prompt,
-                    model_override: model_override.clone(),
-                    cancel: cancel_clone.clone(),
-                })
-                .await;
-
-            match result {
-                Ok(response) => {
-                    task_manager.update_output(&agent_id_clone, response.content.clone());
-                    // #1080: record the round on disk, the way spawn.rs does at
-                    // its own round boundary. `update_progress` re-reads before
-                    // merging, so a field another writer touched between rounds
-                    // survives this handle's copy (#862 step 10).
-                    if let Some(status) = resume_status.as_mut() {
-                        let summary = if response.stop_reason_is_tool_use {
-                            "tool call(s) completed".to_string()
-                        } else {
-                            response.content.chars().take(120).collect::<String>()
-                        };
-                        if let Err(e) = status.update_progress(iteration, None, Some(summary)) {
-                            tracing::warn!("Sub-agent {} status write failed: {e}", agent_id_clone);
-                        }
-                    }
-                    // Natural completion (#1184), same rule as spawn.rs: only a
-                    // genuinely gated round keeps waiting; a finished answer
-                    // completes the resumed run instead of re-parking it
-                    // forever.
-                    if !response.stop_reason_is_tool_use {
-                        tracing::info!(
-                            "Sub-agent {} resumed round complete naturally, delivering result",
-                            agent_id_clone
-                        );
-                        break response.content;
-                    }
-                    // Genuinely gated: park for the next input round.
-                    record::mark_awaiting_input(&task_manager, &agent_id_clone);
-                    tracing::info!(
-                        "Sub-agent {} round complete, waiting for input",
-                        agent_id_clone
-                    );
-
-                    // The guard covers the whole select (#1121): the resumed
-                    // engine's message-queue callback drains the SAME receiver
-                    // mid-round, so the parked branch must not sit in `recv`
-                    // alongside it.
-                    let next = {
-                        let mut rx = input_rx.lock().await;
-                        tokio::select! {
-                            msg = rx.recv() => msg,
-                            _ = cancel_clone.cancelled() => {
-                                tracing::info!(
-                                    "Sub-agent {} cancelled while waiting for input",
-                                    agent_id_clone
-                                );
-                                None
-                            }
-                        }
-                    };
-
-                    match next {
-                        Some(text) => {
-                            // Flip back to Running so the in-memory state
-                            // matches the round now in flight — same as
-                            // spawn.rs (#1183). The file flips with it (#1080),
-                            // or it keeps reading `AwaitingInput` while the
-                            // round runs.
-                            record::mark_running(&task_manager, &agent_id_clone);
-                            tracing::info!("Sub-agent {} received follow-up input", agent_id_clone);
-                            current_prompt = text;
-                        }
-                        // The select's cancel arm fires on a deliberate stop
-                        // AND on daemon shutdown, and the two must not leave
-                        // the same record behind — but this loop's value is
-                        // `String`, not `Result`, so the break cannot carry the
-                        // distinction the way `spawn.rs`'s `Err(Cancelled)`
-                        // does. It does not have to: the exit block below
-                        // classifies the TOKEN through the shared
-                        // `TurnExit` seam and settles `Stopped`/`CutOff` before
-                        // the completion write, so breaking the content here
-                        // cannot mark a cut-off child `Completed`. A CLOSED
-                        // channel — `None` with the token clear — stays the
-                        // real "finish with what I have" (#1164).
-                        None => break response.content,
-                    }
-                }
-                Err(e) => {
-                    // #924/#1164: a cancelled turn surfaces here as an error,
-                    // and WHICH cancellation it was decides what the durable
-                    // record must say. The classifier is the SAME one the spawn
-                    // loop uses, so the two loops cannot disagree about the
-                    // state a kill leaves behind.
-                    match super::exit::TurnExit::classify(&cancel_clone) {
-                        super::exit::TurnExit::Stopped => {
-                            // #924: a stop is the parent's decision and must
-                            // not be recorded as a fault. Before #1080 this arm
-                            // marked every stopped resume `Failed` — and now
-                            // that the arm writes to disk, doing so would have
-                            // put that lie in the durable record as well.
-                            tracing::info!(
-                                "Sub-agent {} stopped deliberately by its parent mid-round",
-                                agent_id_clone
-                            );
-                            record::mark_cancelled(&task_manager, &agent_id_clone);
-                        }
-                        // #1164 — THE defect this loop carried. A shutdown
-                        // killed this resumed turn and the arm below wrote
-                        // `Failed`: a DECIDED outcome, which
-                        // `WorkStatus::is_revivable_agent` excludes. The next
-                        // boot therefore found no record for a child sitting on
-                        // disk the whole time, refused the revive, and let the
-                        // generic boot-resume pick the child up on the MAIN
-                        // service — #1160's hazard by another route.
-                        //
-                        // `spawn.rs` had this arm; the resume loop never did,
-                        // because it was written before #1086 gave shutdown its
-                        // own state. Measured live 2026-12-02: `resumed and
-                        // failed: Cancelled` at 02:05:46.737, and the record's
-                        // `finish.completed_at` stamped the same instant with
-                        // `state: "Failed"`.
-                        super::exit::TurnExit::CutOff => {
-                            tracing::info!(
-                                "Sub-agent {} was cut off by daemon shutdown mid-resume; \
-                                 recorded interrupted",
-                                agent_id_clone
-                            );
-                            // Same single sequence as the spawn loop, so the
-                            // state and the durable report cannot be written
-                            // one way here and another there.
-                            record::mark_interrupted_and_report(
-                                &task_manager,
-                                &agent_id_clone,
-                                None,
-                            )
-                            .await;
-                        }
-                        super::exit::TurnExit::NotCancelled => {
-                            tracing::error!(
-                                "Sub-agent {} resumed and failed: {}",
-                                agent_id_clone,
-                                e
-                            );
-                            // #1080: the failure reaches disk too. A dropped
-                            // write here would leave the record reading
-                            // `Running` for ever, which every liveness reader
-                            // takes as "still working".
-                            record::mark_failed(&task_manager, &agent_id_clone, e.to_string());
-                        }
-                    }
-                    return;
-                }
-            }
-        };
-
-        // #924/#1080: a deliberate stop ends the WORK, not the agent, and it
-        // must not be recorded as a completion — the parent asked for it and is
-        // not waiting on a report. The file records `Cancelled` (the same
-        // terminal state `cancel` writes) and nothing is pushed. Without
-        // this the resumed child's exit wrote `Completed` over the stop, both
-        // in memory and now on disk.
-        //
-        // #1164: read through the shared classifier rather than
-        // `is_deliberate_stop`, so a shutdown that lands in the same window
-        // cannot fall through to the `Completed` write below. The two cases
-        // differ only in the state they leave, and this is the only place that
-        // knows which one it was.
-        match super::exit::TurnExit::classify(&cancel_clone) {
-            super::exit::TurnExit::Stopped => {
-                tracing::info!(
-                    "Sub-agent {} stopped deliberately by its parent",
-                    agent_id_clone
-                );
-                record::mark_cancelled(&task_manager, &agent_id_clone);
-                return;
-            }
-            super::exit::TurnExit::CutOff => {
-                tracing::info!(
-                    "Sub-agent {} was cut off by daemon shutdown before it could report; \
-                     recorded interrupted",
-                    agent_id_clone
-                );
-                record::mark_interrupted_and_report(&task_manager, &agent_id_clone, None).await;
-                return;
-            }
-            // The round ended on its own: `Completed`/`Failed` below is the
-            // truth and nothing here has an opinion.
-            super::exit::TurnExit::NotCancelled => {}
-        }
-
-        match (parent_session_id, label) {
-            (Some(parent), Some(label)) => {
-                // `complete_and_deliver` owns the terminal write (#1080): it
-                // persists `Completed` + this round's `output_full` before
-                // pushing, so the disk-based surfaces read the same answer the
-                // parent was just given. Deliberately NOT duplicated here — two
-                // writers of one terminal record is how the two halves drift
-                // apart.
-                task_manager.complete_and_deliver(&agent_id_clone, final_output, parent, &label);
-            }
-            _ => {
-                // Legacy entry with no recorded parent: nothing to deliver to,
-                // so this branch bypasses `complete_and_deliver` and settles
-                // both stores through the single writer (#862 step 10) —
-                // otherwise the file keeps reading `Running` for a child that
-                // finished.
-                record::mark_completed(&task_manager, &agent_id_clone, final_output);
-            }
-        }
-    });
+    // ── Hand over to the ONE run loop (#1204) ─────────────────────────────
+    //
+    // Everything that used to be here — the turn loop, the inline
+    // `TurnExit::classify` matches, the park branch and the terminal write —
+    // now lives in [`child_run::spawn_child_run`], the same code the spawn path
+    // drives. That is the whole point of #1204: this loop was the second copy,
+    // so every safety net added to the first one went missing here — a resumed
+    // child's tool calls never stamped its status (#1204), it never released
+    // its plan delegation (#1186), it parked in silence (#859) and a panic left
+    // it `Running` forever (#1090).
+    //
+    // What stays HERE is only what is genuinely the resume path's: the record
+    // re-read above, and the handle installed below.
+    let handle = spawn_child_run(
+        manager.clone(),
+        ChildRunSpec {
+            child_service,
+            child_session_id: session_id,
+            agent_id: agent_id.clone(),
+            label: label.clone().unwrap_or_default(),
+            // The two are present together or absent together (#1109). A
+            // legacy entry with no recorded parent settles its own terminal
+            // record instead of delivering.
+            parent: parent_session_id.zip(label),
+            prompt: full_prompt,
+            model_override,
+            cancel_token,
+            input_rx,
+            status,
+            // A resume never cuts a tree, so there is nothing to settle.
+            worktree: None,
+            plan_session,
+        },
+    );
 
     manager.set_join_handle(&agent_id, handle);
 }

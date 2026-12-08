@@ -1114,6 +1114,20 @@ pub struct WorkStatus {
     /// Same contract.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_path: Option<String>,
+    /// The plan session this agent was DELEGATED (#1182/#1186), if any.
+    ///
+    /// Persisted because the delegation outlives the process that granted it:
+    /// `delegated_to` lives in the plan JSON, so after a restart the lease is
+    /// still live and the owner is still locked out of `plan start`/`complete`.
+    /// A resumed child that finished therefore has to be able to RELEASE it,
+    /// and this is the only place that remembers which plan it holds — the
+    /// roster is in memory and does not survive the restart that makes the
+    /// release necessary.
+    ///
+    /// A `String`, like [`Self::parent_session_id`]: the plan's session UUID,
+    /// parsed by the reader. `None` for every non-delegated child.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_session: Option<String>,
 }
 
 impl WorkStatus {
@@ -1145,6 +1159,7 @@ impl WorkStatus {
             pid: None,
             worktree_branch: None,
             worktree_path: None,
+            plan_session: None,
         };
         status.write()?;
         Ok(status)
@@ -1183,6 +1198,7 @@ impl WorkStatus {
             worktree_branch: None,
             worktree_path: None,
             parent_session_id: None,
+            plan_session: None,
         };
         status.write()?;
         Ok(status)
@@ -1219,6 +1235,7 @@ impl WorkStatus {
             worktree_branch: None,
             worktree_path: None,
             parent_session_id: None,
+            plan_session: None,
         });
         status.state = if exit.success {
             WorkState::Completed
@@ -1275,6 +1292,17 @@ impl WorkStatus {
     pub fn record_worktree(&mut self, branch: &str, path: &std::path::Path) -> std::io::Result<()> {
         self.worktree_branch = Some(branch.to_string());
         self.worktree_path = Some(path.display().to_string());
+        self.write()
+    }
+
+    /// Record the plan this agent was DELEGATED (#1186), so a resumed child can
+    /// release the lease its original process granted.
+    ///
+    /// Written at spawn beside the worktree, for the same reason: the value is
+    /// derived at the call site and the child outlives the process that knew
+    /// it. Best-effort — a failed write costs the release, not the work.
+    pub fn record_plan_session(&mut self, plan_session: &str) -> std::io::Result<()> {
+        self.plan_session = Some(plan_session.to_string());
         self.write()
     }
 
@@ -1769,6 +1797,7 @@ pub fn migrate_legacy_dir(legacy: &Path) -> usize {
             pid: None,
             worktree_branch: None,
             worktree_path: None,
+            plan_session: None,
         };
         match status.write() {
             Ok(()) => {

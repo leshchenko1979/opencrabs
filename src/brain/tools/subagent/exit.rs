@@ -69,6 +69,18 @@ impl TurnExit {
         }
     }
 
+    /// Whether a cancelled token means the PARENT stopped this child, as opposed
+    /// to the daemon going down under it (#924).
+    ///
+    /// A thin, named read of [`Self::classify`] — not a second spelling of the
+    /// same three-way question. It lives HERE, beside the classifier, because
+    /// the run loop and both adapters ask it, and a helper for the ONE loop
+    /// living inside the spawn adapter is the same divergence one layer down
+    /// that #1204 exists to remove.
+    pub(crate) fn is_deliberate_stop(token: &CancellationToken) -> bool {
+        matches!(Self::classify(token), Self::Stopped)
+    }
+
     /// The durable state this exit must leave behind, or `None` when the
     /// loop's own result already decides it.
     ///

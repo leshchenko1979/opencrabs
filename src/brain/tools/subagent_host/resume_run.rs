@@ -162,6 +162,18 @@ pub(crate) async fn resume_child(
         context.working_dir(),
     );
 
+    // #1186: the plan this child was delegated, restored from its durable
+    // record (#1080 keeps it across the restart that makes the resume
+    // necessary).
+    //
+    // Two things were lost with it. `resume_child` never set
+    // `with_plan_session_override`, so the child's plan tool resolved its OWN
+    // — empty — plan and refused every verb: a delegated child came back with
+    // no plan access at all. And its exit released no delegation, so the owner
+    // stayed locked out of `plan start`/`complete` until the stale window
+    // expired. The value is read HERE because the engine below needs it.
+    let plan_session = manager.get_plan_session(agent_id);
+
     let child_service = {
         let provider = if let Some(ref provider_name) = effective_provider_name {
             match crate::brain::provider::create_provider_by_name(&config, provider_name).await {
@@ -256,6 +268,10 @@ pub(crate) async fn resume_child(
                 .await
                 .with_tool_registry(child_registry)
                 .with_auto_approve_tools(true)
+                // #1186: the SAME plan the spawn path pointed the child at.
+                // Without this a resumed delegated child's plan tool resolved
+                // its own fresh session, found no plan, and refused.
+                .with_plan_session_override(plan_session)
                 // #1108: the child's own tree, not the caller's.
                 .with_working_directory(child_dir.clone())
                 // #129: a resumed child is still headless (owner ruling C).
@@ -346,6 +362,7 @@ pub(crate) async fn resume_child(
             full_prompt,
             cancel_token,
             input_rx,
+            plan_session,
         },
     );
 

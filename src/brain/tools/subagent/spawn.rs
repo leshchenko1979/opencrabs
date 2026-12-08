@@ -1,35 +1,33 @@
-//! The child agent RUN LOOP — everything a spawned sub-agent does after the
-//! caller has been validated and the child's service has been built.
+//! The SPAWN adapter (#1111): everything a spawned child's path does before and
+//! after the run loop.
 //!
-//! # The seam (#1111)
-//!
-//! Spawning a child is two jobs with a hard line between them:
+//! Spawning is two jobs with a hard line between them:
 //!
 //! * **Host** — parse the model's tool input, decide the grant, apply the
-//!   plan-gate strip, build the child's tool registry and its engine.
-//!   All of that needs the tool framework, so it lives one level up, in
-//!   `subagent_host::spawn`.
+//!   plan-gate strip, build the child's registry and engine. Needs the tool
+//!   framework, so it lives one level up, in `subagent_host::spawn`.
 //! * **Runtime (here)** — cut the durable status record, register the child in
-//!   the roster BEFORE the task starts (#1082), run the prompt → wait → prompt
-//!   loop, and settle every exit exactly once (#924, #1086, #1090).
+//!   the roster BEFORE the task starts (#1082), and hand over.
 //!
-//! [`launch_child`] is the handoff. It takes a plain [`ChildLaunch`] — the
-//! child's engine behind the [`runner::ChildRunner`] seam and values, no tool
-//! types — so this module never names the tool framework. The engine type is
-//! the one upward arrow the extraction keeps, and it crosses the seam through
-//! the trait (#1118), never as a concrete name.
+//! Since #1204 [`launch_child`] is ONLY the handoff: the prompt → wait → prompt
+//! loop, the single exit block and the panic guard live in [`super::child_run`],
+//! where the resume path drives the same code. What stays here is what is
+//! genuinely the spawn path's — the record, the worktree, the early insert —
+//! plus the message-building helpers both halves share.
+//!
+//! It takes a plain [`ChildLaunch`] — the child's engine behind the
+//! [`runner::ChildRunner`] seam and values, no tool types — so this module never
+//! names the tool framework (#1118).
 //!
 //! Sub-agent progress is streamed to `~/.opencrabs/tmp/detached/<agent_id>.json`
 //! so the main orchestrator can track status without session_search.
 
+use super::child_run::{ChildRunSpec, ChildStatus, spawn_child_run};
 use super::manager::{SubAgent, SubAgentManager};
 use super::record;
-use super::runner::{ChildRunner, ChildTurn};
+use super::runner::ChildRunner;
 use super::worktree::SubagentWorktree;
-use crate::brain::agent::error::AgentError;
 use crate::brain::agent::service::work_status::{AgentGrant, WorkStatus};
-use crate::utils::plan_files::release_delegation;
-use futures::FutureExt;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -341,28 +339,6 @@ pub(crate) fn push_attention(
     }
 }
 
-/// Whether a cancelled token means the PARENT stopped this child, as opposed to
-/// the daemon going down under it (#924).
-///
-/// A `CancellationToken` cannot tell the two apart on its own: the stop path
-/// cancels the token and so does the shutdown path, and from inside the child
-/// they look identical. `shutdown::is_shutting_down()` is the only thing that
-/// separates them, and getting it wrong is expensive in both directions —
-/// reporting a stop as a failure tells the parent its own decision crashed,
-/// while reporting a shutdown as a deliberate stop marks `Cancelled` a child
-/// that was really interrupted mid-work, which is precisely the state
-/// `reconcile` exists to record.
-pub(crate) fn is_deliberate_stop(token: &CancellationToken) -> bool {
-    // A read of the ONE classifier (#1164), never a second spelling of the
-    // same three-way question: `resume.rs` used to answer it on its own and
-    // got the shutdown case wrong, which is how a cut-off child came to be
-    // recorded `Failed`.
-    matches!(
-        super::exit::TurnExit::classify(token),
-        super::exit::TurnExit::Stopped
-    )
-}
-
 /// The live-child cap for this spawn (#1084): `[agent] max_live_subagents`,
 /// clamped to at least 1 exactly as `[agent] max_concurrent` is at its own
 /// read site (`(config.agent.max_concurrent as usize).max(1)`).
@@ -446,29 +422,20 @@ pub(crate) fn panic_payload_detail(payload: &(dyn std::any::Any + Send)) -> Stri
 /// (#1090).
 ///
 /// A panic unwinds past the exit block that writes the terminal record, so
-/// before this BOTH the in-memory roster entry and the durable `WorkStatus`
-/// file stayed `Running`: `status` waited to its deadline, `tasks_list`
-/// listed a child that could never move, and `tell` refused it because
-/// its precondition is a terminal state. The child was unreachable by every
-/// verb its parent had, and the parent was never told.
+/// before this BOTH the roster entry and the durable `WorkStatus` stayed
+/// `Running`: `status` waited to its deadline, `tasks_list` listed a child that
+/// could never move, `tell` refused it, and the parent was never told.
 ///
-/// The two surfaces are settled INDEPENDENTLY, because they can disagree: the
-/// exit block writes the status file and the roster as separate steps, so a
-/// panic between them leaves one terminal and the other `Running`. Each is
-/// therefore gated on its own "still unfinished" check — the same discipline
-/// the shutdown drain applies when it marks an in-flight child `Interrupted`
-/// (#1086), and the same one `mark_completed`/`mark_failed` apply to the
-/// roster. Overwriting a terminal record would replace a true outcome with a
-/// false one, and for an unwatched child would push a second, contradictory
-/// result to the parent.
-///
-/// Returns whether anything was settled — the seam the tests pin.
+/// The two surfaces settle INDEPENDENTLY, because they can disagree: the exit
+/// block writes them as separate steps, so a panic between them leaves one
+/// terminal and the other `Running`. Each is gated on its own "still
+/// unfinished" check, as the shutdown drain and `mark_completed`/`mark_failed`
+/// are — overwriting a terminal record would replace a true outcome with a
+/// false one, and push a second, contradictory result.
 ///
 /// `parent_session_id` is an `Option` because the resume path can legitimately
-/// have no parent recorded (#1080: a legacy entry predating the field). Such a
-/// child still settles its own durable record and roster — the whole point of
-/// the guard — but has nobody to push to, so the push is skipped rather than
-/// addressed to a fabricated session.
+/// have no parent recorded (#1080). Such a child still settles its record and
+/// roster, but has nobody to push to.
 pub(crate) fn settle_panicked_child(
     manager: &SubAgentManager,
     agent_id: &str,
@@ -565,10 +532,10 @@ pub struct ChildLaunch {
     pub input_tx: mpsc::UnboundedSender<String>,
     /// Receiver half, handed to the run loop.
     ///
-    /// Behind a lock because TWO places drain it (#1121): the parked branch
-    /// below, and the child engine's message-queue callback, which is what
-    /// lets `tell` reach a child that is still mid-round. One receiver,
-    /// one lock, so a message is never consumed by both or lost between them.
+    /// Behind a lock because TWO places drain it (#1121): the run loop's parked
+    /// branch, and the child engine's message-queue callback, which is what
+    /// lets `tell` reach a child that is still mid-round. One receiver, one
+    /// lock, so a message is never consumed by both or lost between them.
     pub input_rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<String>>>,
 }
 
@@ -623,39 +590,34 @@ pub fn launch_child(manager: Arc<SubAgentManager>, launch: ChildLaunch) -> Resul
         tracing::warn!("Failed to record worktree on status: {e}");
     }
 
-    // Spawn background task with input loop
-    let cancel_clone = cancel_token.clone();
-    // The task gets its own handle; the one the caller passed in stays alive
-    // for `set_join_handle` below. Cloning from the parameter instead of
-    // shadowing it is what keeps that tail legal.
-    let task_manager = manager.clone();
-    let agent_id_clone = agent_id.clone();
-    let worktree_for_cleanup = worktree.clone();
-    let prompt_clone = full_prompt;
-    let label_clone = label.clone();
-    // #1121: `input_rx` is an `Arc<Mutex<_>>` now — shared with the child
-    // engine's queue callback — so the binding above needs no `mut`, and the
-    // task below moves the Arc (not the receiver) into its closure.
-    // `parent_session_id` was captured above the status-file write (#110).
+    // #1186: record the delegated plan on the durable record, so a child that
+    // outlives this process can still release its owner's checklist on exit.
+    // Best-effort, like the worktree record above: a failed write costs the
+    // release, not the work.
+    if let Some(plan_sid) = plan_session
+        && let Err(e) = status.record_plan_session(&plan_sid.to_string())
+    {
+        tracing::warn!("Failed to record the plan delegation on status: {e}");
+    }
+
+    // The run loop needs its own token: `manager.insert` below moves the
+    // original into the roster entry, and the loop's clone must survive that
+    // (they are the SAME token, so a cancel reaches both).
+    let cancel_token_for_run = cancel_token.clone();
+    // The rebuild values `ChildStatus::Created` carries. Taken before the
+    // moves below so a record swept between here and the loop can be rebuilt
+    // with exactly what this function wrote.
+    let prompt_for_status = full_prompt.clone();
 
     // Register BEFORE the task is spawned (#1082). Under a multi-threaded
-    // runtime the task can start — and fail — before control returns here,
-    // and `insert` used to run ~296 lines after `tokio::spawn`, so a child
-    // that failed in that window was never registered: `mark_failed` found
-    // no entry, returned `false` (so no push reached the parent), and the
-    // insert that followed then re-added the agent as `Running` forever.
-    // `status` and `tasks_list` all read this map, so
-    // such a child was both unreachable and silent.
-    //
-    // Every field below is ALREADY known at this point — the grant flags
-    // are resolved above, the cancel token and input sender were built with
-    // them, and the worktree was cut before the child was built — so the
-    // early record carries the REAL values and lacks only the handle. That
-    // is why this is one early insert rather than a dummy placeholder
-    // patched afterwards: nothing needs filling in later except
-    // `join_handle`. The only statements between here and the returned
-    // `Ok(...)` are infallible, so no early return can leave a phantom
-    // `Running` entry behind.
+    // runtime the task can start — and fail — before control returns here, and
+    // `insert` used to run hundreds of lines after `tokio::spawn`: a child that
+    // failed in that window was never registered, so `mark_failed` found no
+    // entry and pushed nothing, and the later insert re-added it as `Running`
+    // forever. Every field below is already known here — grant, tokens and
+    // worktree all predate the child — so the early record carries the REAL
+    // values and lacks only the handle, and nothing between it and `Ok(...)`
+    // can fail.
     manager.insert(SubAgent {
         // The CALLER's grant, not the Editing-parent strip (#1079). The
         // strip is re-derived from plan state on every registry build, so a
@@ -678,6 +640,9 @@ pub fn launch_child(manager: Arc<SubAgentManager>, launch: ChildLaunch) -> Resul
         // rehydrated read answer identically.
         worktree_branch: worktree.as_ref().map(|w| w.branch.clone()),
         worktree_path: worktree.as_ref().map(|w| w.path.display().to_string()),
+        // #1186: the roster carries it too, so the resume host half can
+        // rebuild the child's plan override without a disk read.
+        plan_session,
         ..SubAgent::new(
             agent_id.clone(),
             label.clone(),
@@ -686,442 +651,48 @@ pub fn launch_child(manager: Arc<SubAgentManager>, launch: ChildLaunch) -> Resul
         )
     });
 
-    // Guard state for #1090, cloned BEFORE the body takes the originals.
-    // The body's exit block is the only place a child settles, and a panic
-    // anywhere inside unwinds straight past it, so something has to settle
-    // the child after the unwind. Cloning here is cheaper than threading
-    // the values back out of a body that may never return.
-    let guard_manager = manager.clone();
-    let guard_agent_id = agent_id_clone.clone();
-    let guard_label = label_clone.clone();
-    let guard_cancel = cancel_clone.clone();
-    // #1185: the plan this child may hold, so the PANIC guard below can release
-    // it too. A child that panics never reaches the exit block's release, and
-    // leaving the owner locked out for the stale window after a crash is the
-    // same defect by another route.
-    let guard_plan_session = plan_session;
-
-    let handle = tokio::spawn(async move {
-        // Catch an unwind around the WHOLE body (#1090). `catch_unwind` on
-        // a future is the least machinery that fits: it needs no second
-        // task, no supervisor and no `take_join_handle` (whose only
-        // production caller is the shutdown drain), and it keeps the
-        // terminal write inside the same task that owns the child. The
-        // alternative — a supervisor awaiting the `JoinHandle` and
-        // inspecting `JoinError::is_panic()` — would mean a second owner
-        // for a handle the manager already stores, so the two would race
-        // for it.
-        //
-        // `AssertUnwindSafe` is sound here because the guard does not
-        // trust any captured state after a panic: it re-reads the status
-        // file and takes the manager lock afresh, and every value it uses
-        // (`manager`, `agent_id`, `label`, `parent_session_id`,
-        // `cancel_token`) is an independent clone made above.
-        let outcome = std::panic::AssertUnwindSafe(async move {
-        tracing::info!("Sub-agent {} starting: {}", agent_id_clone, prompt_clone);
-
-        // Transition to Running state.
-        let mut status = WorkStatus::read(&agent_id_clone).unwrap_or_else(|| {
-            WorkStatus::new_agent(
-                &agent_id_clone,
-                &label_clone,
-                &child_session_id.to_string(),
-                &prompt_clone,
-                Some(&parent_session_for_status),
-                Some(&grant),
-            )
-            .expect("status file")
-        });
-        // The record is already `Pending` (freshly written above) or was read
-        // back from disk; `record::mark_running` re-reads it, skips a terminal
-        // record, and moves the roster too — a no-op there, since the early
-        // `manager.insert` already put the entry in `Running`.
-        record::mark_running(&task_manager, &agent_id_clone);
-
-        let mut current_prompt = prompt_clone;
-        let mut iteration: usize = 0;
-        let total_tool_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-
-        // Run prompt → wait for input → run again loop.
-        //
-        // The loop yields an OUTCOME rather than a bare string (#924): a
-        // child can now end because it finished, because it failed, or
-        // because its parent stopped it, and those three must not be
-        // collapsed into one exit path. Collapsing them is exactly the bug
-        // — a cancelled child fell through to `mark_completed` and pushed
-        // a "finished" result to the parent that had just stopped it.
-        let outcome: std::result::Result<String, AgentError> = loop {
-            iteration += 1;
-            let agent_id_for_progress = agent_id_clone.clone();
-            let tool_count_counter = total_tool_count.clone();
-            let progress_cb = std::sync::Arc::new(
-                move |_sid: uuid::Uuid, event: crate::brain::agent::ProgressEvent| {
-                    if let crate::brain::agent::ProgressEvent::ToolStarted { tool_name, .. } =
-                        event
-                        && let Some(mut st) = WorkStatus::read(&agent_id_for_progress)
-                    {
-                        let count = tool_count_counter
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                            + 1;
-                        let _ = st.update_progress_tool_count(
-                            iteration,
-                            count,
-                            Some(tool_name),
-                            None,
-                        );
-                    }
-                },
-            );
-
-            let result = child_service
-                .run_turn_with_progress(
-                    ChildTurn {
-                        session_id: child_session_id,
-                        prompt: current_prompt,
-                        model_override: model_override.clone(),
-                        cancel: cancel_clone.clone(),
-                    },
-                    Some(progress_cb),
-                )
-                .await;
-
-            match result {
-                Ok(response) => {
-                    // Extract a short summary of what the agent did this turn.
-                    let summary = if response.stop_reason_is_tool_use {
-                        "tool call(s) completed".to_string()
-                    } else {
-                        response.content.chars().take(120).collect::<String>()
-                    };
-
-                    // The reload that #187 D2 needed here now happens inside
-                    // `update_progress` itself: the merge is the callee's job,
-                    // so no call site can forget it (#862 step 10).
-                    status
-                        .update_progress(iteration, None, Some(summary))
-                        .unwrap_or_else(|e| tracing::warn!("status write failed: {e}"));
-
-                    task_manager.update_output(&agent_id_clone, response.content.clone());
-                    // Natural completion (#1184): the internal tool loop
-                    // only returns with a pending tool call when the round
-                    // is genuinely gated (approval prompt or iteration
-                    // cap). Any other stop reason means the model finished
-                    // its answer — completing here delivers the result to
-                    // the parent instead of parking the agent as
-                    // phantom-"Running" forever. Interactive follow-ups
-                    // remain available via `tell`, which starts
-                    // Completed agents.
-                    if !response.stop_reason_is_tool_use {
-                        tracing::info!(
-                            "Sub-agent {} round {} complete naturally, delivering result",
-                            agent_id_clone,
-                            iteration
-                        );
-                        break Ok(response.content);
-                    }
-                    // Genuinely gated (pending approval / cap): park so
-                    // status can observe round-boundary progress and
-                    // the parent can nudge with input. The status file
-                    // parks too (#1183): a parked agent reading
-                    // `state: "Running"` with `completed_at: null` misled
-                    // every consumer into waiting on finished work.
-                    record::mark_awaiting_input(&task_manager, &agent_id_clone);
-                    tracing::info!(
-                        "Sub-agent {} round {} complete, waiting for input",
-                        agent_id_clone,
-                        iteration
-                    );
-
-                    // #859: the child is now parked, and before this it
-                    // parked in total silence — nothing told the parent,
-                    // so an agent waiting on an approval or a decision
-                    // looked identical to one still working, and the
-                    // parent either waited forever or reported its work
-                    // unfinished. Throttled like every other attention
-                    // push: a child that re-parks each round has one
-                    // question, not one per round.
-                    if task_manager.attention_allowed(&agent_id_clone) {
-                        push_attention(
-                            parent_session_id,
-                            &label_clone,
-                            &agent_id_clone,
-                            "question",
-                            &response.content.chars().take(600).collect::<String>(),
-                            true,
-                        );
-                    }
-
-                    // Wait for follow-up input or shutdown.
-                    //
-                    // The lock is held for the whole select (#1121): the child
-                    // engine's message-queue callback drains the SAME receiver
-                    // between tool iterations, so the two must not be inside
-                    // `recv` at once. Holding the guard across the select also
-                    // means a message can never be swallowed by a cancel that
-                    // fires at the same moment — either the recv arm wins and
-                    // the guard drops with the message, or the cancel arm wins
-                    // and the guard drops with nothing taken.
-                    let next = {
-                        let mut rx = input_rx.lock().await;
-                        tokio::select! {
-                            msg = rx.recv() => msg,
-                            _ = cancel_clone.cancelled() => {
-                                tracing::info!("Sub-agent {} cancelled while waiting for input", agent_id_clone);
-                                None
-                            }
-                        }
-                    };
-
-                    match next {
-                        Some(text) => {
-                            record::mark_running(&task_manager, &agent_id_clone);
-                            tracing::info!(
-                                "Sub-agent {} received follow-up input",
-                                agent_id_clone
-                            );
-                            current_prompt = text;
-                        }
-                        // The select's cancel arm fires on a deliberate
-                        // stop AND on daemon shutdown; `is_deliberate_stop`
-                        // is what tells them apart at the exit block.
-                        //
-                        // `None` is ALSO what a closed input channel gives,
-                        // and that case is a real "finish with what I have".
-                        // So the two are separated here rather than at the
-                        // exit block: a cancel becomes `Err(Cancelled)`,
-                        // which the exit block records as `Interrupted` when
-                        // the process is going down (#1086) and as a stop
-                        // when the parent asked for it. Breaking `Ok` for a
-                        // shutdown cancel — what this used to do — marked a
-                        // cut-off child `Completed` and pushed its
-                        // half-finished round to the parent as a result.
-                        None => {
-                            if cancel_clone.is_cancelled() {
-                                break Err(AgentError::Cancelled);
-                            }
-                            break Ok(response.content);
-                        }
-                    }
-                }
-                Err(e) => {
-                    // The reporting moves to the exit block, which every
-                    // outcome now shares. `break` rather than `return` is
-                    // what lets it run at all: the old `return` here
-                    // skipped the worktree settle below, so a failed
-                    // child's isolation tree was never cleaned up (#924).
-                    tracing::error!("Sub-agent {} failed: {}", agent_id_clone, e);
-                    break Err(e);
-                }
-            }
-        };
-
-        // Every exit settles here, in ONE block (#924). Before this, the
-        // cancelled path fell through to `mark_completed` and pushed a
-        // "finished" result to the parent that had just stopped it, and the
-        // failure path `return`ed early, skipping the worktree settle
-        // entirely.
-        // THREE ways a round can end, and the classifier is the only place
-        // that decides which (#1164). Both arms of `outcome` are covered and
-        // they have to be: the parked branch breaks `Ok` (the round's content,
-        // so the parent can read it) and the tool-loop branch breaks
-        // `Err(Cancelled)`. Only the second looks like a cancellation, and
-        // recording the first as `Completed` marks a cut-off child finished AND
-        // pushes its half-finished round to a parent that is itself going down.
-        //
-        // The token check is what keeps a genuine completion safe: a child that
-        // finished its round naturally during a shutdown has an uncancelled
-        // token, so its `Completed` record and its result both stand.
-        //
-        // `spawn.rs` had all three arms before #1164; `resume.rs` had two and
-        // is now driven by the same classifier, so the two loops cannot
-        // disagree about what a shutdown kill leaves on disk.
-        let exit = super::exit::TurnExit::classify(&cancel_clone);
-
-        // #1185: the delegation dies with the CHILD, not with the stale window.
-        //
-        // A delegation is a lease on the owner's checklist for as long as the
-        // child is working. It was SET at spawn and — before this — cleared
-        // only by the owner's stale reclaim, so a child that finished in eight
-        // seconds kept its parent locked out of `plan start`/`complete` for the
-        // full `[agent] plan_delegation_stale_secs` window (900s default).
-        //
-        // ONE release here, above the `match`, rather than four copies in the
-        // arms: every exit below this line — completed, failed, stopped, cut
-        // off — means the child is no longer working, and in all of them the
-        // owner must get the plan back. `release_delegation` itself is guarded
-        // by identity (it clears only a delegation still naming THIS child) and
-        // skips `last_reclaim`, so a clean finish is not recorded as a reclaim.
-        if let Some(plan_sid) = plan_session {
-            let reason = match exit {
-                super::exit::TurnExit::Stopped => "stopped by its parent",
-                super::exit::TurnExit::CutOff => "cut off by daemon shutdown",
-                super::exit::TurnExit::NotCancelled => match &outcome {
-                    Ok(_) => "completed",
-                    Err(_) => "failed",
-                },
-            };
-            release_delegation(plan_sid, child_session_id, reason).await;
-        }
-
-        // Return the tree, unless the child left work in it. A tree with
-        // a commit or an uncommitted edit survives: discarding a child's
-        // work silently would be worse than the collisions the isolation
-        // exists to prevent. Settle this BEFORE reporting, so a kept tree
-        // is named in the result the parent reads rather than only in the
-        // log, where nobody would find it.
-        let settle_worktree = |outcome: String| -> String {
-            match &worktree_for_cleanup {
-                Some(wt) => {
-                    let removed = wt.cleanup();
-                    match wt.parent_notice(removed) {
-                        Some(note) => format!("{outcome}{note}"),
-                        None => outcome,
-                    }
-                }
-                None => outcome,
-            }
-        };
-
-        match exit {
-            super::exit::TurnExit::Stopped => {
-                // A stop is the parent's decision, not a failure. Record it as
-                // `Cancelled` and push NOTHING: the parent asked for this and
-                // is not waiting on a report, so a completion here would be a
-                // message about work it deliberately abandoned. `status`
-                // waiters are already released by `manager.cancel()`, which
-                // the stop path called before this.
-                tracing::info!(
-                    "Sub-agent {} stopped deliberately by its parent",
-                    agent_id_clone
-                );
-                record::mark_cancelled(&task_manager, &agent_id_clone);
-                // The tree still settles: a stop is not a licence to throw away
-                // uncommitted work, so a dirty tree survives. The notice is
-                // logged rather than pushed, because silence is the point.
-                let notice = settle_worktree(String::new());
-                if !notice.is_empty() {
-                    tracing::info!(
-                        "Sub-agent {} stopped; worktree {}",
-                        agent_id_clone,
-                        notice.trim()
-                    );
-                }
-            }
-            super::exit::TurnExit::CutOff => {
-                // The process is going down under this child (#1086). Record
-                // the truth — `Interrupted`, the state boot recovery writes for
-                // exactly this situation — and deliver NOTHING: the parent is
-                // exiting with us, and a completion here would hand it a
-                // half-finished round as though the child had chosen to stop.
-                //
-                // This arm is reached on EITHER shape of `outcome`, which is
-                // why the classification is taken from the token rather than
-                // from the result: the parked path breaks `Ok` on a cancel, and
-                // matching on the outcome first would mark a cut-off child
-                // `Completed`.
-                tracing::info!(
-                    "Sub-agent {} was cut off by daemon shutdown; recorded interrupted",
-                    agent_id_clone
-                );
-                // The tree still settles, on the same terms as a stop: a
-                // shutdown is not a licence to throw away uncommitted work.
-                let notice = settle_worktree(String::new());
-                if !notice.is_empty() {
-                    tracing::info!(
-                        "Sub-agent {} interrupted by shutdown; worktree {}",
-                        agent_id_clone,
-                        notice.trim()
-                    );
-                }
-                // Both stores plus the durable report (#1141), in ONE place
-                // shared with the resume loop (#1164). Two copies of this
-                // sequence is two chances to write the wrong state, and the
-                // state is what the next boot's revive reads.
-                record::mark_interrupted_and_report(
-                    &task_manager,
-                    &agent_id_clone,
-                    Some(&status),
-                )
-                .await;
-            }
-
-            super::exit::TurnExit::NotCancelled => {
-                match outcome {
-                    Ok(output) => {
-                        let output = settle_worktree(output);
-                        // #147: persist the COMPLETE output — the 200-char stub
-                        // lost every full report to restarts/compaction, and
-                        // nothing in production ever read the summary's content.
-                        // `complete_and_deliver` owns BOTH the roster transition
-                        // and the disk terminal write (via
-                        // `record::mark_completed_on_disk`), plus the push decision
-                        // — one writer, no pair to keep in step here.
-                        task_manager.complete_and_deliver(
-                            &agent_id_clone,
-                            output,
-                            parent_session_id,
-                            &label_clone,
-                        );
-                    }
-                    Err(e) => {
-                        // A dropped write here loses the record of a failure
-                        // that already happened, and leaves the file reading
-                        // `Running` forever. Proceed either way, but say so.
-                        if record::mark_failed(&task_manager, &agent_id_clone, e.to_string()) {
-                            push_result(
-                                parent_session_id,
-                                &label_clone,
-                                &agent_id_clone,
-                                Err(&e.to_string()),
-                            );
-                        }
-                    }
-                }
-            }
-        }
-        })
-        // The unwind guard (#1090). `catch_unwind` on the future is the
-        // least machinery that fits: no second task, no supervisor, and
-        // no second owner for the `JoinHandle` the manager already holds.
-        // `AssertUnwindSafe` is sound because nothing captured is trusted
-        // after a panic — the guard re-reads the status file and takes the
-        // manager lock afresh, and the only values it touches are clones
-        // made outside the body.
-        .catch_unwind()
-        .await;
-
-        if let Err(payload) = outcome {
-            // The body's exit block never ran, so the child is still
-            // `Running` everywhere and nothing will ever move it. Settle
-            // it, then tell the parent — a silent wedge is the defect.
-            let detail = panic_payload_detail(payload.as_ref());
-            tracing::error!(
-                "Sub-agent {} panicked and its exit block was skipped; settling it: {}",
-                guard_agent_id,
-                detail
-            );
-            settle_panicked_child(
-                &guard_manager,
-                &guard_agent_id,
-                &guard_label,
-                Some(parent_session_id),
-                is_deliberate_stop(&guard_cancel),
-                payload.as_ref(),
-            );
-            // #1185: the exit block's release was skipped with it. Same guarded
-            // helper, so a delegation already reclaimed — or held by somebody
-            // else — is left alone.
-            if let Some(plan_sid) = guard_plan_session {
-                release_delegation(plan_sid, child_session_id, "panicked").await;
-            }
-        }
-    });
+    // ── Hand over to the ONE run loop (#1204) ─────────────────────────────
+    //
+    // The turn loop, the progress closure, the exit block, the delegation
+    // release and the `catch_unwind` guard all live in `child_run`, shared with
+    // the resume path — so a safety net added once reaches a RESUMED child too,
+    // which is the whole point of #1204 and what four regressions (#1204,
+    // #1186, #859, #1090) paid for.
+    let handle = spawn_child_run(
+        manager.clone(),
+        ChildRunSpec {
+            child_service,
+            child_session_id,
+            agent_id: agent_id.clone(),
+            label: label.clone(),
+            // Present together or not at all (#1109): a spawned child always
+            // has a parent to deliver to, so this is `Some`.
+            parent: Some((parent_session_id, label.clone())),
+            prompt: full_prompt,
+            model_override,
+            cancel_token: cancel_token_for_run,
+            input_rx,
+            // The record written above. `ChildStatus::begin` marks it running
+            // and hands the loop its own handle; the rebuild values are the
+            // same ones this function just wrote, so a record swept between
+            // here and there still produces a real one.
+            status: ChildStatus::Created {
+                agent_id: agent_id.clone(),
+                label,
+                child_session_id,
+                parent_session_id,
+                prompt: prompt_for_status,
+                grant: Some(grant),
+            },
+            worktree,
+            plan_session,
+        },
+    );
 
     // Install the handle on the entry registered before the spawn (#1082).
-    // The entry already exists, so the task may already have run and
-    // marked this agent terminal by the time control reaches here;
-    // `set_join_handle` only fills the handle slot and leaves the state
-    // alone, so a fast failure is not overwritten back to `Running`.
+    // The entry already exists, so the task may already have run and marked
+    // this agent terminal by now; `set_join_handle` fills only the handle slot,
+    // so a fast failure is not overwritten back to `Running`.
     manager.set_join_handle(&agent_id, handle);
 
     Ok(())

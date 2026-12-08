@@ -213,7 +213,10 @@ async fn a_second_drain_is_a_no_op() {
 
 const UI_SRC: &str = include_str!("../cli/ui.rs");
 const CLI_SHUTDOWN_SRC: &str = include_str!("../cli/shutdown.rs");
-const SPAWN_SRC: &str = include_str!("../brain/tools/subagent/spawn.rs");
+/// The ONE run loop (#1204). It used to be `spawn.rs`'s exit block, with
+/// `resume.rs` held to the same seam by a second test; both now settle through
+/// this file, so the two pins below read one source and cannot disagree.
+const LOOP_SRC: &str = include_str!("../brain/tools/subagent/child_run.rs");
 
 /// `ctrl_c()` alone is SIGINT only, and `systemctl --user restart` sends
 /// SIGTERM. The daemon must install a SIGTERM handler.
@@ -301,9 +304,10 @@ fn the_drain_raises_the_flag_before_cancelling_and_releases_locks_last() {
 /// #1164: this used to assert on two literal arms of `spawn.rs`. Both loops now
 /// ask ONE classifier (`subagent::exit::TurnExit`), so the assertion moved to
 /// the seam that actually decides: the classifier reads the TOKEN and the
-/// shutdown FLAG, and `spawn.rs` matches on its answer rather than re-deriving
-/// it. `resume.rs` is held to the same seam by `resume_exit_uses_the_shared_classifier`
-/// below — that absence is exactly the defect.
+/// shutdown FLAG, and the run loop matches on its answer rather than
+/// re-deriving it. #1204 then merged the loops themselves, so there is a single
+/// exit block to hold to the seam — see `resume_exit_uses_the_shared_classifier`
+/// below, which keeps the ORDERING half of the old pair.
 #[test]
 fn a_shutdown_cancel_is_recorded_interrupted_not_failed() {
     let classifier = include_str!("../brain/tools/subagent/exit.rs");
@@ -334,19 +338,19 @@ fn a_shutdown_cancel_is_recorded_interrupted_not_failed() {
          the state boot recovery can revive"
     );
 
-    // `spawn.rs` must ASK the classifier and must route its `CutOff` arm to
+    // The run loop must ASK the classifier and must route its `CutOff` arm to
     // `Interrupted` — never `Failed`, never `Completed`, and never a push.
     assert!(
-        SPAWN_SRC.contains("super::exit::TurnExit::classify(&cancel_clone)"),
+        LOOP_SRC.contains("TurnExit::classify(&cancel_clone)"),
         "the child exit block must classify through the shared seam; a second \
          copy of the decision is how the two loops drifted (#1164)"
     );
-    let cut_off_arm = SPAWN_SRC
-        .split("super::exit::TurnExit::CutOff => {")
+    let cut_off_arm = LOOP_SRC
+        .split("TurnExit::CutOff => {")
         .nth(1)
         .expect("the CutOff arm is gone from the spawn exit block");
     let cut_off_arm = &cut_off_arm[..cut_off_arm
-        .find("super::exit::TurnExit::NotCancelled")
+        .find("TurnExit::NotCancelled")
         .unwrap_or(cut_off_arm.len())];
     assert!(
         cut_off_arm.contains("mark_interrupted_and_report("),
@@ -373,61 +377,84 @@ fn a_shutdown_cancel_is_recorded_interrupted_not_failed() {
     );
 }
 
-/// #1164: the resume loop must ask the SAME classifier, and its `CutOff` arm
-/// must settle the record the same way. Its absence is the defect — a
-/// shutdown-killed resumed turn fell through to `mark_failed`, and a `Failed`
-/// record is one the boot revive refuses.
+/// #1164: a resumed child's exit must be decided by the SAME classifier as a
+/// spawned one, and a `CutOff` must settle `Interrupted` — never `Failed`,
+/// which the boot revive refuses.
+///
+/// #1204 merged the two loops, so this pin moved rather than relaxed. Its old
+/// form asserted the classifier call and two `CutOff` arms inside `resume.rs`;
+/// there is no exit block in `resume.rs` at all now. What still needs pinning is
+/// the ARRANGEMENT that makes the fix structural: the resume adapter hands over,
+/// and the one loop it hands over to classifies before it completes.
 #[test]
 fn resume_exit_uses_the_shared_classifier() {
     let resume = include_str!("../brain/tools/subagent/resume.rs");
+    let loop_src = include_str!("../brain/tools/subagent/child_run.rs");
 
+    // The adapter must not classify anything itself: it re-reads the record and
+    // hands over. A classifier CALL or an exit ARM growing back here means the
+    // second exit decision is being written again — the drift #1204 removed.
+    // Matched on the call form, not on the bare name, so prose that explains
+    // where the decision went does not read as a violation.
     assert!(
-        resume.contains("super::exit::TurnExit::classify(&cancel_clone)"),
-        "the resume exit block must classify through the shared seam; before \
-         #1164 it decided on its own with two arms and wrote `Failed` over a \
-         child the shutdown had merely cut off"
+        !resume.contains("TurnExit::classify(") && !resume.contains("TurnExit::CutOff =>"),
+        "the resume adapter must not decide an exit — that is the ONE exit \
+         block in child_run.rs (#1204). Before #1164 this file decided on its \
+         own with two arms and wrote `Failed` over a child the shutdown had \
+         merely cut off"
+    );
+    assert!(
+        resume.contains("spawn_child_run("),
+        "the resume path must hand over to the shared run loop; without that \
+         the guarantees below are not inherited by construction"
     );
 
-    // Both settlement sites — the mid-round error arm and the post-loop exit —
-    // must have a CutOff arm, or one of them keeps writing the wrong state.
-    let cut_off_arms = resume.matches("super::exit::TurnExit::CutOff =>").count();
-    assert!(
-        cut_off_arms >= 2,
-        "both the mid-round error arm and the post-loop exit must handle \
-         `CutOff`; found {cut_off_arms}"
+    // ONE classifier call in the shared exit block, not one per path.
+    let classify_calls = loop_src
+        .matches("TurnExit::classify(&cancel_clone)")
+        .count();
+    assert_eq!(
+        classify_calls, 1,
+        "the shared exit block must classify through the seam exactly once; \
+         found {classify_calls}"
     );
-    for arm in resume.split("super::exit::TurnExit::CutOff => {").skip(1) {
+    // The `{` matters: the `reason` match above the exit block also names
+    // `TurnExit::CutOff`, and counting that would pass this pin for the wrong
+    // reason. Only an ARM has a body.
+    let cut_off_arms = loop_src.matches("TurnExit::CutOff => {").count();
+    assert_eq!(
+        cut_off_arms, 1,
+        "the shared exit block must have ONE `CutOff` arm; found {cut_off_arms} \
+         — the old mid-round error arm and the post-loop exit are one block now"
+    );
+    for arm in loop_src.split("TurnExit::CutOff => {").skip(1) {
         // Bound the arm by the NEXT arm marker, not by an indented closing
         // brace: the arms sit at different indents, and a brace guess that
         // misses runs the slice on into the next arm — where it finds the
         // very `mark_interrupted_and_report` it is asserting on and passes
         // for the wrong reason.
-        let arm = &arm[..arm.find("super::exit::TurnExit::").unwrap_or(arm.len())];
+        let arm = &arm[..arm.find("TurnExit::").unwrap_or(arm.len())];
         assert!(
             arm.contains("mark_interrupted_and_report("),
-            "every CutOff arm must settle the record `Interrupted` through the \
+            "the CutOff arm must settle the record `Interrupted` through the \
              shared writer, never `Failed`"
         );
     }
 
-    // The parked branch breaks the round's CONTENT, not an error: this loop's
-    // value is `String`, so it cannot carry the `Stopped`/`CutOff` distinction
-    // the way `spawn.rs`'s `Result` can (a `break Err(..)` here does not
-    // compile — E0308). What keeps a cut-off parked round from being recorded
-    // `Completed` is ORDER: the exit block classifies the token and settles
-    // `Stopped`/`CutOff` BEFORE the completion write below it.
-    // The LAST classifier is the post-loop exit block — the one the parked
-    // branch falls through to. The earlier one is the mid-round error arm.
-    let classify_at = resume
-        .rfind("match super::exit::TurnExit::classify(&cancel_clone)")
-        .expect("the resume exit block must classify through the shared seam");
-    let complete_at = resume
-        .find("complete_and_deliver(&agent_id_clone")
-        .expect("the completion write is gone from resume.rs");
+    // The parked branch breaks the round's CONTENT, not an error, so what keeps
+    // a cut-off round from being recorded `Completed` is ORDER: the exit block
+    // classifies the token and settles `Stopped`/`CutOff` BEFORE the completion
+    // write below it.
+    let classify_at = loop_src
+        .find("let exit = TurnExit::classify(&cancel_clone)")
+        .expect("the exit block must classify through the shared seam");
+    let complete_at = loop_src
+        .find("complete_and_deliver(")
+        .expect("the completion write is gone from the run loop");
     assert!(
         classify_at < complete_at,
         "the exit block must classify BEFORE it completes the round: a parked \
-         resume breaks its content on a cancel, so a classifier placed after \
-         the completion write would let a shutdown kill be recorded `Completed`"
+         child breaks its content on a cancel, so a classifier placed after the \
+         completion write would let a shutdown kill be recorded `Completed`"
     );
 }

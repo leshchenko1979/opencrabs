@@ -1337,7 +1337,7 @@ mod agent_type {
 //     looks like one that was deliberately parked.
 mod deliberate_stop {
     use crate::brain::agent::service::shutdown;
-    use crate::brain::tools::subagent::spawn::is_deliberate_stop;
+    use crate::brain::tools::subagent::exit::TurnExit;
     use tokio_util::sync::CancellationToken;
 
     /// The flag is process-global, so every case runs under the ONE lock the
@@ -1360,7 +1360,7 @@ mod deliberate_stop {
         // Kills the mutant that treats every unfinished agent as a deliberate stop, regardless of whether its token ever fired.
         with_clean_flag(|| {
             let token = CancellationToken::new();
-            assert!(!is_deliberate_stop(&token));
+            assert!(!TurnExit::is_deliberate_stop(&token));
         });
     }
 
@@ -1376,7 +1376,7 @@ mod deliberate_stop {
             let token = CancellationToken::new();
             token.cancel();
             assert!(
-                is_deliberate_stop(&token),
+                TurnExit::is_deliberate_stop(&token),
                 "the parent stopped this child; recording it as a failure blames the parent's own decision"
             );
         });
@@ -1397,7 +1397,7 @@ mod deliberate_stop {
             token.cancel();
             shutdown::mark_shutting_down();
             assert!(
-                !is_deliberate_stop(&token),
+                !TurnExit::is_deliberate_stop(&token),
                 "a shutdown cancelled this child — calling it a stop marks a resumable record for work that was interrupted"
             );
         });
@@ -1748,9 +1748,13 @@ mod register_before_spawn {
         let insert_at = src
             .find("manager.insert(SubAgent {")
             .expect("spawn must register the child in the manager (#1082)");
+        // #1204: the task itself is started by the shared run loop, so the
+        // handover call is what must come AFTER the registration. The property
+        // is unchanged — nothing may start the child before it is in the
+        // roster — only the call that starts it moved.
         let spawn_at = src
-            .find("let handle = tokio::spawn(async move {")
-            .expect("spawn must start the child task");
+            .find("let handle = spawn_child_run(")
+            .expect("spawn must start the child through the shared run loop");
         assert!(
             insert_at < spawn_at,
             "the child must be registered BEFORE it is spawned — a child that fails in the \
@@ -2201,8 +2205,34 @@ mod mid_round_steering {
     /// the shared one. The launch channel must be the locked `Arc`, the parked
     /// branch must take that same lock, and both host halves must install the
     /// callback.
+    ///
+    /// #1204 moved the parked branch into the shared run loop, so the lock is
+    /// taken in ONE place and the two adapters only hand the `Arc` over. The
+    /// pin follows it rather than being dropped: "one drain, one lock" is the
+    /// property, and it is now enforced by there being one call site instead of
+    /// two that must agree.
     #[test]
     fn both_drains_share_one_locked_receiver() {
+        const LOOP_SRC: &str = include_str!("../brain/tools/subagent/child_run.rs");
+        assert!(
+            LOOP_SRC.contains(
+                "pub input_rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<String>>>,"
+            ),
+            "the launch channel must be shared behind a lock (#1121)"
+        );
+        assert!(
+            LOOP_SRC.contains("let mut rx = input_rx.lock().await;"),
+            "the parked branch must take that same lock (#1121)"
+        );
+        // One parked branch, one drain. A second `lock().await` in the loop is a
+        // second reader of a single-consumer queue (#1121/#1204).
+        assert_eq!(
+            LOOP_SRC.matches("input_rx.lock().await").count(),
+            1,
+            "the run loop must take the input lock exactly once (#1121)"
+        );
+
+        // Both adapters hand their receiver to the loop, and neither drains it.
         for (name, src) in [
             (
                 "subagent/spawn.rs",
@@ -2217,11 +2247,12 @@ mod mid_round_steering {
                 src.contains(
                     "pub input_rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<String>>>,"
                 ),
-                "{name}: the launch channel must be shared behind a lock (#1121)"
+                "{name}: the adapter's spec must carry the shared locked channel (#1121)"
             );
             assert!(
-                src.contains("let mut rx = input_rx.lock().await;"),
-                "{name}: the parked branch must take that same lock (#1121)"
+                !src.contains("input_rx.lock().await"),
+                "{name}: the adapter must NOT drain the queue itself — a second \
+                 drain site is what let the two loops diverge (#1121/#1204)"
             );
         }
 

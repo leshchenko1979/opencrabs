@@ -1,33 +1,39 @@
-//! The child-runner seam (#1118): the engine behind the run loops.
+//! The child-runner seam (#1118): the engine behind the run loop.
 //!
 //! # The seam
 //!
-//! The run loops in [`super::spawn`] and [`super::resume`] drive the child's
-//! engine through THIS trait and never through the concrete engine type. The
-//! host half (`subagent_host`) builds the engine — provider, tool registry and
-//! all — and implements the trait for it, so the dependency arrow stays
-//! one-way: host → runtime.
+//! The run loop in [`super::child_run`] drives the child's engine through THIS
+//! trait and never through the concrete engine type. The host half
+//! (`subagent_host`) builds the engine — provider, tool registry and all — and
+//! implements the trait for it, so the dependency arrow stays one-way:
+//! host → runtime.
 //!
-//! # Two methods, not one
+//! # One method, and why it used to be two
 //!
-//! The two loops genuinely differ, and #1118 pins that:
+//! #1118 declared TWO methods — `run_turn_with_progress` for the spawn loop and
+//! `run_turn` for the resume loop — deliberately, to keep that inversion
+//! behaviour-preserving: the resume loop had never carried a progress callback,
+//! and handing it one as a side effect of a refactor is exactly the sort of
+//! silent change an inversion must not make.
 //!
-//! * the spawn loop streams per-tool progress into the durable status record
-//!   and routes its turns under the `subagent` channel label;
-//! * the resume loop has NEVER carried a progress callback and rides the
-//!   plain turn path.
-//!
-//! Collapsing them into one method would hand resume a callback it has never
-//! had — a behaviour change, which is exactly what this inversion must not be.
+//! That was the right call at the time and the wrong thing to keep. #1145
+//! measured the consequence: with no progress callback, a RESUMED child's tool
+//! calls never stamped its status record, so the silence watchdog reported the
+//! child's AGE as idle time (child `5b8e6584`: 126 tool calls, three
+//! `quiet for 20m` notices, while it was writing files the whole time). The
+//! "difference" the two methods preserved was not a behaviour worth preserving
+//! — it was the defect. #1204 merged the two loops into [`super::child_run`]
+//! and collapsed the seam with them: ONE method, and the callback is no longer
+//! optional because every path now has one.
 //!
 //! # The narrow outcome
 //!
-//! [`ChildTurnOutcome`] carries only what the run loops actually read, so this
+//! [`ChildTurnOutcome`] carries only what the run loop actually reads, so this
 //! module never names the provider's `StopReason` either — the host
 //! implementor owns that mapping. The engine's error type is
-//! [`AgentError`](crate::brain::agent::error::AgentError) itself, which the
-//! run loops already speak (a cancelled wait must surface as
-//! `AgentError::Cancelled`, not as an invented string).
+//! [`AgentError`](crate::brain::agent::error::AgentError) itself, which the run
+//! loop already speaks (a cancelled wait must surface as `AgentError::Cancelled`,
+//! not as an invented string).
 
 use crate::brain::agent::ProgressCallback;
 use crate::brain::agent::error::Result;
@@ -68,30 +74,26 @@ pub struct ChildTurnOutcome {
     pub stop_reason_is_tool_use: bool,
 }
 
-/// The child's engine, seen from the run loops.
+/// The child's engine, seen from the run loop.
 ///
-/// Object safe on purpose: the run loops hold `Arc<dyn ChildRunner>`, so a
+/// Object safe on purpose: the run loop holds `Arc<dyn ChildRunner>`, so a
 /// spawn/resume handoff stays a plain value and the runtime crate never names
 /// the concrete engine. The host half (`subagent_host::runner`) provides the
 /// one implementor.
 #[async_trait::async_trait]
 pub trait ChildRunner: Send + Sync {
-    /// Run one turn WITH progress streaming — the spawn loop's path.
+    /// Run one turn, streaming per-tool progress to `progress`.
     ///
-    /// `progress` receives the loop's per-tool callback. `None` is legal and
-    /// streams nothing, but the resume loop's plain path is the SEPARATE
-    /// [`run_turn`](Self::run_turn) method, not this one with `None`.
+    /// The callback is NOT optional (#1204). It was, for the resume path, and
+    /// that is the whole of #1204: a resumed child's tool calls never reached
+    /// its status record, so #1145's watchdog counted the child's AGE as idle
+    /// time and told its parent it had gone quiet while it was working.
+    ///
+    /// Both entry paths now drive this one method, so the progress stamp is
+    /// inherited by construction rather than remembered per loop.
     async fn run_turn_with_progress(
         &self,
         turn: ChildTurn,
-        progress: Option<ProgressCallback>,
+        progress: ProgressCallback,
     ) -> Result<ChildTurnOutcome>;
-
-    /// Run one turn WITHOUT progress streaming — the resume loop's path.
-    ///
-    /// Deliberately a second method rather than a defaulted wrapper: the two
-    /// paths route differently inside the engine, and a default that delegated
-    /// to [`run_turn_with_progress`](Self::run_turn_with_progress) would
-    /// silently change the resume loop's routing (#1118).
-    async fn run_turn(&self, turn: ChildTurn) -> Result<ChildTurnOutcome>;
 }

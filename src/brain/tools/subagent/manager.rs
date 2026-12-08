@@ -177,6 +177,16 @@ pub struct SubAgent {
     /// are never registered here and are always unrestricted.
     pub(crate) allow_nested: bool,
 
+    /// The plan session this child was DELEGATED (#1182), or `None` for a
+    /// plain worker (#1185).
+    ///
+    /// Frozen for the agent's lifetime and restored on rehydrate, because the
+    /// lease it names lives in the PLAN file and therefore outlives the process
+    /// that granted it (#1186): a resumed child that finishes must still be able
+    /// to release its owner's checklist. Held as a `Uuid`, not the persisted
+    /// `String`, since nothing downstream wants the text.
+    pub(crate) plan_session: Option<Uuid>,
+
     /// Whether this child is the plan-review worker (#155), the single child
     /// exempt from the #649 Editing-parent read-only strip because rewriting
     /// the plan `.md` is its job.
@@ -241,6 +251,7 @@ impl SubAgent {
             read_only: false,
             include_brain: false,
             allow_nested: true,
+            plan_session: None,
             // The narrow default: an ordinary child, NOT the plan-review
             // worker. Only `spawn_agent` with `plan_review: true` widens this,
             // and the field rides the persisted grant (#1075, #1079).
@@ -551,6 +562,19 @@ impl SubAgentManager {
             .map(|a| a.allow_nested)
     }
 
+    /// The plan session this agent was delegated (#1182), if any.
+    ///
+    /// Read by the resume host half (#1186) to rebuild the child's plan
+    /// override — without it a resumed delegated child silently lost plan
+    /// access, and its exit released nothing.
+    pub fn get_plan_session(&self, id: &str) -> Option<Uuid> {
+        self.agents
+            .read()
+            .expect("subagent manager lock poisoned")
+            .get(id)
+            .and_then(|a| a.plan_session)
+    }
+
     /// Whether the agent is the plan-review worker (#155, #1075).
     ///
     /// The single typed read for the Editing-parent write exception. Callers
@@ -680,6 +704,14 @@ impl SubAgentManager {
         // needs — and every other child stays stripped. Absent from an older
         // record, `serde(default)` reads `false` (the narrow reading).
         agent.plan_review = grant.plan_review;
+        // #1186: the delegation is recorded on the PLAN, so it survives the
+        // restart that killed this process — and so does the owner's lockout.
+        // Restoring it is what lets the resumed child release it on exit
+        // instead of leaving the owner blocked for the whole stale window.
+        agent.plan_session = status
+            .plan_session
+            .as_deref()
+            .and_then(|s| Uuid::parse_str(s).ok());
         agent.state = state;
         agent.spawned_at = chrono::DateTime::parse_from_rfc3339(&status.spawned_at)
             .map(|dt| dt.with_timezone(&chrono::Utc))

@@ -187,8 +187,12 @@ fn report_progress_notifies_only_for_the_two_stuck_kinds() {
 
 #[test]
 fn the_round_boundary_park_notifies_through_the_throttle() {
-    let src = std::fs::read_to_string(repo_path("src/brain/tools/subagent/spawn.rs"))
-        .expect("cannot read spawn.rs");
+    // #1204: the park moved to the shared run loop, so this pin follows it
+    // there. Its purpose outlives the file it named: a child that re-parks each
+    // round has ONE question, and a resumed child that parks must ask it too —
+    // which is exactly what the second copy used to fail to do.
+    let src = std::fs::read_to_string(repo_path("src/brain/tools/subagent/child_run.rs"))
+        .expect("cannot read child_run.rs");
 
     let park = src
         .find("record::mark_awaiting_input(&task_manager, &agent_id_clone)")
