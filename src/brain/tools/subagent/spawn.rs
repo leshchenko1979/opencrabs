@@ -463,11 +463,17 @@ pub(crate) fn panic_payload_detail(payload: &(dyn std::any::Any + Send)) -> Stri
 /// result to the parent.
 ///
 /// Returns whether anything was settled — the seam the tests pin.
+///
+/// `parent_session_id` is an `Option` because the resume path can legitimately
+/// have no parent recorded (#1080: a legacy entry predating the field). Such a
+/// child still settles its own durable record and roster — the whole point of
+/// the guard — but has nobody to push to, so the push is skipped rather than
+/// addressed to a fabricated session.
 pub(crate) fn settle_panicked_child(
     manager: &SubAgentManager,
     agent_id: &str,
     label: &str,
-    parent_session_id: uuid::Uuid,
+    parent_session_id: Option<uuid::Uuid>,
     cancelled: bool,
     payload: &(dyn std::any::Any + Send),
 ) -> bool {
@@ -499,7 +505,7 @@ pub(crate) fn settle_panicked_child(
     //    racing this cannot be clobbered in between.
     if let Some(should_push) = manager.mark_failed_if_unfinished(agent_id, message.clone()) {
         settled = true;
-        if should_push {
+        if should_push && let Some(parent_session_id) = parent_session_id {
             push_result(parent_session_id, label, agent_id, Err(&message));
         }
     }
@@ -1098,7 +1104,7 @@ pub fn launch_child(manager: Arc<SubAgentManager>, launch: ChildLaunch) -> Resul
                 &guard_manager,
                 &guard_agent_id,
                 &guard_label,
-                parent_session_id,
+                Some(parent_session_id),
                 is_deliberate_stop(&guard_cancel),
                 payload.as_ref(),
             );

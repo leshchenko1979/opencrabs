@@ -82,7 +82,8 @@ fn a_panicked_child_is_settled_not_left_running() {
     // separately below, on `mark_failed_if_unfinished`'s own return value.
     assert!(manager.enter_wait("panic-1"));
     let payload: &'static str = "status file";
-    let settled = settle_panicked_child(&manager, "panic-1", "worker", parent, false, &payload);
+    let settled =
+        settle_panicked_child(&manager, "panic-1", "worker", Some(parent), false, &payload);
     assert!(settled, "a panic on a running child must settle something");
 
     let roster = manager
@@ -173,7 +174,8 @@ fn the_guard_does_not_overwrite_a_completed_child() {
         .expect("mark completed");
 
     let payload: &'static str = "boom";
-    let settled = settle_panicked_child(&manager, "panic-2", "worker", parent, false, &payload);
+    let settled =
+        settle_panicked_child(&manager, "panic-2", "worker", Some(parent), false, &payload);
     assert!(
         !settled,
         "a terminal child must be left exactly as it settled"
@@ -210,7 +212,8 @@ fn each_surface_is_settled_on_its_own_verdict() {
     assert!(manager.enter_wait("panic-3"));
 
     let payload: &'static str = "boom";
-    let settled = settle_panicked_child(&manager, "panic-3", "worker", parent, false, &payload);
+    let settled =
+        settle_panicked_child(&manager, "panic-3", "worker", Some(parent), false, &payload);
     assert!(
         settled,
         "the roster half was still Running and must be settled"
@@ -247,7 +250,8 @@ fn a_stopped_child_that_panics_records_cancelled_not_failed() {
     );
 
     let payload: &'static str = "boom";
-    let settled = settle_panicked_child(&manager, "panic-4", "worker", parent, true, &payload);
+    let settled =
+        settle_panicked_child(&manager, "panic-4", "worker", Some(parent), true, &payload);
     assert!(
         settled,
         "the status file was still Running and must be settled"
