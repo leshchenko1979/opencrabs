@@ -9,10 +9,9 @@
 //! rule is that no source file carries a `#[cfg(test)] mod tests` block.
 
 use crate::channels::telegram::suggest_options::{
-    BUTTON_LABEL_MAX_UNITS, FOLLOWUP_PREFIX, MAX_NUMBERS_PER_ROW, SHARED_ROW_MAX_CHARS,
-    SINGLE_BUTTON_MAX_UNITS, SuggestLayout, append_rows_and_trailer_md, enforce_button_fit,
-    go_button_label, go_tier_line, go_tier_lines_rich, pick_layout, row_fits,
-    suggestion_rows_rich_html,
+    FOLLOWUP_PREFIX, MAX_NUMBERS_PER_ROW, SHARED_ROW_MAX_CHARS, SINGLE_BUTTON_MAX_UNITS,
+    SuggestLayout, append_rows_and_trailer_md, enforce_button_fit, go_button_label, go_tier_line,
+    go_tier_lines_rich, pick_layout, row_fits, suggestion_rows_rich_html,
 };
 
 fn opts(v: &[&str]) -> Vec<String> {
@@ -53,19 +52,33 @@ fn test_one_long_label_kills_the_shared_row() {
 
 #[test]
 fn test_the_button_width_boundary_is_exclusive() {
-    // Recalibrated 2026-09-04 (#79 owner smokes): BUTTON_LABEL_MAX_UNITS
-    // rides a full-width button, past it the set folds — a clipped label
-    // is a correctness bug, an over-eager fold is only cosmetic.
+    // #1209: the Column tier is one FULL-WIDTH button per row, so its
+    // budget is the solo arm of `row_fits` — SINGLE_BUTTON_MAX_UNITS (30)
+    // — not the shared-row per-label cap (20). Recalibrated
+    // 2026-09-04 (#79 owner smokes) measured the clip at 32 wide-glyph
+    // native and 40-44 rich-plane, so 30 is the conservative full-width
+    // budget. A 21-30 unit label used to fold the whole set into
+    // truncated `N. <FirstWord>` buttons plus a redundant body list.
     assert_eq!(
-        pick_layout(&["x".repeat(BUTTON_LABEL_MAX_UNITS)]),
+        pick_layout(&["x".repeat(SINGLE_BUTTON_MAX_UNITS)]),
         SuggestLayout::Column
     );
     assert_eq!(
         pick_layout(&[
             "Ship it".to_string(),
-            "x".repeat(BUTTON_LABEL_MAX_UNITS + 1)
+            "x".repeat(SINGLE_BUTTON_MAX_UNITS + 1)
         ]),
         SuggestLayout::NumberedProse
+    );
+    // The live regression: a 22-char label in a 3-option set rode the
+    // fold tier at 20 and cost the set its full labels.
+    assert_eq!(
+        pick_layout(&opts(&[
+            "File and fix it",
+            "Just file it",
+            "Leave it, explain more",
+        ])),
+        SuggestLayout::Column
     );
 }
 
@@ -76,7 +89,7 @@ fn test_single_option_rides_full_width_past_the_shared_budget() {
     // renders absurdly (live smoke on ff234125: 27-char confirm label).
     // One option rides a full-width button up to its own clip point.
     let label = "Smoke OK — ack both units".to_string(); // 25 chars, > 20
-    assert!(label.chars().count() > BUTTON_LABEL_MAX_UNITS);
+    assert!(label.chars().count() > SHARED_ROW_MAX_CHARS);
     assert_eq!(pick_layout(&[label]), SuggestLayout::Column);
     assert_eq!(
         pick_layout(&["x".repeat(SINGLE_BUTTON_MAX_UNITS)]),
@@ -89,9 +102,15 @@ fn test_single_option_rides_full_width_past_the_shared_budget() {
         pick_layout(&["x".repeat(SINGLE_BUTTON_MAX_UNITS + 1)]),
         SuggestLayout::NumberedProse
     );
-    // n >= 2 behavior unchanged: long labels still fold the whole set.
+    // #1209: n >= 2 now shares the SAME full-width budget as n = 1 —
+    // one button per row in both cases. The old "n >= 2 folds at 20"
+    // assertion was the defect, not a requirement.
     assert_eq!(
-        pick_layout(&["ok".to_string(), "x".repeat(BUTTON_LABEL_MAX_UNITS + 1)]),
+        pick_layout(&["ok".to_string(), "x".repeat(SINGLE_BUTTON_MAX_UNITS)]),
+        SuggestLayout::Column
+    );
+    assert_eq!(
+        pick_layout(&["ok".to_string(), "x".repeat(SINGLE_BUTTON_MAX_UNITS + 1)]),
         SuggestLayout::NumberedProse
     );
 }
@@ -254,7 +273,7 @@ fn test_enforce_button_fit_ships_fitting_bodies_byte_identical() {
 
 #[test]
 fn test_enforce_button_fit_folds_oversized_labels_keeping_routing() {
-    // 35-char Cyrillic label: past BUTTON_LABEL_MAX_UNITS=20 and past the
+    // 35-char Cyrillic label: past the old 20-unit gate and past the
     // solo budget (30), so the set folds; the button keeps its attrs
     // (routing untouched), carries its fold-tier label, and the original
     // label moves into the <ol>. One button in the set is the Go! tier
@@ -391,7 +410,7 @@ fn test_row_fits_solo_arm_grants_the_solo_budget() {
     // A solo label past the SHARED caps but inside the solo budget:
     // exactly the live-failure class (25-27 char confirm labels).
     let confirm = "Smoke OK — ack both units".to_string();
-    assert!(confirm.chars().count() > BUTTON_LABEL_MAX_UNITS);
+    assert!(confirm.chars().count() > SHARED_ROW_MAX_CHARS);
     assert!(row_fits(&[&confirm]));
 }
 
