@@ -263,30 +263,34 @@ pub(crate) fn mark_picked_button(html: &str, picked_idx: usize) -> String {
     out
 }
 
-/// Button-width calibration, measured 2026-08-25 on Alexey's client
-/// Fold threshold: a label wider than this never rides a button — the
-/// whole set folds to [`SuggestLayout::NumberedProse`]. Recalibrated
-/// 2026-09-04 (fork issue #79 owner smokes): the old 50-char gate shipped
-/// clipped Cyrillic — measured cuts at 40-44 chars rich-plane, 32
-/// wide-glyph native-plane, and a byte-identical label flipped clean/cut
-/// across reads, so no char-count cap is provably safe at any precision.
-/// The constant is conservative by design: 20 sits below every cut
-/// datapoint observed on any plane. Units are worst-case (wide-glyph)
-/// display width; plain `chars().count()` overcounts slim-glyph labels,
-/// which errs safe.
-pub(crate) const BUTTON_LABEL_MAX_UNITS: usize = 20;
+/// Button-width calibration, measured 2026-08-25 on Alexey's client.
+/// Recalibrated 2026-09-04 (fork issue #79 owner smokes): the old 50-char
+/// gate shipped clipped Cyrillic — measured cuts at 40-44 chars
+/// rich-plane, 32 wide-glyph native-plane, and a byte-identical label
+/// flipped clean/cut across reads, so no char-count cap is provably safe
+/// at any precision.
+///
+/// #1209: the old `BUTTON_LABEL_MAX_UNITS` (20) constant is GONE. It was a
+/// second copy of a budget [`row_fits`] already owns, and it applied the
+/// SHARED-ROW width to full-width Column buttons, folding every 21-30 unit
+/// label for no measured reason. The Column tier now asks [`row_fits`]
+/// directly — see [`pick_layout`].
 /// Full-width clip point for a SINGLE-option button (#119). One button on
 /// its own row carries more than a shared-row label — the old pre-#79
 /// 50-char budget rode this shape — but not unlimited: cuts were measured
 /// at 32 (wide-glyph native) and 40-44 (rich-plane), so 30 keeps a margin
 /// under every datapoint while clearing the 27-char live-smoke label the
-/// 20-unit shared-row gate wrongly folded. One label is also the only
-/// place the owner reads the full text against a single control — the
-/// fold tier's cramming premise never applies at n=1.
+/// old 20-unit gate wrongly folded. One label is also the only place the
+/// owner reads the full text against a single control — the fold tier's
+/// cramming premise never applies at n=1.
+///
+/// #1209: this is now the budget for EVERY full-width button, not just
+/// the lone one — the Column tier renders one button per row regardless of
+/// set size, so n>=2 shares this clip point.
 pub(crate) const SINGLE_BUTTON_MAX_UNITS: usize = 30;
 /// Total width one row of buttons may carry before the set folds (issue
 /// #79: 3x12=36 shared-row cut, 4x12=43 cut; only a 24 slim-tail pair
-/// held — same conservative-by-design rule as [`BUTTON_LABEL_MAX_UNITS`]).
+/// held — same conservative-by-design rule as [`SHARED_ROW_MAX_CHARS`]).
 pub(crate) const SHARED_ROW_TOTAL_UNITS: usize = 20;
 /// Longest label allowed to share one row with its siblings. Recalibrated
 /// 2026-08-31 (live probes, fork issue #49): the real constraint is
@@ -301,7 +305,9 @@ pub(crate) const SHARED_ROW_MAX_CHARS: usize = 12;
 pub(crate) const MAX_NUMBERS_PER_ROW: usize = 4;
 
 /// Which shape the suggestion controls take for a given option list.
-/// Tiers are measured, not guessed — see [`BUTTON_LABEL_MAX_UNITS`].
+/// Tiers are measured, not guessed — the Column and solo budgets are both
+/// [`SINGLE_BUTTON_MAX_UNITS`], the shared-row caps are the `SHARED_ROW_*`
+/// pair, and [`row_fits`] is the sole verdict over all of them (#1209).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum SuggestLayout {
     /// Every label short AND few options: all buttons share ONE row.
@@ -354,15 +360,19 @@ pub(crate) fn row_fits(labels: &[&str]) -> bool {
 }
 
 pub(crate) fn pick_layout(options: &[String]) -> SuggestLayout {
-    let width = |o: &String| o.chars().count();
     let refs: Vec<&str> = options.iter().map(|o| o.as_str()).collect();
     if options.len() > 1 && options.len() <= MAX_NUMBERS_PER_ROW && row_fits(&refs) {
         SuggestLayout::SharedRow
-    } else if options.iter().all(|o| width(o) <= BUTTON_LABEL_MAX_UNITS)
-        || (options.len() == 1 && width(&options[0]) <= SINGLE_BUTTON_MAX_UNITS)
-    {
-        // n=1 with a label past the shared 20-unit cap still rides
-        // full-width up to the solo budget (#119) — row_fits's solo arm.
+    } else if options.iter().all(|o| row_fits(&[o.as_str()])) {
+        // The Column tier is ONE FULL-WIDTH BUTTON PER ROW, so its budget is
+        // the solo arm of [`row_fits`] — [`SINGLE_BUTTON_MAX_UNITS`] (30),
+        // not the shared-row per-label cap. Asking the
+        // authority instead of re-comparing a constant is what keeps the
+        // emitter and [`enforce_button_fit`] from ever disagreeing (#1209):
+        // the funnel already accepted 30-unit full-width buttons while this
+        // arm folded them at 20, so a 21-30 unit label collapsed the whole
+        // set into truncated `N. <FirstWord>` buttons plus a redundant body
+        // list. n=1 needs no special case — the predicate is the same shape.
         SuggestLayout::Column
     } else {
         SuggestLayout::NumberedProse
@@ -903,8 +913,8 @@ pub(crate) async fn render_suggestions(
     let token = state
         .register_pending_followups(session_id, raw_options.clone())
         .await;
-    // Layout tiers are measured, not guessed (see BUTTON_LABEL_MAX_UNITS
-    // and SINGLE_BUTTON_MAX_UNITS): short labels share one row, medium
+    // Layout tiers are measured, not guessed (see row_fits,
+    // SINGLE_BUTTON_MAX_UNITS and the SHARED_ROW_* pair): short labels share one row, medium
     // labels get a full-width row each, a lone option rides one
     // full-width button up to its own clip point (#119), and anything
     // longer folds into the body (set-size split, owner order 2026-09-09):
