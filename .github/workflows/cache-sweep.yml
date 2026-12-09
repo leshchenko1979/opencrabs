@@ -1,0 +1,129 @@
+name: Cache sweep
+
+# WHY THIS EXISTS (2026-12-09, factory#341).
+#
+# GitHub Actions cache is scoped to (key, version, BRANCH). The documented
+# access rule is that a run restores caches created on ITS OWN branch or on the
+# DEFAULT branch — never a sibling's: "Workflow runs cannot restore caches
+# created for child branches or sibling branches" (dependency-caching
+# reference). So no `shared-key` arrangement can share a compiled tree between
+# two feature branches, and `pr-gates-nextest` (gate-mode only, never runs on a
+# push to main) cannot seed the default scope for others to inherit either.
+#
+# The consequence is that every branch that runs a cache-saving job mints its
+# own copy, and when the branch is deleted the copy STAYS. That is the leak
+# #341 measured: 8 dead branches holding 7.3 GB of a 10 GB pool, which evicts
+# the entries live branches actually need. Sharing is impossible; reclaiming is
+# not.
+#
+# So: once a day, delete every cache whose branch no longer exists. A cache
+# scoped to a tag or to a pull-request merge ref is left alone — the merge ref
+# belongs to a PR that may still be open, and neither is a branch-deletion
+# candidate.
+
+on:
+  schedule:
+    # 03:40 UTC — after the nightly build window, before the European morning.
+    - cron: "40 3 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Report what would be deleted, delete nothing"
+        type: boolean
+        default: true
+
+permissions:
+  actions: write # delete caches
+  contents: read # list branches
+
+concurrency:
+  group: cache-sweep
+  cancel-in-progress: false
+
+jobs:
+  sweep:
+    name: Reclaim caches of deleted branches
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Enumerate caches and live branches
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          # 100 is the API maximum per page; --paginate walks the rest. The
+          # pool is capped at 10 GB, so a few hundred entries is the ceiling.
+          gh api --paginate "repos/$REPO/actions/caches?per_page=100" \
+            --jq '.actions_caches[] | [.id, .ref, .size_in_bytes, .key] | @tsv' \
+            > caches.tsv
+
+          gh api --paginate "repos/$REPO/branches?per_page=100" \
+            --jq '.[].name' > branches.txt
+
+          : > dead.tsv
+          total_bytes=0
+          dead_count=0
+          dead_bytes=0
+
+          while IFS=$'\t' read -r id ref size key; do
+            total_bytes=$(( total_bytes + size ))
+
+            # Only branch-scoped entries are candidates. Tag scopes and
+            # refs/pull/<n>/merge are deliberately out of scope: a merge ref
+            # belongs to a PR whose branch may be gone while the PR is open.
+            case "$ref" in
+              refs/heads/*) branch="${ref#refs/heads/}" ;;
+              *) continue ;;
+            esac
+
+            if grep -Fxq "$branch" branches.txt; then
+              continue
+            fi
+
+            printf '%s\t%s\t%s\t%s\n' "$id" "$branch" "$size" "$key" >> dead.tsv
+            dead_count=$(( dead_count + 1 ))
+            dead_bytes=$(( dead_bytes + size ))
+          done < caches.tsv
+
+          {
+            echo "### Cache sweep"
+            echo ""
+            echo "| | entries | bytes |"
+            echo "|---|---|---|"
+            echo "| pool | $(wc -l < caches.tsv) | $total_bytes |"
+            echo "| dead-branch | $dead_count | $dead_bytes |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "pool:  $(wc -l < caches.tsv) entries, $total_bytes bytes"
+          echo "dead:  $dead_count entries, $dead_bytes bytes"
+          cat dead.tsv
+
+      - name: Delete them
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+
+          # A scheduled run has no inputs, so DRY_RUN is empty and the sweep
+          # proceeds. A manual dispatch defaults to dry_run=true.
+          if [ "${DRY_RUN:-}" = "true" ]; then
+            echo "dry run — deleting nothing"
+            exit 0
+          fi
+
+          deleted=0
+          while IFS=$'\t' read -r id branch size key; do
+            echo "delete id=$id branch=$branch bytes=$size key=$key"
+            gh api -X DELETE "repos/$REPO/actions/caches/$id" --silent
+            deleted=$(( deleted + 1 ))
+          done < dead.tsv
+
+          echo "deleted $deleted cache entr(y|ies)"
+          {
+            echo ""
+            echo "deleted: **$deleted** entr(y|ies)"
+          } >> "$GITHUB_STEP_SUMMARY"

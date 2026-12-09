@@ -1469,32 +1469,44 @@ jobs:
       - uses: swatinem/rust-cache@v2
         with:
           cache-on-failure: true
-          # SHARED ACROSS BRANCHES (2026-12-09, factory#341). This job never
-          # runs on main — its `if:` is gate-mode only — so the lint job's
-          # one-writer pattern (`save-if: main`) is DEAD CODE here: nothing
-          # would ever save. Instead every branch shares ONE key: the first
-          # push after each Cargo.lock change saves it (actions/cache keys are
-          # immutable, first writer wins) and every later branch restores that
-          # tree. Cross-branch reuse is SAFE if not always warm — cargo units
-          # carry fingerprints, so a restored unit that doesn't match the
-          # branch rebuilds (measured, exp/strip-ab run 48250628491: a
-          # strip-mismatched arm rebuilt all 596 units in 858 s, matched arms
-          # reused in 1 s). The env-hash segment is stable within a tree
-          # (d331d807 on every main-tree run Dec 7–9), so feature branches hit
-          # one entry instead of minting a ~970 MB private copy per branch —
-          # the leak that pushed the pool to 10.02 GB / 10 GB.
+          # BRANCH-SCOPED, AND THAT IS THE WHOLE STORY (2026-12-09, factory#341;
+          # correction to 2aa9e387a, which claimed cross-branch sharing).
           #
-          # DELIBERATELY NOT `shared-key: ci-target` (reconsidered 2026-12-09,
-          # now WITH an experiment, not just cargo source): this job pins
-          # CARGO_PROFILE_CI_STRIP="false" while the carrier inherits
-          # strip=true from [profile.ci]→[profile.release], and strip sits
-          # INSIDE the unit fingerprint (`Profile::comparable()` hashes
-          # `(self.incremental, self.panic, self.strip)`, profile_hash into
-          # Fingerprint). The A/B proved the consequence: a shared ci-target
-          # key would restore the carrier's tree and STILL rebuild every
-          # unit. Sharing ci-target is only viable after dropping the strip
-          # override — readable backtraces in the blocking-verdict lane are
-          # why it is set. Left as its own `nextest` lineage.
+          # GitHub Actions cache is scoped to (key, version, BRANCH), and the
+          # documented access rule is: a run restores caches created on ITS OWN
+          # branch or on the DEFAULT branch — never a sibling's. Verbatim from
+          # the dependency-caching reference: "Workflow runs cannot restore
+          # caches created for child branches or sibling branches." So a
+          # `shared-key` alone buys NO sharing between feature branches; it only
+          # collapses the several keys a SINGLE branch would otherwise mint.
+          #
+          # MEASURED, not reasoned: the first gate run after 2aa9e387a logged
+          # "No cache found." (job 148145443080, 08:10:27) and then created
+          # v0-rust-nextest-… at 08:24:53 scoped to
+          # refs/heads/fix/cache-share-cmake-poison — 929 MB, restorable by that
+          # branch and nothing else. Every later branch repeats the miss and
+          # mints its own ~970 MB copy, which is exactly the leak #341 reports.
+          #
+          # AND THIS JOB CANNOT SEED THE DEFAULT SCOPE EITHER: `if:` is
+          # gate-mode only, so it never runs on a push to main, so main's scope
+          # never holds a `nextest` entry for feature branches to inherit.
+          #
+          # The key still earns its place — it stops one branch minting a
+          # per-env-hash family — but the POOL problem is solved by the
+          # scheduled sweep in `.github/workflows/cache-sweep.yml`, which drops
+          # entries whose branch no longer exists (the issue's own symptom: 8
+          # dead branches holding 7.3 GB of a 10 GB pool).
+          #
+          # NOT `shared-key: ci-target`, for a second and independent reason:
+          # this job pins CARGO_PROFILE_CI_STRIP="false" while the carrier
+          # inherits strip=true from [profile.ci]→[profile.release], and strip
+          # sits INSIDE the unit fingerprint (`Profile::comparable()` hashes
+          # `(self.incremental, self.panic, self.strip)`). Sharing ci-target
+          # would restore the carrier's tree and STILL rebuild every unit —
+          # A/B-proven on run 48250628491 (strip-mismatched arm: 596 units
+          # rebuilt in 858 s; matched arms: reused in 1 s). Only viable after
+          # dropping the strip override, which the blocking-verdict lane keeps
+          # for readable backtraces.
           shared-key: nextest
           save-if: true
 
