@@ -155,6 +155,7 @@ pub(crate) fn clean_tool_entry(
         | "grep"
         | "glob"
         | "ls"
+        | "index_search"
         | "memory_search"
         | "exa_search"
         | "web_search"
@@ -2211,8 +2212,10 @@ impl ToolClass {
             | "write_opencrabs_file"
             | "notebook_edit" => ToolClass::FileEdit,
             "grep" | "glob" | "ls" | "grep_docs" => ToolClass::Search,
-            "memory_search" | "session_search" | "channel_search" | "load_brain_file"
-            | "feedback_record" | "feedback_analyze" | "self_improve" => ToolClass::Brain,
+            "index_search" | "memory_search" | "session_search" | "channel_search"
+            | "load_brain_file" | "feedback_record" | "feedback_analyze" | "self_improve" => {
+                ToolClass::Brain
+            }
             "web_search" | "exa_search" | "brave_search" | "http_request" | "web_scrape"
             | "browser_navigate" | "browser_click" | "browser_type" | "browser_eval"
             | "browser_content" | "browser_screenshot" | "browser_wait" | "browser_find"

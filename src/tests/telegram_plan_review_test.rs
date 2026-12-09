@@ -889,9 +889,9 @@ fn review_impl_brief_contains_structured_adversarial_prompt() {
     assert!(brief.contains("adversarial software implementation audit"));
     assert!(brief.contains("Archived Plan File: /tmp/test_plan.md"));
     assert!(brief.contains("### STEP 1: CONTEXT & ACCEPTANCE CRITERIA"));
-    assert!(brief.contains("memory_search"));
-    assert!(brief.contains("scope=\"brain\""));
-    assert!(brief.contains("scope=\"external\""));
+    assert!(brief.contains("index_search"));
+    assert!(brief.contains("scope=\"rules\""));
+    assert!(brief.contains("scope=\"files\""));
     assert!(brief.contains("### STEP 2: CODE & ARCHITECTURE AUDIT"));
     assert!(brief.contains("### CUSTOM REVIEW STANDARDS & CONVENTIONS"));
     assert!(brief.contains("Always require tempdir for test isolation."));
@@ -901,7 +901,7 @@ fn review_impl_brief_contains_structured_adversarial_prompt() {
 }
 
 #[test]
-fn plan_review_brief_contains_memory_search_and_custom_instructions() {
+fn plan_review_brief_contains_index_search_and_custom_instructions() {
     let brief = plan_review_brief(
         std::path::Path::new("/tmp/test_plan.md"),
         Some("Ensure all network calls have timeouts."),
@@ -909,9 +909,9 @@ fn plan_review_brief_contains_memory_search_and_custom_instructions() {
 
     assert!(brief.contains("adversarial software architecture and plan review agent"));
     assert!(brief.contains("File: /tmp/test_plan.md"));
-    assert!(brief.contains("memory_search"));
-    assert!(brief.contains("scope=\"brain\""));
-    assert!(brief.contains("scope=\"external\""));
+    assert!(brief.contains("index_search"));
+    assert!(brief.contains("scope=\"rules\""));
+    assert!(brief.contains("scope=\"files\""));
     assert!(brief.contains("### CUSTOM REVIEW STANDARDS & CONVENTIONS"));
     assert!(brief.contains("Ensure all network calls have timeouts."));
     assert!(brief.contains("### STEP 4: REWRITE THE PLAN IN PLACE"));

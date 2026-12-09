@@ -2,7 +2,7 @@
 //!
 //! The retrieval metrics are pure functions over a ranked list of document ids
 //! plus a relevant set, so they run deterministically offline. A live run feeds
-//! real `memory_search` output through the same functions; tests feed synthetic
+//! real `index_search` output through the same functions; tests feed synthetic
 //! ranked lists. Relevance is binary.
 
 use std::collections::HashSet;

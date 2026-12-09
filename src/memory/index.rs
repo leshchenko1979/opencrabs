@@ -405,7 +405,7 @@ pub async fn reindex(store: &'static Mutex<Store>) -> Result<usize, String> {
     // --- Index archived memory (memory/archive/*.md, #1657) ---
     // The archive pass retires cold MEMORY.md sections into flat monthly
     // files under memory/archive/. Without this second walk they would be
-    // invisible to memory_search and archiving would be deletion in
+    // invisible to index_search and archiving would be deletion in
     // disguise. Keyed `archive/<name>` so they never collide with top-level
     // daily notes; prune below reconciles them via the same memory_on_disk
     // list. FTS-only here, embeddings ride the backfill like external paths.

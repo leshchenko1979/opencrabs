@@ -30,7 +30,9 @@ pub fn build_agent_card(host: &str, port: u16, tool_registry: Option<&ToolRegist
 
     // Research skill requires search tools
     let has_search = tool_registry
-        .map(|r| r.has_tool("web_search") || r.has_tool("memory_search"))
+        .map(|r| {
+            r.has_tool("web_search") || r.has_tool("index_search") || r.has_tool("memory_search")
+        })
         .unwrap_or(true);
     if has_search {
         skills.push(AgentSkill {

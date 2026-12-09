@@ -143,8 +143,8 @@ pub mod brain_tools_expand_tilde_test;
 pub mod brain_tools_fuzzy_test;
 pub mod brain_tools_hashline_hash_test;
 pub mod brain_tools_hashline_types_test;
+pub mod brain_tools_index_search_test;
 pub mod brain_tools_load_brain_file_tests;
-pub mod brain_tools_memory_search_test;
 pub mod brain_tools_profile_list_test;
 pub mod brain_tools_read_encoding_test;
 pub mod brain_tools_read_test;
@@ -412,6 +412,7 @@ pub mod hot_write_paths_retry_test;
 pub mod image_reentry_test;
 #[cfg(any(feature = "slack", feature = "discord", feature = "whatsapp"))]
 pub mod image_reentry_wiring_test;
+pub mod index_search_alias_test;
 pub mod install_homebrew_test;
 pub mod instance_lock_test;
 pub mod intermediate_text_strip_guard_test;

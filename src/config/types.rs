@@ -3137,8 +3137,8 @@ pub struct MemoryConfig {
     #[serde(default = "default_external_excludes")]
     pub exclude: Vec<String>,
 
-    /// Allow `scope="external"` results in shared/group sessions (#1051).
-    /// Default-deny: external content inherits memory_search's exposure
+    /// Allow `scope="files"` results in shared/group sessions (#1051).
+    /// Default-deny: external content inherits index_search's exposure
     /// surface, so it stays main/owner-session-only unless opted in.
     #[serde(default)]
     pub external_allowed_in_shared: bool,

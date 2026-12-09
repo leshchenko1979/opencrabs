@@ -39,8 +39,25 @@ const PARAM_ALIASES: &[(&str, &str, &str)] = &[
     ("web_search", "pattern", "query"),
     ("exa_search", "pattern", "query"),
     ("brave_search", "pattern", "query"),
-    ("memory_search", "pattern", "query"),
+    ("index_search", "pattern", "query"),
 ];
+
+/// Canonical tool name for a model- or caller-supplied name (#1214).
+///
+/// `memory_search` was renamed to `index_search` because the tool searches
+/// code and brain files too, not only memory. The old name keeps working for
+/// one release — saved cron prompts, provider allowlists, skill text and
+/// clients in the wild all still say it — so every name lookup funnels through
+/// here and resolves the legacy alias to the canonical tool.
+///
+/// This is the ONLY alias table: there is no second registered tool behind the
+/// old name, so the model never sees two schemas for one capability.
+pub(crate) fn canonical_tool_name(name: &str) -> &str {
+    match name {
+        "memory_search" => "index_search",
+        _ => name,
+    }
+}
 
 /// Normalize tool input by mapping common LLM parameter name mistakes
 /// to the correct parameter name. Only remaps if the correct name is absent.
@@ -155,9 +172,14 @@ impl ToolRegistry {
         self.tools.write().unwrap().remove(name).is_some()
     }
 
-    /// Get a tool by name
+    /// Get a tool by name. A one-release legacy alias resolves to its
+    /// canonical tool (#1214) — see [`canonical_tool_name`].
     pub fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
-        self.tools.read().unwrap().get(name).cloned()
+        self.tools
+            .read()
+            .unwrap()
+            .get(canonical_tool_name(name))
+            .cloned()
     }
 
     /// Whether the named tool's successful execution should end the agent
@@ -169,9 +191,13 @@ impl ToolRegistry {
         self.get(name).is_some_and(|tool| tool.halts_turn())
     }
 
-    /// Check if a tool is registered
+    /// Check if a tool is registered. Legacy aliases count as registered
+    /// (#1214): `has_tool("memory_search")` is true while `index_search` is.
     pub fn has_tool(&self, name: &str) -> bool {
-        self.tools.read().unwrap().contains_key(name)
+        self.tools
+            .read()
+            .unwrap()
+            .contains_key(canonical_tool_name(name))
     }
 
     /// List all registered tool names
@@ -287,6 +313,11 @@ impl ToolRegistry {
         input: Value,
         context: &ToolExecutionContext,
     ) -> Result<ToolResult> {
+        // Rename aliases (#1214) resolve FIRST, so everything downstream —
+        // param normalization, JIT activation, logging, the recorded tool name —
+        // sees the canonical tool rather than the legacy spelling that the
+        // model or a saved prompt happened to use.
+        let name = canonical_tool_name(name);
         // Resolve the tool. On an unknown name, try the tool-name self-heal
         // (a weaker model guessing `tg_send_message` for `telegram_send`,
         // issue #176) before giving up. The healed name is used for param

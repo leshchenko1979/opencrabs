@@ -115,7 +115,13 @@ fn extended_inventory_lists_brave_and_drops_stale_provider_vision() {
 #[test]
 fn old_drifted_aliases_are_gone() {
     // If any alias comes back it silently masks the real tool again.
-    for alias in ["context", "http_client", "config_tool"] {
+    //
+    // `memory_search` belongs here for the same reason, one release later
+    // (#1214): the tool is `index_search` now, and re-listing the old name in
+    // CORE_TOOLS would ship its schema under a name the tool no longer answers
+    // to. The alias still RESOLVES (registry::canonical_tool_name), but it is
+    // not a core tool name.
+    for alias in ["context", "http_client", "config_tool", "memory_search"] {
         assert!(
             !CORE_TOOLS.contains(&alias),
             "drifted alias `{alias}` is back in CORE_TOOLS"

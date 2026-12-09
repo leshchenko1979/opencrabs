@@ -130,7 +130,7 @@ pub const BOUND_TOOL_NAMES: &[&str] = &[
     "ls",
     "glob",
     "grep",
-    "memory_search",
+    "index_search",
     "http_request",
     "git_gh",
     "sqlite",
@@ -175,7 +175,7 @@ pub const ALWAYS_BOUND_TOOL_NAMES: &[&str] = &[
     "ls",
     "glob",
     "grep",
-    "memory_search",
+    "index_search",
     "http_request",
     "git_gh",
     "sqlite",
@@ -332,8 +332,8 @@ pub fn bound_tools(context: &ToolExecutionContext) -> Vec<BoundTool> {
 #[must_use]
 fn always_bound_tools() -> Vec<BoundTool> {
     use crate::brain::tools::{
-        git_gh::GitGhTool, glob::GlobTool, grep::GrepTool, http::HttpClientTool, ls::LsTool,
-        memory_search::MemorySearchTool, read::ReadTool, sqlite::SqliteTool,
+        git_gh::GitGhTool, glob::GlobTool, grep::GrepTool, http::HttpClientTool,
+        index_search::IndexSearchTool, ls::LsTool, read::ReadTool, sqlite::SqliteTool,
     };
 
     ALWAYS_BOUND_TOOL_NAMES
@@ -348,7 +348,7 @@ fn always_bound_tools() -> Vec<BoundTool> {
                 "ls" => Arc::new(LsTool),
                 "glob" => Arc::new(GlobTool),
                 "grep" => Arc::new(GrepTool),
-                "memory_search" => Arc::new(MemorySearchTool),
+                "index_search" => Arc::new(IndexSearchTool),
                 "http_request" => Arc::new(HttpClientTool),
                 "git_gh" => Arc::new(GitGhTool),
                 "sqlite" => Arc::new(SqliteTool),

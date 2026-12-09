@@ -3,7 +3,7 @@
 //! The archive pass retires cold MEMORY.md sections into
 //! `memory/archive/YYYY-MM.md`. `reindex`'s daily walk is flat (a single
 //! non-recursive `read_dir`), so without the dedicated archive walk those
-//! files would be invisible to `memory_search` and archiving would be
+//! files would be invisible to `index_search` and archiving would be
 //! deletion in disguise. These tests pin the walk (`archive_memory_files`)
 //! and the indexed doc keys at the store level, without touching embeddings,
 //! external config, or the live home.
@@ -72,7 +72,7 @@ fn archived_file_indexes_under_prefixed_key_and_stays_active() {
     let paths = store.get_active_document_paths(COLLECTION_MEMORY).unwrap();
     assert!(
         paths.iter().any(|p| p == "archive/2026-09.md"),
-        "archived month must be active in the memory collection so memory_search can see it: {paths:?}"
+        "archived month must be active in the memory collection so index_search can see it: {paths:?}"
     );
     let found = store
         .find_active_document(COLLECTION_MEMORY, "archive/2026-09.md")

@@ -44,9 +44,8 @@ pub struct TurnRetrievalRepository {
 pub fn retrieval_kind(tool_name: &str) -> Option<&'static str> {
     match tool_name {
         "read_file" | "load_brain_file" | "analyze_image" | "analyze_video" => Some("read"),
-        "grep" | "glob" | "web_search" | "exa_search" | "memory_search" | "session_search" => {
-            Some("search")
-        }
+        "grep" | "glob" | "web_search" | "exa_search" | "index_search" | "memory_search"
+        | "session_search" => Some("search"),
         "ls" => Some("list"),
         _ => None,
     }

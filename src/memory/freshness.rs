@@ -5,7 +5,7 @@
 //! after startup, plus one incremental call for the current daily note. Nothing
 //! else refreshed it, so a brain file written mid-session stayed stale until the
 //! next restart — measured at fifteen hours on a live install. A rule appended
-//! now was invisible to `memory_search`, which is exactly where the duplicate
+//! now was invisible to `index_search`, which is exactly where the duplicate
 //! check in #1017 needs it to be visible.
 //!
 //! Writes are the real fix and are handled at the write site. This is the net

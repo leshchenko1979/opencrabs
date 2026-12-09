@@ -1416,6 +1416,7 @@ pub(crate) const KNOWN_TOOL_NAMES: &[&str] = &[
     "task_manager",
     "cron_manage",
     "goal_manage",
+    "index_search",
     "memory_search",
     "session_search",
     "lsp",

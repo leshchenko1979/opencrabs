@@ -466,7 +466,7 @@ fn the_duplicate_check_is_stated_in_both_the_tool_and_the_template() {
 
     for (name, text) in [("AGENTS.md template", &agents), ("tool description", &tool)] {
         assert!(
-            text.contains("memory_search"),
+            text.contains("index_search"),
             "{name} must name the tool that searches, since the agent cannot \
              tell by looking"
         );

@@ -1,4 +1,4 @@
-//! memory_search external-tier parity pins (#89).
+//! index_search external-tier parity pins (#89).
 //!
 //! Structural graph listings used to truncate at the schema-default n=5 in
 //! arbitrary (unsorted) order, scope=all merged corpora unlabeled, and
@@ -11,7 +11,7 @@
 
 #![cfg(feature = "code-graph")]
 
-use crate::brain::tools::memory_search::MemorySearchTool;
+use crate::brain::tools::index_search::IndexSearchTool;
 use crate::brain::tools::r#trait::Tool;
 use crate::memory::COLLECTION_EXTERNAL;
 use crate::memory::db::Store;
@@ -151,7 +151,7 @@ fn structural_results_stamp_external_corpus() {
 /// a result with no corpus (collection-wide search()) stays untagged too.
 #[test]
 fn corpus_tags_are_symmetric_across_corpora() {
-    let tag = crate::brain::tools::memory_search::corpus_tag;
+    let tag = crate::brain::tools::index_search::corpus_tag;
     assert_eq!(tag("brain", true), "[brain] ");
     assert_eq!(tag("memory", true), "[memory] ");
     assert_eq!(tag("external", true), "[external] ");
@@ -342,7 +342,7 @@ fn mega_caller_sets_roll_up_per_file() {
 /// their signature (search_core) has no offset parameter to pass.
 #[test]
 fn offset_is_documented_as_structural_only() {
-    let schema = MemorySearchTool.input_schema();
+    let schema = IndexSearchTool.input_schema();
     let offset = &schema["properties"]["offset"];
     assert_eq!(offset["default"], 0, "offset defaults to 0");
     let desc = offset["description"].as_str().unwrap().to_lowercase();

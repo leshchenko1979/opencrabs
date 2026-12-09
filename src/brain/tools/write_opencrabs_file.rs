@@ -197,7 +197,7 @@ impl Tool for WriteOpenCrabsFileTool {
          approval and is NOT available in autonomous RSI operations. \
          \
          **Check before you append a rule or lesson.** Search first, then decide: \
-         `memory_search` with `scope=\"brain\"` — it ranks across every brain file, so it \
+         `index_search` with `scope=\"rules\"` — it ranks across every brain file, so it \
          finds the rule wherever it lives, and costs a fraction of reading one. If it \
          hits, read the full section with `load_brain_file` + `query` before deciding \
          whether to sharpen it. Do NOT search the default \"memory\" scope for this: \

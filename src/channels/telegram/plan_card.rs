@@ -1772,8 +1772,8 @@ pub(crate) fn plan_review_brief(
          1. Read the plan file completely.\n\
          2. Inspect the codebase (using grep, read_file, glob) to verify every referenced file, \
          function, struct, route, and tool exists and matches what the plan assumes.\n\
-         3. Use `memory_search` with scope=\"brain\" to check codified workspace rules and governance policies.\n\
-         4. Use `memory_search` with scope=\"external\" to inspect symbol definitions, callers, callees, and dependencies across the code graph.\n\
+         3. Use `index_search` with scope=\"rules\" to check codified workspace rules and governance policies.\n\
+         4. Use `index_search` with scope=\"files\" to inspect symbol definitions, callers, callees, and dependencies across the code graph.\n\
          5. If the plan assumes a non-existent API or wrong pattern, correct the plan to reflect real codebase ground truth.\n\
          \n\
          ### STEP 2: ELIMINATE AMBIGUITY & UNRESOLVED FORKS\n\
@@ -1845,8 +1845,8 @@ pub(crate) fn review_impl_brief(
         "\n### STEP 1: CONTEXT & ACCEPTANCE CRITERIA\n\
          1. Inspect the tasks, deliverables, and checkable acceptance criteria above.\n\
          2. Determine the commit range / changed files for this implementation using `git status`, `git log`, and `git diff`.\n\
-         3. Use `memory_search` with scope=\"brain\" to check codified workspace governance, rules, and security policies.\n\
-         4. Use `memory_search` with scope=\"external\" to check callers, callees, and impacted symbols across the code graph.\n\
+         3. Use `index_search` with scope=\"rules\" to check codified workspace governance, rules, and security policies.\n\
+         4. Use `index_search` with scope=\"files\" to check callers, callees, and impacted symbols across the code graph.\n\
          \n\
          ### STEP 2: CODE & ARCHITECTURE AUDIT\n\
          1. Inspect every modified and created file.\n\

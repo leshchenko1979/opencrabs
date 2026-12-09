@@ -905,7 +905,7 @@ enabled = false
 # External Index Paths (knowledge base)
 # --------------------------------------------
 # Index directories of markdown/text OUTSIDE your profile into memory search.
-# Search them with memory_search scope="external" — answers come back as
+# Search them with index_search scope="files" — answers come back as
 # ranked excerpts with file paths, quotable verbatim.
 #
 # Each entry is a bare path string or a { path, pattern } table.

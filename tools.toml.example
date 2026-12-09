@@ -175,7 +175,7 @@ coerce_empty_to = "omit"
 #
 # OpenCrabs ships 40+ compiled-in tools that appear automatically in
 # the LLM tool list — file/code (read_file, write_file, edit_file,
-# bash, ls, glob, grep, ...), search (memory_search, session_search,
+# bash, ls, glob, grep, ...), search (index_search, session_search,
 # web_search, exa_search, brave_search), channel I/O (telegram_send,
 # discord_send, slack_send, trello_send, channel_search, a2a_send),
 # agent/session (plan, task_manager, config_manager, cron_manage,

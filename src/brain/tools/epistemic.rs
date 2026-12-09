@@ -861,7 +861,7 @@ pub fn list_cold_sections(max_age_days: i64) -> Vec<ArchivedSection> {
 /// side effects: epistemic store save, pruned-ledger `moved` records (the
 /// same mechanism RSI header moves use, so template sync never resurrects
 /// a retired section), and FTS reindex of both sides of the move so
-/// `memory_search` sees it without waiting for a restart.
+/// `index_search` sees it without waiting for a restart.
 pub fn archive_cold_sections(max_age_days: i64) -> Result<ArchiveReport, String> {
     let home = crate::config::profile::resolve_profile_home();
     let memory_path = home.join("MEMORY.md");

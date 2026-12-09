@@ -120,7 +120,7 @@ Born from two real incidents (#646, #1178): hard-coded fixture constants broke o
 | Tests — Brain Tools Hashline Hash | 10 | `src/tests/brain_tools_hashline_hash_test.rs` |
 | Tests — Brain Tools Hashline Types | 15 | `src/tests/brain_tools_hashline_types_test.rs` |
 | Tests — Brain Tools Load Brain File | 15 | `src/tests/brain_tools_load_brain_file_tests.rs` |
-| Tests — Brain Tools Memory Search | 2 | `src/tests/brain_tools_memory_search_test.rs` |
+| Tests — Brain Tools Index Search | 2 | `src/tests/brain_tools_index_search_test.rs` |
 | Tests — Brain Tools Profile List | 6 | `src/tests/brain_tools_profile_list_test.rs` |
 | Tests — Brain Tools Read | 6 | `src/tests/brain_tools_read_test.rs` |
 | Tests — Brain Tools Registry | 12 | `src/tests/brain_tools_registry_test.rs` |
@@ -366,6 +366,7 @@ Born from two real incidents (#646, #1178): hard-coded fixture constants broke o
 | Tests — Memory Recall Eval | 5 | `src/tests/memory_recall_eval_test.rs` |
 | Tests — Memory Recall Multilingual | 6 | `src/tests/memory_recall_multilingual_test.rs` |
 | Tests — Memory Recall | 11 | `src/tests/memory_recall_test.rs` |
+| Tests — Index Search Alias | 5 | `src/tests/index_search_alias_test.rs` |
 | Tests — Memory Search Code Graph | 5 | `src/tests/memory_search_code_graph_test.rs` |
 | Tests — Memory Search Parity | 15 | `src/tests/memory_search_parity_test.rs` |
 | Tests — Memory Search Resolve Path | 5 | `src/tests/memory_search_resolve_path_test.rs` |

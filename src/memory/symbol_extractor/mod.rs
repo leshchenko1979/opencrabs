@@ -4,7 +4,7 @@
 //! imports, and — since #1073 — Python classes and methods, since #1074 —
 //! markdown headings, since #1094 — bash function definitions) plus caller →
 //! callee edges, which `memory::db` stores as the symbol graph that
-//! `memory_search` with `scope="external"` answers "who calls X" from.
+//! `index_search` with `scope="files"` answers "who calls X" from.
 //!
 //! Layout, one language per file so a new grammar is a new module and never an
 //! edit to an existing language's arms:

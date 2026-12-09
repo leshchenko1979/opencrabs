@@ -43,7 +43,7 @@ async fn register_core_agent_tools_populates_registry_with_cron_tools() {
         "cron_manage",
         "plan",
         "web_search",
-        "memory_search",
+        "index_search",
         "config_manager",
         "tool_search",
         // `spawn_agent` sits OUTSIDE the `!headless` blocks, so a headless cron

@@ -289,7 +289,7 @@ pub fn tool_kind(tool_name: &str) -> &'static str {
     match tool_name {
         "read_file" | "load_brain_file" => "read",
         "edit_file" | "write_file" | "hashline_edit" | "write_opencrabs_file" => "edit",
-        "grep" | "glob" | "memory_search" | "kb_search" | "web_search" | "exa_search"
+        "grep" | "glob" | "index_search" | "memory_search" | "web_search" | "exa_search"
         | "brave_search" | "session_search" | "channel_search" => "search",
         "bash" | "execute_code" | "slash_command" => "execute",
         "http_request" | "web_scrape" => "fetch",

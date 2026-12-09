@@ -1034,6 +1034,10 @@ fn test_tool_class_icons() {
         ToolClass::from_tool_name("load_brain_file").class_icon(),
         "🧠"
     );
+    assert_eq!(ToolClass::from_tool_name("index_search").class_icon(), "🧠");
+    // The one-release legacy alias (#1214) must group identically: a model or
+    // saved prompt still calling `memory_search` should not drop into the
+    // unknown-tool bucket mid-conversation.
     assert_eq!(
         ToolClass::from_tool_name("memory_search").class_icon(),
         "🧠"

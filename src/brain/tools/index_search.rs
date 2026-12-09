@@ -1,42 +1,77 @@
-//! Memory Search Tool
+//! Index Search Tool
 //!
-//! Searches past conversation compaction logs using the memory store's FTS5 engine.
-//! Always available — no external dependencies required.
+//! One hybrid index over three corpora — past daily logs, brain files, and the
+//! configured external paths (code + docs) — searched with FTS5 BM25 fused with
+//! vector cosine by reciprocal rank fusion, plus a tree-sitter symbol graph for
+//! structural code queries. Always available — no external dependencies.
+//!
+//! Named for the MECHANISM rather than for one corpus (#1214): the tool answers
+//! "where is X", "who calls X" and "what happened" alike, so a corpus name in
+//! the tool name would be a lie for three of its four scopes and would keep code
+//! agents reaching for `grep` instead.
 
 use super::error::Result;
 use super::r#trait::{Tool, ToolCapability, ToolExecutionContext, ToolResult};
 use async_trait::async_trait;
 use serde_json::Value;
 
-/// Memory search tool backed by the memory store's FTS5 engine.
-pub struct MemorySearchTool;
+/// The canonical scope names, in schema order (#1214).
+pub const SCOPES: &[&str] = &["history", "rules", "files", "all"];
+
+/// Map a requested scope — canonical or the one-release legacy spelling — to
+/// its canonical name (#1214).
+///
+/// The legacy names (`memory` / `brain` / `external`) are accepted for one
+/// release so saved cron prompts and provider allowlists keep working. This is
+/// a TOOL-LAYER mapping only: the DB collection strings (`COLLECTION_MEMORY`,
+/// `COLLECTION_BRAIN`, `COLLECTION_EXTERNAL`) never change, so there is zero
+/// migration. An unrecognised value falls back to the daily-log corpus, which
+/// is what the historical `_` arm did.
+pub(crate) fn canonical_scope(requested: &str) -> &'static str {
+    match requested {
+        "rules" | "brain" => "rules",
+        "files" | "external" => "files",
+        "all" => "all",
+        // "history" | "memory" | anything unrecognised: the daily-log corpus.
+        _ => "history",
+    }
+}
+
+/// Hybrid index search tool.
+pub struct IndexSearchTool;
 
 #[async_trait]
-impl Tool for MemorySearchTool {
+impl Tool for IndexSearchTool {
     fn name(&self) -> &str {
-        "memory_search"
+        "index_search"
     }
 
     fn description(&self) -> &str {
-        "Search your memory. Returns ranked excerpts, cheap enough to run before \
-         you write anything. \
+        "Search the hybrid index: a code symbol graph plus ranked excerpts over \
+         code, docs, brain files and past sessions. The fast way to answer \"who \
+         calls X\", \"where is X defined\", \"does a rule about this already \
+         exist\", and \"what happened / when / what was decided\". \
          \
          `scope` picks the corpus, and picking wrong is the usual reason a search \
          comes back with nothing useful: \
-         - \"memory\" (default) — daily logs. History: what happened, when, what was \
+         - \"history\" (default) — daily logs. What happened, when, what was \
            decided in a past session. \
-         - \"brain\" — your brain files (SOUL, USER, AGENTS, TOOLS, CODE, SECURITY, \
+         - \"rules\" — your brain files (SOUL, USER, AGENTS, TOOLS, CODE, SECURITY, \
            MEMORY, BOOT, HEARTBEAT). Rules and policy: does a rule about this ALREADY \
            exist, and which file owns it. Use this before appending a rule. \
-         - \"external\" — the user-configured external index paths. Structural \
-           queries about indexed code (\"who calls X\", \"what does X call\", \
-           \"where is X defined\", \"who implements Y\") route to the code symbol \
-           graph and return call sites with file:line. \
-         - \"all\" — both, for \"have I ever written about this anywhere\". \
+         - \"files\" — the user-configured external index paths (code and docs). \
+           Structural queries (\"who calls X\", \"what does X call\", \"where is X \
+           defined\", \"who implements Y\") route to the code symbol graph and \
+           return call sites with file:line. \
+         - \"all\" — every corpus, for \"have I ever written about this anywhere\". \
          \
-         Searching \"memory\" for a rule usually fails: there are far more daily notes \
-         than brain files, and they reuse the same words for unrelated things, so \
-         history outranks policy and you get three confident irrelevant hits. \
+         The one-release legacy spellings \"memory\" (= history), \"brain\" (= \
+         rules) and \"external\" (= files) are still accepted. \
+         \
+         Searching \"history\" for a rule usually fails: there are far more daily \
+         notes than brain files, and they reuse the same words for unrelated \
+         things, so history outranks policy and you get three confident irrelevant \
+         hits. \
          \
          Once a hit tells you WHICH file holds a rule, use `load_brain_file` with a \
          `query` to read the whole section — this returns snippets, which are enough \
@@ -68,9 +103,9 @@ impl Tool for MemorySearchTool {
                 },
                 "scope": {
                     "type": "string",
-                    "enum": ["memory", "brain", "external", "all"],
-                    "description": "Which corpus to search: \"memory\" (daily logs, the default) for history, \"brain\" for rules and policy in your brain files, \"external\" for the user-configured external index paths, \"all\" for everything.",
-                    "default": "memory"
+                    "enum": SCOPES,
+                    "description": "Which corpus to search: \"history\" (daily logs, the default) for what happened and when, \"rules\" for rules and policy in your brain files, \"files\" for the configured external index paths (code and docs), \"all\" for everything. Legacy spellings memory/brain/external are still accepted.",
+                    "default": "history"
                 }
             },
             "required": ["query"]
@@ -101,11 +136,14 @@ impl Tool for MemorySearchTool {
         // graph-listing paths; ranked paths ignore it (enforced inside
         // search_external).
         let offset = input.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-        // Default stays "memory" so existing callers are unaffected (#1020).
-        let scope = input
+        // The default is the daily-log corpus, unchanged in substance by #1214:
+        // only the intent word moved (`memory` → `history`). Legacy spellings
+        // map to the same corpora, so existing callers are unaffected.
+        let requested_scope = input
             .get("scope")
             .and_then(|v| v.as_str())
-            .unwrap_or("memory");
+            .unwrap_or("history");
+        let scope = canonical_scope(requested_scope);
 
         // Get the memory store
         let store = match crate::memory::get_store() {
@@ -113,7 +151,7 @@ impl Tool for MemorySearchTool {
             Err(e) => {
                 tracing::warn!("Memory store init failed: {}", e);
                 return Ok(ToolResult::error(format!(
-                    "Memory search unavailable: {e}. \
+                    "Index search unavailable: {e}. \
                      Daily memory logs are still saved to your `memory/` dir as markdown files \
                      that you can read directly with the read_file tool."
                 )));
@@ -127,11 +165,11 @@ impl Tool for MemorySearchTool {
             && !crate::memory::external_allowed_in_shared();
 
         let searched = match scope {
-            "brain" => crate::memory::search_brain(store, &query, n).await,
-            "external" => {
+            "rules" => crate::memory::search_brain(store, &query, n).await,
+            "files" => {
                 if external_blocked {
                     return Ok(ToolResult::error(
-                        "scope=\"external\" is not available in this shared/group session. \
+                        "scope=\"files\" is not available in this shared/group session. \
                          External index content stays private to the owner's sessions by \
                          default (ADR-003). Set [memory] external_allowed_in_shared = true \
                          to allow it here."
@@ -162,18 +200,18 @@ impl Tool for MemorySearchTool {
                 },
                 Err(e) => Err(e),
             },
-            // Default "memory" searches the memory corpus only (#1051):
+            // Default "history" searches the daily-log corpus only (#1051):
             // external content never leaks into the default scope, and rules
-            // live in scope="brain" (the empty-result hint below says so).
+            // live in scope="rules" (the empty-result hint below says so).
             _ => crate::memory::search_memory(store, &query, n).await,
         };
 
         match searched {
             Ok(results) if results.is_empty() => Ok(ToolResult::success(format!(
                 "No matches in scope \"{scope}\".{}",
-                if scope == "memory" {
+                if scope == "history" {
                     " If you were checking whether a RULE already exists, search again \
-                     with scope=\"brain\" — rules live in brain files, not daily logs."
+                     with scope=\"rules\" — rules live in brain files, not daily logs."
                 } else {
                     ""
                 }
@@ -202,7 +240,7 @@ impl Tool for MemorySearchTool {
                 }
                 Ok(ToolResult::success(output))
             }
-            Err(e) => Ok(ToolResult::error(format!("Memory search failed: {e}"))),
+            Err(e) => Ok(ToolResult::error(format!("Index search failed: {e}"))),
         }
     }
 }
@@ -211,6 +249,10 @@ impl Tool for MemorySearchTool {
 /// `[external] ` — symmetric across ALL corpora when scope=all merges them.
 /// Empty when the scope names one corpus (no provenance ambiguity) or the
 /// result carries no corpus (collection-wide search()).
+///
+/// The tags stay the DB COLLECTION names, not the scope intent words (#1214):
+/// they name where a hit physically lives, and a scope rename does not move a
+/// document between collections.
 pub(crate) fn corpus_tag(corpus: &str, scope_all: bool) -> String {
     if scope_all && !corpus.is_empty() {
         format!("[{corpus}] ")

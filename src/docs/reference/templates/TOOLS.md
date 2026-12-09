@@ -10,7 +10,7 @@ schemas). When the flag is off, all tools are always available and `tool_search`
 convenience.
 
 **Core (always available):** `read_file`, `write_file`, `edit_file`, `hashline_edit`, `bash`,
-`ls`, `glob`, `grep`, `web_search`, `exa_search`, `memory_search`, `session_context`, `plan`,
+`ls`, `glob`, `grep`, `web_search`, `exa_search`, `index_search`, `session_context`, `plan`,
 `http_request`, `load_brain_file`, `write_opencrabs_file`, `config_manager`, `slash_command`,
 `rename_session`, `suggest_options`, `spawn_agent`/`tell`/`cancel`/`status`, `await`, `tasks_list`,
 `session_notify` (interactive surfaces only — never registered headless), `tool_search`,

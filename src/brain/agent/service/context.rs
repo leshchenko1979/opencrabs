@@ -3107,7 +3107,7 @@ impl AgentService {
             tracing::warn!("Failed to save compaction summary to daily log: {}", e);
         }
 
-        // Index the updated memory file in the background so memory_search picks it up.
+        // Index the updated memory file in the background so index_search picks it up.
         let memory_path = crate::config::opencrabs_home()
             .join("memory")
             .join(format!("{}.md", chrono::Local::now().format("%Y-%m-%d")));

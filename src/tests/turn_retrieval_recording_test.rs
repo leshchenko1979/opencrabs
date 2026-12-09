@@ -26,6 +26,8 @@ fn retrieval_kind_maps_read_class_tools() {
     assert_eq!(retrieval_kind("load_brain_file"), Some("read"));
     assert_eq!(retrieval_kind("grep"), Some("search"));
     assert_eq!(retrieval_kind("web_search"), Some("search"));
+    assert_eq!(retrieval_kind("index_search"), Some("search"));
+    // The one-release legacy alias (#1214) still records a READ row.
     assert_eq!(retrieval_kind("memory_search"), Some("search"));
     assert_eq!(retrieval_kind("ls"), Some("list"));
 }

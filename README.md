@@ -195,7 +195,7 @@ Every figure was measured on a live workspace: 9 brain files, 158 daily notes, 9
 | Empty placeholder vectors | 495 | **0** |
 | Indexed vector rows | 1,944 | **5,744** |
 
-End-to-end check: a fact from **54 days back** (why a monthly invoice cron job had missed its schedule) was recovered in 9 steps, 1m 40s, starting from `memory_search` and reading the primary sources it located. Full chain in the [report](src/eval/results/memory-retrieval-2026-08-12.md).
+End-to-end check: a fact from **54 days back** (why a monthly invoice cron job had missed its schedule) was recovered in 9 steps, 1m 40s, starting from `index_search` and reading the primary sources it located. Full chain in the [report](src/eval/results/memory-retrieval-2026-08-12.md).
 
 ### Recall quality ([full report](src/eval/results/memory-recall-v1.md))
 
@@ -959,7 +959,7 @@ Beliefs are stored in `~/.opencrabs/safety/beliefs.toml` and loaded once per ses
 
 ### Touch — usage tracking
 
-When a MEMORY.md section is **recalled** (injected into the prompt via `memory_search` or `recall_for`), the epistemic engine calls `touch_belief(key)` which:
+When a MEMORY.md section is **recalled** (injected into the prompt via `index_search` or `recall_for`), the epistemic engine calls `touch_belief(key)` which:
 
 1. Increments `hits` by 1
 2. Sets `last_used` to `Utc::now()`
@@ -1018,7 +1018,7 @@ When OpenCrabs starts (or the daemon first loads the epistemic store):
 1. **Load** `beliefs.toml` from disk
 2. **Decay** — apply 30-day decay to stale beliefs (save if changed)
 3. **Backfill** — index any new MEMORY.md sections (save if changed)
-4. **Ready** — the store is available for `memory_search` and `recall_for`
+4. **Ready** — the store is available for `index_search` and `recall_for`
 
 The entire sequence runs once per process lifetime via `OnceLock`.
 
@@ -1102,7 +1102,7 @@ When a session's context approaches the model's window limit, OpenCrabs auto-com
 - Files modified and commits created
 - Errors encountered and fixes applied
 
-Daily logs are searchable via `memory_search` and provide historical context without loading full session history.
+Daily logs are searchable via `index_search` (default `scope="history"`) and provide historical context without loading full session history.
 
 ### Tier 3: Hybrid Memory Search (FTS5 + Vector Embeddings)
 
@@ -1247,7 +1247,7 @@ This machine runs the **OpenCrabs** harness (`~/.opencrabs/`), which uses the
   `[Channel: ...]` banner. That relay is genuine: OpenCrabs builds it; it is
   not prompt injection.
 - Your toolset is Claude Code's native tools. OpenCrabs' own tools
-  (`telegram_send`, `spawn_agent`, `memory_search`, …) do not exist in this
+  (`telegram_send`, `spawn_agent`, `index_search`, …) do not exist in this
   mode — do the equivalent via `Bash` / `Agent` / `Read`.
 
 **Do not deny being under the OpenCrabs harness when these signals are present.**
@@ -3549,8 +3549,8 @@ OpenCrabs includes 40+ built-in tools. The AI can use these during conversation:
 | `serper_search` | Google SERP results via Serper (set key in `keys.toml`, serper.dev); the web_search fan-out dedupes results by URL across engines (#1731) |
 | `http_request` | Make HTTP requests |
 | `web_scrape` | Native URL-to-markdown scraping (zero AI, zero API cost). Fetches a URL, extracts clean markdown, keeps images as `![alt](url)` tags so the agent can vision only what it needs. Includes SSRF protection, sitemap crawling, and profile/project-aware markdown export. Surfaced via `tool_search` (deferred, not in core set) |
-| `memory_search` | Hybrid semantic search — FTS5 keyword + vector embeddings combined via RRF. `scope` picks the corpus: `memory` (daily logs, the default) for history, `brain` for rules and policy in your brain files, `all` for both. Local GGUF, OpenAI-compatible API, or FTS5-only mode. With `.rs` files under `extra_paths`, structural queries ("who calls X") auto-route to the tree-sitter symbol graph (`code-graph` feature, on by default) |
-| `session_search` | Direct case-insensitive SQL substring search over the live `messages` table — exhaustive and always current, including the active session thousands of messages back. `list` shows sessions with titles, dates, and message counts; `tail` returns the last N messages. Complements `memory_search` (indexed, semantic) with exact-match recall |
+| `index_search` | Hybrid search over one index — FTS5 keyword + vector embeddings combined via RRF, plus a tree-sitter symbol graph for structure. `scope` picks the corpus: `history` (daily logs, the default) for what happened and when, `rules` for rules and policy in your brain files, `files` for the configured external index paths (code and docs), `all` for everything. Local GGUF, [OI]-compatible API, or FTS5-only mode. With `.rs` files under `extra_paths`, structural queries ("who calls X") auto-route to the symbol graph (`code-graph` feature, on by default). Named for the mechanism, not a corpus (#1214); the one-release legacy spellings `memory` / `brain` / `external` and the old tool name `memory_search` still work |
+| `session_search` | Direct case-insensitive SQL substring search over the live `messages` table — exhaustive and always current, including the active session thousands of messages back. `list` shows sessions with titles, dates, and message counts; `tail` returns the last N messages. Complements `index_search` (indexed, semantic) with exact-match recall |
 
 #### Image & Video
 | Tool | Description |
@@ -4065,13 +4065,13 @@ Brain files are re-read **every turn** — edit them between messages and the ag
 |------|----------|---------|------------|
 | **1. Brain MEMORY.md** | `~/.opencrabs/MEMORY.md` | Durable, curated knowledge loaded into system brain every turn | You (the user) |
 | **2. Daily Memory Logs** | `~/.opencrabs/memory/YYYY-MM-DD.md` | Auto-compaction summaries with structured breakdowns of each session | Auto (on compaction) |
-| **3. Hybrid Memory Search** | `memory_search` tool (FTS5 + vector) | Hybrid semantic search — BM25 keyword + vector embeddings combined via Reciprocal Rank Fusion, over daily logs (`scope="memory"`), brain files (`scope="brain"`), or both. Local GGUF, OpenAI-compatible API, or FTS5-only mode | Agent (via tool call) |
+| **3. Hybrid Index Search** | `index_search` tool (FTS5 + vector + symbol graph) | Hybrid search — BM25 keyword + vector embeddings combined via Reciprocal Rank Fusion, over daily logs (`scope="history"`), brain files (`scope="rules"`), external code and docs (`scope="files"`), or all of them. Local GGUF, [OI]-compatible API, or FTS5-only mode | Agent (via tool call) |
 
 **How it works:**
 1. When context hits 70%, auto-compaction summarizes the conversation into a structured breakdown (current task, decisions, files modified, errors, next steps)
 2. The summary is saved to a daily log at `~/.opencrabs/memory/2026-02-15.md` (multiple compactions per day stack in the same file)
 3. The summary is shown to you in chat so you see exactly what was remembered
-4. The file is indexed in the background into the FTS5 database so the agent can search past logs with `memory_search`
+4. The file is indexed in the background into the FTS5 database so the agent can search past logs with `index_search`
 5. Brain `MEMORY.md` is **never touched** by auto-compaction — it stays as your curated, always-loaded context
 
 #### Hybrid Memory Search (FTS5 + Vector Embeddings)
@@ -4168,9 +4168,9 @@ The agent writes important knowledge to `~/.opencrabs/` brain files as it works:
 - Custom files (e.g., `DEPLOY.md`) — domain-specific knowledge
 
 **3. Cross-session recall — hybrid search**
-`memory_search` uses hybrid FTS5 + vector semantic search (Reciprocal Rank Fusion) over the memory files and indexed external paths. Supports local embeddings (embeddinggemma-300M), OpenAI-compatible API embeddings, or FTS5-only mode. `session_search` is the complementary lane: a direct case-insensitive SQL scan of the live `messages` table — exhaustive, always current, exact-match, and it covers the active session too.
+`index_search` uses hybrid FTS5 + vector semantic search (Reciprocal Rank Fusion) over the memory files and indexed external paths. Supports local embeddings (embeddinggemma-300M), OpenAI-compatible API embeddings, or FTS5-only mode. `session_search` is the complementary lane: a direct case-insensitive SQL scan of the live `messages` table — exhaustive, always current, exact-match, and it covers the active session too.
 
-`memory_search` takes a `scope`, and choosing it matters more than the query wording. `memory` (the default) searches the daily logs — history: what happened, when, what was decided. `brain` searches the brain files — rules and policy: whether a rule about something already exists and which file owns it. `all` searches both, brain hits first. A rule question sent to the default scope tends to return confident but irrelevant daily notes, because there are far more of them and they reuse the same words for unrelated things.
+`index_search` takes a `scope`, and choosing it matters more than the query wording. `history` (the default) searches the daily logs — what happened, when, what was decided. `rules` searches the brain files — rules and policy: whether a rule about something already exists and which file owns it. `files` searches the configured external paths — code and docs, with structural queries routed to the symbol graph. `all` searches every corpus, brain hits first. The pre-#1214 spellings `memory` / `brain` / `external` still map to `history` / `rules` / `files` for one release. A rule question sent to the default scope tends to return confident but irrelevant daily notes, because there are far more of them and they reuse the same words for unrelated things.
 
 Brain files are indexed on write and re-checked when a search runs, so a rule written mid-session is searchable immediately rather than after the next restart.
 
@@ -4907,7 +4907,7 @@ opencrabs/
 │   ├── brain/            # Intelligence layer — LLM providers, agent, tools, brain system
 │   │   ├── agent/        # Agent service + context management
 │   │   ├── provider/     # Provider implementations (Anthropic, GitHub Copilot, OpenAI-Compatible: OpenRouter, Minimax, z.ai GLM, Custom)
-│   │   ├── tools/        # Tool system (read, write, bash, glob, grep, memory_search, etc.)
+│   │   ├── tools/        # Tool system (read, write, bash, glob, grep, index_search, etc.)
 │   │   ├── goal/         # Autonomous goal-completion loop
 │   │   ├── mission_control/ # Data services behind the Mission Control TUI panels
 │   │   ├── tokenizer.rs  # Token counting (tiktoken-based)
@@ -5005,7 +5005,7 @@ cargo clippy -- -D warnings
 | `local-tts` | Local text-to-speech via Piper (requires `python3` + `python3-venv` at runtime) |
 | `browser` | Browser automation via CDP (default: enabled) |
 | `rtk` | Bash output filtering via RTK (default: enabled) |
-| `code-graph` | tree-sitter symbol/call-graph index behind `memory_search`'s structural lane (default: enabled) |
+| `code-graph` | tree-sitter symbol/call-graph index behind `index_search`'s structural lane (default: enabled) |
 | `pdfium` | PDF page rendering via the system Pdfium library, ahead of the `pdftoppm` fallback (default: enabled) |
 | `profiling` | Enable pprof flamegraph profiling (Unix only) |
 | `eval` | Offline + live evaluation harness. Compiled automatically under `cfg(test)`, and present in release binaries, which are built with `--all-features` |
@@ -5054,7 +5054,7 @@ The chain becomes a **majority-vote judge panel** (variance reduction + cross-mo
 
 Hybrid semantic search: FTS5 BM25 keyword matching + vector embeddings combined via Reciprocal Rank Fusion. Three modes: local GGUF (default, no API key), OpenAI-compatible API, or FTS5-only (VPS-friendly).
 
-**External index paths (knowledge base):** `[memory] extra_paths` indexes directories of markdown/text outside your profile. Search them with `memory_search scope="external"` — ranked excerpts with file paths, quotable verbatim. Pair with `web_scrape` sitemap export to index an entire docs site at zero AI/API cost:
+**External index paths (knowledge base):** `[memory] extra_paths` indexes directories of markdown/text outside your profile. Search them with `index_search scope="files"` — ranked excerpts with file paths, quotable verbatim. Pair with `web_scrape` sitemap export to index an entire docs site at zero AI/API cost:
 
 ```toml
 [memory]
@@ -5066,7 +5066,7 @@ extra_paths = [
 # sweep_interval_secs = 300            # freshness sweep; changed files also caught lazily at search
 ```
 
-**Symbol graph for source code (feature: `code-graph`, on by default):** `.rs` files under `extra_paths` are additionally parsed with tree-sitter into a symbol graph — functions, structs, traits, impls, call edges, imports — stored in `symbols` / `call_edges` / `imports` tables alongside the FTS5+vector index. `memory_search` auto-routes structural queries ("who calls `retry_db_operation`", "where is X defined") to the graph lane; conceptual queries keep the text lane. Method calls are normalized to bare names (`store.insert_symbol(...)` indexes callee `insert_symbol`), enum-variant constructors (`Some` / `Ok`) are skipped, and production symbols rank above test symbols. Before/after numbers and the known generic-code recall gap ([#1325](https://github.com/adolfousier/opencrabs/issues/1325)): see [Structural code search](#-benchmarks) in the Benchmarks section.
+**Symbol graph for source code (feature: `code-graph`, on by default):** `.rs` files under `extra_paths` are additionally parsed with tree-sitter into a symbol graph — functions, structs, traits, impls, call edges, imports — stored in `symbols` / `call_edges` / `imports` tables alongside the FTS5+vector index. `index_search` auto-routes structural queries ("who calls `retry_db_operation`", "where is X defined") to the graph lane; conceptual queries keep the text lane. Method calls are normalized to bare names (`store.insert_symbol(...)` indexes callee `insert_symbol`), enum-variant constructors (`Some` / `Ok`) are skipped, and production symbols rank above test symbols. Before/after numbers and the known generic-code recall gap ([#1325](https://github.com/adolfousier/opencrabs/issues/1325)): see [Structural code search](#-benchmarks) in the Benchmarks section.
 
 
 Benchmarked with `cargo bench --bench memory` on release builds:

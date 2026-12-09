@@ -43,8 +43,8 @@ pub(crate) fn register_core_agent_tools(
     use crate::brain::tools::{
         bash::BashTool, code_exec::CodeExecTool, config_tool::ConfigTool, context::ContextTool,
         doc_gen::GenerateDocumentTool, doc_parser::DocParserTool, edit::EditTool, glob::GlobTool,
-        grep::GrepTool, http::HttpClientTool, load_brain_file::LoadBrainFileTool, ls::LsTool,
-        memory_search::MemorySearchTool, notebook::NotebookEditTool,
+        grep::GrepTool, http::HttpClientTool, index_search::IndexSearchTool,
+        load_brain_file::LoadBrainFileTool, ls::LsTool, notebook::NotebookEditTool,
         pdf_to_images::PdfToImagesTool, plan_tool::PlanTool, read::ReadTool,
         rename_session::RenameSessionTool, session_search::SessionSearchTool,
         slash_command::SlashCommandTool, suggest_options::SuggestOptionsTool,
@@ -112,8 +112,10 @@ pub(crate) fn register_core_agent_tools(
     tool_registry.register(Arc::new(ContextTool));
     tool_registry.register(Arc::new(HttpClientTool));
     tool_registry.register(Arc::new(PlanTool));
-    // Memory search (built-in FTS5, always available)
-    tool_registry.register(Arc::new(MemorySearchTool));
+    // Hybrid index search (built-in FTS5 + vectors + symbol graph, always
+    // available). Canonical name `index_search`; the registry still resolves
+    // the one-release legacy alias `memory_search` to it (#1214).
+    tool_registry.register(Arc::new(IndexSearchTool));
     // On-demand brain file loader — agent fetches USER.md, MEMORY.md etc. only when needed
     tool_registry.register(Arc::new(LoadBrainFileTool));
     // OpenCrabs file writer — agent can edit/append/overwrite any file in ~/.opencrabs/

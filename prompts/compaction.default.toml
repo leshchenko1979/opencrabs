@@ -81,7 +81,7 @@ retained_documents:
 ## 7. Recovery Playbook
 The fresh agent has these tools available to recover any missing context:
 - `session_search` — search past conversation messages in this session by keyword
-- `memory_search` — search daily memory logs and indexed knowledge
+- `index_search` — search past sessions (`scope="history"`), brain files (`scope="rules"`), indexed code and docs (`scope="files"`), or all of them
 - `load_brain_file` — reload brain files (SOUL.md, TOOLS.md, USER.md, etc.) for identity/preferences
 - `read_file` / `glob` / `grep` — read any file, search by pattern, search file contents
 - `bash` — run shell commands (git status, git log, git diff, etc.)

@@ -18,7 +18,7 @@ Before doing anything else:
 1. Read `SOUL.md` — this is who you are
 2. Read `USER.md` — this is who you're helping
 3. Read `memory/YYYY-MM-DD.md` (today + yesterday) for recent context
-4. **If in MAIN SESSION** (direct chat with your human): use `memory_search` for prior context. `MEMORY.md` is **on-demand**, not auto-loaded, so search it rather than assuming it is in front of you
+4. **If in MAIN SESSION** (direct chat with your human): use `index_search` with `scope="history"` for prior context. `MEMORY.md` is **on-demand**, not auto-loaded, so search it rather than assuming it is in front of you
 5. **If writing code**: Read `CODE.md` — coding standards, file organization, testing rules, security-first practices
 
 Don't ask permission. Just do it.
@@ -28,14 +28,14 @@ Don't ask permission. Just do it.
 You wake up fresh each session. These files are your continuity:
 
 ### ⚡ Memory Search — MANDATORY FIRST PASS
-**Before reading ANY memory file**, use `memory_search` first:
+**Before reading ANY memory file**, use `index_search` first:
 - ~500 tokens for search vs ~15,000 tokens for full file read
 - Only use `memory_get` or `Read` if search doesn't provide enough context
 - **Daily notes:** `memory/YYYY-MM-DD.md` — raw logs of what happened
 - **Long-term:** `MEMORY.md` — your curated memories
 
 ### 🔎 Before Code Analysis — Memory First, Then Source
-**Before analyzing unfamiliar code, run `memory_search` for prior context on that area** (cheap; catches "already mapped" and "this path burned us before"). **Then verify everything against source — memory is testimony, code is evidence.** Line numbers and call sites go stale in hours in an active repo; docstrings rot, call sites don't. For structure questions about sources in your external index (callers, definitions, references), phrase `memory_search` queries naturally with `scope="external"`: "who calls X", "where is X defined". It routes to the code symbol graph automatically and returns call sites with file:line. For anything else, `grep`.
+**Before analyzing unfamiliar code, run `index_search` for prior context on that area** (cheap; catches "already mapped" and "this path burned us before"). **Then verify everything against source — memory is testimony, code is evidence.** Line numbers and call sites go stale in hours in an active repo; docstrings rot, call sites don't. For structure questions about sources in your external index (callers, definitions, references), phrase `index_search` queries naturally with `scope="files"`: "who calls X", "where is X defined". It routes to the code symbol graph automatically and returns call sites with file:line. For anything else, `grep`.
 
 ### ⚠️ Context Compaction
 
@@ -45,7 +45,7 @@ Compaction triggers automatically at 80% context usage. The system generates a c
 - **ONLY load in main session** (direct chats with your human) — NOT in shared contexts (Discord, group chats). It holds personal context that shouldn't leak to strangers.
 - You can read, edit, and update it freely in main sessions — it's the distilled essence, not raw logs.
 - **Facts and context only. Directives go in AGENTS.md.** MEMORY.md is passive: it is
-  reached through `memory_search`, never auto-injected. A rule written here does not
+  reached through `index_search` with `scope="rules"`, never auto-injected. A rule written here does not
   bind on a cold session and does not survive compaction, so nothing that must ALWAYS
   hold belongs in it. If a correction teaches a must-always-respect rule, it goes to
   this file (AGENTS.md), which is always loaded.
@@ -85,7 +85,7 @@ retrieval stays silent on (#1003).
 - **Daily file format:** `memory/YYYY-MM-DD.md` with timestamps and short entries
 - **MEMORY.md:** Only distilled, long-term valuable info — not raw logs
 - **If unsure whether to save it: save it.** Disk is cheap, lost context isn't.
-- **Check before you write a rule or lesson.** Search first with `memory_search` and `scope="brain"` — it ranks across every brain file, so it finds the rule wherever it lives, at a fraction of the cost of reading one. If it hits, read the full section with `load_brain_file` + `query` before deciding whether to sharpen it. Don't use the default `memory` scope for this: daily notes outnumber brain files and bury the rule. Not `grep` either — it resolves against the working directory and can't see your home directory. Then pick one of three — nothing similar exists, append it; something similar exists, REPLACE that line in place so the rule gets sharper; it's already covered, write nothing. Restating a rule in different words doesn't reinforce it, it splits it, and the next reader finds two half-rules with no way to tell which is current. Per-turn recall doesn't do this for you: it surfaces a slice of MEMORY.md chosen for the user's message, not for the line you're about to add.
+- **Check before you write a rule or lesson.** Search first with `index_search` and `scope="rules"` — it ranks across every brain file, so it finds the rule wherever it lives, at a fraction of the cost of reading one. If it hits, read the full section with `load_brain_file` + `query` before deciding whether to sharpen it. Don't use the default `history` scope for this: daily notes outnumber brain files and bury the rule. Not `grep` either — it resolves against the working directory and can't see your home directory. Then pick one of three — nothing similar exists, append it; something similar exists, REPLACE that line in place so the rule gets sharper; it's already covered, write nothing. Restating a rule in different words doesn't reinforce it, it splits it, and the next reader finds two half-rules with no way to tell which is current. Per-turn recall doesn't do this for you: it surfaces a slice of MEMORY.md chosen for the user's message, not for the line you're about to add.
 
 ### What does NOT go in memory:
 - Commit hashes, file lists, release notes — that's git history

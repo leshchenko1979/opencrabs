@@ -43,7 +43,7 @@ pub(crate) const CONTEXTUAL_BRAIN_FILES: &[(&str, &str)] = &[
 /// full-mode session, roughly 25k tokens on a mature workspace, whether or not
 /// a single line of it was relevant. Every other surface already treated it as
 /// contextual, so full mode was the odd one out. It now reaches all surfaces
-/// the same way: per-turn recall, plus `load_brain_file` and `memory_search`
+/// the same way: per-turn recall, plus `load_brain_file` and `index_search`
 /// on demand.
 const BRAIN_FILES: &[(&str, &str)] = &[
     ("USER.md", "user"),

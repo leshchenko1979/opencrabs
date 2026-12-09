@@ -54,7 +54,7 @@ pub const CORE_TOOLS: &[&str] = &[
     // Search — hit constantly
     "web_search",
     "exa_search",
-    "memory_search",
+    "index_search",
     // Workflow / orchestration
     "session_context",
     "plan",

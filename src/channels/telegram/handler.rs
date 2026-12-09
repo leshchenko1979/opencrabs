@@ -2215,7 +2215,7 @@ pub(crate) async fn handle_message(
         }
     };
 
-    // Session gate (#1051, ADR-003): mark group sessions so memory_search
+    // Session gate (#1051, ADR-003): mark group sessions so index_search
     // keeps external index content out of them by default.
     if !is_dm {
         crate::memory::mark_session_shared(session_id);

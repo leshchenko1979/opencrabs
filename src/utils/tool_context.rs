@@ -67,7 +67,7 @@ pub fn tool_context_hint(name: &str, input: &serde_json::Value) -> String {
             .map(String::from),
         "ls" => safe.get("path").and_then(|v| v.as_str()).map(String::from),
         "http_request" | "web_fetch" => safe.get("url").and_then(|v| v.as_str()).map(String::from),
-        "brave_search" | "exa_search" | "web_search" | "memory_search" => {
+        "brave_search" | "exa_search" | "web_search" | "index_search" | "memory_search" => {
             safe.get("query").and_then(|v| v.as_str()).map(String::from)
         }
         "session_search" => {

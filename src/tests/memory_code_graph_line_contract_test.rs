@@ -1,6 +1,6 @@
 //! The line contract of the external code index's call graph (#489).
 //!
-//! `memory_search` with `scope="external"` is the sanctioned answer path for
+//! `index_search` with `scope="files"` is the sanctioned answer path for
 //! "who calls X", so a call edge's line is consumed as a citation by whatever
 //! lane reads it. These tests pin that contract: an edge reports the **1-based**
 //! line holding the **callee expression itself**, not the line where the call's

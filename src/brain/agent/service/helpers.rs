@@ -1511,12 +1511,12 @@ impl AgentService {
                     .unwrap_or("?");
                 format!("Task: {}", op)
             }
-            "memory_search" => {
+            "index_search" | "memory_search" => {
                 let q = tool_input
                     .get("query")
                     .and_then(|v| v.as_str())
                     .unwrap_or("?");
-                format!("Memory: {}", q)
+                format!("Search: {}", q)
             }
             other => other.to_string(),
         };

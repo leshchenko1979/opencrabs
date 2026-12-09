@@ -80,7 +80,7 @@
 
 ### Memory
 
-**Memory search** — retrieval over past daily logs (`memory` scope), brain files (`brain` scope), and indexed external paths (`external` scope). See `src/brain/tools/memory_search.rs`. **Not:** "recall" as a synonym for the tool (recall is the ranking subsystem inside it).
+**Index search** (`index_search`, formerly `memory_search` — the old name still resolves for one release, #1214) — retrieval over past daily logs (`history` scope), brain files (`rules` scope), indexed external paths (`files` scope), or all three (`all`). See `src/brain/tools/index_search.rs`. Named for the mechanism, not a corpus: it searches code and docs as well as memory. **Not:** "recall" as a synonym for the tool (recall is the ranking subsystem inside it).
 
 **Daily log** — the per-day log at `memory/YYYY-MM-DD.md` that records what happened in past sessions. Distinct from brain files (rules/policy).
 

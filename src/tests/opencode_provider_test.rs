@@ -635,10 +635,10 @@ async fn e2e_opencode_multi_turn() {
 // ── Memory search tool test ──
 
 #[tokio::test]
-async fn memory_search_tool_returns_result_for_query() {
-    use crate::brain::tools::memory_search::MemorySearchTool;
+async fn index_search_tool_returns_result_for_query() {
+    use crate::brain::tools::index_search::IndexSearchTool;
 
-    let tool = MemorySearchTool;
+    let tool = IndexSearchTool;
     let ctx = ToolExecutionContext::new(Uuid::new_v4());
 
     let result = tool
@@ -653,14 +653,14 @@ async fn memory_search_tool_returns_result_for_query() {
 }
 
 #[test]
-fn memory_search_tool_requires_query() {
-    use crate::brain::tools::memory_search::MemorySearchTool;
+fn index_search_tool_requires_query() {
+    use crate::brain::tools::index_search::IndexSearchTool;
 
-    let schema = MemorySearchTool.input_schema();
+    let schema = IndexSearchTool.input_schema();
     let required = schema.get("required").and_then(|v| v.as_array());
     assert!(
         required.is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("query"))),
-        "memory_search should require 'query' parameter"
+        "index_search should require 'query' parameter"
     );
 }
 

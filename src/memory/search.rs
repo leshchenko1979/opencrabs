@@ -487,7 +487,8 @@ pub async fn search(
     search_core(store, query, n, None).await
 }
 
-/// Hybrid search over the memory-log collection only (#1051 scope="memory").
+/// Hybrid search over the memory-log collection only (#1051 `scope="history"`,
+/// the default; the pre-#1214 spelling `memory` still maps here).
 pub(crate) async fn search_memory(
     store: &'static Mutex<Store>,
     query: &str,
@@ -496,7 +497,8 @@ pub(crate) async fn search_memory(
     search_core(store, query, n, Some(COLLECTION_MEMORY)).await
 }
 
-/// Hybrid search over the EXTERNAL collection (#1051 scope="external").
+/// Hybrid search over the EXTERNAL collection (#1051 `scope="files"`; the
+/// pre-#1214 spelling `external` still maps here).
 ///
 /// Tier-1 freshness (ADR-002): after the first pass, refresh any hit whose
 /// mtime moved and re-query once, so an in-place edit is reflected. The

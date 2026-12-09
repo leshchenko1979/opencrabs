@@ -268,7 +268,7 @@ src/
 ├── brain/               # AI agent core
 │   ├── agent/           # Agent orchestration, tool loop, context management
 │   ├── provider/        # LLM providers (Anthropic, OpenAI-compatible, Copilot, custom)
-│   ├── tools/           # Built-in tools (bash, edit, browser, memory_search, etc.)
+│   ├── tools/           # Built-in tools (bash, edit, browser, index_search, etc.)
 │   ├── goal/            # Autonomous goal-completion loop
 │   └── mission_control/ # Data services behind the Mission Control TUI panels
 ├── channels/            # Messaging + voice (Telegram, WhatsApp, Discord, Slack, Trello, voice)
