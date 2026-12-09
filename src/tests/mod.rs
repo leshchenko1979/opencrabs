@@ -1052,6 +1052,7 @@ pub mod subagent_restart_reach_test;
 pub mod subagent_resume_origin_test;
 pub mod subagent_session_ttl_test;
 pub mod subagent_shutdown_drain_test;
+pub mod subagent_status_evidence_test;
 pub mod subagent_test;
 pub mod subagent_tool_description_test;
 pub mod subagent_worktree_resume_test;

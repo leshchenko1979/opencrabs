@@ -9,7 +9,9 @@
 
 use super::progress::{DEFAULT_LIMIT, render};
 use super::resolve::{resolve_agent_id, unknown_agent_message};
+use crate::brain::agent::service::work_status::WorkStatus;
 use crate::brain::tools::error::{Result, ToolError};
+use crate::brain::tools::subagent::spawn::evidence_detail;
 use crate::brain::tools::subagent::{SubAgentManager, SubAgentState};
 use crate::brain::tools::r#trait::{Tool, ToolCapability, ToolExecutionContext, ToolResult};
 use async_trait::async_trait;
@@ -57,7 +59,8 @@ impl Tool for StatusTool {
     }
 
     fn description(&self) -> &str {
-        "Report a sub-agent's record — state, output so far, finish detail, \
+        "Report a sub-agent's record — state, output so far, what the harness \
+         observed at exit (head commit, tree state, commits, changed paths), \
          worktree path and branch — without blocking. An optional `wait_secs` \
          blocks up to that long for the child to reach a round boundary or a \
          terminal state; omit it and the record is read immediately. This is a \
@@ -161,6 +164,29 @@ impl Tool for StatusTool {
         let mut out = render(&view, DEFAULT_LIMIT);
 
         out.push_str(&format!("spawned: {}\n", view.spawned_at));
+
+        // #1211: what the harness OBSERVED, read off the record the run loop
+        // stamped at exit. `ResolvedAgent` carries no finish field on purpose —
+        // it is the copyable half of a LIVE agent, and evidence is a terminal
+        // observation — so this reads the record directly, exactly as the
+        // terminal wake's `durable_record` does. One renderer (`evidence_detail`)
+        // for both surfaces, so they cannot drift.
+        //
+        // Gated on the record being TERMINAL rather than on a finish being
+        // present: `stamp_evidence` writes into the finish stamp a few
+        // instructions BEFORE the terminal transition, so a read landing in that
+        // window would see evidence on a record that still says `Running`. A
+        // running child must render byte-identically to before this change, and
+        // the state is what the record itself says about whether the observation
+        // is final.
+        if let Some(status) = WorkStatus::read(&agent_id)
+            && status.state.is_terminal()
+            && let Some(evidence) = status.finish.as_ref().and_then(|f| f.evidence.as_ref())
+        {
+            // Absent evidence appends NOTHING (`evidence_detail` is empty for
+            // it), so every pre-#1211 output stays byte-identical.
+            out.push_str(&evidence_detail(evidence));
+        }
 
         let output = self.manager.get_output(&agent_id).unwrap_or_default();
         if output.trim().is_empty() {

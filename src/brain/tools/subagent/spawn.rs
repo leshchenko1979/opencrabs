@@ -176,6 +176,16 @@ fn durable_record(label: &str, agent_id: &str, state: &str, detail: &str) -> Str
     )
 }
 
+/// Eight characters of a sha — the shortest length git itself documents as
+/// unambiguous for `git show`; the full sha stays on the record.
+///
+/// One helper rather than a copy at each render site: the wake's summary line
+/// and `status`'s detail block must name the same commit the same way, or a
+/// parent comparing the two surfaces reads a mismatch that is not there.
+pub(crate) fn short_sha(sha: &str) -> String {
+    sha.chars().take(8).collect()
+}
+
 /// One line describing what the harness OBSERVED (#1205), or an empty string
 /// when there is nothing to say.
 ///
@@ -193,10 +203,7 @@ pub(crate) fn evidence_line(
 ) -> String {
     let mut parts: Vec<String> = Vec::new();
     if let Some(head) = evidence.head_sha.as_deref() {
-        // Eight characters, the shortest length git itself documents as
-        // unambiguous for `git show`; the full sha stays on the record.
-        let short: String = head.chars().take(8).collect();
-        parts.push(format!("head {short}"));
+        parts.push(format!("head {}", short_sha(head)));
     }
     if let Some(clean) = evidence.tree_clean {
         parts.push(if clean {
@@ -223,6 +230,50 @@ pub(crate) fn evidence_line(
         ""
     };
     format!("evidence: {}{truncated}\n", parts.join(" \u{00b7} "))
+}
+
+/// The same observation, as the `status` tool renders it (#1211), or an empty
+/// string when there is nothing to say.
+///
+/// [`evidence_line`] is the one-line SUMMARY the terminal wake carries, and its
+/// counts are all that wake needs: it is telling a parent that the child
+/// finished, and the record is one `status` call away. A parent reading `status`
+/// has already made that call, so the counts alone would send it straight back
+/// to the tree — it gets the facts themselves: each commit's sha with its
+/// subject, and the paths.
+///
+/// Built ON `evidence_line` rather than beside it, so the two surfaces cannot
+/// drift on the summary (the `evidence: ` prefix, the `·` separator, the
+/// conditional-on-known rule, the truncation marker). Only the detail below the
+/// summary is `status`'s own.
+///
+/// Empty for absent evidence, exactly like `evidence_line`: an absent
+/// observation must add no text at all, which is what keeps every pre-#1211
+/// `status` output byte-identical.
+pub(crate) fn evidence_detail(
+    evidence: &crate::brain::agent::service::work_status::ChildEvidence,
+) -> String {
+    let summary = evidence_line(evidence);
+    if summary.is_empty() {
+        return summary;
+    }
+    let mut out = summary;
+    // The FULL sha, not the summary's eight characters: this is the surface a
+    // parent reaches for when it wants to `git show` the commit, and the record
+    // holds the whole thing.
+    for commit in &evidence.commits {
+        out.push_str(&format!("  commit {} {}\n", commit.sha, commit.subject));
+    }
+    if !evidence.git_changed_paths.is_empty() {
+        // One line, joined: a path list is scanned, not read, and a per-line
+        // form would put up to 200 lines between the evidence and the output
+        // the parent actually came for.
+        out.push_str(&format!(
+            "  changed: {}\n",
+            evidence.git_changed_paths.join(", ")
+        ));
+    }
+    out
 }
 
 /// Keep the tail of a long output: the conclusion matters more than the
