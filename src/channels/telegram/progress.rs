@@ -277,20 +277,23 @@ pub(crate) fn build_progress_cb(
             // compaction never emits this event, so no false receipts.
             ProgressEvent::IdleCompactionSummary {
                 before_pct,
-                after_pct,
-                before_tokens,
-                after_tokens,
+                // #1208: the raw pair and the anchored `after_pct` are no
+                // longer rendered — the receipt prints the budget basis.
+                before_budget_tokens,
+                after_budget_tokens,
+                after_budget_pct,
                 segments_before,
                 segments_after,
                 elapsed,
                 cache_hint,
+                ..
             } => {
                 let notice = if Config::current().agent.compaction_notice {
                     Some(crate::channels::telegram::flow::idle_compaction_notice(
                         before_pct,
-                        after_pct,
-                        before_tokens,
-                        after_tokens,
+                        after_budget_pct,
+                        before_budget_tokens,
+                        after_budget_tokens,
                         segments_before,
                         segments_after,
                         ctx_max,
@@ -319,9 +322,9 @@ pub(crate) fn build_progress_cb(
             }
             ProgressEvent::CompactionSummary {
                 before_pct,
-                after_pct,
-                before_tokens,
-                after_tokens,
+                before_budget_tokens,
+                after_budget_tokens,
+                after_budget_pct,
                 elapsed,
                 summary,
                 truncated,
@@ -339,10 +342,10 @@ pub(crate) fn build_progress_cb(
                 // notice is off, so the flag costs nothing when disabled.
                 let notice = if Config::current().agent.compaction_notice {
                     Some(compaction_breakdown(&CompactionBreakdown {
-                        before_tokens,
-                        after_tokens,
+                        before_budget_tokens,
+                        after_budget_tokens,
                         before_pct,
-                        after_pct,
+                        after_budget_pct,
                         ctx_max,
                         elapsed,
                         tool_sizes: &tool_sizes,

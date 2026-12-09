@@ -164,10 +164,10 @@ fn the_idle_merge_notice_carries_the_cache_subline() {
 fn the_compaction_card_carries_the_cache_subline() {
     let sizes: Vec<crate::brain::agent::service::ToolSize> = Vec::new();
     let card = compaction_breakdown(&CompactionBreakdown {
-        before_tokens: 130_600,
-        after_tokens: 106_186,
         before_pct: 65.0,
-        after_pct: 53.0,
+        before_budget_tokens: 130_600,
+        after_budget_tokens: 106_186,
+        after_budget_pct: 53.0,
         ctx_max: 200_000,
         elapsed: std::time::Duration::from_millis(21_500),
         tool_sizes: &sizes,

@@ -148,8 +148,33 @@ pub enum ProgressEvent {
         before_pct: f64,
         after_pct: f64,
         elapsed: std::time::Duration,
+        /// Raw local estimate (`AgentContext::token_count`) before the pass.
+        /// NOT the numerator of `before_pct` — see `before_budget_tokens`.
         before_tokens: usize,
+        /// Raw local estimate (`AgentContext::token_count`) after the pass.
+        /// NOT the numerator of any percentage on the card — see
+        /// `after_budget_tokens`.
         after_tokens: usize,
+        /// Budget-basis numerator of `before_pct` (#1208): the provider's own
+        /// count when anchored, else the raw estimate plus `static_overhead`.
+        ///
+        /// The card's `tokens` row renders THIS pair, so its delta is measured
+        /// on the same basis as the `fill` row and the two reconcile. The card
+        /// used to print the raw estimate beside a budget percentage, which let
+        /// one card report growth (`98K → 100K`) for a pass that freed 38K.
+        before_budget_tokens: usize,
+        /// Budget-basis numerator of `after_budget_pct` (#1208) — the "after"
+        /// half of the card's `tokens` row, captured with the overhead in force
+        /// AFTER the apply (a compaction clears the provider anchor).
+        after_budget_tokens: usize,
+        /// `after` fill on the BUDGET basis (#1208) — `budget_usage_pct` with
+        /// the post-apply overhead, the coherent partner of `before_pct`.
+        ///
+        /// Distinct from `after_pct`, which stays on the ANCHORED basis
+        /// (`usage_percentage()`) because `compaction_reduced` reads it and
+        /// re-basing it would move the non-reducing brake. The card renders
+        /// this value, never `after_pct`.
+        after_budget_pct: f64,
         /// Which scope the summariser was pointed at (#833 follow-up).
         ///
         /// The notice has to say WHICH compaction happened, because the two
@@ -205,8 +230,20 @@ pub enum ProgressEvent {
     IdleCompactionSummary {
         before_pct: f64,
         after_pct: f64,
+        /// Raw local estimate before the pass; see
+        /// `CompactionSummary::before_tokens` (#1208).
         before_tokens: usize,
+        /// Raw local estimate after the pass; see
+        /// `CompactionSummary::after_tokens` (#1208).
         after_tokens: usize,
+        /// Budget-basis numerator of `before_pct` (#1208) — what the idle
+        /// receipt's `tokens` row renders, so it reconciles with its `fill` row.
+        before_budget_tokens: usize,
+        /// Budget-basis numerator of `after_budget_pct` (#1208).
+        after_budget_tokens: usize,
+        /// `after` fill on the BUDGET basis (#1208), the coherent partner of
+        /// `before_pct`. `after_pct` stays anchored — other consumers read it.
+        after_budget_pct: f64,
         segments_before: usize,
         segments_after: usize,
         elapsed: std::time::Duration,

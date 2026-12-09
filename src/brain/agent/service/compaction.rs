@@ -1584,6 +1584,12 @@ impl AgentService {
                         after_pct,
                         before_tokens: before_raw_tokens,
                         after_tokens: context.token_count,
+                        // #1208: the budget numerators beside `before_pct` /
+                        // `after_budget_pct`, so the receipt's `tokens` row and
+                        // its `fill` row describe one basis.
+                        before_budget_tokens,
+                        after_budget_tokens,
+                        after_budget_pct,
                         segments_before,
                         segments_after,
                         elapsed,
@@ -1604,6 +1610,11 @@ impl AgentService {
                         after_pct,
                         before_tokens: before_raw_tokens,
                         after_tokens: context.token_count,
+                        // #1208: the card renders these, not the raw pair —
+                        // one basis for every figure it prints.
+                        before_budget_tokens,
+                        after_budget_tokens,
+                        after_budget_pct,
                         tool_sizes,
                         retained_documents,
                         document_refusals,

@@ -74,6 +74,11 @@ fn summary_event() -> ProgressEvent {
         after_pct: 34.0,
         before_tokens: 142_000,
         after_tokens: 68_000,
+        // #1208: the receipt renders the budget basis; the raw pair and the
+        // anchored `after_pct` stay on the event for other consumers.
+        before_budget_tokens: 142_000,
+        after_budget_tokens: 68_000,
+        after_budget_pct: 34.0,
         segments_before: 9,
         segments_after: 3,
         elapsed: std::time::Duration::from_secs(47),

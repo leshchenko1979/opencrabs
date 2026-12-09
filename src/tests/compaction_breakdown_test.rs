@@ -49,10 +49,10 @@ fn tool_sizes() -> Vec<ToolSize> {
 fn card(summary: &str) -> String {
     let sizes = tool_sizes();
     compaction_breakdown(&CompactionBreakdown {
-        before_tokens: 130_600,
-        after_tokens: 106_186,
         before_pct: 65.0,
-        after_pct: 53.0,
+        before_budget_tokens: 130_600,
+        after_budget_tokens: 106_186,
+        after_budget_pct: 53.0,
         ctx_max: 200_000,
         elapsed: Duration::from_millis(21_500),
         tool_sizes: &sizes,
@@ -243,10 +243,10 @@ fn an_unknown_ceiling_states_no_share() {
     // than printing a 0% that reads as "this entry costs nothing".
     let sizes = tool_sizes();
     let out = compaction_breakdown(&CompactionBreakdown {
-        before_tokens: 1_000,
-        after_tokens: 500,
         before_pct: 1.0,
-        after_pct: 0.5,
+        before_budget_tokens: 1_000,
+        after_budget_tokens: 500,
+        after_budget_pct: 0.5,
         ctx_max: 0,
         elapsed: Duration::from_secs(1),
         tool_sizes: &sizes,
@@ -287,10 +287,10 @@ fn a_compaction_that_grew_the_context_reads_as_growth() {
     // unsigned figure would present that as a saving.
     let sizes = tool_sizes();
     let out = compaction_breakdown(&CompactionBreakdown {
-        before_tokens: 100_000,
-        after_tokens: 120_000,
         before_pct: 50.0,
-        after_pct: 60.0,
+        before_budget_tokens: 100_000,
+        after_budget_tokens: 120_000,
+        after_budget_pct: 60.0,
         ctx_max: 200_000,
         elapsed: Duration::from_secs(5),
         tool_sizes: &sizes,
@@ -309,10 +309,10 @@ fn a_compaction_that_grew_the_context_reads_as_growth() {
 fn a_long_silent_window_reads_in_minutes() {
     let sizes = tool_sizes();
     let out = compaction_breakdown(&CompactionBreakdown {
-        before_tokens: 130_600,
-        after_tokens: 106_186,
         before_pct: 65.0,
-        after_pct: 53.0,
+        before_budget_tokens: 130_600,
+        after_budget_tokens: 106_186,
+        after_budget_pct: 53.0,
         ctx_max: 200_000,
         elapsed: Duration::from_secs(102),
         tool_sizes: &sizes,
@@ -343,10 +343,10 @@ fn numbered_document() -> &'static str {
 fn consolidate_card(summary: &str) -> String {
     let sizes = tool_sizes();
     compaction_breakdown(&CompactionBreakdown {
-        before_tokens: 130_600,
-        after_tokens: 106_186,
         before_pct: 65.0,
-        after_pct: 53.0,
+        before_budget_tokens: 130_600,
+        after_budget_tokens: 106_186,
+        after_budget_pct: 53.0,
         ctx_max: 200_000,
         elapsed: Duration::from_millis(21_500),
         tool_sizes: &sizes,
@@ -564,10 +564,10 @@ fn an_unmeasured_document_states_no_payoff_ratio() {
     // by, and a `0.0:1` would read as a measured loss rather than as absent.
     let sizes = tool_sizes();
     let out = compaction_breakdown(&CompactionBreakdown {
-        before_tokens: 1_000,
-        after_tokens: 500,
         before_pct: 1.0,
-        after_pct: 0.5,
+        before_budget_tokens: 1_000,
+        after_budget_tokens: 500,
+        after_budget_pct: 0.5,
         ctx_max: 200_000,
         elapsed: Duration::from_secs(1),
         tool_sizes: &sizes,
@@ -612,10 +612,10 @@ fn doc(path: &str, tokens: usize, bytes: u64, lines: usize) -> DocEntry {
 fn card_with_docs(documents: &[DocEntry], refusals: &[String], summary: &str) -> String {
     let sizes = tool_sizes();
     compaction_breakdown(&CompactionBreakdown {
-        before_tokens: 130_600,
-        after_tokens: 106_186,
         before_pct: 65.0,
-        after_pct: 53.0,
+        before_budget_tokens: 130_600,
+        after_budget_tokens: 106_186,
+        after_budget_pct: 53.0,
         ctx_max: 200_000,
         elapsed: Duration::from_millis(21_500),
         tool_sizes: &sizes,
@@ -756,10 +756,10 @@ fn documents_render_as_a_row_with_a_reconciling_total() {
 fn truncated_card(summary: &str) -> String {
     let sizes = tool_sizes();
     compaction_breakdown(&CompactionBreakdown {
-        before_tokens: 130_600,
-        after_tokens: 106_186,
         before_pct: 65.0,
-        after_pct: 53.0,
+        before_budget_tokens: 130_600,
+        after_budget_tokens: 106_186,
+        after_budget_pct: 53.0,
         ctx_max: 200_000,
         elapsed: Duration::from_millis(21_500),
         tool_sizes: &sizes,
@@ -865,10 +865,10 @@ fn comment_only_active_skill_renders_no_kept_row() {
      ```\n";
 
     let out = compaction_breakdown(&CompactionBreakdown {
-        before_tokens: 100_000,
-        after_tokens: 40_000,
         before_pct: 50.0,
-        after_pct: 20.0,
+        before_budget_tokens: 100_000,
+        after_budget_tokens: 40_000,
+        after_budget_pct: 20.0,
         ctx_max: 200_000,
         elapsed: Duration::from_secs(9),
         tool_sizes: &sizes,
@@ -889,4 +889,171 @@ fn comment_only_active_skill_renders_no_kept_row() {
         !out.contains("no pending task"),
         "the comment text must never reach the card:\n{out}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// #1208: every figure on the card is on ONE basis (the budget basis).
+//
+// The reported card rendered two rows on different token bases:
+//
+//     | tokens | 98K → 100K   (+1K, +1.2%) |   <- RAW local estimate
+//     | fill   | 69% → 50% of 200K |          <- BUDGET before / ANCHORED after
+//
+// So one card reported GROWTH for a compaction that freed context, and the
+// fill delta carried a phantom drop of `static_overhead / window` whenever the
+// session was un-anchored at the gate (the apply clears the provider anchor,
+// so `after_pct` is measured with the overhead dropped while `before_pct`
+// includes it).
+//
+// Both rows now read the budget numerator (`budget_token_count` /
+// `budget_usage_pct`, the quantity every budget gate reads — #1030), so the
+// token delta and the fill delta always agree in sign.
+// ---------------------------------------------------------------------------
+
+/// The reported card, reconstructed with an explicit non-zero static overhead.
+///
+/// The three "after" numbers are all distinct, which is the whole point:
+/// `after_pct` is the ANCHORED basis the brake reads (raw, overhead dropped —
+/// the apply cleared the anchor), while `after_budget_pct` is the budget basis
+/// the card must render (raw + overhead). The `tokens` row must therefore
+/// render 138K → 120K, NOT 98K → 100K, and NOT the effective 138K → 100K.
+fn reported_card() -> String {
+    let sizes = tool_sizes();
+    compaction_breakdown(&CompactionBreakdown {
+        before_pct: 69.0,
+        before_budget_tokens: 138_000,
+        after_budget_tokens: 120_000,
+        after_budget_pct: 60.0,
+        ctx_max: 200_000,
+        elapsed: Duration::from_secs(9),
+        tool_sizes: &sizes,
+        summary: no_manifest(),
+        truncated: false,
+        scope: "delta",
+        input_tokens: 41_300,
+        documents: &[],
+        document_refusals: &[],
+        cache_hint: None,
+    })
+}
+
+#[test]
+fn the_card_reports_one_basis_so_its_two_deltas_agree_in_sign() {
+    // The exact defect: a card whose token row reads as growth while its fill
+    // row reads as a drop. This is the assertion that would have caught it.
+    let out = reported_card();
+    let row = |label: &str| -> String {
+        out.lines()
+            .find(|l| l.starts_with(&format!("| {label} |")))
+            .unwrap_or_else(|| panic!("a {label} row: {out}"))
+            .to_string()
+    };
+
+    let tokens = row("tokens");
+    let fill = row("fill");
+
+    // Both rows are on the BUDGET basis: 138K -> 120K, and 69% -> 60%.
+    assert_eq!(tokens, "| tokens | 138K → 120K   (-18K, -13.0%) |");
+    assert_eq!(fill, "| fill | 69% → 60% of 200K |");
+
+    // The raw estimate must not appear anywhere on the card: it is a different
+    // quantity from the fill percentage beside it.
+    assert!(!out.contains("98K"), "the raw estimate leaked: {out}");
+    assert!(!out.contains("100K"), "the raw estimate leaked: {out}");
+
+    // THE LOAD-BEARING ASSERTION: the two deltas have the same sign. Whatever
+    // the numbers, a card may never say "the window grew" in one row and "the
+    // window shrank" in the next.
+    //
+    // Both directions are read back off the RENDERED text rather than off the
+    // fixtures: the fixtures are literals the compiler folds, so comparing them
+    // would assert a tautology and pin nothing about the card. Parsing the rows
+    // is what makes a future re-basing of either row fail HERE.
+    let token_delta_negative = tokens
+        .split('(')
+        .nth(1)
+        .and_then(|s| s.split(',').next())
+        .expect("a delta in the tokens row")
+        .trim()
+        .starts_with('-');
+    // `| fill | 69% → 60% of 200K |` -> (69, 60). The leading numeric run of
+    // each side, because the right-hand side also carries the window size.
+    let fill_pcts: Vec<f64> = fill
+        .split('→')
+        .map(|part| {
+            let digits: String = part
+                .trim_start_matches(|c: char| !c.is_ascii_digit())
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '.')
+                .collect();
+            digits
+                .parse::<f64>()
+                .unwrap_or_else(|_| panic!("a percentage in the fill row: {fill}"))
+        })
+        .collect();
+    assert_eq!(
+        fill_pcts.len(),
+        2,
+        "two percentages in the fill row: {fill}"
+    );
+    let fill_dropped = fill_pcts[1] < fill_pcts[0];
+
+    assert!(
+        token_delta_negative,
+        "the tokens delta must be NEGATIVE, not growth: {tokens}"
+    );
+    assert!(fill_dropped, "the fill must read as a drop: {fill}");
+    assert_eq!(
+        token_delta_negative, fill_dropped,
+        "the token delta and the fill delta disagree in sign: \
+         tokens {tokens}, fill {fill}"
+    );
+
+    // The headline is on the same basis as the fill row, not the anchored one.
+    assert_eq!(
+        out.lines().next(),
+        Some("🧹 compact: 69% → 60% 🧠"),
+        "the headline must agree with the fill row: {out}"
+    );
+}
+
+#[test]
+fn an_un_anchored_no_op_compaction_shows_no_phantom_drop() {
+    // The second half of the defect. In the un-anchored regime `before_pct`
+    // includes `static_overhead` while the ANCHORED `after_pct` does not, so a
+    // compaction that freed nothing still rendered as `60% -> 50%` — a drop of
+    // exactly `static_overhead / window`, invented by the basis, not measured.
+    // Rendering `after_budget_pct` (which carries the same overhead) removes it.
+    let sizes = tool_sizes();
+    let out = compaction_breakdown(&CompactionBreakdown {
+        before_pct: 60.0,
+        before_budget_tokens: 120_000,
+        after_budget_tokens: 120_000,
+        after_budget_pct: 60.0,
+        ctx_max: 200_000,
+        elapsed: Duration::from_secs(3),
+        tool_sizes: &sizes,
+        summary: no_manifest(),
+        truncated: false,
+        scope: "delta",
+        input_tokens: 41_300,
+        documents: &[],
+        document_refusals: &[],
+        cache_hint: None,
+    });
+    let fill = out
+        .lines()
+        .find(|l| l.starts_with("| fill |"))
+        .expect("a fill row");
+    assert_eq!(
+        fill, "| fill | 60% → 60% of 200K |",
+        "no phantom drop: {out}"
+    );
+    // And the token row agrees: a no-op is a no-op on both rows.
+    let tokens = out
+        .lines()
+        .find(|l| l.starts_with("| tokens |"))
+        .expect("a tokens row");
+    assert_eq!(tokens, "| tokens | 120K → 120K   (+0, +0.0%) |");
+    assert_eq!(out.lines().next(), Some("🧹 compact: 60% → 60% 🧠"));
 }

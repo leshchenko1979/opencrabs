@@ -1034,20 +1034,23 @@ pub(crate) async fn resume_session_inner(
             // See the handle_message progress callback for the rationale.
             ProgressEvent::IdleCompactionSummary {
                 before_pct,
-                after_pct,
-                before_tokens,
-                after_tokens,
+                // #1208: the receipt renders the budget basis, so the raw pair
+                // and the anchored `after_pct` are not read here.
+                before_budget_tokens,
+                after_budget_tokens,
+                after_budget_pct,
                 segments_before,
                 segments_after,
                 elapsed,
                 cache_hint,
+                ..
             } => {
                 let notice = if Config::current().agent.compaction_notice {
                     Some(crate::channels::telegram::flow::idle_compaction_notice(
                         before_pct,
-                        after_pct,
-                        before_tokens,
-                        after_tokens,
+                        after_budget_pct,
+                        before_budget_tokens,
+                        after_budget_tokens,
                         segments_before,
                         segments_after,
                         ctx_max,
@@ -1075,8 +1078,11 @@ pub(crate) async fn resume_session_inner(
             }
             ProgressEvent::CompactionSummary {
                 before_pct,
-                after_pct,
-                before_tokens,
+                // #1208: the card renders the budget basis; `after_tokens`
+                // (raw) is still read below for the footer slot.
+                before_budget_tokens,
+                after_budget_tokens,
+                after_budget_pct,
                 after_tokens,
                 elapsed,
                 summary,
@@ -1093,10 +1099,10 @@ pub(crate) async fn resume_session_inner(
                 // (registry scan + tokenize). `None` when the notice is off.
                 let notice = if Config::current().agent.compaction_notice {
                     Some(compaction_breakdown(&CompactionBreakdown {
-                        before_tokens,
-                        after_tokens,
+                        before_budget_tokens,
+                        after_budget_tokens,
                         before_pct,
-                        after_pct,
+                        after_budget_pct,
                         ctx_max,
                         elapsed,
                         tool_sizes: &tool_sizes,

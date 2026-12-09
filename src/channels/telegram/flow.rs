@@ -1163,9 +1163,9 @@ pub(crate) fn idle_compacted_flow_line(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn idle_compaction_notice(
     before_pct: f64,
-    after_pct: f64,
-    before_tokens: usize,
-    after_tokens: usize,
+    after_budget_pct: f64,
+    before_budget_tokens: usize,
+    after_budget_tokens: usize,
     segments_before: usize,
     segments_after: usize,
     ctx_max: u32,
@@ -1176,7 +1176,7 @@ pub(crate) fn idle_compaction_notice(
     let mut lines = vec![
         idle_compacted_flow_line(
             before_pct,
-            after_pct,
+            after_budget_pct,
             segments_before,
             segments_after,
             elapsed,
@@ -1185,17 +1185,20 @@ pub(crate) fn idle_compaction_notice(
         String::new(),
         "| metric | value |".to_string(),
         "|---|---|".to_string(),
+        // #1208: the same one-basis rule as `compaction_breakdown` — a budget
+        // `before_pct` paired with an anchored after-value invents a drop of
+        // `static_overhead/window` on a consolidation that freed nothing.
         format!(
             "| fill | {:.0}% → {:.0}% of {} |",
             before_pct,
-            after_pct,
+            after_budget_pct,
             tok(ctx_max as usize),
         ),
         format!(
             "| tokens | {} → {} ({}) |",
-            tok(before_tokens),
-            tok(after_tokens),
-            format_breakdown_delta(before_tokens, after_tokens),
+            tok(before_budget_tokens),
+            tok(after_budget_tokens),
+            format_breakdown_delta(before_budget_tokens, after_budget_tokens),
         ),
         format!("| segments | {segments_before} → {segments_after} |",),
         format!("| took | {} |", format_breakdown_elapsed(elapsed)),
@@ -1215,10 +1218,30 @@ pub(crate) fn idle_compaction_notice(
 /// `expandable_blockquote` entities "can't be nested", and a nested one
 /// renders flat.
 pub(crate) struct CompactionBreakdown<'a> {
-    pub(crate) before_tokens: usize,
-    pub(crate) after_tokens: usize,
+    /// Budget-basis numerators of `before_pct` / `after_budget_pct` (#1208) —
+    /// what the `tokens` row renders.
+    ///
+    /// The `fill` row beside it is a BUDGET percentage (`budget_usage_pct`,
+    /// #1030), so the token row must be the budget numerator or the two rows
+    /// describe different quantities. That mismatch is the defect: a pass that
+    /// freed budget could print `98K → 100K (+1K)` above a `69% → 50%` fill,
+    /// one card reporting growth for a compaction that freed 38K of effective
+    /// context. The raw local estimate (`token_count`) stays on the EVENT for
+    /// diagnostics; no row reads it.
+    pub(crate) before_budget_tokens: usize,
+    pub(crate) after_budget_tokens: usize,
+    /// Before fill — the budget percentage the gate itself measures.
     pub(crate) before_pct: f64,
-    pub(crate) after_pct: f64,
+    /// After fill on the SAME budget basis (#1208), captured with the overhead
+    /// in force after the apply.
+    ///
+    /// The event's own `after_pct` is deliberately NOT used here: it is the
+    /// ANCHORED basis (`usage_percentage()`), because `compaction_reduced`
+    /// reads it and re-basing it would move the non-reducing brake. A card
+    /// that pairs a budget `before_pct` with an anchored `after_pct` invents a
+    /// drop of `static_overhead/window` whenever the session was un-anchored at
+    /// the gate — a phantom saving on a compaction that freed nothing.
+    pub(crate) after_budget_pct: f64,
     /// Which scope the summariser was pointed at, and the token size of that
     /// input (#833 follow-up).
     ///
@@ -1678,7 +1701,11 @@ fn breakdown_summary(summary: &str, ctx_max: u32, truncated: bool, lines: &mut V
 pub(crate) fn compaction_breakdown(b: &CompactionBreakdown<'_>) -> String {
     let tok = |n: usize| crate::utils::format_token_count(n.min(u32::MAX as usize) as u32);
     let mut lines: Vec<String> = Vec::with_capacity(12);
-    lines.push(compacted_flow_line(b.before_pct, b.after_pct, b.elapsed));
+    lines.push(compacted_flow_line(
+        b.before_pct,
+        b.after_budget_pct,
+        b.elapsed,
+    ));
     lines.push("   **post-compaction context**".to_string());
     // The blank line is load-bearing, not decoration: a GFM table must begin
     // its own block, so the header row has to be separated from the span above
@@ -1686,16 +1713,22 @@ pub(crate) fn compaction_breakdown(b: &CompactionBreakdown<'_>) -> String {
     lines.push(String::new());
     lines.push("| metric | value |".to_string());
     lines.push("|---|---|".to_string());
+    // #1208: BOTH rows are on the budget basis — the numerators every budget
+    // gate reads (`budget_token_count` / `budget_usage_pct`, #1030). Rendering
+    // the raw estimate here while the fill row printed a budget percentage is
+    // what let one card report `98K → 100K (+1K)` above `69% → 50%` for a pass
+    // that freed budget: two bases on one card, and a delta whose sign
+    // contradicted the fill's. The raw pair stays on the event for diagnostics.
     lines.push(format!(
         "| tokens | {} → {}   ({}) |",
-        tok(b.before_tokens),
-        tok(b.after_tokens),
-        format_breakdown_delta(b.before_tokens, b.after_tokens),
+        tok(b.before_budget_tokens),
+        tok(b.after_budget_tokens),
+        format_breakdown_delta(b.before_budget_tokens, b.after_budget_tokens),
     ));
     lines.push(format!(
         "| fill | {:.0}% → {:.0}% of {} |",
         b.before_pct,
-        b.after_pct,
+        b.after_budget_pct,
         tok(b.ctx_max as usize),
     ));
     lines.push(format!(
