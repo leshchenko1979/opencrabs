@@ -291,6 +291,23 @@ jobs:
           forge --version
           forge doctor
 
+          # CMake poison purge (2026-12-09, factory#342). rust-cache restores
+          # target/, and *-sys crates that build C code through CMake persist
+          # their CONFIGURE state inside it: CMakeCache.txt + CMakeFiles/ hardcode
+          # CMAKE_C_COMPILER as an ABSOLUTE path into forge's content-addressed
+          # wrapper dir (~/.forge/cache/native-wrappers/<hash>/cc). That hash dir
+          # is NOT in any cache path, so the next run restores a build dir whose
+          # compiler no longer exists and dies: "The CMAKE_C_COMPILER … is not a
+          # full path to an existing compiler tool" + "CMake project was already
+          # configured. Skipping configuration step." (measured: trunk red
+          # 25a56cdb8, run 48250750159 attempts 1-2; the strings appear ONLY in
+          # the error, and the green control run has neither). Deleting the
+          # configure state — NOT the artifacts — forces CMake to reconfigure
+          # against the CURRENT wrapper at the cost of rebuilding that one C
+          # crate (~40 s); everything else in target/ stays warm.
+          find target -type d -name CMakeFiles -prune -exec rm -rf {} + 2>/dev/null || true
+          find target -type f -name CMakeCache.txt -delete 2>/dev/null || true
+
       - name: "Control: prove the Forge backend actually engages"
         # THE POSITIVE CONTROL, and it is load-bearing. A green `forge build`
         # proves nothing on its own: when the plugin is missing, built for
@@ -1519,6 +1536,13 @@ jobs:
           export PATH="$HOME/.forge/bin:$PATH"
           forge --version
           forge doctor
+
+          # CMake poison purge (2026-12-09, factory#342) — same as the carrier
+          # job's step: restore brings back CMake CONFIGURE state whose
+          # CMAKE_C_COMPILER points into forge's uncached native-wrappers hash
+          # dir. Purge the configure state, keep the artifacts.
+          find target -type d -name CMakeFiles -prune -exec rm -rf {} + 2>/dev/null || true
+          find target -type f -name CMakeCache.txt -delete 2>/dev/null || true
 
       - name: "Control: prove the Forge backend actually engages"
         # HARD FAILURE, never a warning. A green `forge test` proves nothing on
