@@ -1452,20 +1452,33 @@ jobs:
       - uses: swatinem/rust-cache@v2
         with:
           cache-on-failure: true
-          # DELIBERATELY NOT `shared-key: ci-target` (considered 2026-12-06,
-          # rejected on evidence). This job compiles the same feature set and
-          # profile as the carrier, so sharing the key LOOKS free. It is not:
-          # this job sets `CARGO_PROFILE_CI_STRIP: "false"` on both cargo steps
-          # while the carrier and trunk test job inherit `strip = true` from
-          # [profile.ci] -> [profile.release]. Cargo puts `strip` INSIDE the
-          # unit fingerprint -- verified in cargo's own source, not inferred:
-          # `Profile::comparable()` hashes `(self.incremental, self.panic,
-          # self.strip)`, and `profile_hash` is hashed into `Fingerprint`
-          # (compiler/fingerprint/mod.rs). A shared key would therefore HIT and
-          # cargo would still rebuild every unit: the exact no-op the trunk
-          # gate's cache comment warns about, paid for with a second writer on
-          # the lineage. Left job-scoped; the save is cheap now that the pool
-          # was pruned to 2 entries / 1.59 GB (2026-12-06).
+          # SHARED ACROSS BRANCHES (2026-12-09, factory#341). This job never
+          # runs on main — its `if:` is gate-mode only — so the lint job's
+          # one-writer pattern (`save-if: main`) is DEAD CODE here: nothing
+          # would ever save. Instead every branch shares ONE key: the first
+          # push after each Cargo.lock change saves it (actions/cache keys are
+          # immutable, first writer wins) and every later branch restores that
+          # tree. Cross-branch reuse is SAFE if not always warm — cargo units
+          # carry fingerprints, so a restored unit that doesn't match the
+          # branch rebuilds (measured, exp/strip-ab run 48250628491: a
+          # strip-mismatched arm rebuilt all 596 units in 858 s, matched arms
+          # reused in 1 s). The env-hash segment is stable within a tree
+          # (d331d807 on every main-tree run Dec 7–9), so feature branches hit
+          # one entry instead of minting a ~970 MB private copy per branch —
+          # the leak that pushed the pool to 10.02 GB / 10 GB.
+          #
+          # DELIBERATELY NOT `shared-key: ci-target` (reconsidered 2026-12-09,
+          # now WITH an experiment, not just cargo source): this job pins
+          # CARGO_PROFILE_CI_STRIP="false" while the carrier inherits
+          # strip=true from [profile.ci]→[profile.release], and strip sits
+          # INSIDE the unit fingerprint (`Profile::comparable()` hashes
+          # `(self.incremental, self.panic, self.strip)`, profile_hash into
+          # Fingerprint). The A/B proved the consequence: a shared ci-target
+          # key would restore the carrier's tree and STILL rebuild every
+          # unit. Sharing ci-target is only viable after dropping the strip
+          # override — readable backtraces in the blocking-verdict lane are
+          # why it is set. Left as its own `nextest` lineage.
+          shared-key: nextest
           save-if: true
 
       - name: Install system deps (pkg-config, ALSA dev, mold + clang, gdb)
