@@ -211,12 +211,6 @@ pub(crate) fn evidence_line(
     if !evidence.files_written.is_empty() {
         parts.push(format!("{} file(s) written", evidence.files_written.len()));
     }
-    if !evidence.commands.is_empty() {
-        parts.push(format!("{} command(s)", evidence.commands.len()));
-    }
-    if evidence.tools.failed > 0 {
-        parts.push(format!("{} tool call(s) failed", evidence.tools.failed));
-    }
     if parts.is_empty() {
         return String::new();
     }

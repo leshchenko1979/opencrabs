@@ -928,31 +928,18 @@ pub struct WorkFinish {
     pub evidence: Option<ChildEvidence>,
 }
 
-/// One shell command a child ran, with the exit status the tool reported
-/// (#1205).
+/// One commit in a child's range: the sha `git log` reported and the subject
+/// line it printed beside it (#1207).
 ///
-/// `exit_code` is `Option` because the event stream carries `success` and not
-/// the code: a failed call therefore records `Some(1)`-shaped knowledge as
-/// `None` rather than inventing a number. What matters to a reader is which
-/// command ran; the exit code is the harness's own best observation.
+/// The subject is carried because it is what makes a list of shas legible in a
+/// parent's transcript — a parent reading `commits` wants to know WHAT the child
+/// did, and re-shelling into the tree to ask is the cost this record exists to
+/// remove. Both fields are always present: a line without a subject is not a
+/// commit observation and is dropped by the builder rather than defaulted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CommandRun {
-    pub command: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub exit_code: Option<i32>,
-}
-
-/// How many tool calls a child made, and how many failed (#1205).
-///
-/// Counts rather than names: a child's tool names are a small closed set, and a
-/// per-tool map would grow the record without answering a question a parent
-/// asks. `started - completed` is the calls that never reported back — a child
-/// killed mid-call, which is exactly what a `CutOff` record should show.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolTally {
-    pub started: u32,
-    pub completed: u32,
-    pub failed: u32,
+pub struct CommitRef {
+    pub sha: String,
+    pub subject: String,
 }
 
 /// What the harness observed about one child's run, in machine-readable form
@@ -960,46 +947,35 @@ pub struct ToolTally {
 ///
 /// Built by the ONE run loop from the `ProgressEvent` stream it already
 /// receives plus three bounded `git` calls in the child's own directory. A
-/// parent reads `head_sha`/`tree_clean`/`commits`/`files_written`/`commands`
-/// off the record instead of re-deriving them from the tree.
+/// parent reads `head_sha`/`tree_clean`/`commits`/`files_written` off the
+/// record instead of re-deriving them from the tree.
 ///
 /// Every field is optional or defaulted, and every one of them is an
 /// OBSERVATION: an absent value means the harness could not look, never that
 /// the answer was "no". A `None` `head_sha` is not a child that committed
 /// nothing — it is a child whose directory was not a repository.
 ///
-/// **No `tests_run` field, deliberately.** Classifying "is this command a test?"
-/// is a heuristic, and a heuristic baked into a RECORD is wrong by construction
-/// on some inputs. Every command is recorded with its exit code instead; the
-/// claim gate judges.
+/// Both lists are capped, and `truncated` marks a capped one as a PREFIX of
+/// what the child did rather than the whole of it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChildEvidence {
     /// `git rev-parse HEAD` in the child's directory. `None` when the directory
     /// is not a repository, or git could not be asked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head_sha: Option<String>,
-    /// The worktree's cut point (#1206), read off the persisted record.
-    /// `None` for a child that ran in the parent's directory, and for a legacy
-    /// record written before the base was persisted.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub base_sha: Option<String>,
     /// `git status --porcelain` was empty. `None` when it could not be asked —
     /// an unreadable tree is not a clean one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tree_clean: Option<bool>,
-    /// `git rev-list <base>..HEAD`, newest first. Empty when the base is
-    /// unknown: a list of "every commit in the repository" would read as the
-    /// child's work, which is the opposite of the truth.
+    /// `git log <base>..HEAD` — each commit's sha paired with its subject line
+    /// (`%s`), newest first. Empty when the base is unknown: a list of "every
+    /// commit in the repository" would read as the child's work, which is the
+    /// opposite of the truth.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub commits: Vec<String>,
+    pub commits: Vec<CommitRef>,
     /// Paths passed to a write tool, first-seen order, deduped.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files_written: Vec<String>,
-    /// Commands a child ran through `bash`, first-seen order, deduped.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub commands: Vec<CommandRun>,
-    #[serde(default)]
-    pub tools: ToolTally,
     /// A cap was hit, so a list above is a PREFIX of what the child did. Set
     /// rather than silently truncating: a reader that sees a full-length list
     /// with this flag knows not to read it as the whole run.

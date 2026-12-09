@@ -309,9 +309,8 @@ fn evidence_of(agent_id: &str) -> crate::brain::agent::service::work_status::Chi
         .expect("the round stamped its evidence")
 }
 
-/// #1205 case 1: a spawn-path child that writes a file and runs a command
-/// leaves both on its record, together with the git facts from its own
-/// directory.
+/// #1205 case 1: a spawn-path child that writes a file leaves it on its record,
+/// together with the git facts from its own directory.
 ///
 /// Before this, the harness had every one of these facts in hand and wrote only
 /// prose, so a parent had to re-derive them — measured at ~40 tool calls on the
@@ -345,14 +344,6 @@ async fn a_spawn_path_child_records_what_it_did_and_where_it_did_it() {
             vec![target.display().to_string()],
             "the write tool's path is an observation the harness already had"
         );
-        assert_eq!(evidence.commands.len(), 1);
-        assert_eq!(evidence.commands[0].command, "cargo test --lib");
-        assert_eq!(
-            evidence.commands[0].exit_code, None,
-            "the event stream carries `success`, not a code — a number here would be invented"
-        );
-        assert_eq!(evidence.tools.started, 2);
-        assert_eq!(evidence.tools.completed, 2);
         assert_eq!(
             evidence.head_sha.as_deref(),
             Some(head_of(&repo).as_str()),
@@ -424,14 +415,12 @@ async fn a_resumed_child_records_the_commits_its_base_defines() {
 
         let evidence = evidence_of(&agent_id);
         assert_eq!(
-            evidence.base_sha.as_deref(),
-            Some(base.as_str()),
-            "the cut point comes off the record, not off a second git question"
-        );
-        assert_eq!(
             evidence.commits,
-            vec![committed.clone()],
-            "rev-list <base>..HEAD is exactly the child's own work"
+            vec![crate::brain::agent::service::work_status::CommitRef {
+                sha: committed.clone(),
+                subject: "the child's work".to_string(),
+            }],
+            "git log <base>..HEAD is exactly the child's own work, subject included"
         );
         assert_eq!(evidence.head_sha.as_deref(), Some(committed.as_str()));
 
@@ -460,7 +449,7 @@ async fn a_resume_with_no_directory_records_events_but_no_git_facts() {
         run_child_run(
             rig.manager.clone(),
             rig.resumed(
-                FakeRunner::new(vec![Call::Ran("git status")]),
+                FakeRunner::new(vec![Call::Wrote("src/half.rs".to_string())]),
                 None,
                 None,
                 CancellationToken::new(),
@@ -469,7 +458,11 @@ async fn a_resume_with_no_directory_records_events_but_no_git_facts() {
         .await;
 
         let evidence = evidence_of(&agent_id);
-        assert_eq!(evidence.commands.len(), 1, "the event half still works");
+        assert_eq!(
+            evidence.files_written,
+            vec!["src/half.rs".to_string()],
+            "the event half still works without a directory"
+        );
         assert_eq!(
             evidence.head_sha, None,
             "nothing was asked, so nothing is claimed — NOT the daemon's own HEAD"
@@ -639,7 +632,10 @@ async fn a_cut_off_child_stamps_evidence_and_records_interrupted() {
         run_child_run(
             rig.manager.clone(),
             rig.resumed(
-                FakeRunner::new(vec![Call::Ran("cargo build")]),
+                FakeRunner::new(vec![
+                    Call::Wrote("src/half.rs".to_string()),
+                    Call::Ran("cargo build"),
+                ]),
                 None,
                 None,
                 cancel,
@@ -653,7 +649,18 @@ async fn a_cut_off_child_stamps_evidence_and_records_interrupted() {
             WorkState::Interrupted,
             "the state boot recovery revives, not a failure"
         );
-        assert_eq!(evidence_of(&agent_id).commands.len(), 1);
+        assert!(
+            after
+                .finish
+                .as_ref()
+                .is_some_and(|f| !f.completed_at.is_empty()),
+            "a cut-off child still carries a finish stamp, which is what boot recovery reads"
+        );
+        assert_eq!(
+            evidence_of(&agent_id).files_written,
+            vec!["src/half.rs".to_string()],
+            "the harness saw the write even though the process died under the child"
+        );
 
         shutdown::reset_for_test();
     })
@@ -689,7 +696,6 @@ async fn a_chatty_child_is_capped_and_marked_truncated() {
             evidence.truncated,
             "a full-length list must say it is a PREFIX"
         );
-        assert_eq!(evidence.tools.completed, 250, "the tally is not capped");
     })
     .await;
 }
