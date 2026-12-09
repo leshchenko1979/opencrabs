@@ -2373,12 +2373,18 @@ impl AgentService {
     /// Two values, both read by the scope decision: the document size is the
     /// prior for what the next one will cost, and the streak is what escalates
     /// the scope when summarising stops paying.
+    ///
+    /// #1210: `counts_toward_brake` is false for a trigger that did not fire on
+    /// a fill measurement (`/compact`), so a manual compaction still records its
+    /// size but cannot arm the non-reducing brake on the automatic path. See
+    /// `trigger_counts_toward_brakes`.
     pub(crate) fn note_compaction_reduction(
         &self,
         session_id: Uuid,
         summary_tokens: usize,
         reduced: bool,
         record_history: bool,
+        counts_toward_brake: bool,
     ) {
         let mut map = self
             .session_compaction_state
@@ -2396,6 +2402,9 @@ impl AgentService {
                 entry.recent_summary_tokens.copy_within(1.., 0);
                 entry.recent_summary_tokens[RECENT_SUMMARY_CAPACITY - 1] = summary_tokens;
             }
+        }
+        if !counts_toward_brake {
+            return;
         }
         if reduced {
             entry.non_reducing_streak = 0;

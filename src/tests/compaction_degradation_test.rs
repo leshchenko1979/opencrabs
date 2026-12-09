@@ -338,34 +338,47 @@ async fn resetting_a_session_that_never_compacted_is_a_no_op() {
     assert_eq!(state.compaction_streak, 0);
 }
 
-/// #1031: an idle post-turn consolidation must NOT count toward the loop brake.
+/// #1031/#1210: which triggers may arm the brakes, and which may not.
+///
+/// Both brakes are fed from one receipt and governed by one predicate, so this
+/// pins the predicate rather than either streak separately.
 ///
 /// The brake exists for a window whose floor will not come down (#226): it
-/// re-triggers compaction on every visit and the session loops in silence. An
-/// idle post-turn consolidation cannot be that shape — it only spawns while
-/// fill is BELOW 65% (`maybe_spawn_idle_consolidation`), so the floor has
-/// already come down, and it runs after the turn settled, so no tool call can
-/// sit between it and the next compaction by construction.
+/// re-triggers compaction on every visit and the session loops in silence. Two
+/// triggers cannot be that shape:
 ///
-/// Before this fix two ordinary idle merges on a busy session tripped a brake
-/// aimed at pathology: `note_compaction_success` raised the streak
-/// unconditionally for every trigger.
+/// - `IdlePostTurn` only spawns while fill is BELOW 65%
+///   (`maybe_spawn_idle_consolidation`), so the floor has already come down, and
+///   it runs after the turn settled, so no tool call can sit between it and the
+///   next compaction by construction.
+/// - `Manual` fires on a user's request at ANY fill level, so it measures
+///   nothing — and `/compact` summarises the whole window every time, so it
+///   cannot loop on a floor it failed to move.
+///
+/// Before #1031 two ordinary idle merges on a busy session tripped a brake aimed
+/// at pathology: `note_compaction_success` raised the streak unconditionally for
+/// every trigger. Before #1210 `Manual` was a dead arm — nothing routed a
+/// `/compact` through the receipt — so excluding it costs nothing that was ever
+/// live, and including it would let two deliberate `/compact` calls with no tool
+/// result between them suppress the automatic gate on a window the user never
+/// complained about.
 #[test]
-fn an_idle_post_turn_compaction_does_not_raise_the_loop_streak() {
-    use crate::brain::agent::service::compaction::trigger_counts_toward_loop_guard;
+fn only_fill_measured_triggers_arm_the_brakes() {
+    use crate::brain::agent::service::compaction::trigger_counts_toward_brakes;
     use crate::brain::agent::service::compaction_event::CompactionTrigger;
 
-    assert!(
-        !trigger_counts_toward_loop_guard(CompactionTrigger::IdlePostTurn),
-        "an idle post-turn merge is below the gate by definition and cannot be \
-         part of a window that will not come down"
-    );
+    for trigger in [CompactionTrigger::IdlePostTurn, CompactionTrigger::Manual] {
+        assert!(
+            !trigger_counts_toward_brakes(trigger),
+            "{trigger:?} did not fire on a fill measurement and must not arm a \
+             brake aimed at a window that will not come down"
+        );
+    }
 
     // Every pressure-driven path keeps counting: those fire at or above the
     // threshold, which is where "it did not come down" is a real measurement.
     for trigger in [
         CompactionTrigger::Auto65,
-        CompactionTrigger::Manual,
         CompactionTrigger::Emergency,
         CompactionTrigger::LoopGuard,
         CompactionTrigger::NonReducing,
@@ -373,7 +386,7 @@ fn an_idle_post_turn_compaction_does_not_raise_the_loop_streak() {
         CompactionTrigger::Tier0ToolOffload,
     ] {
         assert!(
-            trigger_counts_toward_loop_guard(trigger),
+            trigger_counts_toward_brakes(trigger),
             "{trigger:?} fires at or above the gate and must still be able to \
              trip the brake"
         );
@@ -383,7 +396,7 @@ fn an_idle_post_turn_compaction_does_not_raise_the_loop_streak() {
     // two gate-triggered compactions still trip it.
     let mut streak = 0u32;
     for _ in 0..2 {
-        if trigger_counts_toward_loop_guard(CompactionTrigger::Auto65) {
+        if trigger_counts_toward_brakes(CompactionTrigger::Auto65) {
             streak += 1;
         }
     }

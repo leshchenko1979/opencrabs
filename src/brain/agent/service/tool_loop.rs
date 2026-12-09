@@ -2076,6 +2076,10 @@ impl AgentService {
                     CompactionNotifier::manual_from(session_id, progress_callback.as_ref()),
                     super::compaction_event::CompactionRunContext::manual(),
                     1,
+                    // #1210: the receipt needs the channel callback, or the
+                    // breakdown card has nowhere to go and this command stays
+                    // silent no matter what the compaction did.
+                    progress_callback.as_ref(),
                 )
                 .await;
             // The summariser retried in silence before #1520: its provider
@@ -9035,6 +9039,9 @@ impl AgentService {
                         CompactionNotifier::manual_from(session_id, progress_callback.as_ref()),
                         super::compaction_event::CompactionRunContext::manual(),
                         1,
+                        // #1210: same as the turn-start path — without the
+                        // callback the receipt has nowhere to land.
+                        progress_callback.as_ref(),
                     )
                     .await;
                 // Same reason as the turn-start path: the summariser's retried

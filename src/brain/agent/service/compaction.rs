@@ -566,13 +566,22 @@ pub(crate) fn compaction_loop_guard(compaction_streak: u32) -> bool {
     compaction_streak >= COMPACTION_LOOP_GUARD_STREAK
 }
 
-/// #1031 — does a compaction with this trigger count toward the loop streak?
+/// #1031 — does a compaction with this trigger count toward the BRAKES?
 ///
-/// Every trigger counts EXCEPT `IdlePostTurn`, and the exclusion is structural
-/// rather than a concession. The brake above exists for one shape: a window
-/// whose floor will not come down, so compaction re-triggers on every visit
-/// while the session loops in silence (#226). An idle post-turn consolidation
-/// cannot be that shape, on both sides of its own gate:
+/// Both brakes this session keeps are fed from one receipt: the #438 loop-guard
+/// streak (`compaction_streak`) and the #833 non-reducing streak
+/// (`non_reducing_streak`). They are the same disease with a different pulse —
+/// a floor that will not come down versus a lane that is working while each
+/// compaction raises the fill — so one predicate governs both rather than two
+/// copies that can drift.
+///
+/// Every trigger counts EXCEPT two, and each exclusion is structural rather
+/// than a concession.
+///
+/// **`IdlePostTurn`** — the brake above exists for one shape: a window whose
+/// floor will not come down, so compaction re-triggers on every visit while the
+/// session loops in silence (#226). An idle post-turn consolidation cannot be
+/// that shape, on both sides of its own gate:
 ///
 /// - it only spawns while fill is **below** 65% (`maybe_spawn_idle_consolidation`),
 ///   so the floor has already come down — the exact opposite of the pathology;
@@ -581,11 +590,27 @@ pub(crate) fn compaction_loop_guard(compaction_streak: u32) -> bool {
 ///   the brake's predicate by definition rather than by evidence, and two
 ///   ordinary idle merges on a busy session would brake a lane that is working.
 ///
+/// **`Manual`** (#1210) — this was a dead arm until `/compact` started reporting
+/// through `note_compaction_success`: nothing constructed it for the receipt
+/// path, so the exclusion costs nothing that was ever live. It is excluded for
+/// the reason that makes the rest of the list coherent: every trigger below
+/// fires because a FILL MEASUREMENT said the window is too full, which is where
+/// "it did not come down" is a real measurement. `Manual` fires on a user's
+/// request at any fill level, so it measures nothing. Counting it would let two
+/// deliberate `/compact` calls with no tool result between them arm a brake
+/// that suppresses the automatic gate on a window the user never complained
+/// about — a user command silently disarming the safety net. The manual path is
+/// also not gated: it summarises the whole window every time, so it cannot
+/// loop on a floor it failed to move.
+///
 /// The gate-triggered paths (`Auto65`, `Emergency`, …) keep counting: those fire
 /// at or above the threshold, which is where "it did not come down" is a real
 /// measurement.
-pub(crate) fn trigger_counts_toward_loop_guard(trigger: CompactionTrigger) -> bool {
-    trigger != CompactionTrigger::IdlePostTurn
+pub(crate) fn trigger_counts_toward_brakes(trigger: CompactionTrigger) -> bool {
+    !matches!(
+        trigger,
+        CompactionTrigger::IdlePostTurn | CompactionTrigger::Manual
+    )
 }
 
 /// #833: the run of non-reducing compactions at which the harness stops
@@ -1403,8 +1428,14 @@ impl AgentService {
     /// 8 args: the receipt itself carries 6 fields — allow rather than
     /// bundle into a struct the single caller would immediately unpack
     /// (same shape as the #134 continuation helper).
+    ///
+    /// `pub(crate)`: the receipt has TWO callers since #1210 — the budget path
+    /// here in `compaction`, and the synchronous `compact_context` in the
+    /// sibling `context` module. Both must reach the ONE emitter, which is the
+    /// whole point of the issue: a second emitter is how `/compact` came to be
+    /// silent in the first place.
     #[allow(clippy::too_many_arguments)]
-    fn note_compaction_success(
+    pub(crate) fn note_compaction_success(
         &self,
         session_id: Uuid,
         context: &AgentContext,
@@ -1431,10 +1462,11 @@ impl AgentService {
         // that keeps climbing means the compaction produced no work (the #226
         // loop).
         //
-        // #1031: an IdlePostTurn consolidation is EXCLUDED — see
-        // `trigger_counts_toward_loop_guard` for why it cannot be part of the
+        // #1031/#1210: `IdlePostTurn` and `Manual` are EXCLUDED — see
+        // `trigger_counts_toward_brakes` for why neither can be part of the
         // loop this brake targets.
-        if trigger_counts_toward_loop_guard(trigger) {
+        let counts = trigger_counts_toward_brakes(trigger);
+        if counts {
             self.note_compaction_streak(session_id);
         }
         // #833: what this compaction cost and whether it bought anything. The
@@ -1479,6 +1511,16 @@ impl AgentService {
             AgentContext::estimate_tokens_for(measured, &model),
             compaction_reduced(before_pct, after_pct),
             !applied.truncated,
+            // #1210: the #833 streak is a brake on the AUTOMATIC path, so only
+            // a trigger that fired on a fill measurement may arm it — the same
+            // predicate the #438 streak above uses. A `/compact` on a window
+            // the user compacted for their own reasons can easily be
+            // non-reducing (a small context plus the marker is a net gain), and
+            // two of those would suppress the automatic gate on a session that
+            // never had a fill problem. The document-size prior and the
+            // recent-summary history are still recorded either way: those
+            // describe the compaction, they do not brake anything.
+            counts,
         );
         // #929: which prompt text produced this summary. The marker row cannot
         // carry it — the persisted row IS the live context (#1928), so a byte

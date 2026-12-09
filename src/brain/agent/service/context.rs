@@ -1404,14 +1404,134 @@ impl AgentService {
         }
     }
 
-    /// Synchronous compaction: compute a summary and apply it to `context` in place.
-    /// Used by the manual `/compact` command and the two emergency callsites that
-    /// recover from "context too large" provider errors. The async path used by
+    /// Synchronous compaction: compute a summary and apply it to `context` in place,
+    /// then report the result to channels.
+    ///
+    /// Used by the two explicit-request callsites — `/compact` at turn start
+    /// (`tool_loop.rs`, `is_manual_compact`) and an agent-requested compaction
+    /// mid-loop (`compact_requested_this_turn`). The async path used by
     /// `enforce_context_budget` does NOT go through here — it spawns
     /// `compute_compaction_summary` directly and applies the result via
     /// `apply_compaction_summary` once the LLM call finishes.
+    ///
+    /// #1210: this wrapper exists so a manual compaction reports through the
+    /// SAME receipt as the budget path. `note_compaction_success` is the only
+    /// constructor of `ProgressEvent::CompactionSummary`, so a path that skips
+    /// it renders no breakdown card at all — which is what made the card
+    /// impossible to force for #1208's verification. The before-state is
+    /// captured here, on the budget basis (#1030), because the inner apply
+    /// clears the provider anchor and rewrites the window: a "before" read
+    /// afterwards would describe the wrong side of the boundary.
+    ///
+    /// The three truncation arms are receipts too. A cut document still
+    /// compacted the window, and the card renders "no summary (truncated)" off
+    /// `applied.truncated` — silence there would be the #994 failure again.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn compact_context(
+        &self,
+        session_id: Uuid,
+        context: &mut AgentContext,
+        model_name: &str,
+        cancel_token: Option<&CancellationToken>,
+        notifier: Option<super::compaction_notice::CompactionNotifier>,
+        run_ctx: super::compaction_event::CompactionRunContext,
+        attempt: u32,
+        progress_callback: Option<&super::types::ProgressCallback>,
+    ) -> Result<AppliedCompaction> {
+        // Captured BEFORE the apply: `budget_token_count` folds in the static
+        // overhead in force now, and the apply clears any provider anchor, so
+        // these are the only values that describe the window the summariser
+        // was invoked against.
+        let static_overhead = self.static_overhead_for_session(session_id, context);
+        let before_pct = context.budget_usage_pct(static_overhead);
+        let before_budget_tokens = context.budget_token_count(static_overhead);
+        let before_raw_tokens = context.token_count;
+        let segments_before = context.frozen_segment_count();
+        let started = std::time::Instant::now();
+
+        let applied = self
+            .compact_context_inner(
+                session_id,
+                context,
+                model_name,
+                cancel_token,
+                notifier,
+                run_ctx,
+                attempt,
+            )
+            .await?;
+
+        // FullWindow is this path's scope by definition (see the inner fn), and
+        // `before_raw_tokens` is also the summariser's input: the whole window
+        // was handed to it.
+        //
+        // Trigger and path come from `run_ctx` rather than being hardcoded:
+        // both callers pass `CompactionRunContext::manual()` today, but the
+        // receipt should describe the run that happened, not the run this
+        // wrapper assumed. `CompactionRunContext` is `Copy`, so reading it here
+        // costs the inner call nothing.
+        let callback = progress_callback.cloned();
+        self.note_compaction_success(
+            session_id,
+            context,
+            &applied,
+            CompactionScope::FullWindow,
+            before_pct,
+            before_budget_tokens,
+            before_raw_tokens,
+            before_raw_tokens,
+            started.elapsed(),
+            &callback,
+            run_ctx.path,
+            run_ctx.trigger,
+            segments_before,
+        );
+
+        Ok(applied)
+    }
+
+    /// Test seam for the #1210 receipt regression.
+    ///
+    /// `compact_context` is `pub(super)` — both production callers live inside
+    /// the `service` module — so a test in `src/tests` cannot reach it. The
+    /// property #1210 is about (a manual compaction emits a `CompactionSummary`)
+    /// can only be observed by driving the real method with a real progress
+    /// callback, so this forwards verbatim and adds no behaviour of its own.
+    /// `#[cfg(test)]`: no shipped build sees it.
+    ///
+    /// Same shape as the #934 seam in `compaction.rs`, for the same reason: a
+    /// `pub(super)` boundary that is right for production, and an invariant
+    /// only the production path can demonstrate.
+    #[cfg(test)]
+    pub(crate) async fn compact_context_for_test(
+        &self,
+        session_id: Uuid,
+        context: &mut AgentContext,
+        model_name: &str,
+        progress_callback: Option<&super::types::ProgressCallback>,
+    ) -> Result<AppliedCompaction> {
+        self.compact_context(
+            session_id,
+            context,
+            model_name,
+            None,
+            super::compaction_notice::CompactionNotifier::manual_from(
+                session_id,
+                progress_callback,
+            ),
+            super::compaction_event::CompactionRunContext::manual(),
+            1,
+            progress_callback,
+        )
+        .await
+    }
+
+    /// The compaction itself, with no receipt. See [`Self::compact_context`] for
+    /// why the reporting lives one level up: every early return here is a
+    /// success the caller must still report, so the emit has to sit at a single
+    /// point that all of them reach.
+    #[allow(clippy::too_many_arguments)]
+    async fn compact_context_inner(
         &self,
         session_id: Uuid,
         context: &mut AgentContext,
