@@ -943,12 +943,19 @@ pub struct CommitRef {
 }
 
 /// What the harness observed about one child's run, in machine-readable form
-/// (#1205).
+/// (#1205, trimmed to four observations in #1207).
 ///
-/// Built by the ONE run loop from the `ProgressEvent` stream it already
-/// receives plus three bounded `git` calls in the child's own directory. A
-/// parent reads `head_sha`/`tree_clean`/`commits`/`files_written` off the
+/// Every field is read from GIT in the child's own directory, once at exit: a
+/// parent reads `head_sha`/`tree_clean`/`commits`/`git_changed_paths` off the
 /// record instead of re-deriving them from the tree.
+///
+/// Git rather than a tool-call sink, deliberately. A sink only ever sees the
+/// paths handed to a write tool, so a child that writes with `bash`
+/// (`cat > f`, `tee`, `sed -i`, `cp`, `mv`, `dd`, a compiled binary) or with
+/// `run_code` (arbitrary Python `open()`) writes files it never observes —
+/// and catching those by parsing command strings is a heuristic, the same
+/// class of guess that made a self-reported `tests_run` field unacceptable.
+/// Git judges by the RESULT, so every write is covered however it was made.
 ///
 /// Every field is optional or defaulted, and every one of them is an
 /// OBSERVATION: an absent value means the harness could not look, never that
@@ -963,8 +970,8 @@ pub struct ChildEvidence {
     /// is not a repository, or git could not be asked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head_sha: Option<String>,
-    /// `git status --porcelain` was empty. `None` when it could not be asked —
-    /// an unreadable tree is not a clean one.
+    /// `git status --porcelain -z -uall` was empty. `None` when it could not
+    /// be asked — an unreadable tree is not a clean one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tree_clean: Option<bool>,
     /// `git log <base>..HEAD` — each commit's sha paired with its subject line
@@ -973,9 +980,26 @@ pub struct ChildEvidence {
     /// opposite of the truth.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub commits: Vec<CommitRef>,
-    /// Paths passed to a write tool, first-seen order, deduped.
+    /// What git reports as differing in the child's own directory at exit —
+    /// the union of `git diff --name-only <base>..HEAD` (committed changes) and
+    /// `git status --porcelain -z -uall` (the working tree, untracked files
+    /// included). Repo-relative paths, sorted and deduped.
+    ///
+    /// Empty when git cannot be asked, and the committed half is absent when
+    /// `base` is unknown: no range means no way to tell the child's commits
+    /// from history, and a list of all of it would read as the child's work.
+    /// Ignored paths (`target/`, build artifacts) are excluded deliberately —
+    /// they are not the child's work product, and listing them would bury the
+    /// files that are.
+    ///
+    /// The instrument is the point of the name. A tool-level list would be a
+    /// record of WRITE OPERATIONS, and it was a lie by omission: a child that
+    /// writes through `bash` (`cat > f`, `tee`, `sed -i`, `cp`, `mv`, `dd`, a
+    /// compiled binary) or `run_code` (arbitrary Python `open()`) never
+    /// reaches a write tool, so those writes were invisible. Git sees the
+    /// RESULT of every write, whatever made it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub files_written: Vec<String>,
+    pub git_changed_paths: Vec<String>,
     /// A cap was hit, so a list above is a PREFIX of what the child did. Set
     /// rather than silently truncating: a reader that sees a full-length list
     /// with this flag knows not to read it as the whole run.

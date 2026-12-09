@@ -208,8 +208,11 @@ pub(crate) fn evidence_line(
     if !evidence.commits.is_empty() {
         parts.push(format!("{} commit(s)", evidence.commits.len()));
     }
-    if !evidence.files_written.is_empty() {
-        parts.push(format!("{} file(s) written", evidence.files_written.len()));
+    if !evidence.git_changed_paths.is_empty() {
+        parts.push(format!(
+            "{} path(s) changed",
+            evidence.git_changed_paths.len()
+        ));
     }
     if parts.is_empty() {
         return String::new();

@@ -1,38 +1,38 @@
-//! What the harness OBSERVED about a child's round (#1205).
+//! What the harness OBSERVED about a child's round (#1205, trimmed in #1207).
 //!
 //! # Why this is its own module
 //!
-//! [`ChildEvidence`] has two halves that are gathered at completely different
-//! moments and by different means:
+//! [`ChildEvidence`] is gathered in ONE place, at ONE moment: at exit, from
+//! git, in the child's own directory.
 //!
-//! * **from the event stream** — every [`ProgressEvent`] the child's engine
-//!   already emits, accumulated as it arrives;
-//! * **from git** — three bounded calls in the child's own directory, made
-//!   once at exit.
+//! It used to have a second half — a sink fed by the progress callback that
+//! collected the paths handed to a write tool — and that half was a LIE by
+//! omission. A sink only ever sees a write TOOL's arguments, so a child that
+//! wrote with `bash` (`cat > f`, `tee`, `sed -i`, `cp`, `mv`, `dd`, a compiled
+//! binary) or with `run_code` (arbitrary Python `open()`) wrote files the
+//! harness never observed. Catching those by parsing command strings would be
+//! a heuristic — the same class of guess that made a self-reported `tests_run`
+//! unacceptable — so the sink is gone and the file list is derived from git,
+//! which judges every write by its RESULT.
 //!
-//! Both used to be thrown away. The event stream was in hand and only
-//! `ToolStarted` was ever read (for the #1204 progress stamp); the git facts
-//! were never asked for at all. The point of this module is that the ONE run
-//! loop ([`super::child_run`]) can hand its callback a sink and call
-//! [`EvidenceBuilder::finish`] once, without either half leaking into an
-//! adapter.
+//! The ONE run loop ([`super::child_run`]) calls [`collect`] once, so no
+//! adapter has to know how the record is built.
 //!
 //! # Every field is an observation
 //!
 //! An absent value means the harness could not look, never that the answer was
 //! "no". A `None` `head_sha` is not a child that committed nothing — it is a
-//! child whose directory was not a repository. That distinction is why the git
-//! leg is fail-soft all the way down: a missing `git`, a hung index lock, a
+//! child whose directory was not a repository. That distinction is why every
+//! git leg is fail-soft all the way down: a missing `git`, a hung index lock, a
 //! non-zero exit and a timeout all yield absent, and none of them can turn a
 //! completed child into a failed one.
 
-use crate::brain::agent::ProgressEvent;
 use crate::brain::agent::service::work_status::{ChildEvidence, CommitRef};
-use std::collections::HashSet;
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::Duration;
 
-/// How many paths [`ChildEvidence::files_written`] may carry.
+/// How many paths [`ChildEvidence::git_changed_paths`] may carry.
 ///
 /// A cap, not a target: the list is for "which files did this child touch", and
 /// a child that touched more than this is better described by its report than
@@ -51,140 +51,134 @@ const MAX_COMMITS: usize = 100;
 /// enough that nobody waits on it.
 const GIT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Tool names whose `path` input means "this file was written" (#1205).
+/// Gather everything the harness can observe about a finished child (#1205).
 ///
-/// `apply_patch` is named by the design and kept even though this codebase has
-/// no such tool: the list is about what a WRITE looks like, and a future tool
-/// joining it should not have to remember to come back here. An absent name
-/// costs nothing — the loop simply never matches it.
-const WRITE_TOOLS: &[&str] = &["write_file", "edit_file", "hashline_edit", "apply_patch"];
+/// `cwd` is the directory the child actually worked in, resolved by the adapter
+/// that chose it. `None` — which is what a resume whose recorded tree was gone
+/// reports — leaves every field absent. It is NEVER defaulted to
+/// `std::env::current_dir()`: the daemon's cwd on this box is a peer lane's
+/// checkout, and a fabricated `head_sha` is worse than an absent one.
+///
+/// `base_sha` is the worktree's cut point (#1206), read off the record. Without
+/// it `commits` and the committed half of `git_changed_paths` stay empty rather
+/// than describing every commit in the repository — a list of "all history"
+/// would read as the child's work, which is the opposite of the truth. It is
+/// the RANGE, not a fact about the round, so it does not land on the record.
+pub(crate) async fn collect(cwd: Option<&Path>, base_sha: Option<String>) -> ChildEvidence {
+    let mut evidence = ChildEvidence::default();
 
-/// Accumulates the event-stream half of [`ChildEvidence`] while a child runs.
-///
-/// One per round, shared behind a lock with the progress callback — the same
-/// callback #1204 installed, which is why nothing new is emitted to gather
-/// this.
-#[derive(Debug, Default)]
-pub(crate) struct EvidenceBuilder {
-    files_written: Vec<String>,
-    /// First-seen membership for [`Self::files_written`], so a dedupe does not
-    /// turn an O(n²) scan of a 200-entry list into the hot path of every event.
-    seen_files: HashSet<String>,
-    truncated: bool,
+    let Some(cwd) = cwd else {
+        return evidence;
+    };
+
+    if let Some(head) = git(cwd, &["rev-parse", "HEAD"]).await {
+        let head = head.trim().to_string();
+        if !head.is_empty() {
+            evidence.head_sha = Some(head);
+        }
+    }
+
+    let mut files: BTreeSet<String> = BTreeSet::new();
+    let mut capped = false;
+
+    // `status --porcelain` prints nothing at all for a clean tree, so an empty
+    // body is the answer — and only a SUCCESSFUL call is allowed to say so: an
+    // unreadable tree is not a clean one.
+    //
+    // `-uall` expands an untracked DIRECTORY into the files inside it: a record
+    // that says `src/` says nothing about what the child wrote.
+    let status = git(cwd, &["status", "--porcelain", "-z", "-uall"]).await;
+    if let Some(status) = status.as_deref() {
+        evidence.tree_clean = Some(status.is_empty());
+        for path in porcelain_paths(status) {
+            record_path(&mut files, &mut capped, path);
+        }
+    }
+
+    if let Some(base) = base_sha {
+        let range = format!("{base}..HEAD");
+        // `%H` and `%s` joined by a NUL: a subject can contain almost any byte
+        // a shell can pass, but not a NUL, so one split at the first NUL is
+        // unambiguous and the subject needs no escaping.
+        if let Some(list) = git(cwd, &["log", "--format=%H%x00%s", range.as_str()]).await {
+            let mut commits: Vec<CommitRef> = list
+                .lines()
+                .filter_map(|line| line.split_once('\0'))
+                .filter(|(sha, _)| !sha.trim().is_empty())
+                .map(|(sha, subject)| CommitRef {
+                    sha: sha.trim().to_string(),
+                    subject: subject.trim().to_string(),
+                })
+                .collect();
+            if commits.len() > MAX_COMMITS {
+                commits.truncate(MAX_COMMITS);
+                evidence.truncated = true;
+            }
+            evidence.commits = commits;
+        }
+
+        // `-z` for the same reason `status` takes it: without it git QUOTES a
+        // non-ASCII path as `"\303\251"`, which would put a path that does not
+        // exist on the record.
+        if let Some(list) = git(cwd, &["diff", "--name-only", "-z", range.as_str()]).await {
+            for path in list.split('\0').filter(|path| !path.is_empty()) {
+                record_path(&mut files, &mut capped, path);
+            }
+        }
+    }
+
+    // A `BTreeSet` keeps the record deterministic — the same tree yields the
+    // same list in the same order — and dedupes a file that both sources
+    // report, which is the common case (committed in the range, edited again).
+    evidence.git_changed_paths = files.into_iter().collect();
+    evidence.truncated |= capped;
+
+    evidence
 }
 
-impl EvidenceBuilder {
-    pub(crate) fn new() -> Self {
-        Self::default()
+/// Add one path, refusing to grow the set past [`MAX_FILES`].
+///
+/// A repeat is not an overflow: the same file can arrive from both sources, and
+/// collapsing it is the point of the set.
+fn record_path(set: &mut BTreeSet<String>, capped: &mut bool, path: &str) {
+    if path.is_empty() {
+        return;
     }
+    if set.len() >= MAX_FILES && !set.contains(path) {
+        *capped = true;
+        return;
+    }
+    set.insert(path.to_string());
+}
 
-    /// Fold one progress event into the record.
-    ///
-    /// Synchronous and cheap by contract: this runs inside the child's progress
-    /// callback, which is on the hot path of every tool call.
-    pub(crate) fn observe(&mut self, event: &ProgressEvent) {
-        match event {
-            ProgressEvent::ToolCompleted {
-                tool_name,
-                tool_input,
-                ..
-            } => {
-                let name = tool_name.to_lowercase();
-                if WRITE_TOOLS.contains(&name.as_str())
-                    && let Some(path) = tool_input.get("path").and_then(|v| v.as_str())
-                {
-                    self.push_file(path);
-                }
-            }
-            // Every other event is streaming, thinking or compaction chatter —
-            // none of it is an observation about the work.
-            _ => {}
+/// The paths `git status --porcelain -z` reported, the NEW path for a rename.
+///
+/// `-z` matters twice, and both are load-bearing:
+///
+/// * fields are NUL-separated and UNQUOTED, so a non-ASCII path arrives as
+///   itself instead of as git's `"\303\251"` escape;
+/// * a rename or copy is TWO fields — `R  new\0old\0` — where the second is the
+///   ORIGINAL path. It must be consumed, or the old name would be recorded as a
+///   change the child made and the new one counted twice.
+fn porcelain_paths(out: &str) -> Vec<&str> {
+    let mut fields = out.split('\0');
+    let mut paths = Vec::new();
+    while let Some(field) = fields.next() {
+        // The shortest entry there can be is `XY SP c`.
+        if field.len() < 4 {
+            continue;
+        }
+        let (status, rest) = field.split_at(2);
+        let path = rest.strip_prefix(' ').unwrap_or(rest);
+        if status.starts_with('R') || status.starts_with('C') {
+            // The next field is the ORIGINAL path of this rename or copy.
+            fields.next();
+        }
+        if !path.is_empty() {
+            paths.push(path);
         }
     }
-
-    /// Record a written path, first-seen order, deduped, capped.
-    fn push_file(&mut self, path: &str) {
-        let path = path.trim();
-        if path.is_empty() || !self.seen_files.insert(path.to_string()) {
-            return;
-        }
-        if self.files_written.len() >= MAX_FILES {
-            // The path is still remembered as seen, so a repeat cannot slip in
-            // behind the cap and reorder what the list claims.
-            self.truncated = true;
-            return;
-        }
-        self.files_written.push(path.to_string());
-    }
-
-    /// Finish the record: attach the event half and add the git half.
-    ///
-    /// `cwd` is the directory the child actually worked in, resolved by the
-    /// adapter that chose it. `None` — which is what a resume whose recorded
-    /// tree was gone reports — leaves every git field absent. It is NEVER
-    /// defaulted to `std::env::current_dir()`: the daemon's cwd on this box is
-    /// a peer lane's checkout, and a fabricated `head_sha` is worse than an
-    /// absent one.
-    ///
-    /// `base_sha` is the worktree's cut point (#1206), read off the record.
-    /// Without it `commits` stays empty rather than listing every commit in the
-    /// repository — a list of "all history" would read as the child's work,
-    /// which is the opposite of the truth. It is the RANGE, not a fact about
-    /// the round, so it does not land on the record itself.
-    pub(crate) async fn finish(
-        self,
-        cwd: Option<&Path>,
-        base_sha: Option<String>,
-    ) -> ChildEvidence {
-        let mut evidence = ChildEvidence {
-            files_written: self.files_written,
-            truncated: self.truncated,
-            ..ChildEvidence::default()
-        };
-
-        let Some(cwd) = cwd else {
-            return evidence;
-        };
-
-        if let Some(head) = git(cwd, &["rev-parse", "HEAD"]).await {
-            let head = head.trim().to_string();
-            if !head.is_empty() {
-                evidence.head_sha = Some(head);
-            }
-        }
-
-        // `status --porcelain` prints nothing at all for a clean tree, so an
-        // empty body is the answer — and only a SUCCESSFUL call is allowed to
-        // say so. An unreadable tree is not a clean one.
-        if let Some(status) = git(cwd, &["status", "--porcelain"]).await {
-            evidence.tree_clean = Some(status.trim().is_empty());
-        }
-
-        if let Some(base) = base_sha {
-            let range = format!("{base}..HEAD");
-            // `%H` and `%s` joined by a NUL: a subject can contain almost any
-            // byte a shell can pass, but not a NUL, so one split at the first
-            // NUL is unambiguous and the subject needs no escaping.
-            if let Some(list) = git(cwd, &["log", "--format=%H%x00%s", range.as_str()]).await {
-                let mut commits: Vec<CommitRef> = list
-                    .lines()
-                    .filter_map(|line| line.split_once('\0'))
-                    .filter(|(sha, _)| !sha.trim().is_empty())
-                    .map(|(sha, subject)| CommitRef {
-                        sha: sha.trim().to_string(),
-                        subject: subject.trim().to_string(),
-                    })
-                    .collect();
-                if commits.len() > MAX_COMMITS {
-                    commits.truncate(MAX_COMMITS);
-                    evidence.truncated = true;
-                }
-                evidence.commits = commits;
-            }
-        }
-
-        evidence
-    }
+    paths
 }
 
 /// One bounded `git` call in `dir`, as its stdout on success.
@@ -193,7 +187,6 @@ impl EvidenceBuilder {
 /// that is not UTF-8. All of them mean "could not look", which is exactly what
 /// an absent evidence field says — and none of them may propagate, because a
 /// child that finished must not be reclassified as failed by a `git` problem.
-///
 async fn git(dir: &Path, args: &[&str]) -> Option<String> {
     // The `Command` is BOUND before `output()`: that method borrows it, and a
     // future holding a borrow of a statement temporary does not outlive the
@@ -213,59 +206,192 @@ async fn git(dir: &Path, args: &[&str]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use std::path::PathBuf;
+    use std::process::Command;
 
-    fn completed(name: &str, input: serde_json::Value) -> ProgressEvent {
-        ProgressEvent::ToolCompleted {
-            tool_name: name.to_string(),
-            tool_input: input,
-            success: true,
-            summary: String::new(),
-            detached: None,
+    /// A throwaway repository, removed on `Drop`.
+    ///
+    /// Real git, not a fixture: every fact under test is read by shelling out,
+    /// so a fake directory would prove the code compiles and nothing about
+    /// where it looked. The identity is set IN THE REPO, so the box's global
+    /// git config is not required to commit.
+    struct TempRepo {
+        dir: PathBuf,
+    }
+
+    impl Drop for TempRepo {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
 
-    #[tokio::test]
-    async fn write_tool_paths_are_recorded_and_deduped() {
-        let mut builder = EvidenceBuilder::new();
-        builder.observe(&completed("write_file", json!({"path": "src/a.rs"})));
-        builder.observe(&completed("write_file", json!({"path": "src/a.rs"})));
-        builder.observe(&completed("bash", json!({"command": "cargo test"})));
-
-        let evidence = builder.finish(None, None).await;
-        assert_eq!(evidence.files_written, vec!["src/a.rs".to_string()]);
-        // No cwd means no git leg at all.
-        assert_eq!(evidence.head_sha, None);
-        assert_eq!(evidence.tree_clean, None);
-        assert!(evidence.commits.is_empty());
-    }
-
-    #[tokio::test]
-    async fn repeats_are_deduped_and_caps_set_truncated() {
-        let mut builder = EvidenceBuilder::new();
-        for _ in 0..5 {
-            builder.observe(&completed("write_file", json!({"path": "src/a.rs"})));
-        }
-        assert_eq!(builder.finish(None, None).await.files_written.len(), 1);
-
-        let mut builder = EvidenceBuilder::new();
-        for i in 0..(MAX_FILES + 3) {
-            builder.observe(&completed(
-                "write_file",
-                json!({"path": format!("src/f{i}.rs")}),
+    impl TempRepo {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "opencrabs-1207-evidence-{tag}-{}",
+                std::process::id()
             ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("repo dir");
+            Self { dir }
         }
-        let evidence = builder.finish(None, None).await;
-        assert_eq!(evidence.files_written.len(), MAX_FILES);
-        assert!(evidence.truncated);
+
+        fn git(&self, args: &[&str]) -> String {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&self.dir)
+                .output()
+                .expect("git runs");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        }
+
+        /// A repository with one commit holding `seed.txt`.
+        fn with_commit(tag: &str) -> Self {
+            let repo = Self::new(tag);
+            repo.git(&["init", "-q"]);
+            repo.git(&["config", "user.email", "test@example.invalid"]);
+            repo.git(&["config", "user.name", "Test"]);
+            repo.write("seed.txt", "original\n");
+            repo.git(&["add", "-A"]);
+            repo.git(&["commit", "-qm", "initial"]);
+            repo
+        }
+
+        fn write(&self, name: &str, body: &str) {
+            let path = self.dir.join(name);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).expect("parent dir");
+            }
+            std::fs::write(path, body).expect("write file");
+        }
+
+        fn head(&self) -> String {
+            self.git(&["rev-parse", "HEAD"])
+        }
     }
 
     #[tokio::test]
-    async fn non_writer_tools_record_no_paths() {
-        let mut builder = EvidenceBuilder::new();
-        builder.observe(&completed("read_file", json!({"path": "src/a.rs"})));
-        builder.observe(&completed("grep", json!({"pattern": "x"})));
-        let evidence = builder.finish(None, None).await;
-        assert!(evidence.files_written.is_empty());
+    async fn committed_changes_are_listed_from_the_range() {
+        let repo = TempRepo::with_commit("range");
+        let base = repo.head();
+        repo.write("child.rs", "fn main() {}\n");
+        repo.git(&["add", "-A"]);
+        repo.git(&["commit", "-qm", "the child's work"]);
+
+        let evidence = collect(Some(&repo.dir), Some(base)).await;
+        assert_eq!(
+            evidence.git_changed_paths,
+            vec!["child.rs".to_string()],
+            "the committed half comes from `git diff --name-only <base>..HEAD`"
+        );
+        assert_eq!(evidence.commits.len(), 1, "and so does the commit list");
+        assert_eq!(
+            evidence.commits[0].subject, "the child's work",
+            "the subject rides along with the sha"
+        );
+        assert!(!evidence.truncated);
+    }
+
+    #[tokio::test]
+    async fn untracked_files_in_the_working_tree_are_listed() {
+        let repo = TempRepo::with_commit("untracked");
+        // No `add`: the file exists only in the tree. This is the case the old
+        // tool sink got wrong whenever the write did not go through a tool.
+        repo.write("scratch/out.rs", "fn main() {}\n");
+
+        let evidence = collect(Some(&repo.dir), None).await;
+        assert_eq!(
+            evidence.git_changed_paths,
+            vec!["scratch/out.rs".to_string()],
+            "`status -uall` expands the untracked directory into its file"
+        );
+        assert_eq!(evidence.tree_clean, Some(false));
+    }
+
+    #[tokio::test]
+    async fn a_modified_tracked_file_is_listed() {
+        let repo = TempRepo::with_commit("modified");
+        repo.write("seed.txt", "edited\n");
+
+        let evidence = collect(Some(&repo.dir), None).await;
+        assert_eq!(evidence.git_changed_paths, vec!["seed.txt".to_string()]);
+        assert_eq!(evidence.tree_clean, Some(false));
+    }
+
+    #[tokio::test]
+    async fn a_directory_that_is_not_a_repo_yields_nothing() {
+        let plain = TempRepo::new("plain");
+        plain.write("orphan.txt", "not in any repo\n");
+
+        let evidence = collect(Some(&plain.dir), None).await;
+        assert!(
+            evidence.git_changed_paths.is_empty(),
+            "no repository means no observation — never a guess"
+        );
+        assert_eq!(evidence.head_sha, None);
+        assert_eq!(evidence.tree_clean, None, "an unreadable tree is not clean");
+        assert!(evidence.commits.is_empty());
+
+        // And no directory at all is the same answer, with no fallback to the
+        // process's own cwd.
+        let none = collect(None, None).await;
+        assert_eq!(none, ChildEvidence::default());
+    }
+
+    #[tokio::test]
+    async fn a_non_ascii_path_is_recorded_unquoted() {
+        let repo = TempRepo::with_commit("non-ascii");
+        // Without `-z`, git prints this as "\303\251" — a path that does not
+        // exist. This is the regression test for that quoting.
+        repo.write("café.rs", "fn main() {}\n");
+
+        let evidence = collect(Some(&repo.dir), None).await;
+        assert_eq!(
+            evidence.git_changed_paths,
+            vec!["café.rs".to_string()],
+            "a non-ASCII path must arrive as itself, not as git's octal escape"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rename_records_the_new_path_once() {
+        let repo = TempRepo::with_commit("rename");
+        repo.write("old.rs", "fn main() {}\n");
+        repo.git(&["add", "-A"]);
+        repo.git(&["commit", "-qm", "add old"]);
+        repo.git(&["mv", "old.rs", "new.rs"]);
+
+        let evidence = collect(Some(&repo.dir), None).await;
+        assert_eq!(
+            evidence.git_changed_paths,
+            vec!["new.rs".to_string()],
+            "the ORIGINAL path is the second field of an `R` entry, not an entry"
+        );
+    }
+
+    /// The cap is real and is RECORDED, on the source that can grow without a
+    /// commit: the working tree.
+    #[tokio::test]
+    async fn the_file_cap_holds_and_sets_truncated() {
+        let repo = TempRepo::with_commit("cap");
+        for i in 0..(MAX_FILES + 3) {
+            repo.write(&format!("bulk/f{i}.rs"), "fn main() {}\n");
+        }
+
+        let evidence = collect(Some(&repo.dir), None).await;
+        assert_eq!(
+            evidence.git_changed_paths.len(),
+            MAX_FILES,
+            "capped, not dropped"
+        );
+        assert!(
+            evidence.truncated,
+            "a full-length list must say it is a PREFIX"
+        );
     }
 }

@@ -47,7 +47,7 @@
 //! nothing) and now pushes an attention notice when it parks. Both are the
 //! spawn path's long-standing behaviour, and both close a silence.
 
-use super::evidence::EvidenceBuilder;
+use super::evidence;
 use super::exit::TurnExit;
 use super::manager::SubAgentManager;
 use super::record;
@@ -59,7 +59,6 @@ use crate::brain::agent::service::work_status::{AgentGrant, WorkStatus};
 use crate::utils::plan_files::release_delegation;
 use futures::FutureExt;
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -320,17 +319,6 @@ pub(crate) async fn run_child_run(manager: Arc<SubAgentManager>, spec: ChildRunS
         let mut iteration: usize = 0;
         let total_tool_count = Arc::new(AtomicUsize::new(0));
 
-        // #1205: what the harness OBSERVES about this run, accumulated from the
-        // very same progress callback #1204 installed. One sink for the whole
-        // run, not one per round: a child that parks and is resumed with
-        // `tell` runs several rounds, and the parent asking "what did it do"
-        // means the whole run.
-        //
-        // `std::sync::Mutex`, not tokio's: `observe` is a pure in-memory fold
-        // with no await inside it, so the guard never crosses a suspension
-        // point. The callback is a sync `Fn` and cannot await anyway.
-        let evidence_sink = Arc::new(Mutex::new(EvidenceBuilder::new()));
-
         // Run prompt → wait for input → run again. `break Err(Cancelled)` on
         // a cancel is what lets the exit block classify a shutdown kill
         // instead of recording it `Completed` (#1164).
@@ -342,17 +330,8 @@ pub(crate) async fn run_child_run(manager: Arc<SubAgentManager>, spec: ChildRunS
             // watchdog reported the child's AGE as idle time.
             let agent_id_for_progress = agent_id_clone.clone();
             let tool_count_counter = total_tool_count.clone();
-            let sink_for_progress = evidence_sink.clone();
             let progress_cb: crate::brain::agent::ProgressCallback = Arc::new(
                 move |_sid: Uuid, event: crate::brain::agent::ProgressEvent| {
-                    // #1205: the evidence half. Borrowed BEFORE the event is
-                    // moved into the match below, and deliberately silent on
-                    // failure — a poisoned sink must not stop a child's tool
-                    // calls from stamping progress, which is a live-liveness
-                    // signal (#1145) rather than a record of history.
-                    if let Ok(mut sink) = sink_for_progress.lock() {
-                        sink.observe(&event);
-                    }
                     if let crate::brain::agent::ProgressEvent::ToolStarted { tool_name, .. } = event
                         && let Some(mut st) = WorkStatus::read(&agent_id_for_progress)
                     {
@@ -584,18 +563,11 @@ pub(crate) async fn run_child_run(manager: Arc<SubAgentManager>, spec: ChildRunS
         let base_sha = held
             .as_ref()
             .and_then(|status| status.worktree_base.clone());
-        // Taken THROUGH the lock rather than by unwrapping the `Arc`: the
-        // child's engine may still hold the callback (some providers keep it
-        // past the turn), so a `try_unwrap` would usually fail. `mem::take`
-        // leaves the sink empty, so an event arriving after this point cannot
-        // mutate a record that was already read. A poisoned lock still yields
-        // its contents — a panic elsewhere must not cost the parent the
-        // evidence for a round that genuinely ran.
-        let builder = match evidence_sink.lock() {
-            Ok(mut guard) => std::mem::take(&mut *guard),
-            Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
-        };
-        let evidence = builder.finish(evidence_cwd.as_deref(), base_sha).await;
+        // #1207: GIT-DERIVED, with no tool-call sink. A sink only ever saw the
+        // paths handed to a write tool, so a child writing through `bash` or
+        // `run_code` produced a file list that was a lie by omission; git
+        // judges by the result, whichever tool made it.
+        let evidence = evidence::collect(evidence_cwd.as_deref(), base_sha).await;
         // Nothing observed and nowhere to look is not an observation: stamping
         // an all-default record would make `evidence: {}` mean "the harness
         // looked and saw nothing", which is a different claim from "there was

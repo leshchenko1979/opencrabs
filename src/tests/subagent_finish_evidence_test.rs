@@ -7,8 +7,8 @@
 //! ([`run_child_run`]) on the path that actually runs — so these cases drive it
 //! against a fake [`ChildRunner`], exactly as `subagent_child_run_loop_test`
 //! does, and read the evidence back off the status record rather than off a
-//! return value. A test that called [`EvidenceBuilder`] directly would prove
-//! the accumulator works and nothing about whether a child's exit reaches it.
+//! return value. A test that called the git collector directly would prove the
+//! git calls work and nothing about whether a child's exit reaches them.
 //!
 //! The git facts need a real repository: a fake directory would prove the code
 //! compiles, not that `rev-parse` was asked in the right place. Same reasoning
@@ -108,40 +108,43 @@ fn head_of(dir: &Path) -> String {
 
 /// One tool call the fake child "made", as the events the loop observes.
 ///
-/// Owned strings rather than `&'static str`: a case names a path it built at
-/// runtime (the temp repo's `out.rs`), which no literal can spell.
+/// Since #1207 the record is GIT-derived, so these events do NOT feed it. They
+/// still matter twice over: `ToolStarted` is what #1145's liveness stamp reads,
+/// and a `bash` call is exactly the case this correction is about — a command
+/// that writes a file no write tool ever saw, which only git can catch.
 enum Call {
-    Wrote(String),
     Ran(&'static str),
 }
 
 /// The child's engine, as far as the loop can tell: it emits the events it was
-/// given through the progress callback, optionally writes a real file, then
+/// given through the progress callback, writes the files it was told to, then
 /// returns one round of content.
 struct FakeRunner {
     calls: Vec<Call>,
-    /// A file the child really writes, so `tree_clean` has something to see.
-    write: Option<PathBuf>,
-    /// Emit `n` extra write calls, for the cap case.
-    bulk_writes: usize,
+    /// Files the child REALLY writes. Since #1207 this is the only thing that
+    /// can reach `git_changed_paths`: a path the child merely claimed is invisible
+    /// to git, which is the whole point of deriving the list from git.
+    writes: Vec<PathBuf>,
 }
 
 impl FakeRunner {
     fn new(calls: Vec<Call>) -> Self {
         Self {
             calls,
-            write: None,
-            bulk_writes: 0,
+            writes: Vec::new(),
         }
     }
 
     fn writing(mut self, path: PathBuf) -> Self {
-        self.write = Some(path);
+        self.writes.push(path);
         self
     }
 
-    fn bulk_writes(mut self, n: usize) -> Self {
-        self.bulk_writes = n;
+    /// Write `n` real files under `dir`, for the cap case.
+    fn bulk_writes(mut self, dir: PathBuf, n: usize) -> Self {
+        for i in 0..n {
+            self.writes.push(dir.join(format!("bulk/f{i}.rs")));
+        }
         self
     }
 }
@@ -172,16 +175,13 @@ impl ChildRunner for FakeRunner {
                 },
             );
         };
-        for call in &self.calls {
-            match call {
-                Call::Wrote(path) => emit("write_file", json!({ "path": path })),
-                Call::Ran(command) => emit("bash", json!({ "command": command })),
+        for Call::Ran(command) in &self.calls {
+            emit("bash", json!({ "command": command }));
+        }
+        for path in &self.writes {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).expect("the child's parent dir");
             }
-        }
-        for i in 0..self.bulk_writes {
-            emit("write_file", json!({ "path": format!("src/bulk{i}.rs") }));
-        }
-        if let Some(path) = self.write.as_ref() {
             std::fs::write(path, "written by the child\n").expect("the child writes");
         }
         Ok(ChildTurnOutcome {
@@ -309,12 +309,13 @@ fn evidence_of(agent_id: &str) -> crate::brain::agent::service::work_status::Chi
         .expect("the round stamped its evidence")
 }
 
-/// #1205 case 1: a spawn-path child that writes a file leaves it on its record,
-/// together with the git facts from its own directory.
+/// #1205 case 1: a spawn-path child that changes a file has that file on its
+/// record, together with the git facts from its own directory.
 ///
-/// Before this, the harness had every one of these facts in hand and wrote only
-/// prose, so a parent had to re-derive them — measured at ~40 tool calls on the
-/// child that built #1204.
+/// #1207 is why the only tool call here is a SHELL command. The old tool-call
+/// sink recorded nothing for `cat > out.rs`, because `bash` is not a write
+/// tool — the file was written and the record said the child touched nothing.
+/// Git judges the result, so the file is on the record whichever tool made it.
 #[tokio::test]
 async fn a_spawn_path_child_records_what_it_did_and_where_it_did_it() {
     let home = temp_home("spawn");
@@ -328,11 +329,8 @@ async fn a_spawn_path_child_records_what_it_did_and_where_it_did_it() {
         run_child_run(
             rig.manager.clone(),
             rig.created(
-                FakeRunner::new(vec![
-                    Call::Wrote(target.display().to_string()),
-                    Call::Ran("cargo test --lib"),
-                ])
-                .writing(target.clone()),
+                FakeRunner::new(vec![Call::Ran("cat > out.rs <<'EOF' ... EOF")])
+                    .writing(target.clone()),
                 Some(repo.clone()),
             ),
         )
@@ -340,9 +338,10 @@ async fn a_spawn_path_child_records_what_it_did_and_where_it_did_it() {
 
         let evidence = evidence_of(&agent_id);
         assert_eq!(
-            evidence.files_written,
-            vec![target.display().to_string()],
-            "the write tool's path is an observation the harness already had"
+            evidence.git_changed_paths,
+            vec!["out.rs".to_string()],
+            "a file written by a SHELL command is on the record: git judges the \
+             result, not the tool call that produced it"
         );
         assert_eq!(
             evidence.head_sha.as_deref(),
@@ -423,6 +422,16 @@ async fn a_resumed_child_records_the_commits_its_base_defines() {
             "git log <base>..HEAD is exactly the child's own work, subject included"
         );
         assert_eq!(evidence.head_sha.as_deref(), Some(committed.as_str()));
+        assert_eq!(
+            evidence.git_changed_paths,
+            vec!["child.rs".to_string()],
+            "the committed half of the file list comes from the same range"
+        );
+        assert_eq!(
+            evidence.tree_clean,
+            Some(true),
+            "every change was committed, so nothing is left dirty"
+        );
 
         // #1206: the tree held a commit, so the settle KEEPS it — and says so.
         assert!(tree.path.is_dir(), "a tree with work is never discarded");
@@ -431,14 +440,20 @@ async fn a_resumed_child_records_the_commits_its_base_defines() {
 }
 
 /// #1205 case 3: a resume whose recorded tree is gone passes no directory, and
-/// the git fields stay ABSENT.
+/// the record carries NO evidence at all.
 ///
 /// This is the case that pins step 4's refusal to fall back to
 /// `std::env::current_dir()`: the daemon's cwd on this box is a peer lane's
 /// checkout, so a fallback would stamp another lane's `head_sha` on this child's
 /// record — a fabricated observation, worse than an absent one.
+///
+/// #1207 sharpened the assertion rather than weakening it. With the tool sink
+/// gone there is no second source, so "nowhere to look" now means the record
+/// holds no evidence OBJECT: the run loop stamps nothing rather than an empty
+/// `{}`. A fallback would be immediately visible as a `Some` carrying a
+/// `head_sha` from this process's own checkout, so the absence is the proof.
 #[tokio::test]
-async fn a_resume_with_no_directory_records_events_but_no_git_facts() {
+async fn a_resume_with_no_directory_stamps_no_evidence_at_all() {
     let home = temp_home("no-cwd");
     with_home_override_async(home.clone(), async {
         let _iso = isolate(&home);
@@ -449,7 +464,7 @@ async fn a_resume_with_no_directory_records_events_but_no_git_facts() {
         run_child_run(
             rig.manager.clone(),
             rig.resumed(
-                FakeRunner::new(vec![Call::Wrote("src/half.rs".to_string())]),
+                FakeRunner::new(vec![Call::Ran("cat > src/half.rs <<'EOF' ... EOF")]),
                 None,
                 None,
                 CancellationToken::new(),
@@ -457,21 +472,20 @@ async fn a_resume_with_no_directory_records_events_but_no_git_facts() {
         )
         .await;
 
-        let evidence = evidence_of(&agent_id);
+        let after = WorkStatus::read(&agent_id).expect("the record is still on disk");
         assert_eq!(
-            evidence.files_written,
-            vec!["src/half.rs".to_string()],
-            "the event half still works without a directory"
+            after.state,
+            WorkState::Completed,
+            "the round itself finished normally — only the observation is absent"
         );
-        assert_eq!(
-            evidence.head_sha, None,
-            "nothing was asked, so nothing is claimed — NOT the daemon's own HEAD"
+        let finish = after
+            .finish
+            .expect("a terminal record carries a finish stamp");
+        assert!(
+            finish.evidence.is_none(),
+            "nothing was observed and nowhere to look, so the record claims \
+             nothing — NOT the daemon's own HEAD"
         );
-        assert_eq!(
-            evidence.tree_clean, None,
-            "an unreadable tree is not a clean one"
-        );
-        assert!(evidence.commits.is_empty());
     })
     .await;
 }
@@ -568,6 +582,9 @@ async fn a_stopped_child_stamps_evidence_and_pushes_nothing() {
         let agent_id = format!("resumed-{}", Uuid::new_v4());
         let rig = Rig::new(&agent_id, true);
         rig.seed();
+        // A real directory, because since #1207 the file list is git's report
+        // and a directory git cannot be asked about yields nothing to assert.
+        let dir = repo("stopped-child");
 
         let cancel = CancellationToken::new();
         cancel.cancel();
@@ -575,9 +592,10 @@ async fn a_stopped_child_stamps_evidence_and_pushes_nothing() {
         run_child_run(
             rig.manager.clone(),
             rig.resumed(
-                FakeRunner::new(vec![Call::Wrote("src/half.rs".to_string())]),
+                FakeRunner::new(vec![Call::Ran("cat > half.rs <<'EOF' ... EOF")])
+                    .writing(dir.join("half.rs")),
                 None,
-                None,
+                Some(dir.clone()),
                 cancel,
             ),
         )
@@ -591,9 +609,9 @@ async fn a_stopped_child_stamps_evidence_and_pushes_nothing() {
         );
         let evidence = evidence_of(&agent_id);
         assert_eq!(
-            evidence.files_written,
-            vec!["src/half.rs".to_string()],
-            "the harness saw the write even though the round was abandoned"
+            evidence.git_changed_paths,
+            vec!["half.rs".to_string()],
+            "git saw the file the child left behind, even though the round was abandoned"
         );
         assert_eq!(
             after.finish.as_ref().and_then(|f| f.output_full.as_deref()),
@@ -622,6 +640,7 @@ async fn a_cut_off_child_stamps_evidence_and_records_interrupted() {
         let agent_id = format!("resumed-{}", Uuid::new_v4());
         let rig = Rig::new(&agent_id, true);
         rig.seed();
+        let dir = repo("cutoff-child");
 
         // The drain's order: raise the flag BEFORE cancelling, or a cut is
         // indistinguishable from a deliberate stop (#481).
@@ -632,12 +651,9 @@ async fn a_cut_off_child_stamps_evidence_and_records_interrupted() {
         run_child_run(
             rig.manager.clone(),
             rig.resumed(
-                FakeRunner::new(vec![
-                    Call::Wrote("src/half.rs".to_string()),
-                    Call::Ran("cargo build"),
-                ]),
+                FakeRunner::new(vec![Call::Ran("cargo build")]).writing(dir.join("half.rs")),
                 None,
-                None,
+                Some(dir.clone()),
                 cancel,
             ),
         )
@@ -657,9 +673,9 @@ async fn a_cut_off_child_stamps_evidence_and_records_interrupted() {
             "a cut-off child still carries a finish stamp, which is what boot recovery reads"
         );
         assert_eq!(
-            evidence_of(&agent_id).files_written,
-            vec!["src/half.rs".to_string()],
-            "the harness saw the write even though the process died under the child"
+            evidence_of(&agent_id).git_changed_paths,
+            vec!["half.rs".to_string()],
+            "the file the child left is on the record even though the process died"
         );
 
         shutdown::reset_for_test();
@@ -672,6 +688,10 @@ async fn a_cut_off_child_stamps_evidence_and_records_interrupted() {
 /// A chatty child must not be able to grow its own record without bound, and a
 /// reader must never mistake a capped list for the whole round — which is what
 /// `truncated` is for.
+///
+/// Since #1207 the input is 250 files that really exist, not 250 tool events:
+/// git reports what is there, so this is the cap on the list a parent would
+/// actually have been handed.
 #[tokio::test]
 async fn a_chatty_child_is_capped_and_marked_truncated() {
     let home = temp_home("caps");
@@ -680,15 +700,20 @@ async fn a_chatty_child_is_capped_and_marked_truncated() {
         let agent_id = format!("spawned-{}", Uuid::new_v4());
         let rig = Rig::new(&agent_id, true);
 
+        let dir = repo("caps");
+
         run_child_run(
             rig.manager.clone(),
-            rig.created(FakeRunner::new(vec![]).bulk_writes(250), None),
+            rig.created(
+                FakeRunner::new(vec![]).bulk_writes(dir.clone(), 250),
+                Some(dir),
+            ),
         )
         .await;
 
         let evidence = evidence_of(&agent_id);
         assert_eq!(
-            evidence.files_written.len(),
+            evidence.git_changed_paths.len(),
             200,
             "the list is capped, not the round"
         );
