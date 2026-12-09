@@ -189,14 +189,19 @@ fn test_go_tier_buttons_carry_their_option_number() {
     // pairing with the `1. <label>` body line while giving immediate context on the button.
     // Callback data still carries the absolute index. n=1 folds to the single `Go!` button.
     let token = "ab12cd34";
-    let html = suggestion_rows_rich_html(&styled_opts(&["Ship it", &"x".repeat(30)]), token);
+    // #1209: this label must EXCEED the Column tier's solo budget, or the set
+    // never folds and there is no numbered-button arm to assert. It was a bare
+    // 30 before the recalibration — exactly `SINGLE_BUTTON_MAX_UNITS`, which
+    // now fits Column, so the fixture silently stopped testing the fold.
+    let long = "x".repeat(SINGLE_BUTTON_MAX_UNITS + 1);
+    let html = suggestion_rows_rich_html(&styled_opts(&["Ship it", &long]), token);
     assert!(
         html.contains(&format!(
             ">{}</tg-button>",
             go_button_label(1, "Ship it", false)
         )) && html.contains(&format!(
             ">{}</tg-button>",
-            go_button_label(2, &"x".repeat(30), false)
+            go_button_label(2, &long, false)
         )),
         "one numbered button per option: {html}"
     );
