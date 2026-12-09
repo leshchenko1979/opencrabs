@@ -113,7 +113,16 @@ fn manual_compaction_drains_retry_notices() {
     let manual = SRC
         .find("if is_manual_compact {")
         .expect("manual compact branch present");
-    let window = &SRC[manual..manual + 900];
+    // Bounded by the NEXT statement of the branch, not a fixed byte count: a
+    // fixed window stops covering the drain the moment anyone adds a line
+    // above it, and then goes red for a reason that has nothing to do with the
+    // property it pins. #1210 added three comment lines to the `compact_context`
+    // call and did exactly that.
+    let rest = &SRC[manual..];
+    let end = rest
+        .find("match compacted {")
+        .expect("the branch handles the outcome after draining");
+    let window = &rest[..end];
     assert!(
         window.contains("emit_retry_notices("),
         "manual /compact must drain the summariser's retry notices"
