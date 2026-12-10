@@ -251,7 +251,7 @@ source lib/common.sh
 }
 
 /// The version contract for bash (#1094): extraction ADDS rows and makes no
-/// stored row wrong, so `GRAPH_SEMANTICS_VERSION` must stay at 4.
+/// stored row wrong, so bash owes no bump of its own.
 ///
 /// This is the mechanism, not a preference. Before #1094 `Language::for_path`
 /// returned `None` for `.sh`/`.bash`/extensionless, so no bash file was ever
@@ -260,8 +260,16 @@ source lib/common.sh
 /// `graph_semantics_version(key) != Some(GRAPH_SEMANTICS_VERSION)`, and
 /// `None != Some(4)` is already true, so every bash file re-extracts on the
 /// first pass that reads it WITHOUT a bump. The Rust, Python and markdown
-/// walks are byte-identical to the tree this branched from, so a bump would
-/// re-extract the whole already-stamped corpus to rewrite byte-identical rows.
+/// walks were byte-identical to the tree this branched from, so a bump for
+/// bash's sake would have re-extracted the whole already-stamped corpus to
+/// rewrite byte-identical rows.
+///
+/// The constant is now 5, and the bump is #1216's, not bash's: the Rust walk
+/// gained a `macro_invocation` arm, which CHANGES the rows an already-stamped
+/// `.rs` file stores (calls inside `format!`/`assert_eq!`/`vec!` gain edges
+/// they never had) — the #1074 case, not this one. Bash's own claim is
+/// unchanged: it entered at 4 because its stamp was `None`, and it would enter
+/// at any version for the same reason.
 ///
 /// Pinned as a compile-time assertion, matching the #1074 test's style: raising
 /// the constant for a reason that does not change what an already-stamped file
@@ -270,10 +278,11 @@ source lib/common.sh
 fn test_bash_does_not_bump_graph_semantics_version() {
     const {
         assert!(
-            GRAPH_SEMANTICS_VERSION == 4,
-            "#1094 (bash) adds rows and makes no stored row wrong; a bump forces \
-             a whole-corpus re-extract for byte-identical output. Bump only when \
-             an already-stamped file's rows actually change."
+            GRAPH_SEMANTICS_VERSION == 5,
+            "#1094 (bash) adds rows and makes no stored row wrong, so bash owes \
+             no bump; 5 is #1216's Rust macro-invocation change, which does make \
+             already-stamped .rs rows wrong. Bump only when an already-stamped \
+             file's rows actually change."
         )
     };
 }

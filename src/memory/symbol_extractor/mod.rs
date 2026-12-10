@@ -14,7 +14,9 @@
 //!   and [`is_parseable_source`] (the one predicate the indexing gates read).
 //! - [`extractor`] — [`SymbolExtractor`]: parser ownership and the
 //!   suffix/shebang → grammar dispatch.
-//! - [`rust`] — the Rust node-kind walk (`.rs`).
+//! - [`rust`] — the Rust node-kind walk (`.rs`). Since #1216 it also re-enters
+//!   a macro invocation's `token_tree`, so calls written inside `format!`,
+//!   `assert_eq!`, `println!` or `vec!` produce edges instead of vanishing.
 //! - [`python`] — the Python node-kind walk (`.py`, #1073).
 //! - [`markdown`] — the markdown reference walk (`.md`, #1074): heading
 //!   symbols plus link and backtick-mention edges. No call edges exist in
