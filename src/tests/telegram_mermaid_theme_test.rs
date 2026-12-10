@@ -562,7 +562,7 @@ fn payload_theme_variables_match_the_style_palette() {
 #[test]
 fn payload_tracks_the_source_and_is_base64url() {
     let style = MermaidStyle::from_values("dark", "#282d37");
-    let plain = |s: &str| base64url(style.payload_json(s));
+    let plain = |s: &str| base64url(&style.payload_json(s));
     assert_ne!(plain("A-->B;"), plain("A-->C;"));
     let p = plain("graph TD;\nA-->B;");
     assert!(
@@ -763,7 +763,7 @@ fn short_source_keeps_the_plain_payload_byte_for_byte() {
     let style = pinned_style();
     assert_eq!(
         style.payload_for_url("A-->B;"),
-        base64url(style.payload_json("A-->B;"))
+        base64url(&style.payload_json("A-->B;"))
     );
     assert!(!style.payload_for_url("A-->B;").starts_with("pako:"));
 }
@@ -772,7 +772,7 @@ fn short_source_keeps_the_plain_payload_byte_for_byte() {
 fn long_source_switches_to_a_shorter_pako_payload() {
     let style = pinned_style();
     let src = long_source();
-    let plain = base64url(style.payload_json(&src));
+    let plain = base64url(&style.payload_json(&src));
     let compressed = style.payload_for_url(&src);
     assert!(
         plain.len() > 5_000,
