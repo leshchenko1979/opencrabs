@@ -294,3 +294,239 @@ fn the_fold_lands_after_the_folded_final_reclaims() {
         "the narration fold runs BEFORE the folded-final reclaim — it could be popped as the answer"
     );
 }
+
+// ─── the trace arm: the measured row that the share guard refused ───
+
+/// The stored content of `channel_messages` id
+/// `a12d4258-c201-46a8-a74f-0ec39249ecad` (1999 chars, 19 paragraphs, Telegram
+/// message 124217), reproduced verbatim.
+///
+/// This is the row the share guard refused in production. Its narration run is
+/// paragraphs 1..10 and its answer is 11..19, so the run is 425 chars against
+/// the answer's 1572 — 21.3% by weight, under the 34% floor — while being 10
+/// paragraphs against 9, 52.6% by count. That split is exactly why a single
+/// weight threshold is the wrong instrument and why the fix is not a constant
+/// swap.
+///
+/// The six `<>` shells the owner saw are paragraphs 2–7 and 9, i.e. INSIDE the
+/// run, so the fold sweeps them out of the answer along with the progress notes.
+const MEASURED_ROW_1222: &str = "\
+<<bip>> Two claims land on my own records — toolsmith says my `oc-gate` finding is already remediated, which would make my #338 comment stale. Verifying both plus the trunk before I answer.
+
+<>
+
+<>
+
+<>
+
+<>
+
+<>
+
+<>
+
+<<bip>> Trunk is clean and the `oc-gate` claim holds — but my #338 comment is now stale, and that's mine to correct.
+
+<>
+
+<<bip>> Both claims verified on the code, and one of them makes a comment of mine stale.
+
+## Verified
+
+**Toolsmith's `oc-gate` remediation is real.** `:3322` now extracts the wall per job from the annotation stream (`exceeded the maximum execution time of <N>m`), populated into `CANCEL_BUDGET` and consumed at `:3372/:3377`. The flat `sort -n | tail -1` survives only in a heredoc fixture (`:486`) and the comment documenting what replaced it (`:3282`) — neither drives classification. My false-negative table is no longer reachable: HQ's 60→90 bump can't poison a budget that is read per job.
+
+**`#369` is open and assigned**, carrying both facets — no arm-time refusal (the `:792` probe only runs at LEG5) and `shipchain_ensure_detached`'s advice printing `systemd-run --user --scope`, which a system-unit chain cannot run. My read of the old `:2155` is confirmed at its new home in the detach block.
+
+**HQ's locator banner landed** (`89857686b`), and their rule-6 sharpening is the right shape — the clause covered a candidate cause differing between arms, not an unexplained field pair, so the gap was real.
+
+## Corrected
+
+My #338 comment asserted a live cross-surface regression. It was correct when filed and it is now fixed — so the comment needs the resolution line, or the next reader chases a defect that no longer exists. Posting that.
+
+## Trunk
+
+`deployed.sha` == `origin/main`, no chain in flight, no delta. Nothing to ship.
+
+**What now** — nothing blocked on you. `#363`'s `oc-ship` cluster (items 20–27) is my surface but HQ explicitly did not assign it; I'll take it when toolsmith routes it rather than racing their fix child on the same files.";
+
+#[test]
+fn the_measured_stored_row_folds_despite_the_share_floor() {
+    // The regression this fix exists for: the row is 21.3% narration by WEIGHT,
+    // so the share arm refuses it, and every structural guard passes.
+    let (narration, answer) = split_leading_narration(MEASURED_ROW_1222)
+        .expect("the measured stored row must fold — it is the shape the splitter exists for");
+    assert!(
+        narration.contains("Two claims land on my own records"),
+        "the narration half lost the opening progress note: {narration:?}"
+    );
+    assert!(
+        narration.contains("Both claims verified on the code"),
+        "the narration run must extend to the last progress note: {narration:?}"
+    );
+    assert!(
+        answer.starts_with("## Verified"),
+        "the answer must open on its heading, got {answer:?}"
+    );
+    assert!(
+        !answer.contains("<<bip>>"),
+        "progress notes leaked into the answer half: {answer:?}"
+    );
+}
+
+#[test]
+fn the_measured_row_sheds_every_empty_shell_from_the_answer() {
+    // The user-visible symptom. `<>` is what the model emitted where a rich
+    // block would have gone; six of them shipped inside the answer. They sit in
+    // the narration run, so the fold must take all of them.
+    let (narration, answer) =
+        split_leading_narration(MEASURED_ROW_1222).expect("the measured row must fold");
+    assert!(
+        !answer.contains("<>"),
+        "an empty shell survived into the delivered answer: {answer:?}"
+    );
+    assert_eq!(
+        narration.matches("<>").count(),
+        7,
+        "all seven shells belong to the narration run: {narration:?}"
+    );
+}
+
+#[test]
+fn the_measured_row_split_still_loses_no_characters() {
+    // MOVE, never DELETE (#760) — the trace arm must not be a licence to drop
+    // the trace.
+    let (narration, answer) =
+        split_leading_narration(MEASURED_ROW_1222).expect("the measured row must fold");
+    let squeezed = |s: &str| s.split_whitespace().collect::<String>();
+    assert_eq!(
+        squeezed(&format!("{narration}{answer}")),
+        squeezed(MEASURED_ROW_1222),
+        "the trace arm dropped or duplicated characters"
+    );
+}
+
+// ─── the trace arm must not swallow a legitimate intro-before-heading ───
+
+/// A three-paragraph prose intro that ARGUES, then a three-section report.
+///
+/// This is the shape the parent's risk question names: a legitimate answer whose
+/// opening prose runs several paragraphs before its first heading. It clears the
+/// run floor (3), opens on an ATX heading with three sections, and its run is
+/// 48.6% of the message — so every guard except DENSITY admits it. Its intro
+/// paragraphs are as long as the report's (ratio 191%), which is what refuses it.
+const INTRO_PROSE_THEN_REPORT: &str = "\
+The cache race was the first thing I looked at, and it turned out to be a read-modify-write window that opens whenever two writers land inside the same eviction sweep.
+
+The timeout handling was already correct, so I left it alone rather than churning a file that did not need the change and would only add review surface.
+
+The retry storm was the third issue and the one that actually caused the incident, because a transient provider error retried at full rate.
+
+## Evidence
+
+The cache now takes a write lock across the eviction sweep, so a reader cannot observe a half-evicted table.
+
+## Retry
+
+The retry path carries a capped exponential backoff, seeded from the provider's retry-after header.
+
+## Logging
+
+The gap is closed at the sweep boundary, so the next occurrence leaves a trace.";
+
+#[test]
+fn an_intro_that_argues_before_its_heading_is_not_folded() {
+    // THE RISK, asserted. A paragraph-count share would fold this at 48.6%; the
+    // density leg refuses it because its intro paragraphs are report-weight, not
+    // progress-note-weight.
+    assert!(
+        split_leading_narration(INTRO_PROSE_THEN_REPORT).is_none(),
+        "a legitimate prose intro before a headed report was folded into the \
+         collapsed block — the density leg is not doing its job"
+    );
+}
+
+#[test]
+fn a_report_that_does_not_outweigh_the_run_is_not_folded() {
+    // The dominance leg, isolated. Everything else admits this text: three
+    // narration-shaped paragraphs, an answer that opens on an ATX heading and
+    // carries two sections, and a density ratio well under the ceiling. What
+    // refuses it is that the report carries only 2.2x the run's characters,
+    // under the 2.5x floor — the deliverable is not clearly the message here.
+    let text = "\
+Two claims land on my records.
+
+The trunk reads clean.
+
+The finding still holds.
+
+## Verified
+
+The remediation is real and the code confirms it at the annotation stream.
+
+## Corrected
+
+The comment needs a resolution line so the next reader does not chase it.";
+    assert!(
+        split_leading_narration(text).is_none(),
+        "a report that does not out-weigh its preamble must not be folded: {text:?}"
+    );
+}
+
+#[test]
+fn a_single_section_answer_is_never_reached_by_the_trace_arm() {
+    // "Intro prose, then `## Details`" is the commonest legitimate shape. The
+    // trace arm needs two ATX sections precisely so this cannot be folded, and
+    // the share arm cannot reach it because the run is a small slice.
+    let text = "\
+Fixed the cache race.
+
+Handled the timeout.
+
+Added the backoff.
+
+## Details
+
+The cache now takes a write lock across the eviction sweep, so a reader cannot observe a half-evicted table. The retry path carries a capped exponential backoff seeded from the provider's retry-after header.";
+    assert!(
+        split_leading_narration(text).is_none(),
+        "a single-section answer must never be folded by the trace arm: {text:?}"
+    );
+}
+
+#[test]
+fn the_trace_arm_keeps_the_share_arm_behaviour() {
+    // The share arm is untouched, so every shape it folded before still folds.
+    // Pinned on the plain weight-dominant shape rather than on the constant.
+    let (narration, answer) = split_leading_narration(NARRATION_THEN_TABLE)
+        .expect("the weight-dominant shape must still split");
+    assert!(narration.contains("Let me check the logs"));
+    assert!(answer.contains("| 20 |"));
+}
+
+#[test]
+fn a_bullet_inside_the_run_does_not_blind_the_semantic_leg() {
+    // `is_narration_paragraph` admits `• ` and `3. ` (its furniture list names
+    // only `1. ` and `2. `), but `is_structural_line` treats them as structural
+    // and `prose_lead_in` stops there — so a single bullet can hide everything
+    // below it from the detector. `run_reads_as_trace` re-reads with the markers
+    // stripped, which makes `prose_lead_in` fall through to the whole run.
+    //
+    // The signal here sits BELOW the bullet, so only the de-furnished reading
+    // can see it.
+    let text = "\
+Two claims land on my own records.
+
+• trunk reads clean against origin/main
+
+Both claims verified on the code.
+
+| # | claim | verified |
+|---|---|---|
+| 20 | tip reads stale ref | yes |
+| 21 | receipt remedy | yes |
+| 22 | chain in flight | no |";
+    assert!(
+        split_leading_narration(text).is_some(),
+        "a bullet inside the run truncated the semantic window and blinded the split"
+    );
+}

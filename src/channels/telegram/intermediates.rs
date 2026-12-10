@@ -417,6 +417,166 @@ fn opens_answer_body(para: &str) -> bool {
 /// sentence", which is the whole distinction this predicate exists to draw.
 const NARRATION_MIN_SHARE_PCT: usize = 34;
 
+/// The trace arm's own floor: how few paragraphs can still be a TRACE (#1222).
+///
+/// The share arm above measures the run by WEIGHT, and that is the wrong
+/// instrument for the shape the defect was measured on. Progress notes are one
+/// short line each; a report's paragraphs carry argument and run three or four
+/// times longer. So ten paragraphs of trace can weigh a fifth of the message
+/// and still be a fifth of it only because every one of them is tiny —
+/// measured on stored row `a12d4258`: 10 paragraphs / 425 chars of trace
+/// against 9 paragraphs / 1572 chars of report, 21.3% by weight and 52.6% by
+/// paragraph count. The weight guard refuses it; the paragraph count alone
+/// would accept it, and would equally accept an answer whose opening prose
+/// runs several paragraphs before its first heading.
+///
+/// So the trace arm is not a second constant in the same inequality. It is a
+/// conjunction of four independent facts, none of which a legitimate
+/// intro-before-heading answer satisfies together (see [`NARRATION_TRACE_MAX_DENSITY_PCT`]
+/// for the one that does the real work).
+const NARRATION_TRACE_MIN_RUN: usize = 3;
+
+/// How many ATX sections the answer must carry before the trace arm fires
+/// (#1222).
+///
+/// The measured row's answer opens on `## Verified` and runs three sections
+/// (`Verified`, `Corrected`, `Trunk`). A report with a single heading is not
+/// enough: "intro prose, then `## Details`" is the common legitimate shape, and
+/// the trace arm must never take it.
+const NARRATION_TRACE_MIN_SECTIONS: usize = 2;
+
+/// How far the answer must out-weigh the narration run (percent) for the trace
+/// arm (#1222).
+///
+/// 250% = the answer carries at least two and a half times the run's
+/// characters. The measured row sits at 370%. This is the leg that says "the
+/// deliverable is the message and the trace is its preamble", as opposed to the
+/// share arm's "the trace is most of the message".
+const NARRATION_TRACE_ANSWER_DOMINANCE_PCT: usize = 250;
+
+/// How LIGHT a narration paragraph must be, relative to an answer paragraph,
+/// before the trace arm may fire (#1222). THE LOAD-BEARING LEG.
+///
+/// This is what separates a trace from a lede, and it is a different question
+/// from "how much of the message is the run". A turn's progress note is a
+/// one-line status ("Both claims verified on the code, and one of them makes a
+/// comment of mine stale." — 88 chars). Report prose is a paragraph that
+/// carries an argument (the measured row's answer paragraphs average 173
+/// chars). Measured density on the real row: 40.7 / 172.9 = 24%.
+///
+/// A legitimate answer that opens with several paragraphs of prose before its
+/// first heading INVERTS this ratio: its intro paragraphs are as long as, or
+/// longer than, the report paragraphs that follow. Measured on the adversarial
+/// fixtures in `telegram_narration_routing_test`: a three-paragraph prose intro
+/// before a three-section report runs at 191%, and a shorter one at 152%. Both
+/// are far above this ceiling, so neither is ever folded, whatever its
+/// paragraph count or its share of the message.
+const NARRATION_TRACE_MAX_DENSITY_PCT: usize = 60;
+
+/// Mean character count of the non-empty `\n\n`-separated paragraphs of `text`.
+///
+/// Returns 0 for text with no paragraphs, which the callers treat as "cannot
+/// measure" and refuse rather than guess.
+fn mean_paragraph_chars(text: &str) -> usize {
+    let mut total = 0usize;
+    let mut count = 0usize;
+    for para in text.split("\n\n") {
+        let t = para.trim();
+        if t.is_empty() {
+            continue;
+        }
+        total += t.chars().count();
+        count += 1;
+    }
+    if count == 0 { 0 } else { total / count }
+}
+
+/// How many ATX headings (`#` … `######` followed by a space) does `text` carry?
+///
+/// Deliberately its own count rather than [`super::rich::is_atx_heading`]'s
+/// per-line predicate, because the trace arm needs a NUMBER: one heading is the
+/// "intro then `## Details`" shape, two or more is a report with structure.
+fn count_atx_headings(text: &str) -> usize {
+    text.lines()
+        .filter(|line| super::rich::is_atx_heading(line.trim_start()))
+        .count()
+}
+
+/// Does the answer half stand on its own as a multi-section report (#1222)?
+///
+/// The second leg of the trace arm. A run of progress notes ends where the
+/// report's body begins, and a report has SECTIONS — the measured row opens on
+/// `## Verified` and continues through `## Corrected` and `## Trunk`. An answer
+/// with one heading, or none, does not qualify: the trace arm's premise is that
+/// everything above the first heading was said on the way to the report, and a
+/// single-section answer cannot distinguish that premise from a lede.
+fn answer_is_multisection_report(answer: &str) -> bool {
+    let t = answer.trim();
+    if t.is_empty() || !super::rich::is_atx_heading(t.lines().next().unwrap_or("").trim_start()) {
+        return false;
+    }
+    count_atx_headings(t) >= NARRATION_TRACE_MIN_SECTIONS
+}
+
+/// Does the recombined narration run read as a turn's trace (#1222)?
+///
+/// The semantic leg, and it must speak for the WHOLE run, not just its lead.
+/// The detector windows to `prose_lead_in` + `prose_tail`, and `prose_lead_in`
+/// stops at the first STRUCTURAL line — a `• bullet`, a `3. note`, a table row.
+/// Those pass [`is_narration_paragraph`] (its furniture list names only `1. `
+/// and `2. `), so a run can legally contain one, and the lead window would then
+/// cover only the paragraphs above it while reporting a verdict as though it
+/// had read the run.
+///
+/// Two readings, either of which confirms the trace:
+///
+/// 1. the run as-is, which is the original call and keeps every turn it already
+///    folded behaving identically;
+/// 2. the run with its list markers removed, so no line is structural,
+///    `prose_lead_in` falls through to the entire text (measured: a 27-line run
+///    with no structural line yields a lead of the whole 451 chars) and every
+///    paragraph is examined.
+///
+/// Reading 2 is additive — it can only ever ADD a confirmation, never remove
+/// one, so no shape that split before stops splitting. It is not a weakening:
+/// the detector still has to recognise the text as a trace, and both readings
+/// are the same instrument over the same words.
+fn run_reads_as_trace(narration: &str) -> bool {
+    use crate::brain::agent::service::phantom::has_phantom_tool_intent_no_tools;
+    if has_phantom_tool_intent_no_tools(narration) {
+        return true;
+    }
+    let de_furnished = narration
+        .lines()
+        .map(strip_list_marker)
+        .collect::<Vec<_>>()
+        .join("\n");
+    de_furnished != narration && has_phantom_tool_intent_no_tools(&de_furnished)
+}
+
+/// Drop a leading bullet or numbered-list marker from `line`.
+///
+/// Only the markers [`is_narration_paragraph`] would admit are relevant, and
+/// only their PRESENCE matters here — the point is to make `is_structural_line`
+/// stop recognising the line, so the semantic window cannot be cut short by a
+/// marker that the splitter itself considers narration.
+fn strip_list_marker(line: &str) -> &str {
+    let t = line.trim_start();
+    for marker in ["• ", "- ", "* ", "+ "] {
+        if let Some(rest) = t.strip_prefix(marker) {
+            return rest;
+        }
+    }
+    // `12. text` / `3. text` — digits then `. `, matching is_structural_line.
+    let digits = t.chars().take_while(char::is_ascii_digit).count();
+    if digits > 0
+        && let Some(rest) = t[digits..].strip_prefix(". ")
+    {
+        return rest;
+    }
+    line
+}
+
 /// Split a final answer into its leading narration run and the substantive
 /// answer that follows (#1222).
 ///
@@ -429,17 +589,28 @@ const NARRATION_MIN_SHARE_PCT: usize = 34;
 /// narration the collapsed block exists to absorb (#300) reached the reader as
 /// the answer.
 ///
-/// This returns `Some((narration, answer))` only when ALL of these hold:
+/// This returns `Some((narration, answer))` only when the structural gates hold
+/// — a leading run of at least [`NARRATION_MIN_RUN`] narration-SHAPED
+/// paragraphs (see [`is_narration_paragraph`] for why shape, not the phantom
+/// detector, decides candidacy), the paragraph that ends the run opening the
+/// answer's body ([`opens_answer_body`]), and the recombined run being
+/// recognised by the phantom detector ([`run_reads_as_trace`]) — AND one of two
+/// share readings:
 ///
-/// 1. a leading run of at least [`NARRATION_MIN_RUN`] narration-SHAPED
-///    paragraphs (see [`is_narration_paragraph`] for why shape, not the
-///    phantom detector, decides candidacy),
-/// 2. the paragraph that ends the run opens the answer's body
-///    ([`opens_answer_body`]) — without this, three short prose paragraphs are
-///    indistinguishable from three progress notes,
-/// 3. the recombined run is recognised by the phantom detector, which is the
-///    semantic confirmation that it really is a trace and not report prose,
-/// 4. the run carries at least [`NARRATION_MIN_SHARE_PCT`] of the message.
+/// * the run carries at least [`NARRATION_MIN_SHARE_PCT`] of the message by
+///   WEIGHT, or
+/// * the run is the deliverable's PREAMBLE: at least
+///   [`NARRATION_TRACE_MIN_RUN`] paragraphs, ending at a multi-section report,
+///   with the answer out-weighing it by
+///   [`NARRATION_TRACE_ANSWER_DOMINANCE_PCT`] and the run's paragraphs far
+///   lighter than the answer's ([`NARRATION_TRACE_MAX_DENSITY_PCT`]).
+///
+/// The second reading exists because weight alone is the wrong instrument for
+/// the shape this defect actually takes: progress notes are one short line
+/// each, so a ten-paragraph trace can be a fifth of the message by weight while
+/// being over half of it by paragraph count. See [`NARRATION_TRACE_MAX_DENSITY_PCT`]
+/// for why the density leg — not a paragraph-count swap of the share constant —
+/// is what keeps a legitimate intro-before-heading answer out of the fold.
 ///
 /// Both halves are returned — MOVE, never DELETE (#760, #928/#1009): the caller
 /// folds `narration` into the processing-log block and delivers `answer`, so the
@@ -449,8 +620,8 @@ const NARRATION_MIN_SHARE_PCT: usize = 34;
 /// `None` is the answer for every shape this must not touch: no narration run,
 /// a single leading paragraph, a run with nothing left to deliver (pure
 /// narration — the phantom path owns that text, not this splitter), a run that
-/// does not end at an answer body, or a run too small a share of the message to
-/// be a trace rather than a lede.
+/// does not end at an answer body, or a run that is neither most of the message
+/// nor a light preamble to a structured report.
 pub(crate) fn split_leading_narration(text: &str) -> Option<(String, String)> {
     // Invisible HTML comments are not content. A stored row carries
     // `<!-- phantom_blocked=1 -->` on its own first LINE (#1172), and delivery's
@@ -497,13 +668,77 @@ pub(crate) fn split_leading_narration(text: &str) -> Option<(String, String)> {
     // short paragraphs of the very turn this fixes, but it does recognise the
     // run once it is recombined. Without this leg the split would be purely
     // structural and would fold any report that opens on a short line.
-    if !crate::brain::agent::service::phantom::has_phantom_tool_intent_no_tools(&narration) {
+    //
+    // "The run as a whole" is load-bearing and the detector does NOT guarantee
+    // it by itself. `has_phantom_tool_intent_no_tools` windows to
+    // `prose_lead_in` + `prose_tail`, and `prose_lead_in` stops at the first
+    // STRUCTURAL line — `• bullet`, `3. note`, a table row. Those pass
+    // `is_narration_paragraph` (its furniture list carries only `1. ` and
+    // `2. `), so a run may legally contain one, and the lead window would then
+    // cover only the paragraphs above it while the verdict was reported as if
+    // it spoke for the whole run. Feeding the de-furnished copy as well closes
+    // that gap: with no structural line left, `prose_lead_in` falls through to
+    // the entire run (measured: a 27-line run with no structural line yields a
+    // lead of the whole 451 chars), so every paragraph is examined.
+    if !run_reads_as_trace(&narration) {
         return None;
     }
-    // Share guard: a run that is a small slice of a long answer is that
-    // answer's framing, not the turn's trace.
-    let total = narration.chars().count() + answer.chars().count();
-    if total == 0 || narration.chars().count() * 100 < total * NARRATION_MIN_SHARE_PCT {
+    // SHARE ARM — the run is most of the message by WEIGHT.
+    //
+    // Unchanged from the original design, and it keeps every turn it already
+    // folded: the measured #1222 turn of sixteen progress lines against one
+    // report paragraph, and any message where narration dominates outright.
+    let narration_chars = narration.chars().count();
+    let answer_chars = answer.chars().count();
+    let total = narration_chars + answer_chars;
+    if total == 0 {
+        return None;
+    }
+    if narration_chars * 100 >= total * NARRATION_MIN_SHARE_PCT {
+        return Some((narration, answer));
+    }
+    // TRACE ARM — the run is the deliverable's PREAMBLE (#1222 follow-up).
+    //
+    // The share arm measures the run by weight, and weight is the wrong
+    // instrument here: progress notes are one short line each, so a long trace
+    // can still be a small share of a message whose report paragraphs carry
+    // argument. Measured on stored row `a12d4258-c201-46a8-a74f-0ec39249ecad`:
+    // 10 paragraphs / 425 chars of trace against 9 paragraphs / 1572 chars of
+    // report — 21.3% by weight, which the share arm refuses, and 52.6% by
+    // paragraph count, which would accept it.
+    //
+    // Swapping the constant for a paragraph count would be the wrong fix: it
+    // would fold any answer whose opening prose runs several paragraphs before
+    // its first heading. So this arm is a CONJUNCTION, and the leg that does
+    // the work is density, not count. Four independent facts must hold:
+    //
+    //   1. the run is at least [`NARRATION_TRACE_MIN_RUN`] paragraphs — a long
+    //      preamble, not a two-line opener;
+    //   2. the answer OPENS on an ATX heading and carries at least
+    //      [`NARRATION_TRACE_MIN_SECTIONS`] of them — a structured report, not
+    //      "intro prose, then `## Details`";
+    //   3. the answer carries at least
+    //      [`NARRATION_TRACE_ANSWER_DOMINANCE_PCT`] of the run's characters —
+    //      the deliverable is the message and the trace is its preamble;
+    //   4. a narration paragraph is at most
+    //      [`NARRATION_TRACE_MAX_DENSITY_PCT`] of an answer paragraph's length.
+    //
+    // Leg 4 is what refuses the legitimate intro-before-heading answer, and it
+    // does so on a structural fact rather than a tuned constant: an intro that
+    // argues a point writes paragraphs the same length as the report's, so its
+    // ratio lands near or above 100% (measured 191% and 152% on the adversarial
+    // fixtures), while a progress note is a one-line status at 24% on the real
+    // row. The two shapes are separated by an order of magnitude, not by a
+    // threshold picked to fit one example.
+    if run < NARRATION_TRACE_MIN_RUN || !answer_is_multisection_report(&answer) {
+        return None;
+    }
+    if answer_chars * 100 < narration_chars * NARRATION_TRACE_ANSWER_DOMINANCE_PCT {
+        return None;
+    }
+    let run_mean = mean_paragraph_chars(&narration);
+    let answer_mean = mean_paragraph_chars(&answer);
+    if answer_mean == 0 || run_mean * 100 >= answer_mean * NARRATION_TRACE_MAX_DENSITY_PCT {
         return None;
     }
     Some((narration, answer))
