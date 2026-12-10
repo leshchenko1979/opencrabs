@@ -69,3 +69,83 @@ fn test_resolve_tool_path_absolute_passthrough() {
         std::path::PathBuf::from("/etc/hosts"),
     );
 }
+
+// ── #1223: a relative path miss names the base it resolved against ──────────
+//
+// The complaint behind the issue is that a miss said only "File not found:
+// /root/x/y.md". A model that wrote `y.md` cannot tell from that whether the
+// session base is what it assumed, so it re-emits the same path and misses
+// again. Naming the base is the fact that makes the miss self-correcting.
+
+#[test]
+fn base_miss_note_names_the_session_base_for_a_relative_path() {
+    let base = std::path::Path::new("/tmp");
+    let note = base_miss_note("y.md", base).expect("a relative miss must state its base");
+    assert!(
+        note.contains("/tmp"),
+        "the note must name the directory the path resolved against: {note}"
+    );
+    assert!(
+        note.contains("relative"),
+        "the note must say the request was relative, not absolute: {note}"
+    );
+}
+
+#[test]
+fn base_miss_note_is_silent_for_an_absolute_path() {
+    // The base played no part in an absolute request, so naming it would be
+    // noise that pushes the useful part of the error out of view.
+    assert_eq!(
+        base_miss_note("/etc/hosts", std::path::Path::new("/tmp")),
+        None
+    );
+    assert_eq!(
+        base_miss_note("~/notes.md", std::path::Path::new("/tmp")),
+        None,
+        "a tilde path resolves against home, not the session base"
+    );
+}
+
+#[test]
+fn base_miss_note_shouts_when_the_base_itself_is_missing() {
+    // A base that does not exist dooms EVERY relative path in the session, so
+    // the wording has to be about the base, not about this one file.
+    let note = base_miss_note("y.md", std::path::Path::new("/nonexistent-oc1223-base"))
+        .expect("a relative miss always has something to say");
+    assert!(
+        note.contains("/nonexistent-oc1223-base"),
+        "the missing base must be named: {note}"
+    );
+    assert!(
+        note.contains("EVERY relative path"),
+        "the note must say the failure is session-wide, not per-file: {note}"
+    );
+}
+
+#[test]
+fn a_relative_file_miss_carries_the_base_note_in_the_error() {
+    // End to end through the real validator: the message a tool hands the
+    // model must contain the base, not just the resolved absolute path.
+    let base = std::path::Path::new("/tmp");
+    let err = validate_file_path("oc1223-definitely-absent.md", base)
+        .expect_err("a nonexistent file must not validate");
+    assert!(err.contains("File not found"), "{err}");
+    assert!(
+        err.contains("resolved against the session working directory /tmp"),
+        "the tool error must name the base: {err}"
+    );
+}
+
+#[test]
+fn an_absolute_file_miss_does_not_mention_the_base() {
+    let err = validate_file_path(
+        "/nonexistent-oc1223/absent.md",
+        std::path::Path::new("/tmp"),
+    )
+    .expect_err("a nonexistent file must not validate");
+    assert!(err.contains("File not found"), "{err}");
+    assert!(
+        !err.contains("resolved against the session working directory"),
+        "an absolute miss must not blame the base: {err}"
+    );
+}

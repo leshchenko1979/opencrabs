@@ -623,6 +623,23 @@ pub struct AgentService {
     pub(super) session_working_dirs:
         std::sync::RwLock<HashMap<Uuid, Arc<std::sync::RwLock<std::path::PathBuf>>>>,
 
+    /// Sessions whose persisted `sessions.working_directory` has already been
+    /// read back from the DB in THIS process (#1223).
+    ///
+    /// The restore used to be gated on `session_working_dir_unset`, i.e. "no
+    /// handle yet". That reads as "the first turn", but a handle is created by
+    /// the first `get_working_directory_for_session` call, and the tool loop
+    /// reads this session's cwd to build the prompt and the Runtime Info line
+    /// well before it reaches the restore. So by the time the guard ran it was
+    /// always false and the restore never executed — the persisted directory
+    /// was ignored for the whole life of every channel session.
+    ///
+    /// A separate marker is the fix: it records the decision (the DB has been
+    /// consulted) rather than inferring it from a side effect (a handle exists),
+    /// so a read anywhere in the turn cannot disarm the restore, and a later
+    /// `/cd` in the same process still wins because the marker is claimed once.
+    pub(super) session_cwd_restored: std::sync::RwLock<HashSet<Uuid>>,
+
     /// Brain path (~/.opencrabs/) for loading brain files
     pub(super) brain_path: Option<std::path::PathBuf>,
 
@@ -932,6 +949,7 @@ impl AgentService {
             sudo_callback: None,
             ssh_callback: None,
             session_working_dirs: std::sync::RwLock::new(HashMap::new()),
+            session_cwd_restored: std::sync::RwLock::new(HashSet::new()),
             working_directory: Arc::new(std::sync::RwLock::new(crate::utils::cwd::launch_cwd())),
             brain_path: None,
             session_updated_tx: None,
@@ -1698,15 +1716,35 @@ impl AgentService {
 
     /// True when this session has no cwd handle yet, i.e. the next
     /// `working_dir_handle_for_session` call would seed it from the global
-    /// directory. Restore reads this to know whether the persisted
-    /// `sessions.working_directory` still has a say, so a `cd` made later in
-    /// the same process is never overwritten by a stale DB row.
+    /// directory.
+    ///
+    /// NOTE (#1223): this is NOT a valid "the restore has not run yet" test.
+    /// Any read of the session cwd — building the prompt, rendering the
+    /// Runtime Info line, a channel's pre-turn `progress_cwd` — creates the
+    /// handle as a side effect, so this returns false long before the restore
+    /// site is reached. The restore therefore gates on
+    /// [`Self::claim_session_cwd_restore`], which records the decision instead
+    /// of inferring it from a handle's existence.
     pub fn session_working_dir_unset(&self, session_id: Uuid) -> bool {
         !self
             .session_working_dirs
             .read()
             .expect("session_working_dirs lock poisoned")
             .contains_key(&session_id)
+    }
+
+    /// Claim this session's one chance, per process, to hydrate its cwd from
+    /// the persisted `sessions.working_directory` (#1223).
+    ///
+    /// Returns `true` for the caller that wins the claim and `false` for every
+    /// later call, so the DB is consulted exactly once per session per process
+    /// no matter how many times a turn is entered or how early some other
+    /// surface read the cwd.
+    pub fn claim_session_cwd_restore(&self, session_id: Uuid) -> bool {
+        self.session_cwd_restored
+            .write()
+            .expect("session_cwd_restored lock poisoned")
+            .insert(session_id)
     }
 
     /// Set ONLY this session's working directory, leaving the global untouched.
@@ -1716,6 +1754,10 @@ impl AgentService {
     /// Restoring a background chat's persisted directory must not do that: a
     /// Telegram group waking up in its own repo would otherwise drag the TUI
     /// and every other chat along with it.
+    ///
+    /// Two callers (#1223): the restore at turn entry, which writes back the
+    /// directory the session itself persisted, and any future per-session set
+    /// that must not touch the global.
     pub fn set_session_only_working_directory(&self, session_id: Uuid, path: std::path::PathBuf) {
         *self
             .working_dir_handle_for_session(session_id)

@@ -1384,6 +1384,36 @@ impl TelegramAgent {
                                     // Confirm directory — set as working dir
                                     let session_id = resolve_callback_session(&query, &state, &shared_session).await;
                                     if let Some(sid) = session_id {
+                                        // #1223: a cwd must be a directory that EXISTS
+                                        // right now. The picker browses the filesystem, so
+                                        // a stale browser state (or a directory removed
+                                        // between render and tap) could otherwise be written
+                                        // to the handle and to the DB, and the session would
+                                        // spend its life resolving every relative path
+                                        // against a path that cannot resolve anything.
+                                        if !std::path::Path::new(&current_path).is_dir() {
+                                            tracing::warn!(
+                                                session_id = %sid,
+                                                cwd = %current_path,
+                                                "refusing /cd to a path that is not an existing directory"
+                                            );
+                                            state.clear_dir_browser(chat_id, topic_id).await;
+                                            if let Some(msg) = &query.message {
+                                                super::edit_retry::edit_text_ui(
+                                                    bot.clone(),
+                                                    msg.chat().id,
+                                                    msg.id(),
+                                                    format!(
+                                                        "❌ Not a directory (any more):\n<code>{current_path}</code>\n\n\
+                                                         The working directory was left unchanged."
+                                                    ),
+                                                    true,
+                                                    Some(teloxide::types::InlineKeyboardMarkup::default()),
+                                                    "cd:here",
+                                                );
+                                            }
+                                            return ResponseResult::Ok(());
+                                        }
                                         // Move THIS chat's own cwd handle (#703). Writing the
                                         // global instead left the chat that ran /cd on its old
                                         // directory — its handle already existed — while every

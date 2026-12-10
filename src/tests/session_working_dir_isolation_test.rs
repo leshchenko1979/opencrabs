@@ -92,3 +92,92 @@ async fn untouched_session_falls_back_to_global() {
         PathBuf::from("/tmp/global-seed")
     );
 }
+
+// ── #1223: the restore claim must survive an early cwd READ ─────────────────
+//
+// The restore used to be gated on `session_working_dir_unset`, i.e. "no handle
+// yet". But `get_working_directory_for_session` CREATES the handle, and the
+// tool loop reads the session cwd to build the prompt and the Runtime Info
+// line long before it reached the restore. So the guard was always false by
+// then and the persisted `sessions.working_directory` was never applied —
+// every channel session silently resolved relative paths against the launch
+// directory while the DB claimed the user's pick.
+//
+// These pin the two properties that made the old guard wrong.
+
+/// A cwd READ creates the handle. That is the side effect that disarmed the
+/// old guard, and it is why the claim cannot be inferred from handle existence.
+#[tokio::test]
+async fn reading_the_session_cwd_creates_its_handle() {
+    let svc = make_service().await;
+    let sid = Uuid::new_v4();
+
+    assert!(
+        svc.session_working_dir_unset(sid),
+        "precondition: a fresh session has no handle"
+    );
+    let _ = svc.get_working_directory_for_session(sid);
+    assert!(
+        !svc.session_working_dir_unset(sid),
+        "a READ must be understood as creating the handle — this is exactly what \
+         made the old restore guard dead code"
+    );
+}
+
+/// The claim is once per session per process, and it does not care whether a
+/// handle already exists.
+#[tokio::test]
+async fn the_restore_claim_is_once_per_session_even_after_a_read() {
+    let svc = make_service().await;
+    let sid = Uuid::new_v4();
+
+    // A surface reads the cwd before any turn entry: a channel's progress
+    // callback, the prompt builder, the Runtime Info line. This is the order
+    // that broke the old guard.
+    let _ = svc.get_working_directory_for_session(sid);
+
+    assert!(
+        svc.claim_session_cwd_restore(sid),
+        "the restore must still be claimable after an earlier read"
+    );
+    assert!(
+        !svc.claim_session_cwd_restore(sid),
+        "a second turn in the same process must not re-read the DB over a /cd \
+         the user has since made"
+    );
+}
+
+/// Claims are per session: one session's restore must not spend another's.
+#[tokio::test]
+async fn the_restore_claim_is_scoped_to_one_session() {
+    let svc = make_service().await;
+    let a = Uuid::new_v4();
+    let b = Uuid::new_v4();
+
+    assert!(svc.claim_session_cwd_restore(a));
+    assert!(
+        svc.claim_session_cwd_restore(b),
+        "session b's restore is independent of session a's"
+    );
+}
+
+/// Hydrating from the DB must not move the global seed — a channel chat waking
+/// up in its own repo cannot drag the TUI along with it (#703, #1223).
+#[tokio::test]
+async fn hydrating_a_session_cwd_leaves_the_global_alone() {
+    let svc = make_service().await;
+    svc.set_working_directory(PathBuf::from("/tmp/global-seed-1223"));
+    let sid = Uuid::new_v4();
+
+    svc.set_session_only_working_directory(sid, PathBuf::from("/tmp/restored-1223"));
+
+    assert_eq!(
+        svc.get_working_directory_for_session(sid),
+        PathBuf::from("/tmp/restored-1223")
+    );
+    assert_eq!(
+        svc.get_working_directory(),
+        PathBuf::from("/tmp/global-seed-1223"),
+        "restoring one session's persisted cwd must not move the process global"
+    );
+}
