@@ -47,6 +47,14 @@ pub(crate) const MERMAID_INK_SVG_BASE: &str = "https://mermaid.ink/svg/";
 /// rung covers any realistic aspect ratio without a local redraw.
 const MERMAID_INK_CLAMP_WIDTH: &str = "width=1200";
 
+/// Longest plain-b64url payload [`MermaidStyle::payload_for_url`] will put in
+/// a URL before switching to the `pako:` form (#658). The source travels in
+/// the request line and mermaid.ink's front end refuses it past its limit
+/// with `414` — measured on 2026-12-10: a 5 420 B URL renders, an 8 284 B
+/// one is refused. The bound is set below the lowest known-good plus the
+/// base URL and query, so no plain URL built here can reach the wall.
+const MERMAID_INK_PLAIN_URL_MAX: usize = 5_000;
+
 /// The `surface_code` colour `auto` falls back to when the active theme has
 /// no RGB form (an index or named colour the terminal resolves itself).
 /// Matches `crate::tui::render::palette::SURFACE_CODE`, the `crab-dark`
@@ -188,24 +196,45 @@ impl MermaidStyle {
     /// dark palette. The rewrite is a pure function of `source`, so
     /// [`Self::cache_key`] needs no extra term for it.
     pub(crate) fn payload(&self, source: &str) -> String {
+        base64url(&self.payload_json(source))
+    }
+
+    /// The same payload, `pako:`-compressed when the plain form would bust
+    /// the renderer's request-line limit (#658): the source travels IN the
+    /// URL, and mermaid.ink's nginx answers a request line past ~8 KiB with
+    /// `414 Request-URI Too Large` — an nginx page, not a parse verdict.
+    /// Short diagrams keep their byte-identical plain URL, so nothing changes
+    /// for them; a long one compresses (measured: 8 284 B URL → 1 905 B) and
+    /// renders instead of failing.
+    pub(crate) fn payload_for_url(&self, source: &str) -> String {
+        let json = self.payload_json(source);
+        let plain = base64url(&json);
+        if plain.len() <= MERMAID_INK_PLAIN_URL_MAX {
+            plain
+        } else {
+            pako_payload(&json)
+        }
+    }
+
+    /// The styled JSON document the renderer decodes — the single source both
+    /// payload forms encode, so plain and compressed cannot drift apart.
+    fn payload_json(&self, source: &str) -> String {
         let p = &self.palette;
-        base64url(
-            &json!({
-                "code": with_contrast_fills(source),
-                "mermaid": {
-                    "theme": self.theme,
-                    "themeVariables": {
-                        "lineColor": p.line,
-                        "nodeBorder": p.node_border,
-                        "mainBkg": p.main_bkg,
-                        "clusterBkg": p.cluster_bkg,
-                        "clusterBorder": p.cluster_border,
-                        "textColor": p.text,
-                    },
+        json!({
+            "code": with_contrast_fills(source),
+            "mermaid": {
+                "theme": self.theme,
+                "themeVariables": {
+                    "lineColor": p.line,
+                    "nodeBorder": p.node_border,
+                    "mainBkg": p.main_bkg,
+                    "clusterBkg": p.cluster_bkg,
+                    "clusterBorder": p.cluster_border,
+                    "textColor": p.text,
                 },
-            })
-            .to_string(),
-        )
+            },
+        })
+        .to_string()
     }
 
     /// The render-cache key: every field that changes the rendered bytes, plus
@@ -628,6 +657,31 @@ pub(crate) fn base64url(input: &str) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(input.as_bytes())
 }
 
+/// Encode `input` as a mermaid.ink `pako:` payload — raw DEFLATE (RFC 1951,
+/// no zlib header), base64url'd, prefixed. mermaid.ink feeds a `pako:` body
+/// to `inflateRaw`, so the stream must carry neither a zlib wrapper nor an
+/// adler32 trailer (#658).
+pub(crate) fn pako_payload(input: &str) -> String {
+    use base64::Engine as _;
+    use flate2::Compression;
+    use flate2::write::DeflateEncoder;
+    use std::io::Write as _;
+
+    let mut enc = DeflateEncoder::new(Vec::new(), Compression::best());
+    // Writing into a `Vec` cannot fail; a broken invariant here would be a
+    // bug in flate2, not a runtime condition worth a fallible path.
+    if enc.write_all(input.as_bytes()).is_err() {
+        return String::new();
+    }
+    match enc.finish() {
+        Ok(bytes) => format!(
+            "pako:{}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&bytes)
+        ),
+        Err(_) => String::new(),
+    }
+}
+
 /// Whether `text` should be routed through the mermaid render path:
 /// rich messages are enabled, the `mermaid_render` flag is on, and the text
 /// actually contains a mermaid fence. Requires `rich_messages` because the
@@ -654,7 +708,7 @@ pub(crate) fn ink_url_svg(style: &MermaidStyle, source: &str) -> String {
     format!(
         "{}{}{}",
         MERMAID_INK_SVG_BASE,
-        style.payload(source),
+        style.payload_for_url(source),
         style.query("")
     )
 }
@@ -665,7 +719,7 @@ fn ink_url_params(style: &MermaidStyle, source: &str, extra: &str) -> String {
     format!(
         "{}{}{}",
         MERMAID_INK_BASE,
-        style.payload(source),
+        style.payload_for_url(source),
         style.query(extra)
     )
 }
@@ -1111,13 +1165,26 @@ pub(crate) async fn preflight_parse_errors(style: &MermaidStyle, text: &str) -> 
 /// else (server errors, odd non-image responses) is transient/infra and
 /// keeps the plain note. Pure, so the branching is unit-testable without a
 /// network call.
+///
+/// `414` is carved out of the parse class (#658): it is the front end's own
+/// refusal of an over-long request line, not the renderer's verdict on the
+/// diagram. Nothing in the source is broken, so a regen nudge asking for a
+/// syntax fix could never satisfy it — and because [`MermaidResult::ParseError`]
+/// is cached, one 414 pinned the diagram as broken for the process lifetime.
 pub(crate) fn classify_render_failure(status: u16, body: &str) -> MermaidResult {
-    if (400..500).contains(&status) && !matches!(status, 408 | 429) {
+    if status == 414 {
+        MermaidResult::Failed(TOO_LARGE_NOTE)
+    } else if (400..500).contains(&status) && !matches!(status, 408 | 429) {
         MermaidResult::ParseError(error_note(status, body))
     } else {
         MermaidResult::Failed(error_note(status, body))
     }
 }
+
+/// Note for a diagram whose encoded form exceeds the renderer's URL limit.
+/// Carries no `414` and no nginx text: it is the model's own diagnosis, and
+/// names the one fix that can work — a shorter diagram.
+const TOO_LARGE_NOTE: &str = "diagram is too large to send to the renderer (the whole source travels in the request URL); split it into two smaller diagrams or trim labels";
 
 /// Whether an HTTP response represents a usable rendered image. Split out so
 /// the accept/reject branching is unit-testable without a network call.

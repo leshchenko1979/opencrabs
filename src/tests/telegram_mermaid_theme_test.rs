@@ -30,7 +30,7 @@
 //!    closure — a panic inside it would escape before the retry could withdraw
 //!    the result.
 
-use crate::channels::telegram::rich::mermaid::MermaidStyle;
+use crate::channels::telegram::rich::mermaid::{MermaidStyle, ink_url, ink_url_svg};
 use crate::tui::render::theme;
 use base64::Engine as _;
 use ratatui::style::Color;
@@ -729,5 +729,110 @@ fn the_pinned_pair_clears_the_wcag_floor_for_every_fill() {
         "the black/white label pair must clear the AA floor for every fill; \
          worst was {worst:.3}:1 at \
          #{worst_grey:02x}{worst_grey:02x}{worst_grey:02x}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// payload_for_url (#658): the source travels IN the URL, and mermaid.ink's
+// front end refuses a request line past ~8 KiB with 414. Short diagrams keep
+// their byte-identical plain URL; a long one switches to the `pako:` form.
+// ---------------------------------------------------------------------------
+
+/// A style with `dark` pinned so the active theme's light/dark resolution
+/// cannot reach the assertions; the palette is still derived from the active
+/// theme, which is why the tests below never assert on palette values.
+fn pinned_style() -> MermaidStyle {
+    MermaidStyle::from_values("dark", "#282d37")
+}
+
+/// A diagram source whose PLAIN payload is long past the switch, built from
+/// ordinary nodes so it stays a valid diagram.
+fn long_source() -> String {
+    let mut s = String::from("flowchart TD\n");
+    for i in 0..400 {
+        s.push_str(&format!(
+            "    N{i}[Node number {i} with a descriptive label] --> N{}\n",
+            i + 1
+        ));
+    }
+    s
+}
+
+#[test]
+fn short_source_keeps_the_plain_payload_byte_for_byte() {
+    let style = pinned_style();
+    assert_eq!(style.payload_for_url("A-->B;"), style.payload("A-->B;"));
+    assert!(!style.payload_for_url("A-->B;").starts_with("pako:"));
+}
+
+#[test]
+fn long_source_switches_to_a_shorter_pako_payload() {
+    let style = pinned_style();
+    let src = long_source();
+    let plain = style.payload(&src);
+    let compressed = style.payload_for_url(&src);
+    assert!(
+        plain.len() > 5_000,
+        "fixture must cross the switch; plain was {} B",
+        plain.len()
+    );
+    assert!(compressed.starts_with("pako:"), "expected the pako form");
+    assert!(
+        compressed.len() < plain.len() / 3,
+        "pako payload {} B is not meaningfully shorter than plain {} B",
+        compressed.len(),
+        plain.len()
+    );
+}
+
+/// The two forms must decode to the SAME document — otherwise a long diagram
+/// would render with a different theme or source than a short one.
+#[test]
+fn pako_and_plain_payloads_decode_to_the_same_document() {
+    use flate2::read::DeflateDecoder;
+    use std::io::Read as _;
+
+    let style = pinned_style();
+    let src = long_source();
+    let compressed = style.payload_for_url(&src);
+    assert!(compressed.starts_with("pako:"));
+
+    let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(compressed.trim_start_matches("pako:"))
+        .expect("pako body is base64url");
+    // RAW deflate (RFC 1951): no zlib header, no adler32 trailer — this is
+    // the stream `pako.inflateRaw` expects on the renderer's side.
+    assert!(
+        raw.first() != Some(&0x78),
+        "payload carries a zlib header; mermaid.ink inflates RAW and would reject it"
+    );
+    let mut inflated = String::new();
+    DeflateDecoder::new(&raw[..])
+        .read_to_string(&mut inflated)
+        .expect("raw DEFLATE stream decodes");
+    let plain_doc = decode_payload(&style, &src);
+    let inflated_doc: serde_json::Value =
+        serde_json::from_str(&inflated).expect("inflated body is the same JSON state object");
+    assert_eq!(
+        inflated_doc, plain_doc,
+        "the compressed form must carry exactly the plain form's document"
+    );
+}
+
+/// Both URL builders must go through the switching payload — a builder left
+/// on the plain form would still 414 on a long diagram.
+#[test]
+fn both_url_builders_compress_a_long_source() {
+    let style = pinned_style();
+    let src = long_source();
+    let img = ink_url(&style, &src);
+    let svg = ink_url_svg(&style, &src);
+    assert!(
+        img.starts_with("https://mermaid.ink/img/pako:"),
+        "img url was: {img:.60}"
+    );
+    assert!(
+        svg.starts_with("https://mermaid.ink/svg/pako:"),
+        "svg url was: {svg:.60}"
     );
 }

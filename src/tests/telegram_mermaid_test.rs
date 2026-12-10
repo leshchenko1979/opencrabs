@@ -522,6 +522,30 @@ fn classify_render_failure_empty_body_names_status() {
     }
 }
 
+// #658: a 414 is the front end refusing an over-long request line, not a
+// verdict on the diagram. It must NOT be a ParseError — that class is cached
+// and drives the regen nudge, which asks for a syntax fix that cannot help.
+#[test]
+fn classify_render_failure_414_is_not_a_parse_error() {
+    let nginx = "<html><head><title>414 Request-URI Too Large</title></head>\
+                 <body><center><h1>414 Request-URI Too Large</h1></center></body></html>";
+    match classify_render_failure(414, nginx) {
+        // The nginx page is discarded: the note is our own diagnosis.
+        MermaidResult::Failed(note) => {
+            assert!(note.contains("too large"), "note was: {note}");
+            assert!(
+                !note.contains("414"),
+                "nginx status leaked into the note: {note}"
+            );
+            assert!(
+                !note.contains("nginx"),
+                "nginx body leaked into the note: {note}"
+            );
+        }
+        other => panic!("expected Failed, got {other:?}"),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // render cache (#37)
 // ---------------------------------------------------------------------------
