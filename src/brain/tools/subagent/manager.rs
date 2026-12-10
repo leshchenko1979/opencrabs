@@ -697,6 +697,12 @@ impl SubAgentManager {
         // child can still be reviewed where it worked.
         agent.worktree_branch = status.worktree_branch.clone();
         agent.worktree_path = status.worktree_path.clone();
+        // #1220: the report lives on disk in `WorkStatus.finish.output_full`,
+        // and this branch is the ONLY way a parent recovers it — the live copy
+        // died with the process that spawned the child. Without this, every
+        // finished child a parent asks about after a restart reads `none yet`
+        // even though its own record holds the whole report.
+        agent.output = status.finish.as_ref().and_then(|f| f.output_full.clone());
         agent.include_brain = grant.include_brain;
         agent.allow_nested = grant.allow_nested;
         // #1075/#1079: the plan-review exception rides the persisted grant, so

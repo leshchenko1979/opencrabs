@@ -196,6 +196,26 @@ impl Rig {
         }
     }
 
+    /// A rig whose in-memory map is COLD — the state every child is in after a
+    /// daemon restart or swap (#1220).
+    ///
+    /// Nothing is inserted, so the id resolves only through `resolve`'s
+    /// rehydration branch, reading the record this case wrote to disk. That is
+    /// the branch the fix touches; a rig built by [`Self::new`] would answer
+    /// from a live entry and prove nothing about a restarted child.
+    fn cold(agent_id: &str) -> Self {
+        let child_session = Uuid::new_v4();
+        let parent_session = Uuid::new_v4();
+        let (_input_tx, input_rx) = mpsc::unbounded_channel();
+        Self {
+            manager: Arc::new(SubAgentManager::new()),
+            child_session,
+            parent_session,
+            agent_id: agent_id.to_string(),
+            input_rx: Arc::new(tokio::sync::Mutex::new(input_rx)),
+        }
+    }
+
     /// A spawn-path spec: `ChildStatus::Created` rebuilds the record the spawn
     /// adapter would have written. `evidence_cwd` is where the harness looks;
     /// `None` is "nowhere to look", which stamps no evidence at all.
@@ -548,6 +568,117 @@ async fn status_does_not_render_evidence_for_a_running_child() {
         assert!(
             !after.contains("evidence"),
             "nothing of the stamp may leak into a live child's report:\n{after}"
+        );
+    })
+    .await;
+}
+
+/// #1220: a COMPLETED child rehydrated from disk reports the report its record
+/// holds, instead of `Output so far: none yet.`
+///
+/// The rig's map is COLD, which is the only state a child is in after a daemon
+/// restart or swap — and the normal state of every child a parent asks about,
+/// since the daemon is swapped routinely. Before the fix `resolve` rebuilt the
+/// agent from the record and copied every field except `output`, so `status`
+/// read `None` and told the parent its finished child had produced nothing.
+#[tokio::test]
+async fn status_renders_the_recorded_output_of_a_rehydrated_completed_child() {
+    let home = temp_home("rehydrated-output");
+    with_home_override_async(home.clone(), async {
+        let _iso = isolate(&home);
+        let agent_id = format!("rehydrated-{}", Uuid::new_v4());
+        let rig = Rig::cold(&agent_id);
+
+        // The record a finished child leaves behind, written the way the run
+        // loop writes it: `mark_completed` stamps `finish.output_full`.
+        let distinctive = "the child finished: appended the audit note to work.md";
+        let mut record = rig.seed();
+        record
+            .mark_completed(distinctive.to_string())
+            .expect("write the completed record");
+        let on_disk = WorkStatus::read(&agent_id).expect("the record is on disk");
+        assert_eq!(on_disk.state, WorkState::Completed);
+        assert_eq!(
+            on_disk
+                .finish
+                .as_ref()
+                .and_then(|f| f.output_full.as_deref()),
+            Some(distinctive),
+            "the premise: the record holds the full report"
+        );
+
+        let out = rig.status_output().await;
+
+        assert!(
+            out.contains(distinctive),
+            "a rehydrated completed child must report the output its own record \
+             holds — the live copy died with the process that spawned it:\n{out}"
+        );
+        assert!(
+            !out.contains("none yet"),
+            "`none yet` on a finished child reads as `it produced nothing`, the \
+             exact projection that makes a parent duplicate the work:\n{out}"
+        );
+    })
+    .await;
+}
+
+/// #1220, the absent case: a `Completed` record whose `finish.output_full` is
+/// `None` must still render `none yet`.
+///
+/// The fix restores the record's output verbatim, so an absent report must stay
+/// ABSENT rather than become an empty `Output so far:` block — a header with
+/// nothing under it claims an output was produced and then withheld.
+#[tokio::test]
+async fn status_still_reports_none_yet_when_the_record_has_no_output_full() {
+    let home = temp_home("rehydrated-no-output");
+    with_home_override_async(home.clone(), async {
+        let _iso = isolate(&home);
+        let agent_id = format!("rehydrated-empty-{}", Uuid::new_v4());
+        let rig = Rig::cold(&agent_id);
+
+        // A Completed record with no `output_full`: written directly, because
+        // `mark_completed` always stamps one and the absent case is the point.
+        let record = json!({
+            "id": agent_id.clone(),
+            "kind": "agent",
+            "session_id": rig.child_session.to_string(),
+            "parent_session_id": rig.parent_session.to_string(),
+            "label": "worker",
+            "task": "the task",
+            "spawned_at": "2026-12-10T08:00:00+00:00",
+            "state": "Completed",
+            "finish": { "completed_at": "2026-12-10T08:05:00+00:00" }
+        });
+        let dir = home.join("detached");
+        std::fs::create_dir_all(&dir).expect("status dir");
+        std::fs::write(
+            dir.join(format!("{agent_id}.json")),
+            serde_json::to_string_pretty(&record).expect("serialize the record"),
+        )
+        .expect("write the record");
+
+        let on_disk = WorkStatus::read(&agent_id).expect("the record is on disk");
+        assert_eq!(on_disk.state, WorkState::Completed);
+        assert!(
+            on_disk
+                .finish
+                .as_ref()
+                .and_then(|f| f.output_full.as_ref())
+                .is_none(),
+            "the premise: this record carries no output_full"
+        );
+
+        let out = rig.status_output().await;
+
+        assert!(
+            out.contains("Output so far: none yet."),
+            "an absent report must render `none yet`, not a bare header:\n{out}"
+        );
+        assert!(
+            !out.contains("Output so far:\n"),
+            "an empty `Output so far:` block would claim an output that was \
+             never recorded:\n{out}"
         );
     })
     .await;
