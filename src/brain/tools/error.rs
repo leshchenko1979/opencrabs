@@ -230,13 +230,68 @@ fn edit_distance(a: &str, b: &str) -> usize {
     prev[b.len()]
 }
 
+/// The sentence that names the base a relative path resolved against (#1223).
+///
+/// A bare `File not found: /root/x/y.md` never says what it was relative to.
+/// A model that wrote `y.md` has no way to notice that the session's base is
+/// not the directory it assumed, so it re-emits the same path and misses
+/// again — or writes the file somewhere else and reports success. Naming the
+/// base is the one fact that makes the miss self-correcting.
+///
+/// `None` when the request was already absolute: the base played no part, and
+/// naming it would be noise. A base that is ITSELF missing gets louder wording,
+/// because then every relative path in the session misses, not just this one.
+///
+/// One `is_dir()` probe of the base decides which of the two wordings applies;
+/// no other IO.
+pub fn base_miss_note(requested_path: &str, working_directory: &std::path::Path) -> Option<String> {
+    if expand_tilde(requested_path).is_absolute() {
+        return None;
+    }
+    Some(if working_directory.is_dir() {
+        format!(
+            "That path was relative, so it was resolved against the session working \
+             directory {} — the base every relative path in this session uses.",
+            working_directory.display()
+        )
+    } else {
+        format!(
+            "That path was relative, and the session working directory it resolved against \
+             ({}) does not exist — so EVERY relative path in this session will miss until \
+             the working directory is set to one that does.",
+            working_directory.display()
+        )
+    })
+}
+
 /// Build a self-describing "file not found" error with fuzzy suggestions.
 ///
 /// Scans up to 50 sibling entries of the parent directory and appends the
 /// closest name matches (max 3, within a similarity threshold), so the model
 /// can self-correct instead of retrying blind. A missing or unreadable
 /// parent keeps the plain error: nothing to suggest from.
-fn missing_file_hint(path: &std::path::Path) -> String {
+///
+/// `requested_path` is the string the model wrote, kept alongside the resolved
+/// `path` so [`base_miss_note`] can distinguish a relative miss — where the
+/// session base is the fact worth stating — from an absolute one.
+fn missing_file_hint(
+    requested_path: &str,
+    working_directory: &std::path::Path,
+    path: &std::path::Path,
+) -> String {
+    // The base note goes LAST, after the suggestions: "did you mean: 'x'?"
+    // attaches to the file name, so putting the note above it would leave the
+    // suggestion dangling off the wrong sentence.
+    let mut msg = missing_file_hint_body(path);
+    if let Some(note) = base_miss_note(requested_path, working_directory) {
+        msg.push('\n');
+        msg.push_str(&note);
+    }
+    msg
+}
+
+/// The not-found message plus fuzzy suggestions, with no base note.
+fn missing_file_hint_body(path: &std::path::Path) -> String {
     let base = format!("File not found: {}", path.display());
     let Some(parent) = path.parent() else {
         return base;
@@ -305,7 +360,7 @@ pub fn validate_file_path(
             // string-matched, so security rejections keep their message.
             let resolved = resolve_tool_path(stripped, working_directory);
             if !resolved.exists() && resolved.parent().is_some_and(|p| !p.exists()) {
-                return Err(missing_file_hint(&resolved));
+                return Err(missing_file_hint(stripped, working_directory, &resolved));
             }
             return Err(format!("Invalid path: {}", msg));
         }
@@ -315,7 +370,7 @@ pub fn validate_file_path(
     };
 
     if !path.exists() {
-        return Err(missing_file_hint(&path));
+        return Err(missing_file_hint(requested_path, working_directory, &path));
     }
 
     if !path.is_file() {
@@ -351,7 +406,12 @@ pub fn validate_directory_path(
     };
 
     if !path.exists() {
-        return Err(format!("Directory not found: {}", path.display()));
+        let mut msg = format!("Directory not found: {}", path.display());
+        if let Some(note) = base_miss_note(requested_path, working_directory) {
+            msg.push('\n');
+            msg.push_str(&note);
+        }
+        return Err(msg);
     }
 
     if !path.is_dir() {

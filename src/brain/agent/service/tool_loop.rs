@@ -1403,6 +1403,53 @@ impl AgentService {
         );
     }
 
+    /// Hydrate this session's cwd handle from the persisted
+    /// `sessions.working_directory`, once per process (#1223).
+    ///
+    /// Must be called at turn entry, BEFORE anything reads the session cwd —
+    /// reading creates the handle, and a handle created from the process global
+    /// is precisely the state this is meant to replace.
+    ///
+    /// Three outcomes, and the degraded two are LOUD:
+    ///
+    /// * the persisted directory exists — hydrate with it;
+    /// * it is gone but an ancestor survives — hydrate with the ancestor and
+    ///   WARN naming both, because every relative path the model emits from
+    ///   here resolves against a directory the user did not choose;
+    /// * nothing usable — leave the handle alone (it will seed from the
+    ///   global) and WARN that the session has no base of its own.
+    ///
+    /// The global is never moved: a Telegram chat waking up in its own repo
+    /// must not drag the TUI along with it (see
+    /// [`AgentService::set_session_only_working_directory`]).
+    fn restore_session_cwd_from_persisted(&self, session_id: Uuid, persisted: Option<&str>) {
+        // Deliberately NOT async: nothing here awaits. The DB read happened
+        // above, at the `get_session` that loaded the row this is handed.
+        let restored = super::session_cwd::restorable_cwd(persisted);
+        if let Some(base) = restored.base() {
+            tracing::info!(
+                target: "session_cwd",
+                session_id = %session_id,
+                cwd = %base.display(),
+                degraded = restored.requested().is_some(),
+                "restored session working directory"
+            );
+            self.set_session_only_working_directory(session_id, base.to_path_buf());
+        }
+        if let Some(note) = restored.degradation_note() {
+            // WARN, not INFO: this session will resolve every relative path
+            // against a base its owner did not pick. Silence here is what let
+            // 22 detached runs inherit `/root` while the DB said otherwise.
+            tracing::warn!(
+                target: "session_cwd",
+                session_id = %session_id,
+                cwd = %self.get_working_directory_for_session(session_id).display(),
+                "{}",
+                note
+            );
+        }
+    }
+
     /// Everything the conversation has actually seen, for fact-checking a
     /// text-only iteration against it (#1423).
     ///
@@ -1485,6 +1532,31 @@ impl AgentService {
             .await
             .map_err(AgentError::db)?
             .ok_or(AgentError::SessionNotFound(session_id))?;
+
+        // Restore the directory `/cd` persisted for this session (#1223).
+        //
+        // This runs HERE, at turn entry, on the session row that was just
+        // loaded — not further down, and not gated on "no handle yet".
+        //
+        // Both of those details are the bug. The restore used to sit after the
+        // prompt had already been built, and gated on
+        // `session_working_dir_unset`; but building the prompt calls
+        // `get_working_directory_for_session`, which CREATES the handle as a
+        // side effect. So the guard was always false by the time it ran and the
+        // persisted column was never read — every channel session resolved its
+        // relative paths against whatever directory the daemon was launched in,
+        // while the DB kept claiming the directory the user had picked.
+        //
+        // The claim is a per-session, per-process marker rather than a
+        // handle-existence test, so no earlier read anywhere in the turn can
+        // disarm it, and a `/cd` issued later in this process still wins
+        // because the claim has already been spent.
+        if self.claim_session_cwd_restore(session_id) {
+            self.restore_session_cwd_from_persisted(
+                session_id,
+                session.working_directory.as_deref(),
+            );
+        }
 
         // Load conversation context with budget-aware message trimming.
         // #854: the compaction boundary is pushed into SQL — a session that has
@@ -2238,36 +2310,6 @@ impl AgentService {
             )
             .await
             .unwrap_or_else(|e| tracing::error!("compaction marker persist failed: {e}"));
-        }
-
-        // Restore the directory `/cd` persisted for this session before the
-        // handle is created, otherwise the lazy seed hands a channel chat the
-        // directory the process was launched in and the DB row is ignored
-        // forever. Only the first turn of a session in this process can hit
-        // this: once the handle exists, a `cd` made since then wins.
-        if self.session_working_dir_unset(session_id) {
-            let persisted = crate::services::SessionService::new(self.context.clone())
-                .get_session(session_id)
-                .await;
-            match persisted {
-                Ok(Some(session)) => {
-                    if let Some(dir) =
-                        super::session_cwd::restorable_cwd(session.working_directory.as_deref())
-                    {
-                        tracing::info!(
-                            "Restored session {} working directory: {}",
-                            session_id,
-                            dir.display()
-                        );
-                        self.set_session_only_working_directory(session_id, dir);
-                    }
-                }
-                Ok(None) => {}
-                Err(e) => tracing::warn!(
-                    error = %e,
-                    "failed to load session {session_id} for working-directory restore"
-                ),
-            }
         }
 
         // Create tool execution context. The working directory is per-session

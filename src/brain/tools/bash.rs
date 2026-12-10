@@ -669,7 +669,16 @@ impl Tool for BashTool {
     async fn execute(&self, input: Value, context: &ToolExecutionContext) -> Result<ToolResult> {
         let input: BashInput = serde_json::from_value(input)?;
 
-        // Determine working directory
+        // Determine working directory.
+        //
+        // #1223: a relative `working_dir` must resolve against the SESSION's
+        // base, not the process's. `expand_tilde` leaves a relative path
+        // relative, so `working_dir: "scripts"` was tested with `exists()` and
+        // spawned with `current_dir()` against the directory the daemon was
+        // launched in — a third base, invisible to the model, that made the
+        // same relative path resolve one way here and another way for every
+        // file tool. Joining onto the session base keeps one authority.
+        let session_base = context.working_dir();
         let working_dir = if let Some(ref dir) = input.working_dir {
             // Expand a leading `~` before the exists-check: PathBuf::from("~")
             // is a relative path named `~` that never exists (#1165).
@@ -677,17 +686,40 @@ impl Tool for BashTool {
             if dir.starts_with('~') {
                 tracing::info!("bash working_dir expanded: {dir} -> {}", expanded.display());
             }
-            expanded
+            if expanded.is_absolute() {
+                expanded
+            } else {
+                let joined = session_base.join(expanded);
+                tracing::info!(
+                    target: "bash",
+                    "bash relative working_dir resolved against the session base: {}",
+                    joined.display()
+                );
+                joined
+            }
         } else {
-            context.working_dir()
+            // Clone, not move: `session_base` is borrowed again by the
+            // not-found note below, and a move here would leave it unavailable.
+            session_base.clone()
         };
 
         // Verify working directory exists
         if !working_dir.exists() {
-            let msg = format!(
+            let mut msg = format!(
                 "Working directory does not exist: {}",
                 working_dir.display()
             );
+            // Only when the model ASKED for a directory: if `working_dir` was
+            // omitted the base IS the session cwd, and the line above already
+            // names it — a note explaining what the base was relative to would
+            // be circular.
+            if let Some(requested) = input.working_dir.as_deref()
+                && let Some(note) =
+                    crate::brain::tools::error::base_miss_note(requested, &session_base)
+            {
+                msg.push('\n');
+                msg.push_str(&note);
+            }
             record_bash_outcome(
                 context.session_id,
                 input.command.clone(),
@@ -810,7 +842,12 @@ impl Tool for BashTool {
                     crate::brain::agent::service::background_tasks::short_label(&input.command);
                 let run_id = mgr.clone().spawn_command(RunRequest {
                     session_id: context.session_id,
-                    cwd: context.working_directory.clone(),
+                    // #1223: the LIVE session base, not the context's stale
+                    // `working_directory` field. A `/cd` earlier in this turn
+                    // mutates the shared handle and leaves that field behind,
+                    // so a detached run would inherit a different base than
+                    // the foreground command it was detached from.
+                    cwd: working_dir.clone(),
                     label: label.clone(),
                     command: input.command.clone(),
                     wake,
@@ -843,7 +880,8 @@ impl Tool for BashTool {
                     );
                     let run_id = mgr.clone().spawn_command(RunRequest {
                         session_id: context.session_id,
-                        cwd: context.working_directory.clone(),
+                        // #1223: same rule as the immediate-handover arm above.
+                        cwd: working_dir.clone(),
                         label: label.clone(),
                         command: input.command.clone(),
                         wake: wake.clone(),
