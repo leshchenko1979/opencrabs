@@ -194,18 +194,10 @@ impl MermaidStyle {
     /// #430: the source is normalised on the way in — see `with_contrast_fills`
     /// — so an authored light `fill:` cannot leave a label unreadable under the
     /// dark palette. The rewrite is a pure function of `source`, so
-    /// [`Self::cache_key`] needs no extra term for it.
-    pub(crate) fn payload(&self, source: &str) -> String {
-        base64url(&self.payload_json(source))
-    }
-
-    /// The same payload, `pako:`-compressed when the plain form would bust
-    /// the renderer's request-line limit (#658): the source travels IN the
-    /// URL, and mermaid.ink's nginx answers a request line past ~8 KiB with
-    /// `414 Request-URI Too Large` — an nginx page, not a parse verdict.
-    /// Short diagrams keep their byte-identical plain URL, so nothing changes
-    /// for them; a long one compresses (measured: 8 284 B URL → 1 905 B) and
-    /// renders instead of failing.
+    /// [`Self::cache_key`] needs no extra term for it. The plain payload
+    /// remains reachable as `base64url(payload_json(source))` — the form the
+    /// two URL builders (`ink_url` / `ink_url_svg`) previously emitted before
+    /// #658 switched them to [`Self::payload_for_url`].
     pub(crate) fn payload_for_url(&self, source: &str) -> String {
         let json = self.payload_json(source);
         let plain = base64url(&json);
@@ -218,7 +210,7 @@ impl MermaidStyle {
 
     /// The styled JSON document the renderer decodes — the single source both
     /// payload forms encode, so plain and compressed cannot drift apart.
-    fn payload_json(&self, source: &str) -> String {
+    pub(crate) fn payload_json(&self, source: &str) -> String {
         let p = &self.palette;
         json!({
             "code": with_contrast_fills(source),
