@@ -286,6 +286,229 @@ pub(crate) fn should_promote_intermediate(text: &str, fresh_images: usize) -> bo
     fresh_images > 0 || is_compaction_card(text) || is_deliverable_rich_report(text)
 }
 
+/// Longest paragraph that can still read as narration rather than answer prose
+/// (#1222). Narration is a one- or two-sentence progress note; a longer
+/// paragraph is carrying argument, so the run stops there.
+const NARRATION_PARA_MAX_CHARS: usize = 300;
+
+/// The fewest consecutive narration paragraphs worth folding (#1222). One
+/// alone is too weak a signal: an answer may legitimately OPEN with a single
+/// short line of framing ("Fixed it."), and moving that into the collapsed
+/// block would hide the answer's own first line. Two in a row is a run, not an
+/// opener.
+const NARRATION_MIN_RUN: usize = 2;
+
+/// Report furniture that can never be a progress note: ATX headings, fences,
+/// quotes, list items. A paragraph opening with one of these belongs to the
+/// answer's body by construction.
+const NARRATION_FURNITURE_PREFIXES: &[&str] = &["#", "```", ">", "- ", "* ", "+ ", "1. ", "2. "];
+
+/// Directive prefixes that carry a DELIVERY side effect, and so must never be
+/// folded into the processing-log block (#1222).
+///
+/// The split runs before `extract_react_marker` and before the media walks, so
+/// a paragraph folded away here takes its directive with it: a reaction would
+/// never fire, and a picture reference would never be rewritten. Both are
+/// silent losses, so a paragraph carrying one of these ENDS the run, and
+/// everything from there down delivers exactly as it did before this change.
+///
+/// Deliberately NOT keyed on `<<` generally: persona markers like `<<bip>>`
+/// are inert text, and refusing them would disable the fix on precisely the
+/// turn it was measured from.
+const DELIVERY_DIRECTIVE_PREFIXES: &[&str] =
+    &["<<react:", "<<suggest_options:", "<<IMG:", "<<VID:"];
+
+/// Is this paragraph shaped like a turn's progress note rather than answer
+/// prose?
+///
+/// STRUCTURAL ONLY, and deliberately so. The obvious design — ask the phantom
+/// detector (`has_phantom_tool_intent_no_tools`) about each paragraph — was
+/// tried and measured against the #1222 turn itself, and it does not work: on
+/// that turn the detector is silent on 20 of the 21 leading paragraphs. It is
+/// a whole-message instrument, built to decide "is this entire completion a
+/// broken promise of work"; it keys on a message's LEAD and TAIL, so a short
+/// mid-run paragraph like `<<bip>> Confirmed live defect. Now the rest of the
+/// cluster before I pick anything up.` carries no anchor it recognises, and a
+/// `take_while` over it stops at paragraph zero. A per-paragraph semantic test
+/// therefore finds nothing exactly where the defect lives.
+///
+/// So shape decides candidacy here, and semantics are applied ONCE to the whole
+/// run by the caller (see [`split_leading_narration`]). Shape is what actually
+/// separates a trace from a report on this turn: every narration paragraph is a
+/// single short line, and the answer opens on a table.
+///
+/// Four guards keep anything belonging to a report's BODY out: a paragraph
+/// carrying a table row or an embedded newline is body, a paragraph opening
+/// with report furniture is body, a paragraph past the length cap is body, and
+/// a paragraph carrying a delivery side effect is body (see
+/// [`DELIVERY_DIRECTIVE_PREFIXES`] and the markdown-reference arm below).
+fn is_narration_paragraph(para: &str) -> bool {
+    let t = para.trim();
+    if t.is_empty() || t.chars().count() > NARRATION_PARA_MAX_CHARS {
+        return false;
+    }
+    // A table row, or anything hard-wrapped, is body — narration is one line.
+    if t.contains('|') || t.contains('\n') {
+        return false;
+    }
+    if NARRATION_FURNITURE_PREFIXES
+        .iter()
+        .any(|p| t.starts_with(*p))
+    {
+        return false;
+    }
+    // A delivery directive makes this paragraph the answer's, not the trace's.
+    // The split runs before `extract_react_marker` and before the media walks,
+    // so a paragraph folded away here takes its directive with it: a reaction
+    // would never fire, and a picture reference would never be rewritten. Both
+    // are silent losses, so the run stops at the first paragraph carrying one
+    // and everything from there down delivers exactly as it did before #1222.
+    //
+    // Scoped to the PARAGRAPH, not the message: the common shape is an answer
+    // whose LAST paragraph is a bare `<<react:…>>`, and refusing to split on
+    // that would disable the fix on most rich replies for no gain.
+    //
+    // Deliberately NOT keyed on `<<` generally: persona markers like `<<bip>>`
+    // are inert text, and refusing them would disable the fix on precisely the
+    // turn it was measured from.
+    if DELIVERY_DIRECTIVE_PREFIXES.iter().any(|p| t.contains(*p)) {
+        return false;
+    }
+    // Same reasoning for the markdown forms. The media plane rewrites
+    // `![alt](path)` and `[label](path)` as well as the `<<IMG:…>>` markers,
+    // and it does so AFTER this split, so a paragraph folded here would take a
+    // picture or a link reference with it. `](` is the cheap, exact signature
+    // of both forms; narration never carries one.
+    if t.contains("](") {
+        return false;
+    }
+    true
+}
+
+/// Does this paragraph OPEN the answer, rather than continue the trace (#1222)?
+///
+/// Applied to the single paragraph where the narration run ends, which is the
+/// guard that keeps a normal answer out of the collapsed block. A report opens
+/// on furniture — an ATX heading, a fence, a table, a quote — or on a paragraph
+/// too long to be a progress note. Prose that merely happens to be split into
+/// short paragraphs does not qualify, which is what stops a three-paragraph
+/// prose answer from being read as a trace.
+fn opens_answer_body(para: &str) -> bool {
+    let t = para.trim();
+    if t.is_empty() {
+        return false;
+    }
+    if t.starts_with('#') || t.starts_with("```") || t.starts_with('|') || t.starts_with('>') {
+        return true;
+    }
+    t.chars().count() > NARRATION_PARA_MAX_CHARS
+}
+
+/// The share of the message the narration run must own before the split fires
+/// (#1222).
+///
+/// This is the guard that keeps a normal answer's LEDE out of the collapsed
+/// block. An answer legitimately opens with a sentence or two of framing
+/// ("Fixed it. Here's the part that mattered.") and that framing belongs with
+/// the answer. Narration, by contrast, is a turn's procedural trace — on the
+/// measured #1222 turn, sixteen progress paragraphs against one report
+/// paragraph. Requiring the run to be a third of the message by weight
+/// separates "the message is mostly narration" from "the message opens with a
+/// sentence", which is the whole distinction this predicate exists to draw.
+const NARRATION_MIN_SHARE_PCT: usize = 34;
+
+/// Split a final answer into its leading narration run and the substantive
+/// answer that follows (#1222).
+///
+/// A model can emit ONE text block that opens with progress narration and then
+/// carries the actual deliverable — measured on the #1222 turn, sixteen
+/// progress lines followed by a verdict table, in a single content block with
+/// zero tool calls. Because it was one block, nothing ever folded: the flow
+/// block was empty at delivery (`take_folded_final reclaimed nothing, flow
+/// ended on empty`) and the whole blob shipped as the final message, so the
+/// narration the collapsed block exists to absorb (#300) reached the reader as
+/// the answer.
+///
+/// This returns `Some((narration, answer))` only when ALL of these hold:
+///
+/// 1. a leading run of at least [`NARRATION_MIN_RUN`] narration-SHAPED
+///    paragraphs (see [`is_narration_paragraph`] for why shape, not the
+///    phantom detector, decides candidacy),
+/// 2. the paragraph that ends the run opens the answer's body
+///    ([`opens_answer_body`]) — without this, three short prose paragraphs are
+///    indistinguishable from three progress notes,
+/// 3. the recombined run is recognised by the phantom detector, which is the
+///    semantic confirmation that it really is a trace and not report prose,
+/// 4. the run carries at least [`NARRATION_MIN_SHARE_PCT`] of the message.
+///
+/// Both halves are returned — MOVE, never DELETE (#760, #928/#1009): the caller
+/// folds `narration` into the processing-log block and delivers `answer`, so the
+/// reader keeps every word; the narration simply lands where mid-turn narration
+/// belongs.
+///
+/// `None` is the answer for every shape this must not touch: no narration run,
+/// a single leading paragraph, a run with nothing left to deliver (pure
+/// narration — the phantom path owns that text, not this splitter), a run that
+/// does not end at an answer body, or a run too small a share of the message to
+/// be a trace rather than a lede.
+pub(crate) fn split_leading_narration(text: &str) -> Option<(String, String)> {
+    // Invisible HTML comments are not content. A stored row carries
+    // `<!-- phantom_blocked=1 -->` on its own first LINE (#1172), and delivery's
+    // `accumulated_text` never includes it — but a resume path that rebuilt the
+    // response from stored rows would, and that line glues itself to the first
+    // narration paragraph by a single newline. A paragraph carrying a newline is
+    // body by the shape test, so the run would read as zero and this splitter
+    // would be inert on exactly the rows that carry a marker. Skip the leading
+    // blank lines and comment lines before measuring, and re-attach them to the
+    // narration half below so nothing is dropped (MOVE, never DELETE).
+    let lead_end = text
+        .split_inclusive('\n')
+        .take_while(|line| {
+            let t = line.trim();
+            t.is_empty() || (t.starts_with("<!--") && t.ends_with("-->"))
+        })
+        .map(str::len)
+        .sum::<usize>();
+    let (lead, body) = text.split_at(lead_end);
+    let paras: Vec<&str> = body.split("\n\n").collect();
+    let run = paras
+        .iter()
+        .take_while(|p| is_narration_paragraph(p))
+        .count();
+    if run < NARRATION_MIN_RUN || run >= paras.len() {
+        return None;
+    }
+    // The run must end where an ANSWER starts. Without this, three short prose
+    // paragraphs are indistinguishable from three progress notes, and an
+    // ordinary answer would be folded into the collapsed block.
+    if !opens_answer_body(paras[run]) {
+        return None;
+    }
+    let narration = format!("{lead}{}", paras[..run].join("\n\n"))
+        .trim()
+        .to_string();
+    let answer = paras[run..].join("\n\n").trim().to_string();
+    if narration.is_empty() || answer.is_empty() {
+        return None;
+    }
+    // Semantic confirmation, applied to the RUN as a whole rather than to each
+    // paragraph. This is the division of labour the measurement forced: the
+    // phantom detector is a whole-message instrument, silent on individual
+    // short paragraphs of the very turn this fixes, but it does recognise the
+    // run once it is recombined. Without this leg the split would be purely
+    // structural and would fold any report that opens on a short line.
+    if !crate::brain::agent::service::phantom::has_phantom_tool_intent_no_tools(&narration) {
+        return None;
+    }
+    // Share guard: a run that is a small slice of a long answer is that
+    // answer's framing, not the turn's trace.
+    let total = narration.chars().count() + answer.chars().count();
+    if total == 0 || narration.chars().count() * 100 < total * NARRATION_MIN_SHARE_PCT {
+        return None;
+    }
+    Some((narration, answer))
+}
+
 /// True when a folded intermediate is the compaction breakdown card (#833).
 ///
 /// The card's promotion used to ride on its pipe table — `contains_table` is a

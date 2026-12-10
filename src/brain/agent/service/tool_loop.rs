@@ -5615,11 +5615,38 @@ impl AgentService {
                 // phantom — the detector exonerates it, so the persist must
                 // too, or the final completion streams to the screen and
                 // vanishes from the DB on reload.
+                // #1222: this classifier must agree with the kill gate above
+                // (#1506) and the turn-end verdict (#1541) about the summary
+                // genre, because all three read the same iteration text.
+                // Those two exempt a structured report from the discard and
+                // from the truthful-note swap, so the report is DELIVERED —
+                // and then this classifier, which never asked
+                // `is_structured_report`, still stamped the delivered answer
+                // `phantom_blocked=1`. That mark is not cosmetic: it is the
+                // exact sentinel `clean_rows_for_llm` keys on
+                // (`context_rows.rs:41`) to hand the row to
+                // `strip_phantom_blocked`, which cuts the whole flagged
+                // section out of LLM context. So the answer the user received
+                // was erased from the model's own history on reload: the
+                // transcript said the turn produced nothing, and the next
+                // turn re-derived or contradicted what it had already sent.
+                // Measured on the turn in #1222 — stored row `43c77674`, the
+                // shipped answer, wrapped in the markers.
+                //
+                // The genre verdict is what decides this, not a second
+                // heuristic: an iteration the kill gate deliberately
+                // delivered is not withheld scaffolding, so it must not be
+                // recorded as withheld scaffolding. Nothing is deleted here
+                // and nothing is re-routed — only the classification changes,
+                // which is why this cannot regress the #928/#1009 class (a
+                // genuine prose phantom has no table and no heading pair, so
+                // it still flags).
                 let iteration_is_phantom = !iteration_text.is_empty()
                     && tool_uses.is_empty()
                     && super::phantom::has_phantom_tool_intent_no_tools(&iteration_text)
                     && (tool_calls_completed_this_turn == 0
-                        || super::phantom::has_forward_intent_post_success(&iteration_text));
+                        || super::phantom::has_forward_intent_post_success(&iteration_text))
+                    && !super::phantom::is_structured_report(&iteration_text);
 
                 let mut iter_content = String::new();
                 if let Some(ref reasoning) = reasoning_text

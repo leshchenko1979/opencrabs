@@ -291,3 +291,50 @@ fn the_turn_end_verdict_still_fires_for_genuine_prose_narration() {
         "the #752 truthful note assignment is gone — prose phantoms would ship unchallenged"
     );
 }
+
+// ─── the persist classifier must agree with the kill gate (#1222) ──────────
+
+#[test]
+fn the_persist_classifier_consults_the_structured_report_check() {
+    // #1222: `iteration_is_phantom` decides whether a delivered iteration is
+    // recorded as withheld scaffolding. It read the same text as the kill gate
+    // but never asked `is_structured_report`, so an iteration the kill gate
+    // deliberately DELIVERED was still stamped `phantom_blocked=1` — and that
+    // marker is what `clean_rows_for_llm` keys on to cut the whole section out
+    // of LLM context. The answer the user received was then erased from the
+    // model's own history on reload.
+    let classifier = TOOL_LOOP_SRC
+        .split("let iteration_is_phantom =")
+        .nth(1)
+        .expect("the persist classifier is gone from tool_loop");
+    let classifier = classifier
+        .split(';')
+        .next()
+        .expect("classifier expression not terminated");
+    assert!(
+        classifier.contains("super::phantom::is_structured_report(&iteration_text)"),
+        "the persist classifier does not consult is_structured_report — a delivered \
+         structured report is still persisted as phantom_blocked=1 (#1222)"
+    );
+    assert!(
+        classifier.contains("has_phantom_tool_intent_no_tools(&iteration_text)"),
+        "the classifier lost its phantom detector — prose narration would be persisted \
+         as ordinary content"
+    );
+}
+
+#[test]
+fn the_persist_classifier_still_flags_genuine_prose_narration() {
+    // The exemption must be scoped to the summary genre, exactly like the
+    // #1541 turn-end verdict: a prose phantom has no table and no heading
+    // pair, so it must keep flagging. Otherwise this fix would turn the
+    // #86/#1172 protection off wholesale.
+    assert!(
+        !is_structured_report("Let me check the config, then I'll update the runner."),
+        "plain prose narration must never read as a structured report"
+    );
+    assert!(
+        is_structured_report(BATCH_REPORT),
+        "the genre fixture must still classify as a structured report"
+    );
+}
