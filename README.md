@@ -2526,13 +2526,13 @@ API keys stored via `SecretString` are:
 
 ## 🛡️ Security Controls
 
-OpenCrabs runs `bash`, `execute_code`, and `http_request` as its whole point, so the security model is about the **gates around** that power, not forbidding it. These are enforced by the binary, not by instructions to the model. Most were hardened in response to a source-code audit by [Abraxas Labs](https://abraxaslabs.tech).
+OpenCrabs runs `bash`, `run_code`, and `http_request` as its whole point, so the security model is about the **gates around** that power, not forbidding it. These are enforced by the binary, not by instructions to the model. Most were hardened in response to a source-code audit by [Abraxas Labs](https://abraxaslabs.tech).
 
 | Control | What it does |
 |---------|--------------|
 | **Deny-by-default channel access** | An unconfigured channel (no `allowed_users`/`allowed_phones`/`allowed_roles` and no `bot_owner`) refuses everyone, on Telegram, Discord, Slack, and WhatsApp. An empty allowlist never grants access or ownership. |
 | **Owner-gated approvals** | Tool-approval and YOLO buttons re-check that the tapper is the owner on every channel, so a group member cannot approve a pending tool or flip the instance to unattended mode. |
-| **Command blocklist floor** | The `bash` hard blocklist (`rm -rf ~`, fork bombs, `/etc/shadow`, …) applies to `execute_code` and dynamic shell tools too; core tool names (`bash`, `read_file`, `evolve`, …) are reserved so a dynamic tool cannot shadow them. |
+| **Command blocklist floor** | The `bash` hard blocklist (`rm -rf ~`, fork bombs, `/etc/shadow`, …) applies to dynamic shell tools too; core tool names (`bash`, `read_file`, `evolve`, …) are reserved so a dynamic tool cannot shadow them. |
 | **Confidential-file deny** | `read_file` refuses `keys.toml`, anything under `.ssh/`, SSH private keys, `.env`, `.pem`/`.key`, `/etc/shadow`, and credential files at the harness — not by prompt. |
 | **SSRF guard** | `http_request` and `web_scrape` refuse cloud metadata (`169.254.169.254`, `metadata.google.internal`), RFC1918, link-local, CGNAT, and unspecified targets, resolve DNS before deciding, and re-validate every redirect. Loopback stays reachable for local development. |
 | **Verified auto-update** | Before swapping the running binary, the updater verifies the release `SHA256SUMS` and pins the download host to GitHub. A missing or mismatched checksum aborts the update. `[agent] evolve_allow_root` (default true) lets you refuse root swaps. |
@@ -3536,7 +3536,6 @@ OpenCrabs includes 40+ built-in tools. The AI can use these during conversation:
 | `ls` | List directory contents |
 | `glob` | Find files matching patterns |
 | `grep` | Search file contents with regex |
-| `execute_code` | Run code in various languages |
 | `notebook_edit` | Edit Jupyter notebooks |
 | `parse_document` | Extract text from PDF, DOC, DOCX, XLSX, XLSM, XLSB, XLS, ODS, CSV, HTML, TXT, MD, JSON, XML |
 

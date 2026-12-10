@@ -31,8 +31,7 @@
 //! - **Opt-in:** no `globs` key → the skill is invisible to the gate.
 //! - **Exempt recovery tools** must never be gated, or a blocked agent
 //!   cannot self-serve (`load_brain_file`, `read_file`, `slash_command`,
-//!   `session_search`, `tool_search`, `write_opencrabs_file`,
-//!   `execute_code`).
+//!   `session_search`, `tool_search`, `write_opencrabs_file`).
 //! - **Headless fails open:** a session with no live user surface (cron,
 //!   CLI one-shot, sub-agent) is never blocked — the remedy needs an
 //!   interactive turn, and a headless session has none.
@@ -65,7 +64,6 @@ pub(crate) const EXEMPT_TOOLS: &[&str] = &[
     "session_search",
     "tool_search",
     "write_opencrabs_file",
-    "execute_code",
 ];
 
 /// Input keys harvested as candidate paths (decision 6). `grep`'s

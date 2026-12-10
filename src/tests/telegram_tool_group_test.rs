@@ -1224,9 +1224,9 @@ fn run_code_gets_its_own_icon_and_a_meaningful_hint() {
         ToolClass::from_tool_name("bash").class_icon(),
         "run_code must not collapse into the bash icon"
     );
-    // `execute_code` stays on Shell: it is a throwaway snippet, not a sandbox
-    // that can chain tools, and it is no longer advertised.
-    assert_eq!(ToolClass::from_tool_name("execute_code").class_icon(), "💻");
+    // `execute_code` is retired (#1218): the name no longer classifies as
+    // Shell, because there is no such tool to classify. `bash` above keeps 💻
+    // and `run_code` keeps 🧩, so the two live surfaces stay tellable apart.
 
     // The row renders `🧩 <hint>`, not `🧩 run_code <hint>` — `run_code` is in
     // the icon+context arm, so the tool name is not repeated beside the work.

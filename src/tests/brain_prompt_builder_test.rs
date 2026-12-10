@@ -706,17 +706,16 @@ fn strip_followup_suggestions_is_idempotent_on_custom_brains() {
 
 // ── the advertised tool list teaches `run_code`, not `execute_code` ───────────
 
-/// `execute_code` runs an arbitrary snippet in a fresh throwaway interpreter —
-/// it cannot see the repo, cannot chain tool calls, and returns nothing the
-/// agent can act on. `run_code` does the job the prompt describes (a dependent
-/// chain collapsed into one round-trip). Advertising BOTH leaves the model a
-/// coin flip at the exact moment it is trying to stop hand-rolling a chain, so
-/// the preamble advertises one and not the other.
+/// The preamble advertises `run_code` — the tool that collapses a dependent
+/// chain into one round-trip — and NOT `execute_code`, which was RETIRED in
+/// #1218: the tool, its module, its registration and every name match are gone.
 ///
 /// Two-sided on purpose: a negative leg alone would pass on a preamble that had
 /// lost the whole tool list, so the positive leg pins `run_code` in the SAME
-/// block. Verified biting: `execute_code` was on this list until the commit that
-/// added this test.
+/// block. The negative leg is now a REGRESSION GUARD rather than a live
+/// distinction — `execute_code` cannot be re-added without new code, so a
+/// preamble that names it again would be advertising a tool the registry does
+/// not hold, which is the drift this pair exists to catch.
 #[test]
 fn preamble_advertises_run_code_but_not_execute_code() {
     let preamble = crate::brain::prompt_builder::BRAIN_PREAMBLE;
@@ -727,9 +726,8 @@ fn preamble_advertises_run_code_but_not_execute_code() {
     );
     assert!(
         !preamble.contains("execute_code"),
-        "execute_code must not be advertised: it cannot chain tool calls, so it competes \
-         with run_code for the same job. Re-advertising it needs a stated reason, not a \
-         re-added line."
+        "execute_code was retired in #1218, so the preamble must not advertise it: naming a \
+         tool the registry does not hold costs the model a wasted turn."
     );
 }
 

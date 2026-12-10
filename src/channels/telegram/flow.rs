@@ -164,7 +164,6 @@ pub(crate) fn clean_tool_entry(
         | "session_search"
         | "grep_docs"
         | "bash"
-        | "execute_code"
         | "run_code"
         | "http_request"
         | "web_scrape"
@@ -2220,7 +2219,7 @@ impl ToolClass {
             | "browser_navigate" | "browser_click" | "browser_type" | "browser_eval"
             | "browser_content" | "browser_screenshot" | "browser_wait" | "browser_find"
             | "browser_close" | "pg_query" | "n8n_api" => ToolClass::Web,
-            "bash" | "execute_code" => ToolClass::Shell,
+            "bash" => ToolClass::Shell,
             "run_code" => ToolClass::Code,
             "plan" | "goal_manage" | "session_context" | "tasks_list" => ToolClass::Plan,
             "session_notify" | "telegram_send" | "a2a_send" | "discord_send" | "slack_send"

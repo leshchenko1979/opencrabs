@@ -364,13 +364,12 @@ fn the_lazy_prompt_names_run_code_as_core() {
          as 'not core' and costs a discovery round-trip. Prompt was:\n{prompt}"
     );
 
-    // The negative half: the deprecated `execute_code` must NOT be promised as a
-    // core tool. It is registered but deliberately unadvertised (its `language:
-    // "rust"` path shells out to `rustc` locally, which rule 15 forbids), so a
-    // prompt naming it would send sessions at a tool they must not use.
+    // The negative half: `execute_code` was retired (#1218), so it must not be
+    // promised as a core tool. It is not registered, not advertised, and not
+    // searchable — a prompt naming it would send sessions at a tool that does
+    // not exist.
     assert!(
         !prompt.contains("execute_code"),
-        "LAZY_TOOLS_PROMPT names `execute_code`, which is deprecated and unadvertised on \
-         purpose. Prompt was:\n{prompt}"
+        "LAZY_TOOLS_PROMPT names `execute_code`, which was retired in #1218. Prompt was:\n{prompt}"
     );
 }

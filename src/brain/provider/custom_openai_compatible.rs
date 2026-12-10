@@ -1444,7 +1444,6 @@ pub(crate) const KNOWN_TOOL_NAMES: &[&str] = &[
     "generate_document",
     "parse_document",
     "pdf_to_images",
-    "code_exec",
     "notebook_edit",
     "exa_search",
     "brave_search",

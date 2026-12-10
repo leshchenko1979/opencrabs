@@ -281,7 +281,6 @@ async fn find_resolves_the_bound_set_and_nothing_else() {
         "config_manager",
         "telegram_send",
         "discord_send",
-        "execute_code",
         "notebook_edit",
         "plan",
         "session_context",
@@ -1279,11 +1278,10 @@ fn run_code_is_a_protected_builtin() {
 ///     `status` were already core, so the round-trip they promised activated
 ///     nothing. Both are asserted, because fixing one and not the other is the
 ///     drift this test exists to catch.
-/// (c) The extended inventory does NOT list `execute_code`: it is registered but
-///     unadvertised, because `run_code` supersedes it for the chaining job.
-/// (d) `execute_code` is NOT a protected builtin any more — protection exists to
-///     stop the RSI stripping a working tool over an environmental failure
-///     (#236), not to stop it recording "prefer run_code".
+/// (c) `execute_code` is RETIRED (#1218): it is neither advertised in the
+///     extended inventory nor a protected builtin, and both are pinned so a
+///     re-introduction has to arrive with new code rather than a stray list
+///     entry.
 #[test]
 fn the_catalog_agrees_with_the_registry_about_codemode() {
     use crate::brain::tools::catalog;
@@ -1343,10 +1341,9 @@ fn the_catalog_agrees_with_the_registry_about_codemode() {
     );
     assert!(
         !inventory.contains(&"execute_code"),
-        "(c) `execute_code` must not be advertised in the extended inventory: it is registered \
-         but superseded by run_code for the chaining job, and advertising both leaves the model \
-         a coin flip at the exact moment it is trying to stop hand-rolling a chain. Found: \
-         {inventory:?}"
+        "(c) `execute_code` is retired (#1218) and must not be advertised in the extended \
+         inventory: listing a tool the registry does not hold is the drift this test exists to \
+         catch. Found: {inventory:?}"
     );
 
     // `sqlite` is the third member of the same block and is pinned the same way:
@@ -1373,13 +1370,13 @@ fn the_catalog_agrees_with_the_registry_about_codemode() {
 
     assert!(
         !catalog::is_protected_builtin("execute_code"),
-        "(d) `execute_code` must not be a protected builtin: the preamble and the inventory now \
-         name run_code alone, so \"prefer run_code; execute_code cannot chain\" is correct \
-         guidance the RSI must be able to record"
+        "(c) `execute_code` is retired (#1218), so protecting it would defend a tool that \
+         cannot be called. Protection exists to stop the RSI stripping a WORKING tool over an \
+         environmental failure (#236)."
     );
     assert!(
         catalog::is_protected_builtin("run_code"),
-        "(d) the tool that replaced it must still be protected"
+        "(c) the tool that superseded it must still be protected"
     );
 }
 

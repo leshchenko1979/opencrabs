@@ -1,10 +1,10 @@
 //! Every execution tool honors the bash hard blocklist (OC-06).
 //!
 //! `bash` documents `check_blocked_command` as the immovable floor that applies
-//! even under approval, but `execute_code`, dynamic shell executors, and cron
-//! ran their commands without it, so `rm -rf ~` (and fork bombs, /etc/shadow
-//! reads, …) through those tools was a complete bypass. `assert_command_allowed`
-//! is the single floor they now share.
+//! even under approval, but dynamic shell executors and cron ran their commands
+//! without it, so `rm -rf ~` (and fork bombs, /etc/shadow reads, …) through
+//! those tools was a complete bypass. `assert_command_allowed` is the single
+//! floor they now share.
 
 use crate::brain::tools::bash::assert_command_allowed;
 
@@ -24,10 +24,7 @@ fn the_floor_allows_an_ordinary_command() {
 
 // ── the other execution tools actually call the floor ────────────────────────
 
-const EXEC_TOOLS: &[&str] = &[
-    "src/brain/tools/code_exec.rs",
-    "src/brain/tools/dynamic/tool.rs",
-];
+const EXEC_TOOLS: &[&str] = &["src/brain/tools/dynamic/tool.rs"];
 
 #[test]
 fn every_execution_tool_calls_the_shared_floor() {

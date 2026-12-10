@@ -41,7 +41,7 @@ pub(crate) fn register_core_agent_tools(
     headless: bool,
 ) -> Arc<crate::brain::tools::subagent::SubAgentManager> {
     use crate::brain::tools::{
-        bash::BashTool, code_exec::CodeExecTool, config_tool::ConfigTool, context::ContextTool,
+        bash::BashTool, config_tool::ConfigTool, context::ContextTool,
         doc_gen::GenerateDocumentTool, doc_parser::DocParserTool, edit::EditTool, glob::GlobTool,
         grep::GrepTool, http::HttpClientTool, index_search::IndexSearchTool,
         load_brain_file::LoadBrainFileTool, ls::LsTool, notebook::NotebookEditTool,
@@ -61,15 +61,6 @@ pub(crate) fn register_core_agent_tools(
     tool_registry.register(Arc::new(GrepTool));
     // Phase 2: Advanced features
     tool_registry.register(Arc::new(WebSearchTool::default()));
-    // Still REGISTERED but no longer ADVERTISED (#1127): `execute_code` is
-    // absent from `EXTENDED_TOOL_INVENTORY` and from `is_protected_builtin`,
-    // so no prompt surface offers it and no RSI pass has to defend it. It
-    // stays in the registry because a direct call still works — removing the
-    // registration would be a capability change, which is not what the
-    // advertising fix was for. `run_code` supersedes it for the chaining job:
-    // `execute_code` runs one throwaway snippet in a fresh interpreter, cannot
-    // call tools, and returns nothing chainable.
-    tool_registry.register(Arc::new(CodeExecTool));
     // CodeMode (#1127): one Python program chaining our tools, so a dependent
     // chain costs one round-trip instead of N. The bound set is the read-only
     // six plus, when the session holds them, the agent/task verbs — see
