@@ -488,7 +488,7 @@ fn mean_paragraph_chars(text: &str) -> usize {
         total += t.chars().count();
         count += 1;
     }
-    if count == 0 { 0 } else { total / count }
+    total.checked_div(count).unwrap_or(0)
 }
 
 /// How many ATX headings (`#` … `######` followed by a space) does `text` carry?
