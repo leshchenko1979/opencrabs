@@ -393,6 +393,58 @@ fn plain_one(inline: &Inline, s: &mut String) {
     }
 }
 
+/// Whether `s` (which starts at a `<`) is markup this renderer itself emits.
+///
+/// This is a **closed** whitelist, not a `find('>')` scan (#1221). The
+/// function's contract is that its input is already escaped, but that contract
+/// was unenforced: `paragraph_html` is `pub(crate)` and a caller that skips
+/// `escape_html` hands us raw model text, where `<<bip>>` decomposes as
+/// literal `<` + `<bip>` + `>` and the inner `<bip>` was copied through as a
+/// tag. Telegram drops the unknown tag and the reader sees a bare `<>`.
+/// Enumerating what may pass is the only shape that survives a future caller
+/// forgetting to escape; anything else is data and is escaped.
+///
+/// The `tg-` prefix covers Telegram's own inline emoji/spoiler tags. A closing
+/// tag (`</b>`) and a self-closing/attributed form (`<a href="…">`,
+/// `<blockquote expandable>`, `<pre><code …>`) both qualify by name.
+fn is_renderer_tag(s: &str) -> bool {
+    // The renderer's whole vocabulary, not a sample of it: a real tag missing
+    // here would be escaped and ship as visible `&lt;blockquote>`, which is a
+    // worse failure than the one this guard fixes. Everything outside this set
+    // is data.
+    const TAGS: [&str; 17] = [
+        "a",
+        "audio",
+        "b",
+        "blockquote",
+        "br",
+        "code",
+        "details",
+        "hr",
+        "i",
+        "img",
+        "p",
+        "pre",
+        "s",
+        "sub",
+        "summary",
+        "u",
+        "video",
+    ];
+    let Some(rest) = s.strip_prefix('<') else {
+        return false;
+    };
+    let rest = rest.strip_prefix('/').unwrap_or(rest);
+    let end = rest
+        .find(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+        .unwrap_or(rest.len());
+    let name = &rest[..end];
+    if name.is_empty() {
+        return false;
+    }
+    TAGS.iter().any(|&t| t.eq_ignore_ascii_case(name)) || name.starts_with("tg-")
+}
+
 /// The single owner of the rich dialect's soft-break rule.
 ///
 /// The rich `sendRichMessage` dialect collapses a bare newline to whitespace
@@ -401,9 +453,15 @@ fn plain_one(inline: &Inline, s: &mut String) {
 /// `<p>` sites build their paragraphs through [`paragraph_html`] — one rule,
 /// one home.
 ///
-/// `fragment` must already be escaped (see [`escape`]). The only tags it can
-/// then contain are inline markup generated downstream, so `<code>` spans are
-/// copied verbatim: a newline inside inline code is data, not a break.
+/// `fragment` should already be escaped (see [`escape`]), so the only tags it
+/// carries are markup generated downstream and `<code>` spans are copied
+/// verbatim: a newline inside inline code is data, not a break.
+///
+/// That contract is now **enforced here** rather than trusted (#1221): only
+/// [`is_renderer_tag`] passes through, every other `<` is escaped as data, and
+/// a `<<…>>` span — lawful `<<react:emoji>>` / `<<suggest_options:…>>` syntax,
+/// never markup — is exempted before any tag handling so it can never be
+/// decomposed into tags by this or any future caller.
 pub(crate) fn soft_breaks_to_br(fragment: &str) -> String {
     // The rule itself: the one place a soft break becomes an explicit break.
     fn br(s: &str) -> String {
@@ -414,30 +472,70 @@ pub(crate) fn soft_breaks_to_br(fragment: &str) -> String {
     while let Some(i) = rest.find('<') {
         // Text before the tag: soft breaks apply.
         out.push_str(&br(&rest[..i]));
-        if rest[i..].starts_with("<code>") {
-            match rest[i..].find("</code>") {
+        let tail = &rest[i..];
+        // Directive span first (#1221): `<<…>>` is the reaction /
+        // suggest_options syntax, and its body is never a tag. Escaped as a
+        // unit so no `<` inside it can be read as an opener. An unterminated
+        // `<<` is left to the normal path below (it is text, not a directive).
+        if tail.starts_with("<<")
+            && let Some(end) = tail.find(">>")
+        {
+            // Escape first, then apply the break rule: `br` introduces a real
+            // `<br>`, which escaping afterwards would turn into visible text.
+            // A directive is normally one line, but a span that happens to
+            // carry one must still break like any other text.
+            let span = &tail[..end + 2];
+            out.push_str(&br(&span.replace('<', "&lt;").replace('>', "&gt;")));
+            rest = &tail[end + 2..];
+            continue;
+        }
+        if tail.starts_with("<!--") {
+            // A comment is invisible markup, so it must stay invisible: escaping
+            // it would print `&lt;!-- … -->` to the reader. Copy the whole
+            // comment through; an unterminated one is not a comment, so it
+            // falls through to the data path below and is escaped.
+            match tail.find("-->") {
                 Some(end) => {
-                    out.push_str(&rest[i..i + end + "</code>".len()]);
-                    rest = &rest[i + end + "</code>".len()..];
+                    out.push_str(&tail[..end + 3]);
+                    rest = &tail[end + 3..];
+                }
+                None => {
+                    out.push_str("&lt;");
+                    rest = &tail[1..];
+                }
+            }
+        } else if tail.starts_with("<code>") {
+            match tail.find("</code>") {
+                Some(end) => {
+                    out.push_str(&tail[..end + "</code>".len()]);
+                    rest = &tail[end + "</code>".len()..];
                 }
                 None => {
                     // Unterminated span: the remainder is code.
-                    out.push_str(&rest[i..]);
+                    out.push_str(tail);
+                    return out;
+                }
+            }
+        } else if is_renderer_tag(tail) {
+            // Markup this renderer emits — copy it through and keep scanning.
+            match tail.find('>') {
+                Some(end) => {
+                    out.push_str(&tail[..end + 1]);
+                    rest = &tail[end + 1..];
+                }
+                None => {
+                    out.push_str(tail);
                     return out;
                 }
             }
         } else {
-            // Some other tag — copy it through and keep scanning.
-            match rest[i..].find('>') {
-                Some(end) => {
-                    out.push_str(&rest[i..i + end + 1]);
-                    rest = &rest[i + end + 1..];
-                }
-                None => {
-                    out.push_str(&rest[i..]);
-                    return out;
-                }
-            }
+            // Not our markup: data that arrived unescaped. Escape it so it can
+            // never be read as a tag — this is the #1221 defect. An unterminated
+            // `<<` escapes BOTH brackets, or the second `<` would be re-read as
+            // an opener on the next pass and could still match a real tag name.
+            let len = if tail.starts_with("<<") { 2 } else { 1 };
+            out.push_str(&"&lt;".repeat(len));
+            rest = &tail[len..];
         }
     }
     out.push_str(&br(rest));

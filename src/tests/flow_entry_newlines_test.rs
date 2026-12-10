@@ -204,3 +204,134 @@ fn the_ast_arm_still_keeps_literal_newlines_in_the_classic_dialect() {
         "the classic dialect must not gain a <br> from the extraction"
     );
 }
+
+// ---------------------------------------------------------------------------
+// #1221: `<<…>>` is lawful reaction / suggest_options syntax, never markup.
+//
+// `soft_breaks_to_br`'s contract is that its input is already escaped, but the
+// contract was unenforced: `paragraph_html` is `pub(crate)`, and a caller that
+// skipped `escape_html` handed it raw model text where `<<bip>>` decomposes as
+// literal `<` + `<bip>` + `>`. The old blanket `find('>')` copy-through shipped
+// the inner `<bip>` as a tag, Telegram dropped the unknown tag, and the reader
+// saw a bare `<>`. These tests pin the enforced contract: only markup the
+// renderer itself emits may pass through, everything else is escaped as data.
+// ---------------------------------------------------------------------------
+
+/// The defect shape, stated once: no delivered fragment may contain a bare
+/// `<>`, and no `<<…>>` payload may survive as a tag.
+#[test]
+fn directive_payloads_never_decompose_into_a_bare_angle_pair() {
+    for payload in [
+        "<<bip>>",
+        "<<react:✅>>",
+        "<<suggest_options:[\"a\",\"b\"]>>",
+        "<<noise>>",
+        // A directive whose body is itself a whitelisted tag name must still
+        // not be read as one — this is what the `<<`-span exemption buys over
+        // the whitelist alone.
+        "<<b>>",
+        "<<code>>",
+    ] {
+        let html = paragraph_html(payload);
+        assert!(
+            !html.contains("<>"),
+            "{payload:?} rendered a bare `<>` — the #1221 defect. Got:\n{html}"
+        );
+        assert!(
+            !html.contains("<bip>") && !html.contains("<noise>") && !html.contains("<react:"),
+            "{payload:?} turned a directive into markup. Got:\n{html}"
+        );
+        // The payload must survive as *literal text*, not vanish: the reader is
+        // owed the same characters the model wrote.
+        let escaped: String = payload.replace('<', "&lt;").replace('>', "&gt;");
+        assert!(
+            html.contains(&escaped),
+            "{payload:?} must be delivered as escaped literal text {escaped:?}. \
+             Got:\n{html}"
+        );
+    }
+}
+
+/// A literal `<bip>` (no directive framing) is data too — the whitelist rejects
+/// it by name, so it is escaped rather than copied through as a tag.
+#[test]
+fn a_literal_unknown_tag_is_escaped_not_copied_through() {
+    let html = paragraph_html("see <bip> here");
+    assert!(
+        html.contains("&lt;bip>") || html.contains("&lt;bip&gt;"),
+        "an unknown tag must arrive as escaped text. Got:\n{html}"
+    );
+    assert!(
+        !html.contains("<bip>"),
+        "unknown tag leaked as markup:\n{html}"
+    );
+}
+
+/// The contract is *enforced*, not merely documented: unescaped input is
+/// escaped. This is the property the issue asks for by name.
+#[test]
+fn paragraph_html_escapes_unescaped_input() {
+    let html = paragraph_html("a < b and c > d");
+    // Exactly the two wrapper tags may survive; the input's own `<` may not.
+    assert_eq!(
+        html.matches('<').count(),
+        2,
+        "only the <p> wrapper's own brackets may survive. Got:\n{html}"
+    );
+    assert!(
+        html.contains("&lt;"),
+        "the `<` in the input must be escaped:\n{html}"
+    );
+}
+
+/// Markup the renderer itself emits must still pass through untouched — a guard
+/// that escapes its own output would ship visible `&lt;b>` to the reader.
+#[test]
+fn renderer_markup_still_passes_through() {
+    for frag in [
+        "<b>bold</b>",
+        "<i>it</i>",
+        "<code>x = 1</code>",
+        "<blockquote expandable>q</blockquote>",
+        "<a href=\"https://example.com\">l</a>",
+        "<tg-spoiler>s</tg-spoiler>",
+    ] {
+        assert_eq!(
+            paragraph_html(frag),
+            format!("<p>{frag}</p>"),
+            "the renderer's own markup must pass through verbatim: {frag:?}"
+        );
+    }
+}
+
+/// A `<<…>>` span that spans a newline is not a directive — it is prose, and
+/// the soft-break rule must still apply inside it rather than the span being
+/// swallowed whole.
+#[test]
+fn an_unterminated_double_angle_still_breaks() {
+    let html = paragraph_html("<<open\nsecond line");
+    assert!(
+        html.contains("<br>"),
+        "an unterminated `<<` is text: its soft break must still break. Got:\n{html}"
+    );
+    assert!(
+        !html.contains("<>"),
+        "no bare `<>` may be produced:\n{html}"
+    );
+}
+
+/// The whole path, not just the helper: a raw directive as a flow narration
+/// entry must reach the message as literal text.
+#[test]
+fn flow_entry_with_a_directive_survives_the_rich_renderer() {
+    let html = render_flow_details(&[text("<<bip>> two claims land")], None);
+    assert!(
+        !html.contains("<>"),
+        "a flow entry carrying a directive must not render a bare `<>`. \
+         Got:\n{html}"
+    );
+    assert!(
+        html.contains("&lt;&lt;bip&gt;&gt;") || html.contains("&lt;&lt;bip>"),
+        "the directive must survive as escaped literal text. Got:\n{html}"
+    );
+}
