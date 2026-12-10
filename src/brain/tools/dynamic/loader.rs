@@ -68,7 +68,6 @@ impl DynamicToolLoader {
         // the security-critical execution and file tools.
         const RESERVED: &[&str] = &[
             "bash",
-            "execute_code",
             "read_file",
             "write_file",
             "edit_file",

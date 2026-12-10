@@ -38,7 +38,6 @@ async fn register_core_agent_tools_populates_registry_with_cron_tools() {
         "ls",
         "glob",
         "grep",
-        "execute_code",
         "session_search",
         "cron_manage",
         "plan",

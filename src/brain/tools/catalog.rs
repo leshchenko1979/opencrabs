@@ -365,16 +365,6 @@ pub fn is_protected_builtin(name: &str) -> bool {
                 | "tasks_list"
                 | "task_output"
                 | "tool_manage"
-                // `execute_code` is deliberately NOT here any more. It was
-                // protected while it was a first-class advertised tool, but it
-                // has been superseded: the preamble and the extended inventory
-                // both name `run_code` alone, because `execute_code` runs a
-                // throwaway snippet in a fresh interpreter, cannot call tools,
-                // cannot see the repo, and returns nothing chainable. Protection
-                // exists so the RSI cannot strip a working tool over an
-                // environmental failure (#236) — it was never meant to stop the
-                // RSI from recording "prefer run_code; execute_code cannot
-                // chain", which is now the correct guidance.
                 | "run_code"
                 | "notebook_edit"
                 | "parse_document"

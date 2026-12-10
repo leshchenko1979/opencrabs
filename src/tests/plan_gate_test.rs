@@ -136,7 +136,6 @@ async fn pre_init_gates_mutators_allows_reads_and_plan() {
         for (name, hints) in [
             ("edit_file", &mut_tool()),
             ("bash", &mut_tool()),
-            ("execute_code", &mut_tool()),
             ("telegram_send", &mut_tool()),
             ("browser_click", &mut_tool()),
             ("spawn_agent", &mut_tool()),
@@ -186,7 +185,6 @@ async fn post_init_gates_mutators_to_md_only() {
         // Mutators go to approval (RequireApproval), not hard deny.
         for (name, hints) in [
             ("bash", &mut_tool()),
-            ("execute_code", &mut_tool()),
             ("slack_send", &mut_tool()),
             ("browser_eval", &mut_tool()),
             ("tell", &mut_tool()),
