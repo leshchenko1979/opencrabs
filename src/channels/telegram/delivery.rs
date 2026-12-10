@@ -418,11 +418,50 @@ pub(crate) async fn deliver_final_response(
     result: Result<crate::brain::agent::AgentResponse, crate::brain::agent::AgentError>,
 ) -> ResponseResult<bool> {
     match result {
-        Ok(response) => {
+        Ok(mut response) => {
             // Merge candidate captured below: whichever bubble carried the final
             // response (classic HTML edit/send, or table-free rich message).
             // render_suggestions attaches its keyboard to THIS bubble when Some.
             let mut final_bubble: Option<super::state::MergeBubble> = None;
+
+            // #1222: a model can put a turn's progress narration and its
+            // deliverable in ONE content block. Nothing folded it, because the
+            // fold is driven by `IntermediateText` events and a single-block
+            // turn emits none — so the flow block was empty at delivery and the
+            // whole blob, narration first, shipped as the answer. Measured on
+            // the #1222 turn: sixteen progress lines then a verdict table, one
+            // block, zero tool calls, and the log line
+            // `take_folded_final reclaimed nothing (flow ended on empty)`.
+            //
+            // The narration is MOVED into the processing-log block, never
+            // deleted (#760, #928/#1009): `split_leading_narration` hands back
+            // both halves, the narration folds into the collapsed block the
+            // design says owns it (#300), and the remainder — the actual answer
+            // — takes the delivery path below. Every word still reaches the
+            // reader; only the plane changes.
+            //
+            // TWO moments, deliberately split. The CONTENT is cut here, before
+            // the media scans below, because both planes derive from
+            // `response.content` and splitting later would let the narration
+            // ride the rich plane and the text plane by different amounts. The
+            // FOLD is deferred until after the folded-final reclaims, so this
+            // narration can never be mistaken for the answer: that reclaim pops
+            // the trailing `Text` run whenever the final text ends up empty,
+            // and an entry appended here would be exactly such a run.
+            let leading_narration: Option<String> =
+                match super::intermediates::split_leading_narration(&response.content) {
+                    Some((narration, answer)) => {
+                        tracing::info!(
+                            "Telegram #1222: routing {} chars of leading turn narration into \
+                             the flow block; the remaining {} chars deliver as the answer",
+                            narration.chars().count(),
+                            answer.chars().count(),
+                        );
+                        response.content = answer;
+                        Some(crate::utils::sanitize::strip_llm_artifacts(&narration))
+                    }
+                    None => None,
+                };
             // Collect the reply's image references — `<<IMG:path>>` markers,
             // local markdown links, and REMOTE links — into one attachment
             // list. Remote targets are fetched here, so a link the model wrote
@@ -1457,6 +1496,23 @@ pub(crate) async fn deliver_final_response(
             // should_send_native_rich detection below and the HTML render see the
             // reflowed table. Idempotent on well-formed tables.
             let text_only = super::rich::reflow_collapsed_tables(&text_only);
+
+            // #1222: NOW fold the narration split off the top of the content.
+            // Deliberately here and not at the split site — every
+            // folded-final reclaim above has run, so this entry cannot be
+            // popped as the answer. Appending before those reclaims would put a
+            // `Text` run last in the flow and a turn whose final text deduped to
+            // empty would ship the narration as the reply: exactly the leak this
+            // change exists to close, reintroduced by its own fix.
+            //
+            // The fold keeps the text (#760): it lands in the collapsed
+            // processing-log block that #300 designates for mid-turn narration,
+            // so the reader can still expand it, and nothing is discarded.
+            if let Some(narration) = leading_narration
+                && !narration.trim().is_empty()
+            {
+                append_intermediate_to_flow(bot, chat_id, thread_id, streaming, &narration).await;
+            }
 
             // Deliver final response — prefer editing the streaming message in-place
             // to avoid the delete+send race that causes duplicates.
