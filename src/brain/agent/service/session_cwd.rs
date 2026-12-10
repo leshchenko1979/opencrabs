@@ -127,17 +127,15 @@ pub fn restorable_cwd(persisted: Option<&str>) -> RestoredCwd {
 /// is what makes it a better base than `/root` for a session whose project
 /// directory was deleted or moved.
 fn nearest_usable_ancestor(path: &Path) -> Option<PathBuf> {
-    let mut cursor = path.parent();
-    while let Some(candidate) = cursor {
-        // A bare root has no parent, so this both terminates the walk and
-        // refuses to answer with one.
-        if candidate.parent().is_none() {
-            return None;
+    let mut cursor = path.parent()?;
+    loop {
+        // A bare root has no parent, and refusing it here is the point: `/`
+        // resolves *something* for every relative path, which makes a wrong
+        // base look like a working one. This also terminates the walk.
+        cursor.parent()?;
+        if cursor.is_dir() {
+            return Some(cursor.to_path_buf());
         }
-        if candidate.is_dir() {
-            return Some(candidate.to_path_buf());
-        }
-        cursor = candidate.parent();
+        cursor = cursor.parent()?;
     }
-    None
 }
