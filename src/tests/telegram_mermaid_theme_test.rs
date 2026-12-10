@@ -30,7 +30,7 @@
 //!    closure — a panic inside it would escape before the retry could withdraw
 //!    the result.
 
-use crate::channels::telegram::rich::mermaid::{MermaidStyle, ink_url, ink_url_svg};
+use crate::channels::telegram::rich::mermaid::{MermaidStyle, base64url, ink_url, ink_url_svg};
 use crate::tui::render::theme;
 use base64::Engine as _;
 use ratatui::style::Color;
