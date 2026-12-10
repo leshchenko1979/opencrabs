@@ -384,3 +384,198 @@ fn gate_message_builtin_arm_keeps_the_reload_route_without_a_file() {
     assert!(!msg.contains("The full skill body follows"));
     assert!(!msg.contains("is appended below"));
 }
+
+// ---------------------------------------------------------------------------
+// #1217 — `run_code` harvested no paths: the gate was blind to the only tool
+// whose payload is a PROGRAM.
+//
+// FALSIFIER (pre-change): `harvest_candidates("run_code", …)` returned an
+// empty vector for every input, because `PATH_KEYS` matches neither `code`
+// nor `timeout_secs` and no branch read the program body. Every assertion
+// below fails against that code: the harvest is empty, so no candidate can
+// be present and no verdict can block.
+// ---------------------------------------------------------------------------
+
+/// Harvest from a `run_code` program body, resolved against `/work`.
+fn harvest_program(code: &str) -> Vec<std::path::PathBuf> {
+    harvest_candidates(
+        "run_code",
+        &json!({ "code": code }),
+        std::path::Path::new("/work"),
+    )
+}
+
+#[test]
+fn run_code_read_file_path_is_harvested_and_blocks() {
+    // Acceptance criterion 1: a program naming a glob-matched path triggers
+    // the same decision the direct `read_file` call would.
+    let code = "body = read_file(path=\"/work/guard/file.md\")\nprint(body)";
+    assert!(
+        harvest_program(code).contains(&std::path::PathBuf::from("/work/guard/file.md")),
+        "read_file(path=...) inside a program must be harvested, got {:?}",
+        harvest_program(code)
+    );
+
+    let v = verdict_with_skills(
+        Uuid::new_v4(),
+        "run_code",
+        json!({ "code": code }),
+        vec![skill(&["**/guard/**"])],
+        true,
+    );
+    assert!(
+        matches!(v, GateVerdict::Block { .. }),
+        "a program touching a gated path must block like the direct call, got {v:?}"
+    );
+}
+
+#[test]
+fn run_code_bare_tilde_literal_is_harvested() {
+    // Rule 2: a bare string literal starting with `~`, the same leaky
+    // heuristic the bash branch makes. No bound-tool keyword appears, so
+    // only rule 2 can catch it.
+    let code = "p = \"~/guard/file.md\"\nprint(p)";
+    assert!(
+        harvest_program(code).contains(&expand_tilde("~/guard/file.md")),
+        "a bare `~/...` literal must be harvested, got {:?}",
+        harvest_program(code)
+    );
+}
+
+#[test]
+fn run_code_bare_slash_literal_is_harvested() {
+    // Rule 2, absolute form: a literal containing `/` is a candidate even
+    // when it is not a keyword argument (here, an `open()` argument).
+    let code = "with open(\"/etc/secrets/key.pem\") as f:\n    print(f.read())";
+    assert!(
+        harvest_program(code).contains(&std::path::PathBuf::from("/etc/secrets/key.pem")),
+        "a bare absolute literal must be harvested, got {:?}",
+        harvest_program(code)
+    );
+}
+
+#[test]
+fn run_code_glob_base_dir_is_harvested_and_pattern_is_not() {
+    // `base_dir` is glob's real search root and must be harvested; its
+    // `pattern=` is glob text, not a path, and must NOT be — the same
+    // exclusion the direct `glob` branch makes. This is the case rule 2
+    // would otherwise leak, since `**/*.rs` contains `/`.
+    let code = "hits = glob(pattern=\"**/*.rs\", base_dir=\"~/repo\")\nprint(hits)";
+    let candidates = harvest_program(code);
+    assert!(
+        candidates.contains(&expand_tilde("~/repo")),
+        "glob(base_dir=...) must be harvested, got {candidates:?}"
+    );
+    assert!(
+        !candidates
+            .iter()
+            .any(|c| c.to_string_lossy().ends_with("*.rs")),
+        "glob(pattern=...) must not be harvested, got {candidates:?}"
+    );
+}
+
+#[test]
+fn run_code_grep_pattern_is_not_harvested_but_path_is() {
+    let code = "hits = grep(pattern=\"/etc/secrets/**\", path=\"/tmp/x\")";
+    let candidates = harvest_program(code);
+    assert!(candidates.contains(&std::path::PathBuf::from("/tmp/x")));
+    assert!(
+        !candidates.contains(&std::path::PathBuf::from("/etc/secrets/**")),
+        "grep(pattern=...) is regex text, never a path, got {candidates:?}"
+    );
+}
+
+#[test]
+fn run_code_path_free_program_harvests_nothing() {
+    // No false `PATH_KEYS` regression: a program whose only strings are a
+    // tool keyword and a path-free shell command must harvest nothing — and
+    // therefore passes even under a `**/**` glob.
+    let code = "print(bash(command=\"ls -la\"))";
+    assert!(
+        harvest_program(code).is_empty(),
+        "a path-free program must harvest nothing, got {:?}",
+        harvest_program(code)
+    );
+    let v = verdict_with_skills(
+        Uuid::new_v4(),
+        "run_code",
+        json!({ "code": code }),
+        vec![skill(&["**/**"])],
+        true,
+    );
+    assert_eq!(v, GateVerdict::Pass);
+}
+
+#[test]
+fn run_code_comment_path_is_not_harvested() {
+    // Comments are skipped: a path named only in a comment cannot be touched
+    // by the program. A string literal in the same position still would —
+    // that is rule 2's deliberate over-approximation.
+    let code = "# see /etc/secrets/key.pem for the shape\nprint(1)";
+    assert!(
+        harvest_program(code).is_empty(),
+        "a comment is not a path, got {:?}",
+        harvest_program(code)
+    );
+}
+
+#[test]
+fn run_code_relative_keyword_path_resolves_against_cwd() {
+    // A relative keyword path resolves like any other candidate — the same
+    // `cwd.join` rule the direct tools get.
+    assert!(
+        harvest_program("print(read_file(path=\"guard/file.md\"))")
+            .contains(&std::path::PathBuf::from("/work/guard/file.md")),
+        "got {:?}",
+        harvest_program("print(read_file(path=\"guard/file.md\"))")
+    );
+}
+
+#[test]
+fn run_code_single_and_triple_quoted_literals_are_read() {
+    let code = "a = read_file(path='/work/one.md')\n\
+                b = write_file(path=\"\"\"/work/two.md\"\"\", content='x')";
+    let candidates = harvest_program(code);
+    assert!(candidates.contains(&std::path::PathBuf::from("/work/one.md")));
+    assert!(candidates.contains(&std::path::PathBuf::from("/work/two.md")));
+}
+
+#[test]
+fn run_code_equality_comparison_is_not_a_keyword_argument() {
+    // `path == "…"` is a comparison, not a keyword argument. The literal is
+    // not path-like, so nothing is harvested — and crucially `==` must not
+    // be mistaken for the `path=` keyword form.
+    assert!(
+        harvest_program("if path == \"guard\":\n    print(1)").is_empty(),
+        "got {:?}",
+        harvest_program("if path == \"guard\":\n    print(1)")
+    );
+}
+
+#[test]
+fn run_code_write_and_edit_paths_are_harvested() {
+    // The writers are bound in a program and are the highest-blast-radius
+    // form: both must harvest.
+    let code = "write_file(path=\"/work/a.md\", content='c')\n\
+                edit_file(path=\"/work/b.md\", old_text='a', new_text='b')";
+    let candidates = harvest_program(code);
+    assert!(candidates.contains(&std::path::PathBuf::from("/work/a.md")));
+    assert!(candidates.contains(&std::path::PathBuf::from("/work/b.md")));
+}
+
+// The direct grep/glob contract (#1217 asks it stay unchanged): `pattern`
+// is never harvested, `path` always is. This pins the PATTERN_ONLY branch as
+// it stands — the same shape `grep_pattern_never_harvested` asserts for
+// `grep`, restated for `glob` so the #1217 change cannot drift it. (`glob`'s
+// own schema carries `base_dir`, not `path`; that is the direct tool's
+// long-standing shape and is untouched here. Inside a program,
+// `glob(base_dir=...)` IS harvested — see the PROGRAM rule above.)
+#[test]
+fn glob_direct_tool_harvests_path_but_not_pattern() {
+    let candidates = harvest_candidates(
+        "glob",
+        &json!({"pattern": "**/guard/**", "path": "/tmp/x"}),
+        std::path::Path::new("/work"),
+    );
+    assert_eq!(candidates, vec![std::path::PathBuf::from("/tmp/x")]);
+}

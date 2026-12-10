@@ -76,6 +76,36 @@ const PATH_KEYS: &[&str] = &["path", "file_path", "filePath"];
 /// [`PATH_KEYS`]-adjacent forms. (Kept explicit for the doc contract.)
 const PATTERN_ONLY_TOOLS: &[&str] = &["grep", "glob"];
 
+/// Tools whose payload is a PROGRAM rather than a set of named arguments.
+///
+/// `run_code` takes `code` (Python source) plus `timeout_secs`, so not one of
+/// its input keys can carry a path and [`PATH_KEYS`] harvests nothing from it.
+/// Before #1217 that made the gate blind to the only tool whose payload is a
+/// program: an entire glob-scoped workflow could run through `run_code` and
+/// never trigger the notice (584 calls in 24h on the ops profile — not a
+/// dormant route). Harvesting scans the `code` string lexically instead;
+/// see [`harvest_program_candidates`].
+const PROGRAM_TOOLS: &[&str] = &["run_code"];
+
+/// Keyword arguments INSIDE a program that carry a real filesystem path — the
+/// bound-tool call forms a CodeMode program can actually reach:
+/// `read_file(path=...)`, `ls(path=...)`, `grep(path=...)`,
+/// `write_file`/`edit_file`/`hashline_edit`/`sqlite(path=...)`, and
+/// `glob(base_dir=...)` — glob's real search root.
+///
+/// `pattern` is deliberately ABSENT: it is regex/glob text, never a path — the
+/// same exclusion [`PATTERN_ONLY_TOOLS`] makes for the direct tools. `glob`'s
+/// `pattern=` therefore stays unharvested while its `base_dir=` does not.
+const PROGRAM_PATH_KEYWORDS: &[&str] = &["path", "file_path", "filePath", "base_dir"];
+
+/// Keyword arguments INSIDE a program that are known NOT to be paths, so a
+/// literal bound to one is skipped even by the bare-literal rule: a glob
+/// pattern contains `/` (`"**/*.rs"`) and so may a regex, yet neither is a
+/// filesystem path. This is what keeps `glob(pattern=…)` and
+/// `grep(pattern=…, file_pattern=…)` consistent with the direct-tool
+/// contract ([`PATTERN_ONLY_TOOLS`]) while rule 2 stays leaky elsewhere.
+const PROGRAM_NON_PATH_KEYWORDS: &[&str] = &["pattern", "file_pattern", "regex"];
+
 /// The gate's verdict on one tool call.
 #[derive(Debug, Clone, PartialEq)]
 pub enum GateVerdict {
@@ -270,6 +300,15 @@ pub(crate) fn harvest_candidates(
         }
     }
 
+    // Program payloads (#1217): `run_code` carries Python source in `code`,
+    // so no input key is a path and the loop above harvests nothing. Scan
+    // the source lexically instead — see `harvest_program_candidates`.
+    if PROGRAM_TOOLS.contains(&tool_name)
+        && let Some(Value::String(code)) = obj.get("code")
+    {
+        out.extend(harvest_program_candidates(code));
+    }
+
     out.into_iter()
         .map(|raw| {
             let expanded = super::error::expand_tilde(&raw);
@@ -281,6 +320,163 @@ pub(crate) fn harvest_candidates(
             normalize(&joined)
         })
         .collect()
+}
+
+/// Harvest candidate paths from a `run_code` program body (#1217).
+///
+/// Lexical, not an AST — the same trade the bash branch makes, for the same
+/// reason: deterministic and cheap beats exhaustive, and the gate fails open.
+/// Two rules:
+///
+/// 1. **Keyword-argument forms.** A string literal immediately preceded by
+///    `=` and one of [`PROGRAM_PATH_KEYWORDS`] is a candidate — that is the
+///    bound-tool call shape a program actually writes: `read_file(path=…)`,
+///    `ls(path=…)`, `grep(pattern=…, path=…)`, `write_file`/`edit_file`/
+///    `hashline_edit`/`sqlite(path=…)`, and `glob(pattern=…, base_dir=…)`.
+///    `pattern=` is never harvested: it is regex/glob text, not a path.
+/// 2. **Bare string literals** containing `/` or starting with `~`, mirroring
+///    the bash token heuristic — this is what catches a path handed to
+///    `open()`, an f-string-free join, or a shell-out argument.
+///
+/// Over-approximation is deliberate: a false positive costs one
+/// refused-and-retried call, a false negative costs the gate entirely.
+/// Output is deduplicated and capped at [`MAX_PROGRAM_CANDIDATES`].
+fn harvest_program_candidates(code: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let bytes = code.as_bytes();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        // Comment: `#` runs to end of line. We only reach this outside a
+        // string literal, so it cannot eat a `#` inside one.
+        if b == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            let (literal, next) = read_string_literal(bytes, i);
+            let keyword = preceding_keyword(bytes, i);
+            let is_path_keyword = keyword
+                .as_deref()
+                .is_some_and(|kw| PROGRAM_PATH_KEYWORDS.contains(&kw));
+            // A literal bound to `pattern=`/`regex=`/`file_pattern=` is text,
+            // not a path, even when it contains `/` — the same exclusion the
+            // direct grep/glob branch makes.
+            let is_non_path_keyword = keyword
+                .as_deref()
+                .is_some_and(|kw| PROGRAM_NON_PATH_KEYWORDS.contains(&kw));
+            let looks_like_path =
+                !is_non_path_keyword && (literal.contains('/') || literal.starts_with('~'));
+            if (is_path_keyword || looks_like_path)
+                && !literal.is_empty()
+                && !out.contains(&literal)
+            {
+                out.push(literal);
+                if out.len() >= MAX_PROGRAM_CANDIDATES {
+                    return out;
+                }
+            }
+            i = next;
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Upper bound on candidates harvested from one program. A pathological
+/// program must not turn the gate into a directory walk of its own; the
+/// first 64 path-like literals are ample to trip any real skill glob.
+const MAX_PROGRAM_CANDIDATES: usize = 64;
+
+/// Decode the Python string literal starting at `start` (a quote byte).
+///
+/// Returns the literal's contents (escapes preserved verbatim — a path is
+/// matched lexically, so `\\` staying `\\` costs at most a false negative on
+/// a Windows path) and the index just past the closing quote. A single-quoted
+/// literal that hits a newline or EOF without closing is truncated there:
+/// Python would reject it anyway, and the gate must never loop.
+fn read_string_literal(bytes: &[u8], start: usize) -> (String, usize) {
+    let quote = bytes[start];
+    // Triple-quoted form: `"""…"""` / `'''…'''`.
+    if bytes.len() > start + 2 && bytes[start + 1] == quote && bytes[start + 2] == quote {
+        let body = start + 3;
+        let mut j = body;
+        while j < bytes.len() {
+            if bytes[j] == b'\\' {
+                j += 2;
+                continue;
+            }
+            if bytes[j] == quote
+                && bytes.len() > j + 2
+                && bytes[j + 1] == quote
+                && bytes[j + 2] == quote
+            {
+                return (String::from_utf8_lossy(&bytes[body..j]).into_owned(), j + 3);
+            }
+            j += 1;
+        }
+        return (
+            String::from_utf8_lossy(&bytes[body..]).into_owned(),
+            bytes.len(),
+        );
+    }
+
+    let body = start + 1;
+    let mut j = body;
+    while j < bytes.len() {
+        match bytes[j] {
+            b'\\' => j += 2,
+            b'\n' => break,
+            c if c == quote => {
+                return (String::from_utf8_lossy(&bytes[body..j]).into_owned(), j + 1);
+            }
+            _ => j += 1,
+        }
+    }
+    (
+        String::from_utf8_lossy(&bytes[body..j.min(bytes.len())]).into_owned(),
+        j.min(bytes.len()),
+    )
+}
+
+/// The identifier immediately preceding `quote_at` in a `name = "…"` shape,
+/// if any. Bounded look-back (skips whitespace, one `=`, whitespace, then
+/// reads an identifier backwards) so it stays O(1) per literal.
+fn preceding_keyword(bytes: &[u8], quote_at: usize) -> Option<String> {
+    let mut k = quote_at;
+    // Skip an optional string prefix (`f`, `r`, `b`, `rb`, …) — up to 2 chars
+    // that are letters and directly abut the quote.
+    let mut prefix = 0;
+    while prefix < 2 && k > 0 && bytes[k - 1].is_ascii_alphabetic() {
+        k -= 1;
+        prefix += 1;
+    }
+    while k > 0 && (bytes[k - 1] == b' ' || bytes[k - 1] == b'\t') {
+        k -= 1;
+    }
+    if k == 0 || bytes[k - 1] != b'=' {
+        return None;
+    }
+    k -= 1;
+    // `==` / `!=` / `<=` are comparisons, not keyword arguments.
+    if k > 0 && matches!(bytes[k - 1], b'=' | b'!' | b'<' | b'>') {
+        return None;
+    }
+    while k > 0 && (bytes[k - 1] == b' ' || bytes[k - 1] == b'\t') {
+        k -= 1;
+    }
+    let end = k;
+    while k > 0 && (bytes[k - 1].is_ascii_alphanumeric() || bytes[k - 1] == b'_') {
+        k -= 1;
+    }
+    if k == end {
+        return None;
+    }
+    std::str::from_utf8(&bytes[k..end]).ok().map(str::to_string)
 }
 
 /// Compile a frontmatter glob into a matcher.
