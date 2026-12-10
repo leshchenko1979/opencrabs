@@ -81,7 +81,7 @@ pub struct CallEdge {
 /// 4 — #1074: markdown files enter the graph. A `.md` file previously carried
 ///     no stamp either, so this bump is what makes the ~450 already-indexed
 ///     documents re-extract instead of staying structurally invisible forever.
-/// #1094 (bash) deliberately does NOT bump this to 5, and the reason is
+/// #1094 (bash) deliberately did NOT bump this to 5, and the reason is
 /// mechanical rather than stylistic. This constant's contract is "bump when a
 /// change makes already-stored rows WRONG"; bash adds rows and makes none
 /// wrong:
@@ -99,13 +99,21 @@ pub struct CallEdge {
 ///   `None != Some(4)` is true. An unstamped bash file already re-extracts on
 ///   the first pass that reads it — at 4.
 ///
-/// So a 4 → 5 bump would buy bash nothing (it enters either way) while forcing
-/// every already-stamped `.rs`/`.py`/`.md` file in the corpus to be re-parsed
-/// and rewritten with byte-identical rows: a cost proportional to the whole
-/// corpus for no change in what is stored. The #1074 bump this follows was
-/// owed for the opposite reason — markdown *changed* the rows of files that
-/// already had a stamp.
-pub(crate) const GRAPH_SEMANTICS_VERSION: u32 = 4;
+/// So a 4 → 5 bump would have bought bash nothing (it enters either way) while
+/// forcing every already-stamped `.rs`/`.py`/`.md` file in the corpus to be
+/// re-parsed and rewritten with byte-identical rows: a cost proportional to
+/// the whole corpus for no change in what is stored. The #1074 bump this
+/// follows was owed for the opposite reason — markdown *changed* the rows of
+/// files that already had a stamp.
+/// 5 — #1216: the Rust walk re-enters a macro invocation's `token_tree` and
+///     records the calls written inside it. This is the #1074 case, not the
+///     #1094 one: an already-stamped `.rs` file's rows CHANGE — every call
+///     site inside `format!`, `assert_eq!`, `println!`, `vec!` gains an edge
+///     it did not have — and a function whose only production call sites are
+///     inside `format!` currently reads as having zero callers. Without the
+///     bump every already-indexed `.rs` file keeps its caller-blind rows
+///     forever, because the content hash cannot see an extractor change.
+pub(crate) const GRAPH_SEMANTICS_VERSION: u32 = 5;
 
 /// The grammar a file is parsed with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
