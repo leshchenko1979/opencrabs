@@ -175,6 +175,29 @@ impl ChannelFactory {
         message_queue_callback: Option<crate::brain::agent::MessageQueueCallback>,
         message_enqueue_callback: Option<crate::brain::agent::service::MessageEnqueueCallback>,
     ) -> Arc<AgentService> {
+        self.create_agent_service_with_headless(
+            message_queue_callback,
+            message_enqueue_callback,
+            None,
+        )
+        .await
+    }
+
+    /// Like [`create_agent_service_full`](Self::create_agent_service_full) but
+    /// lets the CALLER force the headless flag for this agent alone (#1215).
+    ///
+    /// The factory's `headless` is one process-wide `AtomicBool` shared by every
+    /// channel it builds, so a surface that is headless by nature (the A2A
+    /// gateway, whose callers are remote RPC clients) cannot express that by
+    /// flipping the flag — doing so would take Telegram, Discord, Slack and
+    /// WhatsApp headless with it, stripping `suggest_options` from all of them.
+    /// `None` keeps the factory default; `Some(v)` overrides it for this agent.
+    pub async fn create_agent_service_with_headless(
+        &self,
+        message_queue_callback: Option<crate::brain::agent::MessageQueueCallback>,
+        message_enqueue_callback: Option<crate::brain::agent::service::MessageEnqueueCallback>,
+        headless_override: Option<bool>,
+    ) -> Arc<AgentService> {
         let config = self.config_rx.borrow().clone();
         let mut builder = AgentService::new(
             self.current_provider(),
@@ -200,7 +223,9 @@ impl ChannelFactory {
             builder = builder.with_tool_registry(registry.clone());
         }
 
-        if self.headless.load(std::sync::atomic::Ordering::Relaxed) {
+        let headless = headless_override
+            .unwrap_or_else(|| self.headless.load(std::sync::atomic::Ordering::Relaxed));
+        if headless {
             builder = builder.with_headless(true);
         }
 

@@ -1068,6 +1068,11 @@ async fn run_rsi_agent_cycle(
         .await
         .with_tool_registry(tool_registry)
         .with_auto_approve_tools(true)
+        // #1215: the RSI engine runs unattended inside the daemon — no operator
+        // is watching, so `suggest_options` can only park a verdict nobody sees.
+        // Headless also strips the follow-up-suggestions paragraph that tells
+        // the model to call it.
+        .with_headless(true)
         .with_max_tool_iterations(RSI_MAX_TOOL_ITERATIONS)
         .with_system_brain(RSI_AGENT_PROMPT.to_string())
         .with_brain_path(brain_path);

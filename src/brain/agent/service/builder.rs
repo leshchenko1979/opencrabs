@@ -1398,6 +1398,13 @@ impl AgentService {
         self
     }
 
+    /// Whether this service is headless (#129). Exposed for the factory's
+    /// per-call override (#1215) and its regression tests, which must observe
+    /// the flag the builder actually stamped rather than trust the argument.
+    pub fn is_headless(&self) -> bool {
+        self.headless
+    }
+
     /// Set the approval callback for interactive tool approval
     pub fn with_approval_callback(mut self, callback: Option<ApprovalCallback>) -> Self {
         self.approval_callback = callback;

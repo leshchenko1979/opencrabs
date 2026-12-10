@@ -2447,7 +2447,14 @@ async fn cmd_chat_inner(
 
     // Spawn A2A gateway if configured
     let a2a_ready = if config.a2a.enabled {
-        let a2a_agent = channel_factory.create_agent_service().await;
+        // #1215: the gateway serves remote A2A callers, so nobody is sitting at
+        // this process's terminal. Override headless for THIS agent only — the
+        // `headless` flag on `channel_factory` is a single shared `AtomicBool`
+        // covering every channel in the process, so flipping it there would
+        // silently make Telegram, Discord, Slack and WhatsApp headless too.
+        let a2a_agent = channel_factory
+            .create_agent_service_with_headless(None, None, Some(true))
+            .await;
         let a2a_ctx = service_context.clone();
         let a2a_config = config.a2a.clone();
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
