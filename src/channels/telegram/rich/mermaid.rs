@@ -1173,7 +1173,7 @@ pub(crate) async fn preflight_parse_errors(style: &MermaidStyle, text: &str) -> 
 /// is cached, one 414 pinned the diagram as broken for the process lifetime.
 pub(crate) fn classify_render_failure(status: u16, body: &str) -> MermaidResult {
     if status == 414 {
-        MermaidResult::Failed(TOO_LARGE_NOTE)
+        MermaidResult::Failed(TOO_LARGE_NOTE.to_string())
     } else if (400..500).contains(&status) && !matches!(status, 408 | 429) {
         MermaidResult::ParseError(error_note(status, body))
     } else {
