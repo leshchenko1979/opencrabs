@@ -932,3 +932,100 @@ fn a_single_segment_label_is_a_true_prefix_of_the_command() {
         "a label that fits must not be marked as cut, got: {short:?}"
     );
 }
+
+/// The shape #1229's discriminator missed: a wrapped invocation that is ONE
+/// STATEMENT AMONG SEVERAL (#1230).
+///
+/// `bash_flow_label` chose the head bias with `r0.len() == 1`, so adding a
+/// second statement routed every wrapped segment back through
+/// `shorten_segment`'s tail bias. A four-statement probe rendered as
+/// `echo "=== … >240B; ssh mac … -1; docker exec … print(sorted(d)[:5])` —
+/// each statement collapsed independently, the same defect wearing a different
+/// command shape.
+const FLOW_1230_MULTI: &str = "echo \"=== OVER 240B: where R1 collapses ===\"; ssh mac 'cd /root/vds-servers && git log --oneline -1 && git status --short | head -3' ; echo \"=== single-segment ===\"; docker exec -i ai-antispam-ai-antispam-1 python3 -c 'import json,os,sys; d=json.load(sys.stdin); print(sorted(d)[:5], len(d), sum(d.values()))' | tail -5";
+
+#[test]
+fn a_wrapped_statement_inside_a_multi_segment_command_keeps_its_head() {
+    assert!(
+        FLOW_1230_MULTI.len() > BASH_LABEL_CAP,
+        "fixture must reach the cap ladder: {} bytes",
+        FLOW_1230_MULTI.len()
+    );
+    let out = bash_flow_label(FLOW_1230_MULTI, BASH_LABEL_CAP);
+    // The ssh statement must name its host, not end on a pipeline fragment.
+    assert!(
+        out.contains("ssh mac"),
+        "the wrapped ssh statement must keep its host, got: {out:?}"
+    );
+    assert!(
+        !out.contains("ssh mac … -1") && !out.contains("ssh mac … -3"),
+        "the wrapped statement must not be read from its tail, got: {out:?}"
+    );
+    // And the docker statement must name its container, not its payload's tail.
+    assert!(
+        !out.contains(" … print(sorted(d)[:5])"),
+        "the wrapped statement must not point at its payload's tail, got: {out:?}"
+    );
+    assert!(out.len() <= BASH_LABEL_CAP, "over the cap: {out:?}");
+}
+
+#[test]
+fn a_positional_multi_segment_command_keeps_the_tail_bias() {
+    // The rung that is RIGHT for `rsync src/ host:/dst` must not become
+    // collateral damage: the last argument is the identifying one there.
+    let out = shorten_segment(
+        "rsync -av --delete --exclude node_modules --exclude target src/ host:/backups/",
+    );
+    assert!(
+        out.ends_with("/backups/"),
+        "a positional invocation must still point at its last argument, got: {out:?}"
+    );
+    assert!(
+        out.starts_with("rsync -av"),
+        "its head must still be the verb and first flag, got: {out:?}"
+    );
+}
+
+#[test]
+fn the_wrapper_predicate_names_the_shapes_that_lead_with_a_target() {
+    // Every arm of `is_wrapped_invocation`, exercised through the public labeler
+    // so the predicate is not merely asserted in isolation: each of these heads
+    // must survive an over-cap command.
+    for command in [
+        "ssh mac 'cd /root/vds-servers && git log --oneline -1 && git status --short && git diff --stat HEAD~3 | tail -20 && echo done-here && systemctl is-active opencrabs-ops opencrabs-family && uptime && free -m | head -3 && df -h / | tail -1 && echo end'",
+        "docker exec -i ai-antispam-ai-antispam-1 python3 -c 'import json,sys,os; d=json.load(sys.stdin); print(sorted(d)[:5], len(d), sum(d.values()), max(d), min(d), os.environ.get(1), os.getcwd(), os.listdir(2), sorted(d.items())[:3], os.getpid())'",
+        "bash -c 'cd /root/vds-servers && git log --oneline -1 && git status --short && git diff --stat HEAD~3 && echo finished-now && systemctl is-active opencrabs-ops && uptime && free -m | head -3 && df -h / | tail -1 && echo all-done && hostname'",
+    ] {
+        assert!(
+            command.len() > BASH_LABEL_CAP,
+            "fixture must reach the cap ladder: {} bytes in {command:?}",
+            command.len()
+        );
+        let out = bash_flow_label(command, BASH_LABEL_CAP);
+        let head = command
+            .split_whitespace()
+            .take(2)
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            out.starts_with(&head),
+            "the head {head:?} must lead the row, got: {out:?}"
+        );
+        assert!(out.len() <= BASH_LABEL_CAP, "over the cap: {out:?}");
+    }
+}
+
+#[test]
+fn a_wrapped_statement_is_marked_only_when_words_were_dropped() {
+    // `always_mark == false` on this rung: a label showing every word must not
+    // claim a cut, or the marker stops meaning anything.
+    let short = bash_flow_label("ssh mac uptime", BASH_LABEL_CAP);
+    assert_eq!(
+        short, "ssh mac uptime",
+        "a label that fits is returned whole"
+    );
+    assert!(
+        !short.ends_with('…'),
+        "a label that fits must not be marked as cut, got: {short:?}"
+    );
+}

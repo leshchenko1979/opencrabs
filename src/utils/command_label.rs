@@ -501,22 +501,33 @@ pub fn bash_flow_label(command: &str, cap: usize) -> String {
 
     // R1 — drop each segment's middle arguments, keeping its last one.
     //
-    // A SINGLE segment is the opposite shape from the one R1 was written for
-    // (#1229). `shorten_segment` keeps the first two words and the last one,
-    // which is right for `rsync src/ host:/backups/`: the middle arguments are
-    // usually a path already covered. For a one-segment command the middle IS
-    // the command, so the same rung renders `docker exec … -20` and
-    // `ssh apps … -5` — two noise tokens with the whole invocation deleted,
-    // where the HEAD is the informative half. So a single segment is
-    // head-truncated with a budget of its own, and multi-segment commands keep
-    // R1's tail bias unchanged.
+    // The discriminator is PER SEGMENT, not "one segment or many" (#1229).
+    // `shorten_segment` keeps the first two words and the last one, which is
+    // right for `rsync src/ host:/backups/`: the middle arguments are usually a
+    // path already covered. For a WRAPPED invocation the middle IS the command,
+    // so the same rung renders `docker exec … -20` and `ssh apps … -5` — two
+    // noise tokens with the whole invocation deleted, where the HEAD is the
+    // informative half.
+    //
+    // Keying this on `r0.len() == 1` was wrong: a four-statement probe
+    // (`echo …; ssh mac '…'; echo …; docker exec -i C python3 -c '…'`) is a
+    // multi-segment command, so every wrapped statement took the tail-biased
+    // rung and collapsed independently — the same defect, routed around by
+    // having more than one statement. `is_wrapped_invocation` names the shape
+    // that actually needs the head, so a wrapped statement is head-truncated
+    // wherever it appears in the command.
     let single = r0.len() == 1;
-    let r1: Vec<String> = if single {
-        let words: Vec<&str> = r0[0].split_whitespace().collect();
-        vec![head_truncate_with(&words, SINGLE_SEGMENT_BUDGET, false)]
-    } else {
-        r0.iter().map(|s| shorten_segment(s)).collect()
-    };
+    let r1: Vec<String> = r0
+        .iter()
+        .map(|s| {
+            if single || is_wrapped_invocation(s) {
+                let words: Vec<&str> = s.split_whitespace().collect();
+                head_truncate_with(&words, WRAPPED_HEAD_BUDGET, false)
+            } else {
+                shorten_segment(s)
+            }
+        })
+        .collect();
     let r1_label = r1.join("; ");
     if fits(&r1_label, cap) {
         return r1_label;
@@ -555,13 +566,16 @@ pub fn bash_flow_label(command: &str, cap: usize) -> String {
         }
     }
 
-    // R3 — the total fallback: a single segment longer than the whole cap still
-    // has to render as something. A single segment is cut at its TAIL here too
-    // (#1229): `truncate_middle` is tail-biased, and for a one-segment command
-    // the tail is whatever the script happened to end on — the same defect as
-    // R1, one rung further down.
+    // R3 — the total fallback: a segment longer than the whole cap still has to
+    // render as something. A WRAPPED invocation is cut at its HEAD here too
+    // (#1229): `truncate_middle` is tail-biased, and for a wrapped command the
+    // tail is whatever the script happened to end on — the same defect as R1,
+    // one rung further down.
     if single {
         return head_clip(&r0[0], cap);
+    }
+    if r0.iter().any(|s| is_wrapped_invocation(s)) {
+        return head_clip(&r1_label, cap);
     }
     crate::utils::string::truncate_middle(&r1_label, cap)
 }
@@ -769,6 +783,47 @@ fn ends_token(after: &str) -> bool {
 /// work, so the tail is the last word carrying a letter or a digit. When no
 /// such word exists the `head … tail` shape has nothing to point at, and the
 /// segment is head-truncated instead of being capped by a quote.
+/// Does this segment's HEAD name a wrapper whose payload FOLLOWS it (#1230)?
+///
+/// The shape that needs a head bias, named directly. `rsync src/ host:/dst` and
+/// `cargo build --release` put the identifying argument LAST, which is what
+/// `shorten_segment` is built for. `ssh host 'script'`, `docker exec C python3
+/// -c '…'` and `bash -c '…'` put the host / container / interpreter FIRST and
+/// the payload after it, so the same tail bias keeps two noise tokens and
+/// deletes the work.
+///
+/// This is deliberately NOT `r0.len() == 1`: a wrapped statement inside a
+/// multi-segment command has exactly the same defect, and keying the bias on the
+/// segment COUNT let a four-statement probe route around the fix.
+///
+/// The option wall in front of the host is already gone by the time a segment
+/// reaches this check (`strip_option_pairs` runs in `label_segments`), so `ssh`
+/// here means `ssh <host> …`.
+fn is_wrapped_invocation(segment: &str) -> bool {
+    let Some((first, after)) = split_word(segment) else {
+        return false;
+    };
+    // The subcommand of a two-word verb, when the verb takes one.
+    let sub = split_word(after).map(|(w, _)| w);
+    match first {
+        // Harness wrappers. `strip_wrapper_prefix` normally removes these; it
+        // keeps one whole when stripping would blank the segment, and that
+        // survivor is still a wrapper head.
+        "timeout" | "nice" | "nohup" | "env" | "sudo" => true,
+        // Remote / container invocations: host or container first, payload
+        // after it.
+        "ssh" | "podman" => true,
+        "kubectl" => matches!(sub, Some("exec") | Some("run") | Some("logs")),
+        "docker" => matches!(sub, Some("exec") | Some("run") | Some("logs")),
+        // A shell asked to run a payload: the `-c` string is the work, and it is
+        // the widest thing in the segment.
+        "bash" | "sh" | "zsh" | "dash" => {
+            matches!(sub, Some("-c") | Some("-lc") | Some("-ic"))
+        }
+        _ => false,
+    }
+}
+
 pub(crate) fn shorten_segment(segment: &str) -> String {
     let words: Vec<&str> = segment.split_whitespace().collect();
     if words.len() <= 3 {
@@ -810,15 +865,17 @@ fn trim_tail_quote(word: &str) -> &str {
 /// or two arguments, which is what the cap ladder's rung is for.
 const HEAD_TRUNCATE_BUDGET: usize = 60;
 
-/// Byte budget for a head-truncated SINGLE-SEGMENT command (#1229).
+/// Byte budget for a head-truncated WRAPPED invocation (#1229, #1230).
 ///
-/// A one-segment command has no tail worth keeping, so the whole label is its
-/// head and the budget has to be big enough for a verb, a host or container and
-/// the first words of the payload — the 257 B `docker exec … python3 -c '…'`
-/// case is 187 B once its option pairs are stripped, and 160 keeps all of that
-/// up to the point where the cut is honest. Multi-segment commands keep
-/// `shorten_segment`'s 60-byte head instead: there the tail bias is right.
-const SINGLE_SEGMENT_BUDGET: usize = 160;
+/// A wrapped invocation has no tail worth keeping — `ssh host 'script'` and
+/// `docker exec C python3 -c '…'` end on whatever the payload ended on — so the
+/// whole label is its head, and the budget has to be big enough for a verb, a
+/// host or container and the first words of the payload: the 257 B
+/// `docker exec … python3 -c '…'` case is 187 B once its option pairs are
+/// stripped, and 160 keeps all of that up to the point where the cut is honest.
+/// Positional segments keep `shorten_segment`'s tail bias instead, where the
+/// last argument is the identifying one.
+const WRAPPED_HEAD_BUDGET: usize = 160;
 
 /// Keep a segment's leading words up to a byte budget, marking the cut with `…`.
 ///
