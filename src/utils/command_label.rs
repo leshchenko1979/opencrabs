@@ -65,7 +65,14 @@ fn label_segments(command: &str) -> Vec<String> {
     // segment of its own — `timeout 120 python3 -c "…"` splits into a single
     // segment (#1201).
     kept.iter()
-        .map(|s| collapse_whitespace(strip_wrapper_prefix(s.as_str())))
+        .map(|s| {
+            // Two strips, in order: the harness wrapper sits BEFORE the verb
+            // (`timeout 120 ssh …`, #1201), the option pairs sit AFTER it
+            // (`ssh -o … mac`, `docker exec -e … container`, #1229). Neither
+            // can see the other's shape, so both run.
+            let unwrapped = strip_wrapper_prefix(s.as_str());
+            collapse_whitespace(&strip_option_pairs(unwrapped))
+        })
         .collect()
 }
 
@@ -115,6 +122,203 @@ fn strip_one_wrapper(rest: &str) -> Option<&str> {
         "env" => Some(strip_env_assignments(after)),
         _ => None,
     }
+}
+
+/// The option vocabulary of one verb whose head is a wall of flags.
+///
+/// Three lists rather than one because the spellings differ in HOW the value
+/// travels: `-o Key=Value` carries it as the next word, `-v` carries nothing,
+/// and `-p22` carries it inside the flag.
+struct OptionFlags {
+    /// Flags that consume the FOLLOWING word (`-o <val>`, `-e <val>`).
+    value: &'static [&'static str],
+    /// Flags that stand alone (`-v`, `-t`, `--rm`).
+    bare: &'static [&'static str],
+    /// The single letters of the bare flags, for the clustered spelling
+    /// (`-it`, `-vt`) that these tools accept exactly like two flags.
+    bare_letters: &'static str,
+}
+
+impl OptionFlags {
+    /// Does this flag consume the next word as its value?
+    fn takes_value(&self, word: &str) -> bool {
+        self.value.contains(&word)
+    }
+
+    /// Is this word a complete flag on its own — bare, clustered, or one of the
+    /// `value` flags with its value attached (`-p22`, `-oBatchMode=yes`)?
+    fn is_bare(&self, word: &str) -> bool {
+        self.bare.contains(&word)
+            || is_bare_cluster(word, self.bare_letters)
+            || self
+                .value
+                .iter()
+                .any(|f| word.len() > f.len() && word.starts_with(f))
+            // `--env=FOO=bar`, `--name=web`: the value is inside the word.
+            || word.contains('=')
+    }
+}
+
+/// `ssh`: `-o Key=Value` is the one that bites hardest — left in, the label
+/// reads `ssh -o` and the host, the only part that says where the work ran,
+/// never appears. `-v` is BARE: `ssh -v host` repeats the flag, it does not
+/// take an argument.
+const SSH_FLAGS: OptionFlags = OptionFlags {
+    value: &["-o", "-p", "-i", "-l", "-F"],
+    bare: &["-t", "-T", "-n", "-q", "-A", "-v", "-4", "-6"],
+    bare_letters: "tTnqAv46",
+};
+
+/// `docker exec` / `docker run`: the pairs that stand between the subcommand and
+/// the container name.
+const DOCKER_EXEC_FLAGS: OptionFlags = OptionFlags {
+    value: &[
+        "-e",
+        "--env",
+        "-v",
+        "--volume",
+        "--name",
+        "-w",
+        "--workdir",
+        "-u",
+        "--user",
+    ],
+    bare: &["-i", "-t", "-d", "--rm"],
+    bare_letters: "itd",
+};
+
+/// `docker logs`: the filters that stand between the subcommand and the
+/// container name. `--tail 20` / `--since 2h` take a value; `-f` does not.
+const DOCKER_LOGS_FLAGS: OptionFlags = OptionFlags {
+    value: &["--tail", "--since", "-n"],
+    bare: &["-f", "--follow", "--timestamps", "-t"],
+    bare_letters: "",
+};
+
+/// Drop a leading run of OPTION PAIRS from a segment whose verb takes them,
+/// so the host / container name becomes the first informative token (#1229).
+///
+/// The same class of preamble as `timeout` and `cd`: `-o ConnectTimeout=10`
+/// says how the call was made, never what it did, but it comes first and it is
+/// short, so it wins the label outright. `ssh -o … mac '…'` labelled `ssh -o`
+/// and `docker exec -e VAR=val container …` labelled `docker exec` — the two
+/// tokens that identify nothing.
+///
+/// Only the RUN of leading options is stripped, and the walk stops at the first
+/// non-flag token, because that token is the host or the container — the thing
+/// the label exists to show. A flag this function does not know stops the walk
+/// too: an unclassified flag may be the last word the row can still read.
+///
+/// Returns the segment UNCHANGED when it is nothing but the verb and its
+/// options (`ssh -o`, `docker exec -e FOO=bar`): a row must never render blank.
+fn strip_option_pairs(segment: &str) -> String {
+    let Some((verb, after)) = split_word(segment) else {
+        return segment.to_string();
+    };
+    // `ssh` and the three `docker` subcommands whose head is an option wall in
+    // front of a host / container. `docker ps -a` has no such pair to strip, so
+    // anything else is returned untouched.
+    let (prefix, mut rest, flags) = match verb {
+        "ssh" => ("ssh", after, SSH_FLAGS),
+        "docker" => match split_word(after) {
+            Some(("exec", rest)) => ("docker exec", rest, DOCKER_EXEC_FLAGS),
+            Some(("run", rest)) => ("docker run", rest, DOCKER_EXEC_FLAGS),
+            Some(("logs", rest)) => ("docker logs", rest, DOCKER_LOGS_FLAGS),
+            _ => return segment.to_string(),
+        },
+        _ => return segment.to_string(),
+    };
+
+    let mut stripped = false;
+    loop {
+        let before = rest.len();
+        let Some((word, after)) = split_word(rest) else {
+            break;
+        };
+        // The host / container name, or `--` ending the option list: never
+        // strip past the first token that is not an option.
+        if !word.starts_with('-') || word == "-" || word == "--" {
+            break;
+        }
+        // A quoted payload with spaces inside (`-e "A=two words"`,
+        // `-o ProxyCommand="ssh -W %h:%p bastion"`) is not one word, so the
+        // whitespace split above has already cut through it. Consuming half of
+        // it would rename the argument, so the segment is handed back whole —
+        // the same guard `strip_env_assignments` applies to `env`.
+        if has_unbalanced_quote(word) {
+            return segment.to_string();
+        }
+        if flags.takes_value(word) {
+            let Some((value, after_value)) = split_word(after) else {
+                break;
+            };
+            if has_unbalanced_quote(value) {
+                return segment.to_string();
+            }
+            rest = after_value;
+        } else if flags.is_bare(word) {
+            // A known bare flag, a clustered spelling of several (`-it`), or a
+            // flag carrying its value INLINE (`--env=FOO=bar`, `--name=web`,
+            // `-oBatchMode=yes`, `-p22`) — those are self-contained, so
+            // consuming the one word is complete.
+            rest = after;
+        } else {
+            break;
+        }
+        // No progress: the same guard `strip_wrapper_prefix` carries. This runs
+        // on a display path, and a hang there is worse than an option left in
+        // the label.
+        if rest.len() >= before {
+            break;
+        }
+        stripped = true;
+    }
+
+    let rest = rest.trim();
+    if !stripped || rest.is_empty() {
+        // Nothing but the verb and its options: keep the segment whole rather
+        // than render a row that describes nothing.
+        return segment.to_string();
+    }
+    format!("{prefix} {rest}")
+}
+
+/// Does this word open a quote it never closes?
+///
+/// One whitespace-delimited word with an odd number of quote marks is the tail
+/// of a payload that contains spaces, so it is not a value this strip may
+/// consume on its own. Both spellings matter: a value that BEGINS with the
+/// quote (`'A=two words'` -> `'A=two`) and one that begins with a name
+/// (`FOO="two words"` -> `FOO="two`).
+fn has_unbalanced_quote(word: &str) -> bool {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for ch in word.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match quote {
+            None if ch == '\'' || ch == '"' => quote = Some(ch),
+            Some(q) if ch == q => quote = None,
+            // Inside double quotes a backslash escapes the next character, so
+            // `"a\"b"` is one balanced word.
+            Some('"') if ch == '\\' => escaped = true,
+            _ => {}
+        }
+    }
+    quote.is_some()
+}
+
+/// Is this word a cluster of known bare single-letter flags (`-it`, `-dit`)?
+///
+/// `docker exec -it c sh` is one token for two flags, and a strip that only
+/// knew the long spelling would stop at it and leave the container hidden.
+fn is_bare_cluster(word: &str, letters: &str) -> bool {
+    word.len() > 2
+        && word.starts_with('-')
+        && !word.starts_with("--")
+        && word[1..].chars().all(|c| letters.contains(c))
 }
 
 /// The first whitespace-delimited word of `s` and what follows it, both
@@ -296,7 +500,23 @@ pub fn bash_flow_label(command: &str, cap: usize) -> String {
     }
 
     // R1 — drop each segment's middle arguments, keeping its last one.
-    let r1: Vec<String> = r0.iter().map(|s| shorten_segment(s)).collect();
+    //
+    // A SINGLE segment is the opposite shape from the one R1 was written for
+    // (#1229). `shorten_segment` keeps the first two words and the last one,
+    // which is right for `rsync src/ host:/backups/`: the middle arguments are
+    // usually a path already covered. For a one-segment command the middle IS
+    // the command, so the same rung renders `docker exec … -20` and
+    // `ssh apps … -5` — two noise tokens with the whole invocation deleted,
+    // where the HEAD is the informative half. So a single segment is
+    // head-truncated with a budget of its own, and multi-segment commands keep
+    // R1's tail bias unchanged.
+    let single = r0.len() == 1;
+    let r1: Vec<String> = if single {
+        let words: Vec<&str> = r0[0].split_whitespace().collect();
+        vec![head_truncate_with(&words, SINGLE_SEGMENT_BUDGET, false)]
+    } else {
+        r0.iter().map(|s| shorten_segment(s)).collect()
+    };
     let r1_label = r1.join("; ");
     if fits(&r1_label, cap) {
         return r1_label;
@@ -336,7 +556,13 @@ pub fn bash_flow_label(command: &str, cap: usize) -> String {
     }
 
     // R3 — the total fallback: a single segment longer than the whole cap still
-    // has to render as something.
+    // has to render as something. A single segment is cut at its TAIL here too
+    // (#1229): `truncate_middle` is tail-biased, and for a one-segment command
+    // the tail is whatever the script happened to end on — the same defect as
+    // R1, one rung further down.
+    if single {
+        return head_clip(&r0[0], cap);
+    }
     crate::utils::string::truncate_middle(&r1_label, cap)
 }
 
@@ -584,6 +810,16 @@ fn trim_tail_quote(word: &str) -> &str {
 /// or two arguments, which is what the cap ladder's rung is for.
 const HEAD_TRUNCATE_BUDGET: usize = 60;
 
+/// Byte budget for a head-truncated SINGLE-SEGMENT command (#1229).
+///
+/// A one-segment command has no tail worth keeping, so the whole label is its
+/// head and the budget has to be big enough for a verb, a host or container and
+/// the first words of the payload — the 257 B `docker exec … python3 -c '…'`
+/// case is 187 B once its option pairs are stripped, and 160 keeps all of that
+/// up to the point where the cut is honest. Multi-segment commands keep
+/// `shorten_segment`'s 60-byte head instead: there the tail bias is right.
+const SINGLE_SEGMENT_BUDGET: usize = 160;
+
 /// Keep a segment's leading words up to a byte budget, marking the cut with `…`.
 ///
 /// The fallback for a segment whose every word past the head is punctuation
@@ -591,7 +827,33 @@ const HEAD_TRUNCATE_BUDGET: usize = 60;
 /// quote instead, which is worse than an honest cut, so the cut is shown for
 /// what it is.
 fn head_truncate(words: &[&str]) -> String {
+    head_truncate_with(words, HEAD_TRUNCATE_BUDGET, true)
+}
+
+/// `head_truncate` with the budget as a parameter (#1229).
+///
+/// Parameterised rather than duplicated: a single segment wants a much wider
+/// head than R1's 60 bytes, but the "pay for the marker out of the budget" and
+/// "never end on punctuation" rules are the same, and two copies of them would
+/// drift.
+///
+/// `always_mark` is the one difference between the two callers. The #1201
+/// caller is a fallback for a segment whose tail pointed at nothing, so the
+/// marker is what tells the reader the label is not the whole command, and it
+/// is always written. The single-segment rung passes `false`: there a label
+/// that already shows every word must not claim it was cut.
+///
+/// With `always_mark == false` the walk also keeps the OPENING BYTES of a word
+/// too wide for the remaining budget. A one-segment command's most identifying
+/// word is often the long quoted payload itself, and dropping it whole would
+/// leave `docker exec container python3 -c …` — the verb and the flag with the
+/// script deleted, which is the very shape #1229 is about. The #1201 caller
+/// keeps the strict whole-word walk: there the words are shell flags and a
+/// partial one would read as a different flag.
+fn head_truncate_with(words: &[&str], budget: usize, always_mark: bool) -> String {
     const MARK: &str = " …";
+    // Shortest partial word worth showing; below this the slice is noise.
+    const MIN_PARTIAL: usize = 8;
     // A trailing quote carries no information; dropping it first means the
     // marker is what ends the label, never a stray `'`.
     let mut end = words.len();
@@ -599,6 +861,7 @@ fn head_truncate(words: &[&str]) -> String {
         end -= 1;
     }
     let mut kept: Vec<&str> = Vec::new();
+    let mut partial: Option<&str> = None;
     let mut len = 0usize;
     for &w in &words[..end] {
         let add = if kept.is_empty() {
@@ -608,7 +871,13 @@ fn head_truncate(words: &[&str]) -> String {
         };
         // The marker is paid for out of the same budget, so the result is a
         // real truncation rather than the whole segment plus a dot.
-        if !kept.is_empty() && len + add + MARK.len() > HEAD_TRUNCATE_BUDGET {
+        if !kept.is_empty() && len + add + MARK.len() > budget {
+            if !always_mark {
+                let room = budget.saturating_sub(len + 1 + MARK.len());
+                if room >= MIN_PARTIAL {
+                    partial = Some(crate::utils::string::truncate_str(w, room));
+                }
+            }
             break;
         }
         len += add;
@@ -619,7 +888,41 @@ fn head_truncate(words: &[&str]) -> String {
         // the ladder clip it, rather than cutting through the token here.
         return words[0].to_string();
     }
-    format!("{}{}", kept.join(" "), MARK)
+    if let Some(tail) = partial {
+        return format!("{} {}{}", kept.join(" "), tail, MARK);
+    }
+    // For the single-segment caller, `kept.len() < end` is the only thing worth
+    // marking: words were dropped. A trailing quote that was trimmed off is not
+    // a cut, so a label that still shows every word must not claim one — and
+    // `always_mark` keeps the #1201 fallback's marker unconditional.
+    if kept.len() < end || always_mark {
+        return format!("{}{}", kept.join(" "), MARK);
+    }
+    kept.join(" ")
+}
+
+/// Clip a single segment at the HEAD to `cap` bytes, marking the cut (#1229).
+///
+/// R3 for a one-segment command. `truncate_middle` is tail-biased, which is the
+/// whole defect this issue is about one rung higher: the tail of a one-segment
+/// command is whatever the script ended on. The head is the half that names the
+/// work, so the cut goes there.
+fn head_clip(segment: &str, cap: usize) -> String {
+    const MARK: &str = "…";
+    if segment.len() <= cap {
+        return segment.to_string();
+    }
+    // A cap too small to hold the marker still has to respect the cap, so it
+    // degrades to a plain byte cut — the same floor `truncate_middle` applies.
+    if cap <= MARK.len() {
+        return crate::utils::string::truncate_str(segment, cap).to_string();
+    }
+    let room = cap - MARK.len();
+    format!(
+        "{}{}",
+        crate::utils::string::truncate_str(segment, room),
+        MARK
+    )
 }
 
 /// R0: remove the parts of a segment that describe delivery, not the work.

@@ -667,3 +667,268 @@ fn the_timeout_strip_does_not_change_the_status_source() {
         "the status source must keep the comment, got: {raw:?}"
     );
 }
+
+// ── #1229: a single segment is a HEAD, and ssh/docker option pairs are preamble ──
+//
+// Two faults, one row. R1 (`shorten_segment`) keeps the first two words and the
+// last one, which is right for `rsync src/ host:/backups/` — the last argument
+// there is the payload. A one-segment command is the opposite shape: the head is
+// the informative half and the tail is whatever the script ended on, so the same
+// rung rendered `docker exec … -20` and `ssh apps … -5`: two noise tokens with
+// the whole invocation deleted.
+//
+// And the head itself was not the command: `ssh -o Key=Value` and
+// `docker exec -e VAR=val` put an option PAIR in front of the host / container
+// name, so the label read `ssh -o` and `docker exec` and never named the target.
+
+/// The measured shape, scaled to the reported byte count: a docker exec whose
+/// payload is a one-liner and whose tail is pipeline noise. R1 turned this into
+/// `docker exec … 2h` — two noise tokens with the container, the payload and the
+/// flag all deleted.
+const FLOW_1229_DOCKER_EXEC: &str = "docker exec -i -e OC_PROFILE=ops ai-antispam-ai-antispam-1 python3 -c 'import json,os,sys,collections; d=json.load(sys.stdin); c=collections.Counter(x[\"kind\"] for x in d); print(c.most_common(5), sys.argv[1], os.getpid(), len(d), sorted(d), sum(d.values()), max(d), min(d))' -- --since 2h | tail -20";
+
+/// The same call one hop out, through ssh. R1 turned this into `ssh apps … -5`.
+const FLOW_1229_SSH_WRAP: &str = "ssh apps 'docker exec -i ai-antispam-ai-antispam-1 python3 -c \"import json,os,sys,collections; d=json.load(sys.stdin); c=collections.Counter(x[1] for x in d); print(c.most_common(10), sys.argv[1], len(d), sorted(d), sum(d.values()), max(d), min(d))\" --since 2h | tail -5'";
+
+#[test]
+fn a_single_segment_over_the_cap_keeps_its_head_not_its_tail() {
+    // The defect in one assertion: R1's `head … tail` shape names neither the
+    // target nor the work, and its tail (`-20`) is pipeline noise.
+    assert!(
+        FLOW_1229_DOCKER_EXEC.len() > BASH_LABEL_CAP,
+        "fixture must reach the cap ladder: {} bytes",
+        FLOW_1229_DOCKER_EXEC.len()
+    );
+    let out = bash_flow_label(FLOW_1229_DOCKER_EXEC, BASH_LABEL_CAP);
+    assert!(
+        out.starts_with("docker exec ai-antispam-ai-antispam-1"),
+        "a single segment must be read from its head, got: {out:?}"
+    );
+    assert!(
+        out.contains("python3 -c"),
+        "the head must reach the payload's command word, got: {out:?}"
+    );
+    assert!(
+        !out.contains(" … 2h"),
+        "the pipeline tail must not be what the row points at, got: {out:?}"
+    );
+    assert!(
+        !out.contains("tail -20"),
+        "delivery plumbing is not the work, got: {out:?}"
+    );
+}
+
+#[test]
+fn a_single_segment_ssh_wrap_over_the_cap_keeps_its_host_and_payload() {
+    // The second measured shape: the same call one hop out. R1 emitted
+    // `ssh apps … -5`, which names neither the host's work nor the container.
+    assert!(
+        FLOW_1229_SSH_WRAP.len() > BASH_LABEL_CAP,
+        "fixture must reach the cap ladder: {} bytes",
+        FLOW_1229_SSH_WRAP.len()
+    );
+    let out = bash_flow_label(FLOW_1229_SSH_WRAP, BASH_LABEL_CAP);
+    assert!(
+        out.starts_with("ssh apps"),
+        "the host must lead the row, got: {out:?}"
+    );
+    assert!(
+        out.contains("ai-antispam-ai-antispam-1"),
+        "the container must survive the cut, got: {out:?}"
+    );
+    assert!(
+        !out.contains(" … -5"),
+        "the pipeline tail must not be what the row points at, got: {out:?}"
+    );
+    assert!(out.len() <= BASH_LABEL_CAP, "over the cap: {out:?}");
+}
+
+#[test]
+fn a_multi_segment_command_still_uses_the_tail_biased_rung() {
+    // Regression guard for the rung itself: R1's tail bias is CORRECT when there
+    // is more than one segment (the last argument identifies the segment), so
+    // #1229 must not have flattened it into a head cut everywhere.
+    let out = bash_flow_label(
+        "cd /tmp/af-flowlabel && git add src/utils/command_label.rs src/utils/tool_context.rs src/tests/command_label_test.rs && git commit -m \"feat(telegram): name the work in bash flow rows via a cap ladder (#1135)\" && git push origin fix/flow-bash-label 2>&1 | tail -5 && git log --oneline -1; echo \"RC=$?\"",
+        BASH_LABEL_CAP,
+    );
+    assert!(
+        out.contains(" … "),
+        "a multi-segment command must still reach R1's head … tail shape, got: {out:?}"
+    );
+    assert!(
+        out.contains("git push"),
+        "the segments that name the work must survive, got: {out:?}"
+    );
+    assert!(out.len() <= BASH_LABEL_CAP, "over the cap: {out:?}");
+}
+
+#[test]
+fn an_ssh_option_wall_leaves_the_host_in_the_head() {
+    // `-o ConnectTimeout=10 -o BatchMode=yes` is preamble exactly like `timeout
+    // 120`: it says how the call was made. Left in, the row read `ssh -o` and
+    // the host never appeared.
+    let out = bash_flow_label(
+        "ssh -o ConnectTimeout=10 -o BatchMode=yes mac 'cd /root/vds-servers && git pull --ff-only && git log --oneline -1'",
+        BASH_LABEL_CAP,
+    );
+    assert!(
+        out.starts_with("ssh mac"),
+        "the host must follow the verb, got: {out:?}"
+    );
+    assert!(
+        !out.contains("-o "),
+        "the option wall must be stripped, got: {out:?}"
+    );
+}
+
+#[test]
+fn a_docker_exec_option_wall_leaves_the_container_in_the_head() {
+    // Measured in the issue: dropping `-e`/`--env` pairs takes the 257 B case to
+    // 187 B and the container name surfaces in the head-truncated label.
+    let out = bash_flow_label("docker exec -i -e FOO=bar container cmd", BASH_LABEL_CAP);
+    assert_eq!(
+        out, "docker exec container cmd",
+        "the container must follow the subcommand, got: {out:?}"
+    );
+    // Long and short spellings, and the clustered `-it`, are the same class.
+    for cmd in [
+        "docker exec --env FOO=bar --volume /a:/b --name web container cmd",
+        "docker exec -it -u root container sh -c 'ls'",
+        "docker run --rm -d --name web nginx:latest",
+        "docker logs --tail 20 -f ai-antispam-1",
+    ] {
+        let out = bash_flow_label(cmd, BASH_LABEL_CAP);
+        assert!(
+            out.contains("container") || out.contains("nginx") || out.contains("ai-antispam-1"),
+            "the container must survive {cmd:?}: {out:?}"
+        );
+        assert!(
+            !out.contains("-e ") && !out.contains("--name ") && !out.contains("--tail "),
+            "the option pair survived {cmd:?}: {out:?}"
+        );
+    }
+}
+
+#[test]
+fn an_ssh_segment_is_not_stripped_past_its_host() {
+    // Only the RUN of leading options goes; the walk stops at the first
+    // non-flag token because that token is the host.
+    let out = bash_flow_label("ssh mac 'git pull'", BASH_LABEL_CAP);
+    assert_eq!(out, "ssh mac 'git pull'");
+    // A flag AFTER the host is the remote command's, not ssh's.
+    assert_eq!(
+        bash_flow_label("ssh mac ls -la -o x", BASH_LABEL_CAP),
+        "ssh mac ls -la -o x"
+    );
+}
+
+#[test]
+fn an_option_only_segment_is_returned_unchanged() {
+    // A row must never render blank. Nothing but the verb and its options means
+    // there is nothing to point at, so the segment is kept whole.
+    for cmd in [
+        "ssh -o",
+        "docker exec -e FOO=bar",
+        "docker exec -i",
+        "docker exec",
+        "ssh --help",
+    ] {
+        let out = bash_flow_label(cmd, BASH_LABEL_CAP);
+        assert_eq!(out, cmd, "an option-only command must stay whole: {out:?}");
+        assert!(!out.is_empty(), "the row rendered blank for {cmd:?}");
+    }
+}
+
+#[test]
+fn an_option_value_with_spaces_is_never_cut_through() {
+    // The same guard `env A="two words" cmd` carries: a value the whitespace
+    // split cannot see whole is left alone rather than half-consumed.
+    for cmd in [
+        "docker exec -e 'A=two words' container cmd",
+        "ssh -o 'ProxyCommand=ssh -W %h:%p bastion' mac 'ls'",
+    ] {
+        let out = bash_flow_label(cmd, BASH_LABEL_CAP);
+        assert!(
+            out.contains("two words") || out.contains("%h:%p"),
+            "a quoted value must survive whole for {cmd:?}: {out:?}"
+        );
+    }
+}
+
+#[test]
+fn the_timeout_strip_still_precedes_the_option_strip() {
+    // #1201's wrapper and #1229's option pairs are two strips in sequence, and
+    // both must run: `timeout 120 ssh host` needs the wrapper gone BEFORE the
+    // option walk can see `ssh` as the verb.
+    let out = bash_flow_label("timeout 120 ssh host 'x'", BASH_LABEL_CAP);
+    assert_eq!(
+        out, "ssh host 'x'",
+        "the wrapper must be stripped, then the host kept: {out:?}"
+    );
+    let out = bash_flow_label("timeout 120 ssh -o BatchMode=yes host 'x'", BASH_LABEL_CAP);
+    assert_eq!(
+        out, "ssh host 'x'",
+        "both strips must compose in one segment: {out:?}"
+    );
+}
+
+#[test]
+fn the_option_strip_does_not_change_the_status_source() {
+    // #488 reads the redacted command verbatim, so this display-only strip must
+    // not reach that path — the same guard #1201's wrapper strip carries.
+    let cmd = "ssh -o ConnectTimeout=10 -o BatchMode=yes mac 'cd /root/vds-servers && git pull --ff-only'";
+    let input = serde_json::json!({ "command": cmd });
+    let raw = crate::utils::tool_status_source("bash", &input);
+    for part in [
+        "ssh -o ConnectTimeout=10",
+        "-o BatchMode=yes",
+        "mac 'cd /root/vds-servers",
+    ] {
+        assert!(
+            raw.contains(part),
+            "the status source must keep {part:?} verbatim, got: {raw:?}"
+        );
+    }
+}
+
+#[test]
+fn a_single_segment_label_is_a_true_prefix_of_the_command() {
+    // The property that separates this rung from R1: every word the label shows
+    // is the command's own, in the command's own order. R1's `head … tail` splices
+    // the first two words onto the last one, so its tail is a word from the END;
+    // here the cut is honest, and a label that had to drop words says so with the
+    // marker.
+    let out = bash_flow_label(FLOW_1229_DOCKER_EXEC, BASH_LABEL_CAP);
+    let shown = out.trim_end_matches('…').trim_end();
+    let words: Vec<&str> = shown.split_whitespace().collect();
+    assert!(
+        words.len() >= 3,
+        "the head must carry more than a verb, got: {out:?}"
+    );
+    // The words must appear in the command, in this order (the option pairs the
+    // preamble strip removed are skipped over, everything shown is the
+    // command's own).
+    let mut rest = FLOW_1229_DOCKER_EXEC;
+    for w in &words {
+        match rest.find(w) {
+            Some(i) => rest = &rest[i + w.len()..],
+            None => panic!("label word {w:?} is not in the command, in order: {out:?}"),
+        }
+    }
+    assert!(
+        !out.contains(" … "),
+        "a single segment must not splice a head onto a tail, got: {out:?}"
+    );
+    assert!(
+        out.ends_with('…'),
+        "a head that had to cut must mark the cut, got: {out:?}"
+    );
+    // And a single segment that FITS is returned whole, with no marker to
+    // suggest words were dropped when none were.
+    let short = bash_flow_label("docker exec -i -e FOO=bar container cmd", BASH_LABEL_CAP);
+    assert!(
+        !short.ends_with('…'),
+        "a label that fits must not be marked as cut, got: {short:?}"
+    );
+}
