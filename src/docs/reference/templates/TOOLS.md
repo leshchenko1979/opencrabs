@@ -9,18 +9,15 @@ pulled on demand with `tool_search` (keeps a tool-light turn from carrying ~20k 
 schemas). When the flag is off, all tools are always available and `tool_search` is just a no-op
 convenience.
 
-**Core (always available)** — the 34 names in `CORE_TOOLS` (`brain/tools/catalog.rs`):
-`read_file`, `write_file`, `edit_file`, `hashline_edit`, `bash`, `ls`, `glob`, `grep`,
-`web_search`, `exa_search`, `index_search`, `session_context`, `plan`, `http_request`,
-`spawn_agent`, `load_brain_file`, `write_opencrabs_file`, `config_manager`, `slash_command`,
-`rename_session`, `suggest_options`, `tell`, `cancel`, `status`, `await`, `tasks_list`,
-`report_progress`, `session_notify`, `tool_search`, plus five that are core only when their
-backend exists:
-`analyze_image`/`analyze_video` (a vision backend is configured), `run_code` (`[agent]
-codemode_enabled = true`), `git_gh` (its read-only grant), `sqlite` (a readable database).
-
-This list is asserted against the catalog in both directions by a test in
-`src/tests/template_governance_test.rs`, so a name added to one without the other fails the gate.
+**Core (always available)** — the 34 names in `CORE_TOOLS` (`brain/tools/catalog.rs`), asserted
+against the catalog in both directions by the template-governance test, so a name added to one
+without the other fails the gate: `read_file`, `write_file`, `edit_file`, `hashline_edit`, `bash`,
+`ls`, `glob`, `grep`, `web_search`, `exa_search`, `index_search`, `session_context`, `plan`,
+`http_request`, `spawn_agent`, `load_brain_file`, `write_opencrabs_file`, `config_manager`,
+`slash_command`, `rename_session`, `suggest_options`, `tell`, `cancel`, `status`, `await`,
+`tasks_list`, `report_progress`, `session_notify`, `tool_search`; plus five core only when their
+backend exists — `analyze_image`/`analyze_video` (a vision backend is configured), `run_code`
+(codemode on), `git_gh` (its read-only grant), `sqlite` (a readable database).
 
 **Extended (call `tool_search("…")` to discover + activate):**
 
@@ -56,7 +53,7 @@ Skill pointers, command/tool/skill distinction, profile-aware paths, custom rout
 
 Tool = function the agent calls (`bash`, `grep`); command = slash shortcut in commands.toml (`/check`); skill = workflow template loaded on demand (`/browser-cdp`).
 
-`decide_cached` (built-in tool, #1648): decision-shaped questions through the L1 reuse cache, tiers configured in `[decisions.tiers.<name>]`; default `shadow` always calls the model and counts would-hits, `live` serves fresh exact repeats, `off` is the kill switch; promotion to `live` is an operator call. Full reference: `src/docs/reference/DECISIONS.md`.
+`decide_cached` (#1648): decision-shaped questions through the L1 reuse cache, tiers in `[decisions.tiers.<name>]` — `shadow` (default) calls the model and counts would-hits, `live` serves fresh exact repeats, `off` kills it; promotion is an operator call. See `src/docs/reference/DECISIONS.md`.
 
 ## Skill `globs:` frontmatter (path-scoped skill gate, #150)
 
@@ -67,16 +64,14 @@ A `SKILL.md` may declare `globs:` so its topic is ENFORCED, not advisory: a tool
 - **Pattern resolution (narrow by design):** a leading `~` expands to the home directory; a WILDCARD-LED pattern (`**/x`, `*/x`, `[ab]/x`) is UNANCHORED and used verbatim, matching at any depth — never prefix it with a path, or the skill is silently disarmed; any other relative pattern anchors at the tool cwd; the result is normalized.
 - **Harvested:** `path`/`file_path`/`filePath` + path-like tokens in bash `command`; `grep`/`glob` tool `pattern`s never are.
 - **Exempt (recovery) tools:** `load_brain_file`, `read_file`, `slash_command`, `session_search`, `tool_search`, `write_opencrabs_file` — a blocked agent must be able to re-arm itself.
-- **Sub-agents:** gated too (shared registry path) — one extra blocked round-trip per matching skill per fresh sub-agent.
-- **Fail-open law:** any gate-internal error passes the call through; malformed globs WARN once and are skipped.
+- **Sub-agents:** gated too (shared registry path) — one extra blocked round-trip per matching skill per fresh sub-agent. **Fail-open law:** any gate-internal error passes the call through; malformed globs WARN once and are skipped.
 - **Headless fails open (#405):** a surface with no live user (cron, CLI one-shot, sub-agent) is never blocked — the remedy (read the skill, then re-issue the call) needs an interactive turn, and there is none; a refusal there is terminal.
 - **Master switch:** `[agent] skill_glob_gate = true` (default) in config.toml.
 
 ## Build & Runtime Commands
 
 - `/cd <path>` — change this session's working directory (or `config_tool` `set_working_directory`); persists to the session record, not config.toml, and applies to this session only (#703)
-- `/check` — Run `cargo clippy` and `cargo test`
-- `/evolve` — Download latest release binary (full procedure → BOOT.md)
+- `/check` — run `cargo clippy` and `cargo test`; `/evolve` — download the latest release binary (procedure → BOOT.md)
 
 ## Scheduling (Cron)
 
@@ -86,8 +81,7 @@ Manage scheduled jobs with the **`cron_manage`** tool (`action`: create/list/del
 
 ## Voice & Audio
 
-STT providers: `voicebox` (local server) > `openai_compatible` > `groq` (Whisper API) > `local` (rwhisper, `local-stt` feature). Override with `stt_fallback_chain`.
-TTS providers: `voicebox` (local server) > `openai_compatible` > `openai` (OpenAI TTS) > `local` (Piper, `local-tts` feature). Override with `tts_fallback_chain`.
+STT: `voicebox` > `openai_compatible` > `groq` > `local` (rwhisper, `local-stt`); override with `stt_fallback_chain`. TTS: `voicebox` > `openai_compatible` > `openai` ([OI] TTS) > `local` (Piper, `local-tts`); override with `tts_fallback_chain`.
 Config: `[providers.stt.*]` / `[providers.tts.*]`. Piper voices: `ryan`(default), `amy`, `lessac`, `kristin`, `joe`, `cori`. Local STT presets: `local-tiny`(42MB)…`local-medium`(1.5GB). Audio: OGG/Opus via ffmpeg. Models: `~/.local/share/opencrabs/models/{whisper,piper}/`. Setup: `/onboard:voice`.
 
 ## Reporting
