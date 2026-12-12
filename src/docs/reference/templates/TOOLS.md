@@ -9,12 +9,18 @@ pulled on demand with `tool_search` (keeps a tool-light turn from carrying ~20k 
 schemas). When the flag is off, all tools are always available and `tool_search` is just a no-op
 convenience.
 
-**Core (always available):** `read_file`, `write_file`, `edit_file`, `hashline_edit`, `bash`,
-`ls`, `glob`, `grep`, `web_search`, `exa_search`, `index_search`, `session_context`, `plan`,
-`http_request`, `load_brain_file`, `write_opencrabs_file`, `config_manager`, `slash_command`,
-`rename_session`, `suggest_options`, `spawn_agent`/`tell`/`cancel`/`status`, `await`, `tasks_list`,
-`session_notify` (interactive surfaces only — never registered headless), `tool_search`,
-`run_code` (only when `[agent] codemode_enabled = true`).
+**Core (always available)** — the 34 names in `CORE_TOOLS` (`brain/tools/catalog.rs`):
+`read_file`, `write_file`, `edit_file`, `hashline_edit`, `bash`, `ls`, `glob`, `grep`,
+`web_search`, `exa_search`, `index_search`, `session_context`, `plan`, `http_request`,
+`spawn_agent`, `load_brain_file`, `write_opencrabs_file`, `config_manager`, `slash_command`,
+`rename_session`, `suggest_options`, `tell`, `cancel`, `status`, `await`, `tasks_list`,
+`report_progress`, `session_notify`, `tool_search`, plus five that are core only when their
+backend exists:
+`analyze_image`/`analyze_video` (a vision backend is configured), `run_code` (`[agent]
+codemode_enabled = true`), `git_gh` (its read-only grant), `sqlite` (a readable database).
+
+This list is asserted against the catalog in both directions by a test in
+`src/tests/template_governance_test.rs`, so a name added to one without the other fails the gate.
 
 **Extended (call `tool_search("…")` to discover + activate):**
 

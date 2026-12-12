@@ -479,3 +479,76 @@ fn the_duplicate_check_is_stated_in_both_the_tool_and_the_template() {
         );
     }
 }
+
+// ── the shipped TOOLS.md names the tools the binary actually ships ───────────
+
+/// Every name in `TOOLS.md`'s "Core (always available)" paragraph must be a
+/// real `CORE_TOOLS` entry, and every `CORE_TOOLS` entry must appear there.
+///
+/// Both directions, because the drift runs both ways: the template once
+/// advertised `memory_search`, `http_client`, `config_tool` and
+/// `follow_up_question` — names no catalog carried — while omitting
+/// `git_gh`, `sqlite`, `report_progress` and the vision pair that the binary
+/// does ship. A reader trusting the file therefore could not call four tools
+/// that existed and would search for four that did not. Asserted, not
+/// eyeballed, so the next catalog addition fails here instead of shipping a
+/// template that lies.
+#[test]
+fn templates_tools_md_matches_the_core_tool_catalog() {
+    use crate::brain::tools::catalog::CORE_TOOLS;
+    use std::collections::HashSet;
+
+    let template = read_template("TOOLS.md");
+    let start = template
+        .find("**Core (always available)**")
+        .expect("TOOLS.md must carry the `**Core (always available)**` paragraph");
+    let rest = &template[start..];
+    let end = rest
+        .find("\n\n")
+        .expect("the core paragraph must be followed by a blank line");
+    let paragraph = &rest[..end];
+
+    // Backticked identifiers only: the paragraph also carries prose and a
+    // `[agent] codemode_enabled` flag, neither of which is a tool name.
+    let mut listed: HashSet<&str> = HashSet::new();
+    let mut current = String::new();
+    let mut in_code = false;
+    for ch in paragraph.chars() {
+        match ch {
+            '`' => {
+                if in_code {
+                    let name = current.trim();
+                    if !name.is_empty()
+                        && name
+                            .chars()
+                            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+                    {
+                        listed.insert(name);
+                    }
+                    current.clear();
+                }
+                in_code = !in_code;
+            }
+            c if in_code => current.push(c),
+            _ => {}
+        }
+    }
+
+    let catalog: HashSet<&str> = CORE_TOOLS.iter().copied().collect();
+    assert!(!catalog.is_empty(), "CORE_TOOLS must not be empty");
+
+    let missing: Vec<&str> = catalog.difference(&listed).copied().collect();
+    assert!(
+        missing.is_empty(),
+        "TOOLS.md's core paragraph omits {missing:?} — they are in CORE_TOOLS, so \
+         the binary ships them on every request while the shipped template says it \
+         does not"
+    );
+
+    let invented: Vec<&str> = listed.difference(&catalog).copied().collect();
+    assert!(
+        invented.is_empty(),
+        "TOOLS.md's core paragraph advertises {invented:?}, which is not in \
+         CORE_TOOLS — a reader would call a tool that does not exist"
+    );
+}
