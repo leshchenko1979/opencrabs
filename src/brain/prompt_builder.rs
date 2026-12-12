@@ -2,6 +2,38 @@
 //!
 //! Reads workspace markdown files and assembles the system brain dynamically
 //! each turn, so edits to brain files take effect immediately.
+//!
+//! # Assembly order and cache regime
+//!
+//! This module builds the **system channel** of the request. The vocabulary for
+//! the other three channels (tools, messages, request metadata), the pinned /
+//! volatile split, and the full cache-regime table live in
+//! `src/docs/reference/ONTOLOGY.md` §Request anatomy — the SSOT. This block
+//! states only what the code below implements, in the order it implements it.
+//!
+//! `build_core_brain` (`:515`) — the ONE assembler, every surface:
+//!
+//! | # | Block | Source | Volatility |
+//! |---|---|---|---|
+//! | 1 | `BRAIN_PREAMBLE` (+ `PARENT_AGENT_PREAMBLE` when spawn-capable) | const, via `push_preamble` | pinned |
+//! | 2 | `USER.md` | `CORE_BRAIN_FILES` | pinned |
+//! | 3 | `SOUL.md` | injected after USER | pinned |
+//! | 4 | `AGENTS.md` | `ALWAYS_LOADED_FILES` | pinned |
+//! | 5 | project directives | scanned from the working directory | **volatile** |
+//! | 6 | commands + skills index | the active registry | **volatile** |
+//! | 7 | Runtime Info | provider/model, version, paths | **volatile** |
+//!
+//! Blocks 1–4 are the **pinned section**: they must not move for the life of a
+//! session, because the provider cache is a prefix match and a byte moved at
+//! position N re-bills everything after it. Blocks 5–7 are **volatile by
+//! design** — the set is closed, and any fourth volatile append is a defect to
+//! name rather than a discovery to make.
+//!
+//! `BrainCache` (`builder.rs:91`) is the **render cache**, not the provider's
+//! prompt cache: it keys the rendered string on `(brain_files_mtime, cwd,
+//! dir_mtime)` and returns it byte-identically when nothing changed. Do not
+//! describe it with the provider cache's vocabulary, and do not describe either
+//! with the word "static" — see the SSOT's pinned/volatile entry.
 
 use std::path::{Path, PathBuf};
 

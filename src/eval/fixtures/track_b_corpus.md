@@ -1232,12 +1232,31 @@ For readers coming from other tools' "dynamic workflows":
 
 …
 
+## reference/ONTOLOGY · Request anatomy
+
+The request the model receives is not one document. It is four **channels**, assembled independently and cached independently — a fact the vocabulary needs, because most confusion in this repo comes from calling all four "the prompt".
+
+| Channel | What it carries | Code anchor | Cache regime |
+|---|---|---|---|
+| **system** | the assembled brain: preamble, brain files, project directives, skills index, Runtime Info | `LLMRequest::system_full()` (`provider/types.rs:170`) | `explicit-breakpoint` on Anthropic (`anthropic.rs`, `cache_control` on the block); `automatic-prefix` on OI-compatible routes |
+| **tools** | every tool schema, in registry order | tool catalog (`catalog.rs`) | same regime as `system`, and ordered **before** it — a tool-set change invalidates the system block too |
+| **messages** | the dialogue plus every harness injection | `Message` vec on the request | **no breakpoint at all** on the Anthropic path — the growing history is re-billed every turn |
+| **request metadata** | `working_directory`, `session_id`, `max_tokens` | `LLMRequest` fields (`provider/types.rs`) | `none` — not part of the cached prefix, forwarded as request fields |
+
+**Pinned section** — the bytes of the system channel that must not move for the life of a session, because moving them re-bills everything after them. **Volatile section** — the bytes that legitimately change: project directives (rescanned from the working directory), the commands/skills index, and Runtime Info. "Static" is **not** a usable term here: it has meant all three of a token count that includes tools, a byte range that excludes them, and an ordering property, and no reader could tell which. Say **pinned** or **volatile**.
+
+**Cache regime** — how a provider decides what to reuse, which is per-route and never a property of our code alone. Three values, and a claim that omits the regime is not a claim:
+
+| Regime | Mechanism | Consequence of a mid-prefix edit |
+|---|---|---|
+…
+
 ## reference/ONTOLOGY · Maintenance
 
-- **Adding a term:** PR-only. Define AS IS, add NOT-references for any synonym you found in the wild, link the canonical slice if one exists.
+- **Adding a term:** PR-only. Define AS IS, add NOT-references for any synonym you found in the wild, and give it a **code anchor** — a term with no anchor is a rumour. Terms about the request carry a **cache regime** column value as well.
 - **Changing a definition:** the definition must match what the code does. If code and ontology disagree, file an issue — do not redefine the term to match intent.
-- **Drift check:** when a domain slice renames or retires a term, the same PR updates the references here.
-- Do not duplicate a domain slice's terms here — link them (one concept, one home).
+- **Drift check:** when a slice renames or retires a term, the same PR updates the entry here. This file is the SSOT, so a slice cannot drift from it silently — the slice's prose either cites this file or it is wrong.
+- **What does NOT belong here:** a machine-readable contract (a plan-mode JSON schema, a template, a code module's doc comment). A slice's **vocabulary** lives here; its **executable specification** stays with its artifact.
 
 ## reference/plans/plan-json-spec · Minimal Import Format
 

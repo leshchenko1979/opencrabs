@@ -4,7 +4,7 @@
 > **Status:** AS IS (describes terms as the codebase uses them today)
 > **Audience:** every contributor — human or LLM agent — writing code, docs, issues, or PRs in this repo.
 
-**Law of this file:** a concept gets ONE name. If you need to name a new concept, propose it here first. If an existing term fits, use it — never invent a synonym. Domain slices (brain, plan-mode) stay canonical inside their own docs; this file defines the shared core and links out. Definitions describe what the code DOES (AS IS) — behavior changes go through issues, not redefinitions.
+**Law of this file:** a concept gets ONE name. If you need to name a new concept, propose it here first. If an existing term fits, use it — never invent a synonym. **This file is the single vocabulary SSOT for every slice, brain and plan-mode included** — a slice does not keep a private glossary. What a slice keeps is its **executable specification**: a JSON schema, a template, a code module doc. The test is whether a reader could act on the text without this file: prose that only names and defines belongs here, prose that specifies a machine-readable contract stays with its artifact. Definitions describe what the code DOES (AS IS) — behavior changes go through issues, not redefinitions.
 
 **Why an ontology matters here:** the primary readers of this repo's docs and prompts are LLM agents. Unanchored vocabulary produces invented synonyms, misrouted tool calls, and conflated concepts (the codebase already carries `tool_name_heal.rs` and `phantom.rs` to absorb exactly this failure class). One grounded name per concept is cheaper than healing.
 
@@ -44,9 +44,9 @@
 
 ### Brain & directives
 
-**Directive** — any information that shapes agent behavior: rules, tool definitions, skills, commands, config, project knowledge. → brain slice (`BRAIN_CONSTITUTION.md`).
+**Directive** — any information that shapes agent behavior: rules, tool definitions, skills, commands, config, project knowledge. → `## Request anatomy` (which channel carries which directive).
 
-**Brain file** — a markdown file in the profile home that shapes agent behavior; each declares what it owns in an `Owns:` header. Core files are always in the system prompt; contextual files load on demand via `load_brain_file`. → `BRAIN_CONSTITUTION.md` §1 (canonical for all brain-file subtypes). **Not:** "memory file" as a name for a brain file — memory is one brain file among several, and the `memory/` daily logs are a separate thing.
+**Brain file** — a markdown file in the profile home that shapes agent behavior; each declares what it owns in an `Owns:` header. Two load classes and no others: **always-loaded** (in the system channel on every turn — the preamble, `USER.md`, `SOUL.md`, `AGENTS.md`) and **on-demand** (read only when a turn asks for it, via `load_brain_file` — `TOOLS.md`, `CODE.md`, `SECURITY.md`, `MEMORY.md`, `BOOT.md`, `HEARTBEAT.md`, and any user-created file). The class is carried by the code's own constants (`CORE_BRAIN_FILES`, `ALWAYS_LOADED_FILES`, `CONTEXTUAL_BRAIN_FILES` in `prompt_builder.rs`), which are the list; no prose copy of the list is maintained. **Not:** "memory file" as a name for a brain file — memory is one brain file among several, and the `memory/` daily logs are a separate thing; "core file" / "contextual file" as names for the classes — those were the old vocabulary and `core` now names nothing.
 
 **Skill** — a reusable multi-step workflow defined in `SKILL.md` with YAML frontmatter; user skills live in `<profile home>/skills/<name>/`, built-in skills are embedded in the binary. **Not:** "command" (a command is a slash mapping, below).
 
@@ -60,7 +60,7 @@
 
 **Tool** — a callable function the model invokes through the structured tool-call API. **Not:** "function", "action".
 
-**Core tool** — schema sent to the LLM on every request. **Extended tool** — schema surfaced only after `tool_search` activates it. → `BRAIN_CONSTITUTION.md` §1.
+**Core tool** — schema sent to the LLM on every request. **Extended tool** — schema surfaced only after `tool_search` activates it. → `## Request anatomy` (the `tools` channel), and the registry itself for the list.
 
 **Tool call** — one structured invocation of a tool (emitted between turns; results arrive as tool results). A tool call that is *described* in prose but never emitted is a phantom tool call — the codebase's phantom-heal machinery exists because of it. **Not:** "command run".
 
@@ -120,9 +120,36 @@
 
 These live with the ops skill outside this repo (`SKILL.md` §Glossary: carrier, fan-out, lane, roster, CI gate, ORDER gates, single-flight, GREEN / RED, S2 / S3). They are listed here by NAME ONLY so repo readers know the terms exist and where they are defined — this file does not copy them (single-writer law).
 
+## Request anatomy
+
+The request the model receives is not one document. It is four **channels**, assembled independently and cached independently — a fact the vocabulary needs, because most confusion in this repo comes from calling all four "the prompt".
+
+| Channel | What it carries | Code anchor | Cache regime |
+|---|---|---|---|
+| **system** | the assembled brain: preamble, brain files, project directives, skills index, Runtime Info | `LLMRequest::system_full()` (`provider/types.rs:170`) | `explicit-breakpoint` on Anthropic (`anthropic.rs`, `cache_control` on the block); `automatic-prefix` on OI-compatible routes |
+| **tools** | every tool schema, in registry order | tool catalog (`catalog.rs`) | same regime as `system`, and ordered **before** it — a tool-set change invalidates the system block too |
+| **messages** | the dialogue plus every harness injection | `Message` vec on the request | **no breakpoint at all** on the Anthropic path — the growing history is re-billed every turn |
+| **request metadata** | `working_directory`, `session_id`, `max_tokens` | `LLMRequest` fields (`provider/types.rs`) | `none` — not part of the cached prefix, forwarded as request fields |
+
+**Pinned section** — the bytes of the system channel that must not move for the life of a session, because moving them re-bills everything after them. **Volatile section** — the bytes that legitimately change: project directives (rescanned from the working directory), the commands/skills index, and Runtime Info. "Static" is **not** a usable term here: it has meant all three of a token count that includes tools, a byte range that excludes them, and an ordering property, and no reader could tell which. Say **pinned** or **volatile**.
+
+**Cache regime** — how a provider decides what to reuse, which is per-route and never a property of our code alone. Three values, and a claim that omits the regime is not a claim:
+
+| Regime | Mechanism | Consequence of a mid-prefix edit |
+|---|---|---|
+| `explicit-breakpoint` | cache written only at a `cache_control` marker | a byte before the marker invalidates the whole block — no partial hit |
+| `automatic-prefix` | provider hashes the prefix server-side at block granularity (~128 tokens) | degrades to a tail re-bill |
+| `none` | nothing is cached | full re-bill every turn |
+
+**The six senses of "cache"** this file now separates, because one sentence used to carry all of them: the **provider prompt cache** (regime above); the **render cache** `BrainCache` (`builder.rs:91`), which keys a rendered brain string on `(brain_files_mtime, cwd, dir_mtime)` and returns it byte-identically when nothing changed; the **token budget** (`request_budget.rs`), which is not a cache at all; the **message cache** implied by a `cached_tokens` figure; the **embedding index** (`index_search`'s store); and the **skill/document retention** set carried across compaction. Only the first two are caches in the sense of reusing bytes.
+
+**Harness note** — text the harness authors and injects as a **user-role** row so the model sees it but the transcript does not show it as the user speaking: the time marker, recall hits, the plan reminder, the nudge, and the compaction marker. Five names, one mechanism. It is `QueuedUserMessage::system(context, display)` (`provider/types.rs:570`): `context` is what the model reads, `display` is what the transcript keeps. **Not:** "system message" — a mid-history `Role::System` row is silently dropped by the Gemini arm (`gemini.rs`), which is why the injection must be user-role.
+
+**The three budget thresholds**, all percentages of the active context window (`request_budget.rs:150/154/164`): **65** (`COMPACTION_TARGET_PCT`) is where Tier-1 compaction aims; **80** (`BACKPRESSURE_CEILING_PCT`) is what a turn waits for an in-flight summariser at, and what failure-only truncation actually cuts back to; **85** (`PRE_TRUNCATE_PCT`) is carried for forensics and **gates nothing**. An earlier design called the last one a "90% hard cut"; it is neither 90 nor a cut.
+
 ## Maintenance
 
-- **Adding a term:** PR-only. Define AS IS, add NOT-references for any synonym you found in the wild, link the canonical slice if one exists.
+- **Adding a term:** PR-only. Define AS IS, add NOT-references for any synonym you found in the wild, and give it a **code anchor** — a term with no anchor is a rumour. Terms about the request carry a **cache regime** column value as well.
 - **Changing a definition:** the definition must match what the code does. If code and ontology disagree, file an issue — do not redefine the term to match intent.
-- **Drift check:** when a domain slice renames or retires a term, the same PR updates the references here.
-- Do not duplicate a domain slice's terms here — link them (one concept, one home).
+- **Drift check:** when a slice renames or retires a term, the same PR updates the entry here. This file is the SSOT, so a slice cannot drift from it silently — the slice's prose either cites this file or it is wrong.
+- **What does NOT belong here:** a machine-readable contract (a plan-mode JSON schema, a template, a code module's doc comment). A slice's **vocabulary** lives here; its **executable specification** stays with its artifact.
