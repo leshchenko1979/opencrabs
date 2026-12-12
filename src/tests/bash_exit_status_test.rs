@@ -17,6 +17,12 @@
 //! lane had to spend a round-trip telling them apart. Every body now ends with
 //! `exit=<N>`.
 //!
+//! Step 5 of the prompt-surface refactor added a THIRD: the working directory
+//! left the system prompt (it moved on every `/cd`, breaking the provider's
+//! cached prefix each time), so every bash body now OPENS with `cwd=<path>` —
+//! the always-current backstop, since it is stamped from the directory the
+//! command actually ran in rather than the session base.
+//!
 //! The end-to-end cases drive a real `execute()` because that is the surface
 //! the model reads; the unit cases pin the policy underneath it.
 
@@ -67,16 +73,56 @@ async fn a_successful_call_with_no_output_states_exit_zero() {
         Some(&"0".to_string()),
         "metadata must still carry the status"
     );
+    assert!(
+        result.output.starts_with("cwd="),
+        "every body must open with the directory the command ran in, got: {:?}",
+        result.output
+    );
 }
 
 #[tokio::test]
-async fn a_successful_call_with_output_ends_with_the_status() {
+async fn the_body_opens_with_the_directory_the_command_ran_in() {
+    // The cwd is no longer in the system prompt, so this header is the only
+    // always-current statement of it on a tool-return surface. It must reflect
+    // the directory the command ACTUALLY ran in, not the session base — a
+    // per-call `working_dir` override has to be visible here or the model sees
+    // one directory and the command runs in another.
+    let dir = std::env::temp_dir().join(format!("oc-cwd-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("create fixture dir");
+    let context = ToolExecutionContext::new(Uuid::new_v4()).with_auto_approve(true);
+    let result = BashTool
+        .execute(
+            serde_json::json!({ "command": "true", "working_dir": dir.display().to_string() }),
+            &context,
+        )
+        .await
+        .expect("bash execute");
+    std::fs::remove_dir_all(&dir).ok();
+
+    let expected = crate::brain::tools::error::collapse_home(&dir);
+    assert!(
+        result.output.starts_with(&format!("cwd={expected}")),
+        "the header must name the RESOLVED directory {expected:?}, got: {:?}",
+        result.output
+    );
+}
+
+#[tokio::test]
+async fn a_successful_call_with_output_carries_the_status_and_the_cwd() {
     let result = run("echo hello").await;
     assert!(result.success, "body was: {:?}", result.output);
     assert!(result.output.contains("hello"), "{:?}", result.output);
+    // The status still CLOSES the body: the cwd header was added at the FRONT,
+    // precisely so #914's "every body ends with exit=<N>" keeps holding for
+    // every existing reader.
     assert!(
         result.output.trim_end().ends_with("exit=0"),
         "the body must end with the status line, got: {:?}",
+        result.output
+    );
+    assert!(
+        result.output.starts_with("cwd="),
+        "the cwd header must lead the body, got: {:?}",
         result.output
     );
 }

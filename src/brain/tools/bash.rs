@@ -1436,6 +1436,20 @@ impl Tool for BashTool {
             error_snippet,
         );
 
+        // The cwd heads EVERY bash body (#703 follow-up). This is the
+        // always-current backstop for a fact that no longer lives in the system
+        // prompt: whatever a surface forgot to stamp, and whatever a compaction
+        // summarised away, the directory the command actually ran in is stated on
+        // the next tool call — no round-trip, no cache break. It is the RESOLVED
+        // directory, not the session base, so a per-call `working_dir` override
+        // is visible too. A HEADER rather than a trailer suffix on purpose: the
+        // status line stays the last thing in the body, which is the #914
+        // invariant every reader (and test) already relies on.
+        result_text = format!(
+            "cwd={}\n{result_text}",
+            crate::brain::tools::error::collapse_home(&working_dir)
+        );
+
         let result = if success {
             ToolResult::success(result_text)
         } else {

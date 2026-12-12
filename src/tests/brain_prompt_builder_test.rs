@@ -312,7 +312,17 @@ fn test_runtime_info_included_in_core_brain() {
     let brain = loader(&dir).build_core_brain(Some(&info), true);
     assert!(brain.contains("claude-sonnet-4-6"));
     assert!(brain.contains("anthropic"));
-    assert!(brain.contains("/home/user/project"));
+    // The live cwd is deliberately NOT in the system prompt any more: it moves
+    // on every `/cd` and the prompt sits inside the provider's cached prefix.
+    // What renders is the mechanism plus a pointer to where the live value is.
+    assert!(
+        !brain.contains("/home/user/project"),
+        "the live working directory must not be interpolated into the cached prefix"
+    );
+    assert!(
+        brain.contains("Working directory is per-session and mutable"),
+        "the mechanism line must still teach the model how to move the session"
+    );
 }
 
 // ── SOUL.md position ─────────────────────────────────────────────────────────
@@ -572,28 +582,13 @@ fn test_override_runtime_model_provider_noop_without_section() {
     assert_eq!(out, brain);
 }
 
-#[test]
-fn test_override_runtime_working_directory_rewrites_only_runtime_info() {
-    // #703: the working-dir line is per-session and must be patchable without
-    // touching a `Working directory:` string elsewhere in the brain.
-    let brain = "--- NOTES.md ---\nWorking directory: ~/keep-me\n\n--- Runtime Info ---\nModel: m\nProvider: p\nWorking directory: ~/srv/animation/ff7_remotion\nHome: ~\n\n--- SOUL.md ---\n";
-    let out = override_runtime_working_directory(brain, "~/srv/rs/opencrabs");
-    assert!(out.contains("Working directory: ~/srv/rs/opencrabs\n"));
-    assert!(!out.contains("ff7_remotion"));
-    // Lines outside the Runtime Info section are untouched.
-    assert!(out.contains("Working directory: ~/keep-me"));
-    // Sibling Runtime Info lines are untouched.
-    assert!(out.contains("Model: m\n"));
-    assert!(out.contains("Provider: p\n"));
-    assert!(out.contains("Home: ~\n"));
-}
-
-#[test]
-fn test_override_runtime_working_directory_noop_without_section() {
-    let brain = "--- SOUL.md ---\nWorking directory: ~/untouched\n";
-    let out = override_runtime_working_directory(brain, "~/other");
-    assert_eq!(out, brain);
-}
+// `override_runtime_working_directory` was deleted along with the
+// `Working directory:` line it rewrote: a rewriter aimed at a line nobody
+// writes is dead machinery. The invariant it protected — one session's `cd`
+// never leaking into another session's prompt — is now structural rather than
+// textual, because no prompt carries a cwd at all. It is asserted where the
+// value now lives: `runtime_info_home_anchor_test` (the prompt carries none)
+// and `session_working_dir_isolation_test` (per-session handles stay isolated).
 
 // ── Clarify-before-building instruction (#778) ───────────────────────────────
 // The preamble had no instruction to gather context before implementing, so an

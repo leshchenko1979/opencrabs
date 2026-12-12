@@ -1,5 +1,12 @@
-//! Regression tests for the home-anchor + tilde-expansion rule rendered
-//! under the `Working directory:` line in the system brain.
+//! Regression tests for the home-anchor + tilde-expansion rule in the system
+//! brain — and, since step 5 of the prompt-surface refactor, for the ABSENCE of
+//! the live working directory from that same block.
+//!
+//! The anchors used to render under a `Working directory: <path>` line. That
+//! line is gone: it interpolated a value that moves on every `/cd` into text the
+//! provider caches, so every move bought a cache break. What remains here is
+//! static (the mechanism, the home anchor, the expansion rule); the live path
+//! rides the message tail and the bash result header instead.
 //!
 //! Background: 2026-04-26 we collapsed `$HOME → ~` in the runtime info
 //! (commit 8801ce0) for privacy / cache / token reasons. That removed
@@ -37,8 +44,19 @@ fn full_brain_renders_home_anchor_when_wd_present() {
     let info = runtime_info_with_collapsed_wd();
     let prompt = loader.build_system_brain(Some(&info), true);
 
-    // The collapsed wd is still visible (the original feature)
-    assert!(prompt.contains("Working directory: ~/srv/rs/opencrabs"));
+    // The live cwd is NOT rendered (step 5): it moves on every `/cd`, and this
+    // block is inside the provider's cached prefix, so interpolating it bought a
+    // cache break per move. Positive control for the absence below: the same
+    // block must still carry the MECHANISM line, so "no wd" cannot pass by the
+    // whole block having vanished.
+    assert!(
+        prompt.contains("Working directory is per-session and mutable"),
+        "the mutability mechanism line must render"
+    );
+    assert!(
+        !prompt.contains("~/srv/rs/opencrabs"),
+        "the live working directory must not be interpolated into the system prompt"
+    );
     // Home anchor is emitted right under it so the model has ground
     // truth instead of guessing the username.
     let home = dirs::home_dir().expect("home dir");
@@ -84,7 +102,8 @@ fn core_brain_renders_home_anchor_when_wd_present() {
     let info = runtime_info_with_collapsed_wd();
     let prompt = loader.build_core_brain(Some(&info), true);
 
-    assert!(prompt.contains("Working directory: ~/srv/rs/opencrabs"));
+    assert!(prompt.contains("Working directory is per-session and mutable"));
+    assert!(!prompt.contains("~/srv/rs/opencrabs"));
     let home = dirs::home_dir().expect("home dir");
     assert!(prompt.contains(&format!("Home: {}", home.display())));
     assert!(prompt.contains("Path expansion:"));
@@ -92,10 +111,13 @@ fn core_brain_renders_home_anchor_when_wd_present() {
 }
 
 #[test]
-fn no_anchor_when_working_directory_is_none() {
-    // If runtime_info is present but working_directory is None, we
-    // shouldn't emit an orphaned `Home:` / expansion rule with nothing
-    // to anchor.
+fn anchors_render_without_a_working_directory() {
+    // The anchors used to be gated on `working_directory.is_some()`, because
+    // they were emitted directly under the rendered cwd line. That line is gone
+    // (step 5): the home anchor and the expansion rule are machine-constant
+    // facts about the shell, not properties of the session's directory, so they
+    // render whenever Runtime Info does — and the mechanism line that tells the
+    // model where the live cwd lives must render with them.
     let (_dir, loader) = loader();
     let info = RuntimeInfo {
         model: Some("test-model".to_string()),
@@ -105,12 +127,12 @@ fn no_anchor_when_working_directory_is_none() {
     let prompt = loader.build_system_brain(Some(&info), true);
 
     assert!(
-        !prompt.contains("Home: "),
-        "Home anchor should not appear without a working directory"
+        prompt.contains("Working directory is per-session and mutable"),
+        "the mechanism line must render regardless of the session's directory"
     );
     assert!(
-        !prompt.contains("Path expansion:"),
-        "expansion rule should not appear without a working directory"
+        prompt.contains("Path expansion:"),
+        "the expansion rule is machine-constant and must still render"
     );
 }
 

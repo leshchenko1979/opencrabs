@@ -907,6 +907,15 @@ impl AgentService {
                 &enforcement.shed,
             ));
         }
+        // Step 5 of the prompt-surface refactor: the cwd survives the marker.
+        // It no longer lives in the system prompt, so the messages carrying the
+        // `[Working directory: ...]` marker can be summarised away — this line
+        // is the replacement value. It rides HERE because this is the single
+        // construction path all compaction sites adopt: the same reason the
+        // skill stamp does, and the reason no site can forget it.
+        text.push_str(&super::compaction_prompts::working_directory_notice(
+            &self.get_working_directory_for_session(session_id),
+        ));
         text
     }
 

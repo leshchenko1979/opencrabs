@@ -1306,13 +1306,12 @@ impl AgentService {
         let brain = crate::brain::prompt_builder::override_runtime_model_provider(
             &brain, &model, &provider,
         );
-        // Working directory is per-session (#703): the brain rendered from the
-        // global cwd, so patch the line to THIS session's own directory or a
-        // background session's `cd` leaks into this prompt.
-        let wd = crate::brain::tools::error::collapse_home(
-            &self.get_working_directory_for_session(session_id),
-        );
-        let brain = crate::brain::prompt_builder::override_runtime_working_directory(&brain, &wd);
+        // The working directory is NOT patched into the brain any more: the live
+        // path left the system prompt entirely (it moves on every `/cd`, and the
+        // prompt is inside the provider's cached prefix). It reaches the model
+        // through the message-tail `[Working directory: ...]` marker and the
+        // `cwd=` field on every bash result instead — see
+        // `AgentService::augment_user_message`.
         // Headless sessions (#129, owner-approved strip): the FOLLOW-UP
         // SUGGESTIONS paragraph tells the model it MUST call `suggest_options`
         // — a tool the registry gate removes from every headless surface.

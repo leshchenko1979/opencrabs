@@ -1019,7 +1019,21 @@ impl AgentService {
             ),
         };
 
-        let mut out = format!("{time_marker}\n\n{user_message}");
+        // Working directory marker (#703 follow-up): the live cwd is NOT in the
+        // system prompt any more — it moves on every `/cd` and the prompt is
+        // inside the provider's cached prefix, so interpolating it there bought
+        // one cache break per move. It rides here instead, next to the time
+        // marker, as a user-role harness note: re-stamped on every turn, so a
+        // `set_working_directory` shows up on the very next request, and it
+        // survives compaction because the NEXT turn's message carries it again.
+        // Tilde-collapsed so the local username never enters a transcript.
+        let mut out = match working_dir {
+            Some(dir) => format!(
+                "{time_marker}\n[Working directory: {}]\n\n{user_message}",
+                crate::brain::tools::error::collapse_home(dir)
+            ),
+            None => format!("{time_marker}\n\n{user_message}"),
+        };
 
         if let Some(reminder) = Self::active_plan_reminder(session_id, plan_session).await {
             out.push_str("\n\n");

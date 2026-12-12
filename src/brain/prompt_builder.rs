@@ -516,9 +516,10 @@ impl BrainLoader {
         self.push_commands_and_skills(&mut prompt);
 
         // 11. Runtime info LAST (shared with build_core_brain; #671). It carries
-        //     the per-session model/provider/cwd and the UTC date, which rolls
-        //     every midnight — placing it last means the rollover costs the tail
-        //     instead of everything after it.
+        //     the per-session model/provider and the UTC date, which rolls every
+        //     midnight — placing it last means the rollover costs the tail instead
+        //     of everything after it. The cwd is deliberately absent (see
+        //     `push_runtime_info`).
         push_runtime_info(&mut prompt, runtime_info);
 
         prompt
@@ -1009,53 +1010,32 @@ pub fn override_runtime_model_provider(brain: &str, model: &str, provider: &str)
     out
 }
 
-/// Rewrite the `Working directory:` line inside the `--- Runtime Info ---`
-/// section with the session's own cwd (#703).
-///
-/// The brain renders from a single global cwd, but the working directory is
-/// per-session: two sessions can run concurrently in different directories.
-/// Without this, a background session's `cd` leaks into the foreground session's
-/// prompt (Runtime Info tells the model the wrong directory, relative paths
-/// resolve there). Mirrors `override_runtime_model_provider`: only the Runtime
-/// Info section is touched, no-op when the section or line is absent. `wd` must
-/// already be tilde-collapsed (via `collapse_home`), matching how the line is
-/// rendered, so this stays inside the uncached per-session suffix and never
-/// invalidates the cached prefix.
-pub fn override_runtime_working_directory(brain: &str, wd: &str) -> String {
-    const MARKER: &str = "--- Runtime Info ---";
-    if !brain.contains(MARKER) {
-        return brain.to_string();
-    }
-    let mut out = String::with_capacity(brain.len());
-    let mut in_section = false;
-    for line in brain.split_inclusive('\n') {
-        let trimmed = line.trim_end();
-        if trimmed == MARKER {
-            in_section = true;
-        } else if in_section && trimmed.starts_with("--- ") {
-            in_section = false;
-        }
-        if in_section && trimmed.starts_with("Working directory: ") {
-            out.push_str(&format!("Working directory: {}\n", wd));
-        } else {
-            out.push_str(line);
-        }
-    }
-    out
-}
+// `override_runtime_working_directory` used to live here (#703): it patched the
+// `Working directory:` line inside `--- Runtime Info ---` to the session's own
+// cwd, because the brain renders from one global cwd while the directory is
+// per-session. That line is GONE — the live path is no longer rendered into the
+// system prompt at all, since it moves on every `/cd` and the prompt sits inside
+// the provider's cached prefix. A rewriter aimed at a line nobody writes is dead
+// machinery, so it went with the line. The per-session value now rides the
+// message tail (`AgentService::augment_user_message`) and every bash result
+// header (`cwd=`), both re-stamped per turn.
 
-/// Render the Runtime Info block: model / provider / working directory (+ home
-/// anchor), OpenCrabs version, OS, current date, known paths, and compiled
-/// features. Shared by both `build_system_brain` and `build_core_brain` so they
+/// Render the Runtime Info block: model / provider, the working-directory
+/// MECHANISM (never its live value), the home anchor and expansion rule,
+/// OpenCrabs version, OS, current date, known paths, and compiled features. Shared by both `build_system_brain` and `build_core_brain` so they
 /// can't drift and BOTH surface compiled features + known paths — the headless
 /// `build_system_brain` path used to omit them (#671).
 ///
 /// Everything here is inside the system prompt, so the per-session values (model,
-/// provider, working directory, date) sit in the cached prefix and moving any of
-/// them breaks the provider's cache. That is a bounded cost — one break per
-/// session start or working-directory change, not per turn — and it is why the
-/// date is day-granular (#153) and the time-of-day lives in a message-tail
-/// marker instead.
+/// provider, date) sit in the cached prefix and moving any of them breaks the
+/// provider's cache. That is a bounded cost — one break per session start, not
+/// per turn — and it is why the date is day-granular (#153) and the time-of-day
+/// lives in a message-tail marker instead.
+///
+/// The working directory used to be one of those values. It is not any more: a
+/// `/cd` is a per-TURN event, so caching it bought a break on every move. Only
+/// the mechanism is rendered here; the live path rides the message tail and the
+/// bash result header, both re-stamped per turn.
 fn push_runtime_info(prompt: &mut String, runtime_info: Option<&RuntimeInfo>) {
     let Some(info) = runtime_info else {
         return;
@@ -1068,11 +1048,16 @@ fn push_runtime_info(prompt: &mut String, runtime_info: Option<&RuntimeInfo>) {
     if let Some(ref provider) = info.provider {
         prompt.push_str(&format!("Provider: {}\n", provider));
     }
-    if let Some(ref wd) = info.working_directory {
-        prompt.push_str(&format!("Working directory: {}\n", wd));
-        push_working_directory_mutability_rule(prompt);
-        push_home_anchor_and_expansion_rule(prompt);
-    }
+    // The live cwd is deliberately NOT rendered here. It is a per-session value
+    // that moves on every `/cd`, and this block sits inside whatever prefix the
+    // provider caches — so interpolating it bought one cache break per move and
+    // told the model a fact that goes stale the moment the session moves. What
+    // stays is the MECHANISM (static text, zero churn) plus the two anchors that
+    // are machine-constant; the live value rides the message tail instead
+    // (`augment_user_message`) and the bash result header, both of which are
+    // re-stamped every turn and therefore always current.
+    push_working_directory_mutability_rule(prompt);
+    push_home_anchor_and_expansion_rule(prompt);
     // Compile-time version so the agent has ground truth for "what version are
     // you?" instead of hallucinating (#183).
     prompt.push_str(&format!(
@@ -1105,20 +1090,25 @@ fn push_runtime_info(prompt: &mut String, runtime_info: Option<&RuntimeInfo>) {
 /// argument. Naming them is a prompt string, not a new mechanism.
 ///
 /// Static text on purpose — no per-session value is interpolated, so this adds
-/// nothing to the cached-prefix churn. It renders inside the Runtime Info block
-/// (which is the uncached suffix), directly under the line it explains.
+/// nothing to the cached-prefix churn. It is also the ONLY place the prompt
+/// tells the model where to find the live value: the cwd itself is not rendered
+/// here at all, because it moves on every `/cd` and this block is inside the
+/// cached prefix.
 fn push_working_directory_mutability_rule(prompt: &mut String) {
     prompt.push_str(
         "Working directory is per-session and mutable: `config_manager` \
          `set_working_directory` moves this session (every tool follows), and \
          `bash`'s `working_dir` argument scopes a single call. Each bash call is \
          a fresh shell, so a leading `cd` changes nothing for the next call — \
-         prefer `working_dir` or `git -C <path>` over prefixing `cd`.\n",
+         prefer `working_dir` or `git -C <path>` over prefixing `cd`. The live \
+         value is NOT in this block: read it from the `[Working directory: ...]` \
+         marker on the newest user message, or from any bash result's `cwd=` \
+         field, both of which are re-stamped every turn.\n",
     );
 }
 
-/// Append the home-anchor + tilde-expansion rule directly under the
-/// `Working directory:` line.
+/// Append the home-anchor + tilde-expansion rule right after the
+/// working-directory mechanism line.
 ///
 /// The 2026-04-26 regression: collapsing `$HOME → ~` in the prompt
 /// also stripped the literal username (e.g. `adolfousierstudio`) the

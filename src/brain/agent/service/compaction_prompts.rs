@@ -238,3 +238,23 @@ pub fn budget_notice(measured: usize, budget: usize, shed: &[String]) -> String 
     );
     out
 }
+
+/// Step 5 of the prompt-surface refactor: the working directory survives the
+/// marker.
+///
+/// The live cwd no longer lives in the system prompt — it moved on every `/cd`
+/// while sitting inside the provider's cached prefix, so each move bought a
+/// cache break. It rides the `[Working directory: ...]` marker on the newest
+/// user message instead, but a compaction can summarise that message away and
+/// the model would then hold the mechanism with no value. This is the value's
+/// replacement, on a notice written once per compaction and appended from the
+/// single construction path every compaction site adopts.
+///
+/// `dir` is the session's ABSOLUTE directory; the tilde collapse happens here
+/// so the local username never enters a transcript.
+pub fn working_directory_notice(dir: &std::path::Path) -> String {
+    format!(
+        "\nWorking directory (unchanged by this compaction): {}\n",
+        crate::brain::tools::error::collapse_home(dir)
+    )
+}
