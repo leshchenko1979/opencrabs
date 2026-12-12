@@ -99,17 +99,13 @@ pub struct LLMRequest {
     pub model: String,
     /// Conversation messages
     pub messages: Vec<Message>,
-    /// System brain content (if supported). The STABLE, cacheable prefix —
-    /// providers stamp cache_control on it, so it stays byte-stable across
-    /// sessions. Volatile per-session lines live in `system_suffix` (#658).
+    /// The system brain, as ONE string. Providers that support prefix caching
+    /// stamp cache_control on it; the volatile per-session lines (Runtime Info:
+    /// model / provider / working directory / date) ride inside it rather than
+    /// in a second uncached block — [`LLMRequest::with_system`] carries why the
+    /// two-block split was removed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub system: Option<String>,
-    /// Uncached tail: the per-session Runtime Info block (model / provider /
-    /// working dir / date) split out of the brain so it can't poison the cached
-    /// prefix. Cache-capable providers place it after the cache breakpoint;
-    /// others concatenate it via [`LLMRequest::system_full`] (#658).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub system_suffix: Option<String>,
     /// Available tools
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tools: Option<Vec<Tool>>,
@@ -150,7 +146,6 @@ impl LLMRequest {
             model: model.into(),
             messages,
             system: None,
-            system_suffix: None,
             tools: None,
             temperature: None,
             max_tokens: None,
@@ -162,35 +157,28 @@ impl LLMRequest {
         }
     }
 
-    /// The full system prompt: stable brain plus the uncached runtime suffix.
-    /// Providers that don't do prefix caching use this so the model still sees
-    /// the runtime info; it is byte-identical to the pre-split single-string
-    /// system prompt (#658).
+    /// The system prompt. Exactly one payload, never a pair of blocks — see
+    /// [`LLMRequest::with_system`].
     pub fn system_full(&self) -> Option<String> {
-        match (&self.system, &self.system_suffix) {
-            (Some(s), Some(suffix)) if !suffix.trim().is_empty() => {
-                Some(format!("{s}\n\n{suffix}"))
-            }
-            (Some(s), _) => Some(s.clone()),
-            (None, Some(suffix)) if !suffix.trim().is_empty() => Some(suffix.clone()),
-            (None, _) => None,
-        }
+        self.system.clone()
     }
 
-    /// Set system brain content as a SINGLE string.
+    /// Set the system brain as a SINGLE string.
     ///
-    /// The #658 cache split (pulling the Runtime Info block into `system_suffix`
-    /// so the stable prefix caches) is DISABLED: it made providers send a 2-part
-    /// (array) system message, and OpenAI-compatible endpoints — qwen Model
-    /// Studio, modelscope, zhipu, and the other fallbacks — mishandle an
-    /// array-shaped system prompt and stop emitting tool calls, so the agent
-    /// narrated endlessly and never acted (#693). Sending the whole system as one
-    /// string restores the request shape the model reliably called tools with.
-    /// The prompt-cache hit is sacrificed for a working agent. `system_suffix`
-    /// stays `None` so every provider takes its single-string path.
+    /// This is the ONLY shape a request carries, and the constraint is not
+    /// cosmetic: a 2-part (array) system message makes the [OI]-compatible
+    /// endpoints — qwen Model Studio, modelscope, zhipu and the other fallbacks
+    /// — stop emitting tool calls, so the agent narrates endlessly and never
+    /// acts (#693). A single string is the shape every provider reliably calls
+    /// tools with, and the prompt-cache hit the split was meant to buy is not
+    /// worth a model that will not act.
+    ///
+    /// The cache cost of carrying the volatile lines inline is bounded: they are
+    /// the Runtime Info block's per-session header (model, provider, working
+    /// directory, date-only timestamp), so a prefix break costs one re-read per
+    /// session start or working-directory change, not per turn.
     pub fn with_system(mut self, system: impl Into<String>) -> Self {
         self.system = Some(system.into());
-        self.system_suffix = None;
         self
     }
 

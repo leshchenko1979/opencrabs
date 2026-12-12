@@ -214,25 +214,17 @@ impl AnthropicProvider {
             cache_type: "ephemeral".to_string(),
         };
 
-        // Convert system to cacheable blocks: the stable brain carries
-        // cache_control (cached prefix); the volatile runtime suffix rides as a
-        // second block AFTER it with no cache_control, so per-session runtime
-        // info can't invalidate the cached brain across sessions (#658).
-        let suffix = request.system_suffix.filter(|x| !x.trim().is_empty());
+        // The system prompt is ONE block carrying cache_control, so the whole
+        // thing is the cached prefix. There is deliberately no second, uncached
+        // block: a request never carries a runtime suffix (see
+        // `LLMRequest::with_system`), and a branch for one would be unreachable
+        // code that reads as a live mechanism.
         let system = request.system.map(|s| {
-            let mut blocks = vec![AnthropicSystemBlock {
+            AnthropicSystem::Blocks(vec![AnthropicSystemBlock {
                 block_type: "text".to_string(),
                 text: s,
                 cache_control: Some(cache.clone()),
-            }];
-            if let Some(suffix) = suffix {
-                blocks.push(AnthropicSystemBlock {
-                    block_type: "text".to_string(),
-                    text: suffix,
-                    cache_control: None,
-                });
-            }
-            AnthropicSystem::Blocks(blocks)
+            }])
         });
 
         // Convert tools with cache_control on the last tool

@@ -805,48 +805,13 @@ impl BrainLoader {
     }
 }
 
-/// Header that opens the Runtime Info block in a rendered brain. Shared by the
-/// render sites and by [`split_runtime_suffix`] so the prompt-cache split can't
-/// drift from what's actually rendered (#658).
-pub const RUNTIME_INFO_HEADER: &str = "--- Runtime Info ---";
-
-/// Split a rendered system brain into its byte-stable cacheable prefix and the
-/// volatile Runtime Info suffix.
+/// Header that opens the Runtime Info block in a rendered brain.
 ///
-/// Returns `(stable_prefix, Some(runtime_block))` when the block is present,
-/// else `(brain, None)`. The suffix runs from [`RUNTIME_INFO_HEADER`] to the
-/// FIRST blank line after it — which, by construction of [`push_runtime_info`],
-/// falls right after the `Current date` line (the volatile PER-SESSION
-/// lines: model / provider / working directory / home / date). The blank
-/// line is emitted by `push_known_paths`'s leading newline, so everything from
-/// `Known paths` onward — the profile home and compiled features, which are
-/// per-INSTANCE constant, not per-session — stays in the CACHED prefix. That is
-/// the intended split: only genuinely per-session lines ride uncached (#658),
-/// while per-instance constants keep caching. The boundary is locked by a
-/// regression test (#681); do NOT add a per-session value to `push_known_paths`
-/// without moving it above this cut, or it will silently break the cache.
-pub fn split_runtime_suffix(brain: &str) -> (String, Option<String>) {
-    let Some(start) = brain.find(RUNTIME_INFO_HEADER) else {
-        return (brain.to_string(), None);
-    };
-    let end = brain[start..]
-        .find("\n\n")
-        .map(|i| start + i + 2)
-        .unwrap_or(brain.len());
-    let block = brain[start..end].trim_end().to_string();
-    if block.is_empty() {
-        return (brain.to_string(), None);
-    }
-    let mut stable = brain[..start].trim_end().to_string();
-    let tail = brain[end..].trim();
-    if !tail.is_empty() {
-        if !stable.is_empty() {
-            stable.push_str("\n\n");
-        }
-        stable.push_str(tail);
-    }
-    (stable, Some(block))
-}
+/// The block is IN the system prompt and therefore inside whatever prefix the
+/// provider caches — there is no second, uncached copy (#658's split was removed
+/// for the reason `LLMRequest::with_system` states). Shared by both render sites
+/// and by the tests that locate the block, so a rename cannot drift.
+pub const RUNTIME_INFO_HEADER: &str = "--- Runtime Info ---";
 
 /// Strip the FOLLOW-UP SUGGESTIONS paragraph from a rendered brain (#129,
 /// owner-approved 2026-09-08). Headless sessions have `suggest_options`
@@ -1083,9 +1048,14 @@ pub fn override_runtime_working_directory(brain: &str, wd: &str) -> String {
 /// anchor), OpenCrabs version, OS, current date, known paths, and compiled
 /// features. Shared by both `build_system_brain` and `build_core_brain` so they
 /// can't drift and BOTH surface compiled features + known paths — the headless
-/// `build_system_brain` path used to omit them (#671). This block is the
-/// volatile suffix `split_runtime_suffix` pulls out of the cached prefix (#658),
-/// so per-session values here don't invalidate the cached brain.
+/// `build_system_brain` path used to omit them (#671).
+///
+/// Everything here is inside the system prompt, so the per-session values (model,
+/// provider, working directory, date) sit in the cached prefix and moving any of
+/// them breaks the provider's cache. That is a bounded cost — one break per
+/// session start or working-directory change, not per turn — and it is why the
+/// date is day-granular (#153) and the time-of-day lives in a message-tail
+/// marker instead.
 fn push_runtime_info(prompt: &mut String, runtime_info: Option<&RuntimeInfo>) {
     let Some(info) = runtime_info else {
         return;
@@ -1110,11 +1080,11 @@ fn push_runtime_info(prompt: &mut String, runtime_info: Option<&RuntimeInfo>) {
         env!("CARGO_PKG_VERSION")
     ));
     prompt.push_str(&format!("OS: {}\n", std::env::consts::OS));
-    // Date-only timestamp (YYYY-MM-DD (UTC)). Per #693, the system prompt is
-    // sent as a single string (system_suffix = None) across all providers to
-    // keep tool-calling reliable. Placing second-granular time here busts prefix
-    // caching across turns. Moving live time-of-day awareness to message-tail
-    // markers (#153) allows the system prompt to stay byte-stable for 24 hours.
+    // Date-only timestamp (YYYY-MM-DD (UTC)). The system prompt is sent as a
+    // single string across all providers to keep tool-calling reliable (#693).
+    // Placing second-granular time here would bust prefix caching on every turn.
+    // Moving live time-of-day awareness to message-tail markers (#153) lets the
+    // system prompt stay byte-stable for 24 hours.
     prompt.push_str(&format!(
         "Current date: {} (UTC)\n",
         chrono::Utc::now().format("%Y-%m-%d")

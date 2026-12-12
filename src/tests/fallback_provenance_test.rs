@@ -97,7 +97,6 @@ fn request_for(model: &str) -> LLMRequest {
         model: model.into(),
         messages: vec![],
         system: None,
-        system_suffix: None,
         max_tokens: None,
         temperature: None,
         tools: None,

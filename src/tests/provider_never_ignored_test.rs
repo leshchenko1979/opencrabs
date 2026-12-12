@@ -121,7 +121,6 @@ fn request() -> LLMRequest {
         model: "mock-default".into(),
         messages: vec![],
         system: None,
-        system_suffix: None,
         max_tokens: None,
         temperature: None,
         tools: None,
