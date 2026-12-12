@@ -68,7 +68,7 @@ A `SKILL.md` may declare `globs:` so its topic is ENFORCED, not advisory: a tool
 
 ## Build & Runtime Commands
 
-- `/cd <path>` — change the working directory for all tool execution (or `config_tool` `set_working_directory`); persists to config.toml
+- `/cd <path>` — change this session's working directory (or `config_tool` `set_working_directory`); persists to the session record, not config.toml, and applies to this session only (#703)
 - `/check` — Run `cargo clippy` and `cargo test`
 - `/evolve` — Download latest release binary (full procedure → BOOT.md)
 

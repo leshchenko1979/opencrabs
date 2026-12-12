@@ -1068,6 +1068,7 @@ fn push_runtime_info(prompt: &mut String, runtime_info: Option<&RuntimeInfo>) {
     }
     if let Some(ref wd) = info.working_directory {
         prompt.push_str(&format!("Working directory: {}\n", wd));
+        push_working_directory_mutability_rule(prompt);
         push_home_anchor_and_expansion_rule(prompt);
     }
     // Compile-time version so the agent has ground truth for "what version are
@@ -1089,6 +1090,29 @@ fn push_runtime_info(prompt: &mut String, runtime_info: Option<&RuntimeInfo>) {
     push_known_paths(prompt);
     push_compiled_features(prompt);
     prompt.push('\n');
+}
+
+/// Tell the model that the working directory is a per-session value it can
+/// move, not a fixed fact.
+///
+/// Before this line the prompt rendered `Working directory:` as a bare fact and
+/// named no way to change it, so the model re-entered a project directory with
+/// a leading `cd` on 62% of detached bash calls instead of moving the session
+/// (#1244). Both mechanisms already existed and worked: `config_manager`
+/// `set_working_directory` (per-session since #703) and bash's `working_dir`
+/// argument. Naming them is a prompt string, not a new mechanism.
+///
+/// Static text on purpose — no per-session value is interpolated, so this adds
+/// nothing to the cached-prefix churn. It renders inside the Runtime Info block
+/// (which is the uncached suffix), directly under the line it explains.
+fn push_working_directory_mutability_rule(prompt: &mut String) {
+    prompt.push_str(
+        "Working directory is per-session and mutable: `config_manager` \
+         `set_working_directory` moves this session (every tool follows), and \
+         `bash`'s `working_dir` argument scopes a single call. Each bash call is \
+         a fresh shell, so a leading `cd` changes nothing for the next call — \
+         prefer `working_dir` or `git -C <path>` over prefixing `cd`.\n",
+    );
 }
 
 /// Append the home-anchor + tilde-expansion rule directly under the
