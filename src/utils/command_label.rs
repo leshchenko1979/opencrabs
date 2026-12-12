@@ -861,6 +861,21 @@ fn trim_tail_quote(word: &str) -> &str {
     word.trim_end_matches(['\'', '"'])
 }
 
+/// Is this word nothing but shell syntax, carrying no content of its own?
+///
+/// The tail loop in `head_truncate_with` uses this to decide whether a word can
+/// be dropped entirely (#1232). It must be narrow: the previous test was "holds
+/// no alphanumeric", which is true of `-----"'` — the closing dashes of a
+/// payload — so a word carrying real content was discarded and the row ended
+/// mid-payload. A word is droppable only when, once its closing quotes are
+/// removed, nothing is left but separators and redirects.
+fn is_tail_syntax(word: &str) -> bool {
+    let trimmed = trim_tail_quote(word);
+    trimmed
+        .chars()
+        .all(|c| matches!(c, ';' | '|' | '&' | '(' | ')' | '<' | '>' | '\\'))
+}
+
 /// Byte budget for a head-truncated segment: enough for a command word and one
 /// or two arguments, which is what the cap ladder's rung is for.
 const HEAD_TRUNCATE_BUDGET: usize = 60;
@@ -913,14 +928,30 @@ fn head_truncate_with(words: &[&str], budget: usize, always_mark: bool) -> Strin
     const MIN_PARTIAL: usize = 8;
     // A trailing quote carries no information; dropping it first means the
     // marker is what ends the label, never a stray `'`.
-    let mut end = words.len();
-    while end > 1 && !words[end - 1].chars().any(char::is_alphanumeric) {
-        end -= 1;
+    //
+    // Drop only words that are nothing BUT syntax, and never a word whole
+    // (#1232). A payload's last word is routinely `-----"'`: the closing dashes
+    // of the payload, then the quote that closed the argument. The previous
+    // test here was "carries no alphanumeric", which `-----"'` also fails, so
+    // the word was discarded outright — the content went with it, and because
+    // `kept.len()` then equalled the trimmed tail length, the label was
+    // returned as if nothing had been dropped and the row ended mid-payload
+    // with no marker.
+    let mut trimmed: Vec<&str> = words.to_vec();
+    while trimmed.len() > 1 {
+        let last = trimmed[trimmed.len() - 1];
+        if !is_tail_syntax(last) {
+            // Keep the word minus the quote that closed it: `-----"'` -> `-----`.
+            *trimmed.last_mut().expect("trimmed is non-empty") = trim_tail_quote(last);
+            break;
+        }
+        trimmed.pop();
     }
+    let end = trimmed.len();
     let mut kept: Vec<&str> = Vec::new();
     let mut partial: Option<&str> = None;
     let mut len = 0usize;
-    for &w in &words[..end] {
+    for &w in &trimmed {
         let add = if kept.is_empty() {
             w.len()
         } else {
