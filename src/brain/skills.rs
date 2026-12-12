@@ -417,13 +417,30 @@ pub(crate) fn split_frontmatter(raw: &str) -> Option<(&str, &str)> {
     Some((frontmatter, body))
 }
 
+/// Membership rule for a skill directory's auxiliary documents — the ONE
+/// definition of "an aux file".
+///
+/// [`discover_aux_files`] (which loads their bodies) and [`skill_body_mtime`]
+/// (which watches their mtimes) both call it, so the loaded set and the watched
+/// set cannot drift apart. A second hand-maintained list is exactly the failure
+/// class #1236 fixed.
+///
+/// Rules:
+/// - Must have `.md` extension.
+/// - Excludes `SKILL.md`, `README.md`, `CHANGELOG.md` (case-sensitive exact match).
+/// - Excludes hidden/dotfiles (starting with `.`).
+fn is_aux_file_name(file_name: &str) -> bool {
+    !file_name.starts_with('.')
+        && file_name.ends_with(".md")
+        && !matches!(file_name, "SKILL.md" | "README.md" | "CHANGELOG.md")
+}
+
 /// Discover auxiliary `.md` files directly in a skill directory.
 ///
 /// Rules:
 /// - Only inspects top-level directory entries (does not recurse into subdirectories).
-/// - Must have `.md` extension.
-/// - Excludes `SKILL.md`, `README.md`, `CHANGELOG.md` (case-sensitive exact match).
-/// - Excludes hidden/dotfiles (starting with `.`).
+/// - Membership is `is_aux_file_name` — the same predicate `skill_body_mtime`
+///   watches, so the loaded set and the watched set agree by construction.
 /// - Sorted by file name.
 /// - Unreadable files log a warning and are skipped.
 pub fn discover_aux_files(dir: &Path) -> Vec<AuxiliaryFile> {
@@ -444,18 +461,10 @@ pub fn discover_aux_files(dir: &Path) -> Vec<AuxiliaryFile> {
             continue;
         };
 
-        // Skip dotfiles.
-        if file_name.starts_with('.') {
-            continue;
-        }
-
-        // Must end with .md
-        if !file_name.ends_with(".md") {
-            continue;
-        }
-
-        // Exclude exact SKILL.md, README.md, CHANGELOG.md
-        if matches!(file_name, "SKILL.md" | "README.md" | "CHANGELOG.md") {
+        // Shared membership rule — the SAME predicate `skill_body_mtime`
+        // watches (#1236): dotfiles, non-`.md`, and the three excluded
+        // names are all skipped by one definition.
+        if !is_aux_file_name(file_name) {
             continue;
         }
 
@@ -624,29 +633,30 @@ pub fn resolve_skill(name: &str) -> Option<Skill> {
     load_all_skills().into_iter().find(|s| s.name == name)
 }
 
-/// Locate the on-disk file path for a skill (#210).
+/// Locate the on-disk directory for a skill (#1236).
 /// User skills overlay takes precedence over project skills.
 /// Built-in skills return `None` (they are compiled into the binary).
-pub fn resolve_skill_path(slug: &str) -> Option<PathBuf> {
+///
+/// The two lookup legs are the single source of truth for skill resolution:
+/// [`resolve_skill_path`] and [`skill_body_mtime`] both build on this, so a
+/// skill file and its sibling auxiliary documents can never resolve to
+/// different trees.
+pub fn resolve_skill_dir(slug: &str) -> Option<PathBuf> {
     let slug = normalize_skill_slug(slug);
 
-    // 1. User profile overlay: ~/.opencrabs/skills/<name>/SKILL.md
-    let user_path = user_skills_dir().join(&slug).join("SKILL.md");
-    if user_path.is_file() {
-        return Some(user_path);
+    // 1. User profile overlay: ~/.opencrabs/skills/<name>/
+    let user_dir = user_skills_dir().join(&slug);
+    if user_dir.join("SKILL.md").is_file() {
+        return Some(user_dir);
     }
 
-    // 2. Project-specific skills: ~/.opencrabs/projects/*/skills/<name>/SKILL.md
+    // 2. Project-specific skills: ~/.opencrabs/projects/*/skills/<name>/
     let projects_dir = crate::services::ProjectService::projects_dir();
     if let Ok(projects) = std::fs::read_dir(&projects_dir) {
         for project_entry in projects.flatten() {
-            let skill_path = project_entry
-                .path()
-                .join("skills")
-                .join(&slug)
-                .join("SKILL.md");
-            if skill_path.is_file() {
-                return Some(skill_path);
+            let skill_dir = project_entry.path().join("skills").join(&slug);
+            if skill_dir.join("SKILL.md").is_file() {
+                return Some(skill_dir);
             }
         }
     }
@@ -654,11 +664,56 @@ pub fn resolve_skill_path(slug: &str) -> Option<PathBuf> {
     None
 }
 
-/// Retrieve the filesystem modification timestamp (`mtime` as unix epoch seconds)
-/// for a skill's on-disk `SKILL.md` file (#210). Returns `None` for built-in or missing skills.
-pub fn skill_file_mtime(slug: &str) -> Option<u64> {
-    let path = resolve_skill_path(slug)?;
-    let metadata = std::fs::metadata(&path).ok()?;
+/// Locate the on-disk file path for a skill (#210).
+/// User skills overlay takes precedence over project skills.
+/// Built-in skills return `None` (they are compiled into the binary).
+pub fn resolve_skill_path(slug: &str) -> Option<PathBuf> {
+    resolve_skill_dir(slug).map(|dir| dir.join("SKILL.md"))
+}
+
+/// Newest `mtime` (unix epoch seconds) across a skill's WHOLE on-disk body
+/// (#1236): `SKILL.md` plus every top-level document [`discover_aux_files`]
+/// would load, as decided by the shared `is_aux_file_name` predicate.
+///
+/// Watching only `SKILL.md` made `editor.md`, `fleet-directives.md`, every
+/// `reference-*.md` and the rest invisible to the turn-start drift hint — 20 of
+/// the 21 top-level `.md` files in the `opencrabs-dev` skill produced no notice.
+/// The two legs agree on membership by construction: one predicate, two callers.
+///
+/// Subdirectories, `README.md`, `CHANGELOG.md` and dotfiles are excluded, so a
+/// write to any of them does not move the watched value. Returns `None` for
+/// built-in or missing skills.
+pub fn skill_body_mtime(slug: &str) -> Option<u64> {
+    let dir = resolve_skill_dir(slug)?;
+
+    let mut newest: Option<u64> = file_mtime_secs(&dir.join("SKILL.md"));
+
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return newest;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        // Top-level files only — mirrors `discover_aux_files`.
+        if !path.is_file() {
+            continue;
+        }
+        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !is_aux_file_name(file_name) {
+            continue;
+        }
+        // `Option<u64>` orders `None` below every `Some`, so this keeps the
+        // newest readable timestamp and leaves the value untouched on error.
+        newest = newest.max(file_mtime_secs(&path));
+    }
+
+    newest
+}
+
+/// `mtime` of `path` as whole unix epoch seconds, or `None` if unreadable.
+fn file_mtime_secs(path: &Path) -> Option<u64> {
+    let metadata = std::fs::metadata(path).ok()?;
     let modified = metadata.modified().ok()?;
     let duration = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
     Some(duration.as_secs())
@@ -1217,8 +1272,120 @@ mod tests {
             None
         );
         assert_eq!(
-            skill_file_mtime("definitely-nonexistent-skill-slug-xyz"),
+            resolve_skill_dir("definitely-nonexistent-skill-slug-xyz"),
             None
         );
+        assert_eq!(
+            skill_body_mtime("definitely-nonexistent-skill-slug-xyz"),
+            None
+        );
+    }
+
+    /// Pin a file's mtime to an exact instant. `skill_body_mtime` returns whole
+    /// seconds, so two files written in the same wall-clock second compare equal
+    /// — the assertions below would then pass for the wrong reason. Explicit
+    /// mtimes are what make the aux-only case actually discriminating.
+    fn set_mtime(path: &Path, secs: u64) {
+        let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .expect("open for set_modified")
+            .set_modified(when)
+            .expect("set_modified");
+    }
+
+    #[test]
+    fn skill_body_mtime_follows_aux_file_changes() {
+        let temp = tempfile::tempdir().expect("tempdir failed");
+        let home = temp.path().to_path_buf();
+
+        crate::config::profile::with_home_override(home.clone(), || {
+            let dir = home.join("skills").join("aux-watch-probe");
+            std::fs::create_dir_all(&dir).unwrap();
+            let skill = dir.join("SKILL.md");
+            let aux = dir.join("editor.md");
+            std::fs::write(
+                &skill,
+                "---\nname: aux-watch-probe\ndescription: probe\n---\nbody",
+            )
+            .unwrap();
+            std::fs::write(&aux, "editor procedure").unwrap();
+
+            // SKILL.md older, the auxiliary document newer — the #1236 shape:
+            // only the aux file was rewritten, and the old single-file watch
+            // saw nothing.
+            set_mtime(&skill, 1_600_000_000);
+            set_mtime(&aux, 1_700_000_000);
+
+            assert_eq!(
+                skill_body_mtime("aux-watch-probe"),
+                Some(1_700_000_000),
+                "an aux-only change must move the watched mtime"
+            );
+            // Negative control: the value is NOT SKILL.md's stale timestamp.
+            assert_ne!(
+                skill_body_mtime("aux-watch-probe"),
+                Some(1_600_000_000),
+                "watching must not report SKILL.md's older mtime"
+            );
+            // `resolve_skill_path` keeps its old behaviour byte-for-byte: it
+            // still names SKILL.md, whose own mtime is the older one.
+            let skill_path = resolve_skill_path("aux-watch-probe").expect("skill path");
+            assert_eq!(skill_path, skill);
+            assert_eq!(file_mtime_secs(&skill_path), Some(1_600_000_000));
+        });
+    }
+
+    #[test]
+    fn skill_body_mtime_ignores_excluded_entries() {
+        let temp = tempfile::tempdir().expect("tempdir failed");
+        let home = temp.path().to_path_buf();
+
+        crate::config::profile::with_home_override(home.clone(), || {
+            let dir = home.join("skills").join("aux-watch-exclusions");
+            std::fs::create_dir_all(&dir).unwrap();
+            let skill = dir.join("SKILL.md");
+            let aux = dir.join("editor.md");
+            std::fs::write(
+                &skill,
+                "---\nname: aux-watch-exclusions\ndescription: probe\n---\nbody",
+            )
+            .unwrap();
+            std::fs::write(&aux, "editor procedure").unwrap();
+            set_mtime(&skill, 1_600_000_000);
+            set_mtime(&aux, 1_600_000_000);
+
+            let baseline = skill_body_mtime("aux-watch-exclusions");
+            assert_eq!(baseline, Some(1_600_000_000));
+
+            // Every entry below is EXCLUDED from the watched body: a nested
+            // subdirectory document, README.md, CHANGELOG.md, a dotfile, and a
+            // non-`.md` top-level file. All carry a NEWER mtime; none may move
+            // the value.
+            let sub = dir.join("reviews");
+            std::fs::create_dir_all(&sub).unwrap();
+            let nested = sub.join("reviewer-a.md");
+            std::fs::write(&nested, "reviewer a").unwrap();
+            set_mtime(&nested, 1_700_000_000);
+
+            for (name, body) in [
+                ("README.md", "readme"),
+                ("CHANGELOG.md", "changelog"),
+                (".hidden.md", "hidden"),
+                ("oc-deploy", "binary/tool script"),
+            ] {
+                let path = dir.join(name);
+                std::fs::write(&path, body).unwrap();
+                set_mtime(&path, 1_700_000_000);
+            }
+
+            assert_eq!(
+                skill_body_mtime("aux-watch-exclusions"),
+                baseline,
+                "excluded entries (subdir, README.md, CHANGELOG.md, dotfile, non-md) \
+                 must not move the watched mtime"
+            );
+        });
     }
 }

@@ -1948,8 +1948,14 @@ impl AgentService {
 
             // Detect modified active skills on disk at turn start (#210).
             // Replaces fleet-wide fanout notifications with JIT turn-start hints.
+            //
+            // Watches the skill's WHOLE body, not just `SKILL.md` (#1236): the
+            // single-file watch missed `editor.md`, `fleet-directives.md` and
+            // every `reference-*.md`, so a rewritten procedure reached no lane.
+            // The recorded-mtime key stays the bare slug, so `seen_skills`
+            // needs no migration.
             for slug in &active_skills {
-                if let Some(mtime) = crate::brain::skills::skill_file_mtime(slug) {
+                if let Some(mtime) = crate::brain::skills::skill_body_mtime(slug) {
                     let recorded =
                         crate::brain::tools::seen_skills::get_skill_loaded_mtime(session_id, slug);
                     match recorded {
