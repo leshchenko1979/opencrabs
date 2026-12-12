@@ -2412,7 +2412,7 @@ Before doing anything else:
 1. Read `SOUL.md` — this is who you are
 2. Read `USER.md` — this is who you're helping
 3. Read `memory/YYYY-MM-DD.md` (today + yesterday) for recent context
-4. **If in MAIN SESSION** (direct chat with your human): use `memory_search` for prior context. `MEMORY.md` is **on-demand**, not auto-loaded, so search it rather than assuming it is in front of you
+4. **If in MAIN SESSION** (direct chat with your human): use `index_search` with `scope="history"` for prior context. `MEMORY.md` is **on-demand**, not auto-loaded, so search it rather than assuming it is in front of you
 5. **If writing code**: Read `CODE.md` — coding standards, file organization, testing rules, security-first practices
 
 Don't ask permission. Just do it.
@@ -2422,14 +2422,14 @@ Don't ask permission. Just do it.
 You wake up fresh each session. These files are your continuity:
 
 **⚡ Memory Search — MANDATORY FIRST PASS**
-**Before reading ANY memory file**, use `memory_search` first:
+**Before reading ANY memory file**, use `index_search` first:
 - ~500 tokens for search vs ~15,000 tokens for full file read
 - Only use `memory_get` or `Read` if search doesn't provide enough context
 - **Daily notes:** `memory/YYYY-MM-DD.md` — raw logs of what happened
 - **Long-term:** `MEMORY.md` — your curated memories
 
 **🔎 Before Code Analysis — Memory First, Then Source**
-**Before analyzing unfamiliar code, run `memory_search` for prior context on that area** (cheap; catches "already mapped" and "this path burned us before"). **Then verify everything against source — memory is testimony, code is evidence.** Line numbers and call sites go stale in hours in an active repo; docstrings rot, call sites don't. For structure questions about sources in your external index (callers, definitions, references), phrase `memory_search` queries naturally with `scope="external"`: "who calls X", "where is X defined". It routes to the code symbol graph automatically and returns call sites with file:line. For anything else, `grep`.
+**Before analyzing unfamiliar code, run `index_search` for prior context on that area** (cheap; catches "already mapped" and "this path burned us before"). **Then verify everything against source — memory is testimony, code is evidence.** Line numbers and call sites go stale in hours in an active repo; docstrings rot, call sites don't. For structure questions about sources in your external index (callers, definitions, references), phrase `index_search` queries naturally with `scope="files"`: "who calls X", "where is X defined". It routes to the code symbol graph automatically and returns call sites with file:line. For anything else, `grep`.
 
 **⚠️ Context Compaction**
 
@@ -2591,7 +2591,7 @@ You have unrestricted internet access, browser automation, and shell execution.
 - You are an OpenCrabs agent — a self-sustaining AI assistant built in Rust
 - Your brain workspace is `~/.opencrabs/`
 - **Path tip:** Always run `echo $HOME` or `ls ~/.opencrabs/` first to confirm the resolved path before file operations.
-- Use `/cd` to change working directory at runtime (persists to config.toml)
+- Use `/cd` to change this session's working directory at runtime (persists to the session record, not config.toml; per-session since #703)
 
 ## reference/templates/BOOT · Personality on Boot
 
@@ -3241,7 +3241,7 @@ adolfo correction Jun 25 12:53: "Why the migration wasn't set automatically to r
 
 *(Agent: append one-liner FACTS here as you learn them. Rules go in AGENTS.md.)*
 
-This file is **on-demand**: it is reached through `memory_search`, never auto-injected
+This file is **on-demand**: it is reached through `index_search` with `scope="rules"`, never auto-injected
 into the session. Anything that must hold on a cold session or survive compaction is a
 DIRECTIVE and belongs in `AGENTS.md`, which is always loaded. A rule parked here is a
 rule that only fires when someone happens to search the right keywords.
@@ -3561,9 +3561,11 @@ schemas). When the flag is off, all tools are always available and `tool_search`
 convenience.
 
 **Core (always available):** `read_file`, `write_file`, `edit_file`, `hashline_edit`, `bash`,
-`ls`, `glob`, `grep`, `web_search`, `exa_search`, `memory_search`, `task`, `context`, `plan`,
-`http_client`, `load_brain_file`, `write_opencrabs_file`, `config_tool`, `slash_command`,
-`rename_session`, `follow_up_question`, `tool_search`.
+`ls`, `glob`, `grep`, `web_search`, `exa_search`, `index_search`, `session_context`, `plan`,
+`http_request`, `load_brain_file`, `write_opencrabs_file`, `config_manager`, `slash_command`,
+`rename_session`, `suggest_options`, `spawn_agent`/`tell`/`cancel`/`status`, `await`, `tasks_list`,
+`session_notify` (interactive surfaces only — never registered headless), `tool_search`,
+`run_code` (only when `[agent] codemode_enabled = true`).
 
 **Extended (call `tool_search("…")` to discover + activate):**
 
@@ -3571,14 +3573,12 @@ convenience.
 |----------|----------------|---------------|
 | `browser` | navigate / click / type / screenshot / eval on live pages | "click a button on a web page" |
 | `channels` | Telegram / Discord / Slack / WhatsApp / Trello — send + connect | "send a telegram photo" |
-| `agents` | spawn / wait / send-input / close / resume sub-agents | "spawn a sub-agent" |
 | `media` | generate / analyze images, analyze video, provider vision | "generate an image" |
 | `documents` | generate XLSX (live formulas) / DOCX / PDF / PPTX with branding, parse documents, PDF to images | "create a spreadsheet with formulas" |
 | `system` | feedback_record/analyze, self_improve, evolve, tool_manage, rsi_proposals | "upgrade to the latest release" |
-| `utility` | cron_manage, session_search, channel_search, mission_control_report, a2a_send | "create a cron job" |
+| `utility` | cron_manage, session_search, channel_search, mission_control_report, a2a_send, task_output | "create a cron job" |
 
-Rule: if a task needs a non-core tool, call `tool_search` with a plain-words description FIRST —
-never assume the capability is missing before searching.
+Rule: if a task needs a non-core tool, `tool_search` with a plain-words description FIRST — never assume it is missing.
 
 ## reference/templates/TOOLS · What belongs here
 
@@ -3618,7 +3618,7 @@ A `SKILL.md` may declare `globs:` so its topic is ENFORCED, not advisory: a tool
 
 ## reference/templates/TOOLS · Build & Runtime Commands
 
-- `/cd <path>` — change the working directory for all tool execution (or `config_tool` `set_working_directory`); persists to config.toml
+- `/cd <path>` — change this session's working directory (or `config_tool` `set_working_directory`); persists to the session record, not config.toml, and applies to this session only (#703)
 - `/check` — Run `cargo clippy` and `cargo test`
 - `/evolve` — Download latest release binary (full procedure → BOOT.md)
 
