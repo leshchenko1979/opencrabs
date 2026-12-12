@@ -1935,7 +1935,10 @@ impl AgentService {
             .harness
             .subagents
             .as_ref()
-            .and_then(|m| m.format_running_for_compaction())
+            // #1233: scoped to THIS session. The manager is process-global, so
+            // an unscoped read listed every lane's children under a "Do NOT
+            // spawn duplicates" instruction that only ever applied to one.
+            .and_then(|m| m.format_running_for_compaction(opts.session_id))
         {
             Some(block) => format!("{summary}\n\n{block}"),
             None => summary,

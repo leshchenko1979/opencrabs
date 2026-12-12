@@ -20,6 +20,15 @@ use uuid::Uuid;
 /// throttled — only the wake.
 const ATTENTION_FLOOR: Duration = Duration::from_secs(30);
 
+/// How many FINISHED children of one session the compaction block names
+/// (#1233). A finished child is absent from the live roster, so without a row
+/// its id survives nowhere once the spawn call has been summarised away — that
+/// is the lane that reconstructed its child's outcome from `git log`. The list
+/// is capped because the block rides the compaction document, which is
+/// budget-enforced (#934), and a long-lived session accumulates terminal
+/// children for the life of the process.
+const FINISHED_CHILDREN_SHOWN: usize = 3;
+
 /// State of a spawned sub-agent.
 ///
 /// `AwaitingInput` is the "round complete, paused for follow-up" state.
@@ -1293,46 +1302,94 @@ impl SubAgentManager {
 
     /// Format running/paused sub-agents as a compaction preamble block.
     ///
-    /// Returns `None` when there are no non-terminal agents. The block is
-    /// appended to the compaction summary so the post-compaction agent can
-    /// still call `status`, `tell`, and `cancel` on them (#936).
-    pub fn format_running_for_compaction(&self) -> Option<String> {
-        let active: Vec<(String, String, SubAgentState, Uuid)> = {
+    /// Scoped to `parent_session_id` (#1233). The manager is process-global —
+    /// one instance wired into every channel agent — so an unscoped read here
+    /// handed every lane on the box every OTHER lane's children, under an
+    /// instruction not to duplicate work it never started. `parent_session_id`
+    /// (#1183) is the filter that makes the block true for its reader.
+    ///
+    /// Returns `None` when this session has no children worth reporting. The
+    /// block is appended to the compaction summary so the post-compaction agent
+    /// can still call `status`, `tell`, and `cancel` on them (#936).
+    ///
+    /// Two sections, two questions (#1233): live children, and children that
+    /// finished before this compaction. The second exists because "finished
+    /// while I was compacted" and "never existed" used to read identically —
+    /// the roster listed only `Running | AwaitingInput`, so a lane whose child
+    /// completed just before compaction found no row at all and reconstructed
+    /// the outcome from `git log`. Terminal agents are never removed from the
+    /// roster, so the record is still here to report.
+    pub fn format_running_for_compaction(&self, parent_session_id: Uuid) -> Option<String> {
+        // Split live from finished under ONE lock, using `is_terminal()` rather
+        // than a local match on the two live variants: the old code carried its
+        // own copy of that predicate and its `_ => continue` arm would silently
+        // drop any non-terminal state added to the enum later — the exact defect
+        // `SubAgentState::label` exists to prevent (#1080).
+        let (active, finished): (Vec<_>, Vec<_>) = {
             let agents = self.agents.read().expect("subagent manager lock poisoned");
-            agents
+            let mut active = Vec::new();
+            let mut finished = Vec::new();
+            for a in agents
                 .values()
-                .filter(|a| {
-                    matches!(
-                        a.state,
-                        SubAgentState::Running | SubAgentState::AwaitingInput
-                    )
-                })
-                .map(|a| (a.id.clone(), a.label.clone(), a.state.clone(), a.session_id))
-                .collect()
+                .filter(|a| a.parent_session_id == parent_session_id)
+            {
+                let row = (a.id.clone(), a.label.clone(), a.state.clone());
+                if a.state.is_terminal() {
+                    finished.push((a.spawned_at, row));
+                } else {
+                    active.push(row);
+                }
+            }
+            (active, finished)
         };
-        if active.is_empty() {
+        if active.is_empty() && finished.is_empty() {
             return None;
         }
-        let mut block = String::from(
-            "## Running Sub-Agents\n\n\
-             The following sub-agents were alive when compaction fired. \
-             They are still running in the background. Use the IDs below with \
-             `tell` (reach a child in any state), `cancel` (end its work) or \
-             `status` (read its record). \
-             Do NOT spawn duplicates.\n\n\
-             | Agent ID | Label | State | Session ID |\n\
-             |----------|-------|-------|------------|\n",
-        );
-        for (id, label, state, session_id) in &active {
-            let state_str = match state {
-                SubAgentState::Running => "Running",
-                SubAgentState::AwaitingInput => "AwaitingInput",
-                _ => continue,
-            };
-            block.push_str(&format!(
-                "| `{id}` | {label} | {state_str} | `{session_id}` |\n",
-            ));
+
+        let mut block = String::new();
+        if !active.is_empty() {
+            block.push_str(
+                "## Running Sub-Agents\n\n\
+                 These are YOURS — spawned by this session, and still alive when \
+                 compaction fired. Use the IDs with `tell` (reach a child in any \
+                 state), `cancel` (end its work) or `status` (read its record). \
+                 Do NOT spawn duplicates of them.\n\n\
+                 This is a snapshot of the children alive at the moment of \
+                 compaction, NOT an inventory of everything you have spawned: a \
+                 child that finished BEFORE this compaction is in the section \
+                 below (or absent if it aged out), and one that finishes LATER \
+                 leaves no row here — read it with `status <id>`.\n\n\
+                 | Agent ID | Label | State |\n\
+                 |----------|-------|-------|\n",
+            );
+            for (id, label, state) in &active {
+                block.push_str(&format!("| `{id}` | {label} | {} |\n", state.label()));
+            }
         }
+
+        if !finished.is_empty() {
+            // Most recent first, bounded: a long-lived session accumulates
+            // terminal children for the life of the process, and a compaction
+            // document has a budget to respect.
+            finished.sort_by(|a, b| b.0.cmp(&a.0));
+            let shown = finished.len().min(FINISHED_CHILDREN_SHOWN);
+            if !active.is_empty() {
+                block.push('\n');
+            }
+            block.push_str(&format!(
+                "## Finished Sub-Agents\n\n\
+                 Children of this session that had already finished when \
+                 compaction fired — most recent {shown}. A finished child is NOT \
+                 gone: `tell` continues it in its own context, and `status` reads \
+                 its record and output. Their reports are not repeated here.\n\n\
+                 | Agent ID | Label | Outcome |\n\
+                 |----------|-------|---------|\n",
+            ));
+            for (_, (id, label, state)) in finished.iter().take(shown) {
+                block.push_str(&format!("| `{id}` | {label} | {} |\n", state.label()));
+            }
+        }
+
         Some(block)
     }
 }
