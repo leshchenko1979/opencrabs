@@ -217,7 +217,11 @@ impl GeminiProvider {
             let role = match msg.role {
                 Role::User => "user",
                 Role::Assistant => "model",
-                Role::System => continue, // System messages go into systemInstruction
+                // Mid-history system rows are DROPPED here, not hoisted:
+                // `systemInstruction` is built below from `request.system_full()`
+                // alone. A system row appended mid-conversation therefore never
+                // reaches Gemini at all.
+                Role::System => continue,
             };
 
             // Collect parts for this message

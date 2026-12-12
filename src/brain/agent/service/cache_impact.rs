@@ -13,10 +13,20 @@
 //! from the provider's `cached_tokens` usage field and is compared against it
 //! in a `cache_outcome` record.
 //!
-//! Scope is the message vector only. System prompt, brain files and tool
-//! schemas are static for the life of a session and enter as
-//! `static_overhead`, which is therefore *kept* on every action — they are
-//! never the reason a cache breaks.
+//! Scope is the message vector only. The system prompt enters as
+//! `static_overhead`, which is therefore *kept* on every action: this module
+//! measures what a compaction un-cached, and a compaction rewrites messages,
+//! never the system payload.
+//!
+//! **"Kept" is an assumption about THIS module's arithmetic, not a claim that
+//! the system prompt is static.** It is not: within one session the prefix
+//! moves when the working directory changes, when
+//! `AgentService::augment_system_with_recent_paths` (`service/context.rs`)
+//! appends recently-read paths, when `lazy_tools` is appended for a headless
+//! run, when a project-directive scan picks up a different tree, and when the
+//! active skill or tool set changes (the set IS the system prompt, so it is
+//! frozen only *between* compactions). Any of those invalidates the provider's
+//! cached prefix for reasons this module never sees and never charges.
 //!
 //! Two mutation classes the issue's table lists are deliberately absent:
 //!
