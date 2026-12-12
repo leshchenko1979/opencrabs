@@ -383,8 +383,12 @@ fn volatile_sections_follow_the_static_brain_and_runtime_info_is_last() {
         .filter(|l| l.starts_with("--- ") && l.trim_end().ends_with("---"))
         .collect();
 
+    // The USER.md label comes from the surviving assembler's
+    // `CORE_BRAIN_FILES` (`"user profile"`). The deleted `build_system_brain`
+    // path labelled the same file `"user"` — the two paths had drifted, which
+    // is part of why step 8 collapsed them into one (#1241).
     let expected = [
-        "--- USER.md (user) ---",
+        "--- USER.md (user profile) ---",
         "--- SOUL.md (personality) ---",
         "--- AGENTS.md (workspace governance + enforced hard rules) ---",
         "--- Project Directive Files (in ",
