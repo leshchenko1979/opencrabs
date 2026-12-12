@@ -353,7 +353,7 @@ fn compaction_notice_carries_start_fill() {
 }
 
 /// #1686 Defect 2b: the receipt divided the raw local estimate by
-/// `max_tokens`, dropping the provider anchor that `usage_percentage()` folds
+/// `max_tokens`, dropping the provider anchor that `context_usage_pct()` folds
 /// in. Session `bee04b00` logged "Context compacted (FullWindow): now at 17%
 /// (33169 tokens)" while the rendered line said 19%. One compaction, two
 /// after-numbers, because the meter and the receipt measured one context on
@@ -372,7 +372,7 @@ fn receipt_after_pct_is_the_meter_pct() {
     // #1677 shape, where an anchored context's own count overshoots.
     context.record_provider_reported_tokens(estimated / 2);
 
-    let meter = context.usage_percentage();
+    let meter = context.context_usage_pct();
     let stale = estimated as f64 / context.max_tokens as f64 * 100.0;
     // Relative, not absolute points: the anchor halves the basis, so the gap
     // is a proportion of the measurement and holds whatever window size or
@@ -412,7 +412,7 @@ fn receipt_after_pct_is_the_meter_pct() {
         body.len()
     );
     assert!(
-        body.contains("let after_pct = context.usage_percentage()"),
+        body.contains("let after_pct = context.context_usage_pct()"),
         "the receipt reads the meter's basis"
     );
     assert!(
@@ -422,7 +422,7 @@ fn receipt_after_pct_is_the_meter_pct() {
 
     const SERVICE_CTX: &str = include_str!("../brain/agent/service/context.rs");
     assert!(
-        SERVICE_CTX.contains("context.usage_percentage()"),
+        SERVICE_CTX.contains("context.context_usage_pct()"),
         "the meter log at service/context.rs:1011 reads the same function"
     );
 }

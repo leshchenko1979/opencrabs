@@ -1583,7 +1583,7 @@ impl AgentService {
             context.messages.clone(),
             context.token_count,
             context.max_tokens,
-            context.usage_percentage(),
+            context.context_usage_pct(),
             summariser_model,
             super::request_budget::compaction_summary_request_allowance(),
             self.get_working_directory_for_session(session_id),
@@ -1642,7 +1642,7 @@ impl AgentService {
                 context.messages.clone(),
                 context.token_count,
                 context.max_tokens,
-                context.usage_percentage(),
+                context.context_usage_pct(),
                 model_name.to_string(),
                 super::request_budget::compaction_summary_request_allowance(),
                 self.get_working_directory_for_session(session_id),
@@ -1785,7 +1785,7 @@ impl AgentService {
             snapshot,
             context.token_count,
             context.max_tokens,
-            context.usage_percentage(),
+            context.context_usage_pct(),
             model_name.to_string(),
             super::request_budget::compaction_summary_request_allowance(),
             self.get_working_directory_for_session(session_id),
@@ -1845,7 +1845,7 @@ impl AgentService {
         tracing::info!(
             "Head cut (#996): summarised and removed {removed} messages, kept the tail verbatim — \
              now at {:.0}% ({} tokens)",
-            context.usage_percentage(),
+            context.context_usage_pct(),
             context.token_count,
         );
         Ok((summary, applied_marker))
@@ -3584,7 +3584,7 @@ impl AgentService {
         tracing::info!(
             session_id = %context.session_id,
             scope = ?scope,
-            usage_pct = context.usage_percentage(),
+            usage_pct = context.context_usage_pct(),
             tokens = context.token_count,
             "Context compacted"
         );

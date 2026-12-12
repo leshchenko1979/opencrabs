@@ -732,7 +732,7 @@ pub(crate) fn plan_head_chunk(
 /// a window pinned by two outsized messages cannot be brought down this way, and
 /// claiming otherwise would put a marker on a context that never shrank.
 fn safety_truncate_to_80(context: &mut AgentContext, max_tokens: usize) -> bool {
-    context.discard_inflated_provider_anchor(max_tokens, INFLATED_ANCHOR_GAP_FRACTION);
+    context.discard_inflated_provider_token_anchor(max_tokens, INFLATED_ANCHOR_GAP_FRACTION);
     // The truncation target IS the backpressure ceiling (#1045): the fill at
     // which a turn refuses to run ahead of the summariser is the fill the
     // failure net cuts back to. Both read the one threshold.
@@ -813,13 +813,13 @@ impl AgentService {
     /// The static request overhead the budget gates add while un-anchored
     /// (#1030): the system brain plus the tool schemas actually sent, which the
     /// provider's own count already includes once it has reported one. Zero
-    /// once `provider_anchor` is set.
+    /// once `provider_token_anchor` is set.
     pub(crate) fn static_overhead_for_session(
         &self,
         session_id: Uuid,
         context: &AgentContext,
     ) -> usize {
-        if context.provider_anchor.is_none() {
+        if context.provider_token_anchor.is_none() {
             self.base_context_tokens_for_session(session_id) as usize
         } else {
             0
@@ -935,7 +935,18 @@ impl AgentService {
         let mut usage_pct = context.budget_usage_pct(static_overhead);
         let crossed_soft_trigger = usage_pct > super::nudge::PRESSURE_WARN_CEILING;
         if usage_pct >= 90.0 {
-            context.discard_inflated_provider_anchor(effective_max, INFLATED_ANCHOR_GAP_FRACTION);
+            // NOT a cut, and not a threshold anyone tuned: at 90 % the only
+            // thing that happens is a self-heal. An anchor reported far above
+            // our own estimate usually means a bad usage receipt that
+            // double-counts cache creation, so it is discarded and the fill is
+            // re-read on the local estimate. If the fill is still past the soft
+            // trigger the code falls straight through to compaction below.
+            // `ONTOLOGY.md` §The three budget thresholds carries the real set
+            // (65 / 80 / 85); 90 is not among them.
+            context.discard_inflated_provider_token_anchor(
+                effective_max,
+                INFLATED_ANCHOR_GAP_FRACTION,
+            );
             usage_pct = context.budget_usage_pct(static_overhead);
         }
         if !crossed_soft_trigger {
@@ -1092,7 +1103,7 @@ impl AgentService {
                 usage_pct_before: Some(usage_pct),
                 budget_tokens_before: Some(context.budget_token_count(static_overhead)),
                 raw_tokens_before: Some(context.token_count),
-                provider_anchor: Some(context.provider_anchor.is_some()),
+                anchor_in_force: Some(context.provider_token_anchor.is_some()),
                 static_overhead: Some(static_overhead),
                 messages_before: Some(context.messages.len()),
                 model: Some(model_name.to_string()),
@@ -1477,16 +1488,16 @@ impl AgentService {
         // Measured on the DECORATED summary — the string that was actually
         // welded into the window — so the prior describes the bytes the window
         // pays for, not the model's raw output.
-        let after_pct = context.usage_percentage();
+        let after_pct = context.context_usage_pct();
         // #1037: two "after" quantities, each named for what it is.
         //
-        // The local `after_pct` keeps the ANCHORED basis (`usage_percentage()`)
+        // The local `after_pct` keeps the ANCHORED basis (`context_usage_pct()`)
         // it has always had, because `compaction_reduced` below reads it and
         // re-basing it moves the non-reducing brake — a behaviour change this
         // issue does not make. The record therefore gets its own percentage on
         // the budget basis, so the log line is internally coherent: both
         // percentages reconcile against the `budget_tokens_*` beside them, and
-        // `provider_anchor` says which regime produced that basis (true = the
+        // `provider_token_anchor` says which regime produced that basis (true = the
         // provider's own count, false = `raw_tokens_*` + `static_overhead`).
         //
         // Measured with the overhead in force NOW, not the before one: applying
@@ -1496,7 +1507,7 @@ impl AgentService {
         let after_static_overhead = self.static_overhead_for_session(session_id, context);
         let after_budget_tokens = context.budget_token_count(after_static_overhead);
         let after_budget_pct = context.budget_usage_pct(after_static_overhead);
-        let after_anchored = context.provider_anchor.is_some();
+        let after_anchored = context.provider_token_anchor.is_some();
         // #994: a cut document leaves no summary to measure, so the notice the
         // apply welded in IS what the window pays for — measuring the empty
         // document would tell the next scope decision that compaction is free.
@@ -1696,7 +1707,7 @@ impl AgentService {
                 // `usage_pct_after` is `budget_usage_pct` — the same basis as
                 // `usage_pct_before` — so both percentages reconcile against
                 // the `budget_tokens_*` beside them, under either anchor
-                // regime. `provider_anchor` says which regime it was: true
+                // regime. `provider_token_anchor` says which regime it was: true
                 // means the budget figure IS the provider's count, false means
                 // it is `raw_tokens_*` plus `static_overhead`.
                 //
@@ -1717,7 +1728,7 @@ impl AgentService {
                 // The before pair needs no flag: `usage_pct_before` and
                 // `budget_tokens_before` already share one basis, which is the
                 // coherence this issue restores.
-                provider_anchor: Some(after_anchored),
+                anchor_in_force: Some(after_anchored),
                 // The AFTER overhead — the one `budget_tokens_after` was
                 // computed with. It can differ from the before value when the
                 // apply itself cleared an anchor, which is exactly the case a
@@ -1857,7 +1868,7 @@ impl AgentService {
                 // tokens this event is reporting as freed.
                 raw_tokens_before: Some(before_raw_tokens),
                 raw_tokens_after: Some(context.token_count),
-                provider_anchor: Some(context.provider_anchor.is_some()),
+                anchor_in_force: Some(context.provider_token_anchor.is_some()),
                 static_overhead: Some(static_overhead),
                 blocks_offloaded: Some(offload.blocks_offloaded),
                 tokens_freed: Some(offload.tokens_freed),
@@ -2380,10 +2391,10 @@ impl AgentService {
     /// `usage_pct` is the BUDGET fill — `budget_token_count(static_overhead) /
     /// max_tokens` — and the caller supplies it, exactly as
     /// [`Self::resolve_pending_compaction`] takes its own (#1030). Reading
-    /// `context.usage_percentage()` here instead made this gate measure a
+    /// `context.context_usage_pct()` here instead made this gate measure a
     /// different numerator from the apply gate's `idle_apply_due` whenever
-    /// `provider_anchor` was unset: the apply side counts the static request
-    /// overhead, `usage_percentage()` does not, so a first-turn session could
+    /// `provider_token_anchor` was unset: the apply side counts the static request
+    /// overhead, `context_usage_pct()` does not, so a first-turn session could
     /// be spawned on by one gate and declined by the other within one turn.
     pub(super) async fn maybe_spawn_idle_consolidation(
         &self,
@@ -2456,7 +2467,7 @@ impl AgentService {
         // #1037: the spawn record's raw half, frozen before the offload below
         // rewrites `token_count`. `usage_pct` came from the pre-offload window.
         let idle_raw_before = context.token_count;
-        let idle_anchored = context.provider_anchor.is_some();
+        let idle_anchored = context.provider_token_anchor.is_some();
         let offload = super::compaction_offload::offload_stale_tool_outputs_best_effort(
             session_id,
             context,
@@ -2493,7 +2504,7 @@ impl AgentService {
                 usage_pct_before: Some(usage_pct),
                 budget_tokens_before: Some(before_fill),
                 raw_tokens_before: Some(idle_raw_before),
-                provider_anchor: Some(idle_anchored),
+                anchor_in_force: Some(idle_anchored),
                 static_overhead: Some(static_overhead),
                 messages_before: Some(context.messages.len()),
                 model: Some(model_name.to_string()),
@@ -2587,7 +2598,7 @@ impl AgentService {
         let spawn_static_overhead = self.static_overhead_for_session(session_id, context);
         let spawn_budget_before = context.budget_token_count(spawn_static_overhead);
         let spawn_raw_before = context.token_count;
-        let spawn_anchored = context.provider_anchor.is_some();
+        let spawn_anchored = context.provider_token_anchor.is_some();
         self.offload_before_consolidation_summariser(
             session_id,
             context,
@@ -2614,7 +2625,7 @@ impl AgentService {
                 usage_pct_before: Some(usage_pct),
                 budget_tokens_before: Some(spawn_budget_before),
                 raw_tokens_before: Some(spawn_raw_before),
-                provider_anchor: Some(spawn_anchored),
+                anchor_in_force: Some(spawn_anchored),
                 static_overhead: Some(spawn_static_overhead),
                 messages_before: Some(snapshot_len),
                 model: Some(model_name.to_string()),
@@ -2717,7 +2728,7 @@ impl AgentService {
         let segments_before = context.frozen_segment_count();
         // #1037: the spawn record must carry the SAME numerator its own
         // `usage_pct` was computed from, plus the regime that produced it.
-        // `static_overhead_for_session` reads only `provider_anchor` and the
+        // `static_overhead_for_session` reads only `provider_token_anchor` and the
         // session's base tokens, so it is identical to the value the caller's
         // `usage_pct` was built with even though the offload above has since
         // changed `token_count`.
@@ -3137,7 +3148,7 @@ pub(crate) fn running_gate_pending_for_tests(
         idle_cancel: None,
         snapshot_len,
         scope: CompactionScope::DeltaSinceMarker,
-        snapshot_usage_pct: context.usage_percentage(),
+        snapshot_usage_pct: context.context_usage_pct(),
         snapshot_tokens: context.token_count,
         snapshot_budget_tokens: context.budget_token_count(0),
         input_tokens: 1_000,
@@ -3168,7 +3179,7 @@ pub(crate) fn finished_idle_pending_for_tests(
         idle_cancel: None,
         snapshot_len,
         scope: CompactionScope::SegmentConsolidation,
-        snapshot_usage_pct: context.usage_percentage(),
+        snapshot_usage_pct: context.context_usage_pct(),
         snapshot_tokens: context.token_count,
         snapshot_budget_tokens: context.budget_token_count(0),
         input_tokens: 1_000,
@@ -3215,7 +3226,7 @@ mod tests {
         let gap = 10_000;
         c.record_provider_reported_tokens(local + gap);
 
-        assert!(c.usage_percentage() > 90.0, "the fixture trips the floor");
+        assert!(c.context_usage_pct() > 90.0, "the fixture trips the floor");
         assert!(c.effective_token_count() > 80_000);
 
         assert!(safety_truncate_to_80(&mut c, 100_000));
@@ -3226,7 +3237,10 @@ mod tests {
             c.token_count,
             gap
         );
-        assert!(c.usage_percentage() < 90.0, "and the floor stays untripped");
+        assert!(
+            c.context_usage_pct() < 90.0,
+            "and the floor stays untripped"
+        );
     }
 
     #[test]
@@ -3276,7 +3290,7 @@ mod tests {
         let messages_before = c.messages.len();
         let dropped = safety_truncate_to_80(&mut c, window);
         assert!(
-            c.provider_anchor.is_none(),
+            c.provider_token_anchor.is_none(),
             "inflated anchor must be cleared before local evaluation"
         );
         assert!(

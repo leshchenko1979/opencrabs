@@ -187,9 +187,9 @@ fn context_offload_then_summarise() -> AgentContext {
         ctx.add_message(Message::user(format!("pad-{i} {pad}")));
     }
     assert!(
-        ctx.usage_percentage() > 65.0,
+        ctx.context_usage_pct() > 65.0,
         "fixture must start over the trigger, got {:.1}%",
-        ctx.usage_percentage()
+        ctx.context_usage_pct()
     );
     ctx
 }

@@ -102,9 +102,9 @@ async fn consolidation_offload_runs_below_65_percent_fill() {
     let svc = make_service().await;
     let (session_id, mut c) = consolidation_live_tail_with_stale_tools(500_000, true);
     assert!(
-        c.usage_percentage() < 65.0,
+        c.context_usage_pct() < 65.0,
         "fixture fill {}",
-        c.usage_percentage()
+        c.context_usage_pct()
     );
 
     let before = c.token_count;

@@ -748,7 +748,7 @@ async fn idle_consolidation_does_not_spawn_when_the_win_is_small() {
     let (session_id, mut ctx) = consolidation_fixture();
 
     // Preconditions the pre-#1023 gate would have spawned on. The gate reads
-    // the BUDGET fill (#1030), so that — not `usage_percentage()` — is the
+    // the BUDGET fill (#1030), so that — not `context_usage_pct()` — is the
     // number this test has to hold under 65%.
     assert!(ctx.frozen_segment_count() >= IDLE_CONSOLIDATION_MIN_SEGMENTS);
     let budget_pct = svc.budget_usage_pct(session_id, &ctx);
@@ -862,7 +862,7 @@ async fn idle_spawn_gate_reads_the_fill_its_caller_passes() {
 
     // Half 1: over the gate by the handed fill, under it by the context.
     let (over_session, mut over_ctx) = substantial_segments_fixture();
-    let own_pct = over_ctx.usage_percentage();
+    let own_pct = over_ctx.context_usage_pct();
     assert!(own_pct < 65.0, "fixture below the gate: {own_pct:.1}%");
     assert!(svc.budget_usage_pct(over_session, &over_ctx) < 65.0);
     svc.maybe_spawn_idle_consolidation_for_tests(
@@ -875,7 +875,7 @@ async fn idle_spawn_gate_reads_the_fill_its_caller_passes() {
     .await;
     assert!(
         !svc.has_pending_compaction_for_tests(over_session),
-        "a 66% fill handed in must decline, whatever usage_percentage() says \
+        "a 66% fill handed in must decline, whatever context_usage_pct() says \
          ({own_pct:.1}%)"
     );
 

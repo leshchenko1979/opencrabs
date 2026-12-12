@@ -221,7 +221,7 @@ fn budget_and_raw_token_fields_are_separable_in_the_record() {
             usage_pct_before: Some(pct),
             budget_tokens_before: Some(budget),
             raw_tokens_before: Some(context.token_count),
-            provider_anchor: Some(context.provider_anchor.is_some()),
+            anchor_in_force: Some(context.provider_token_anchor.is_some()),
             static_overhead: Some(static_overhead),
             ..Default::default()
         },
@@ -241,7 +241,7 @@ fn budget_and_raw_token_fields_are_separable_in_the_record() {
         "the static overhead must be readable without arithmetic, got: {fields}"
     );
     assert!(
-        fields.contains("provider_anchor=Some(false)"),
+        fields.contains("anchor_in_force=Some(false)"),
         "the anchor flag is the discriminator between the two regimes, got: {fields}"
     );
     // The old ambiguous name must be gone from the schema entirely.

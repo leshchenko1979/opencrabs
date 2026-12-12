@@ -911,7 +911,8 @@ impl AgentService {
     }
 
     /// Persist the compaction marker, then inject the stamped continuation
-    /// (issue #134): the single adoption path for all six compaction sites.
+    /// (issue #134): the single adoption path for every compaction site — 12
+    /// callers today, `git grep -c "apply_compaction_continuation("`.
     /// A site adopting this helper cannot skip the continuation or its
     /// #125/#131 skill stamp. Errors are returned so each site keeps its
     /// own handling (Manual propagates; budget sites log and continue).
@@ -926,8 +927,8 @@ impl AgentService {
         marker_suffix: &str,
         persist: bool,
     ) -> Result<()> {
-        // #1170: a compaction is the window boundary for tool-USE hints. All
-        // eight compaction paths route through this helper, so clearing here
+        // #1170: a compaction is the window boundary for tool-USE hints. Every
+        // compaction path routes through this helper, so clearing here
         // cannot be missed by a new site — the same reason the continuation
         // and its skill stamp live here. After a compaction the model is
         // working from a summary and may legitimately reach for a tool whose
@@ -1100,9 +1101,9 @@ impl AgentService {
                             // "before" pair to the stage that measured it.
                             budget_tokens_after: Some(context.budget_token_count(static_overhead)),
                             raw_tokens_after: Some(context.token_count),
-                            provider_anchor: Some(context.provider_anchor.is_some()),
+                            anchor_in_force: Some(context.provider_token_anchor.is_some()),
                             static_overhead: Some(static_overhead),
-                            usage_pct_after: Some(context.usage_percentage()),
+                            usage_pct_after: Some(context.context_usage_pct()),
                             ..Default::default()
                         },
                     );
@@ -1121,9 +1122,9 @@ impl AgentService {
                 // #1037: post-swap "after" pair only — see the LoopGuard arm.
                 budget_tokens_after: Some(context.budget_token_count(static_overhead)),
                 raw_tokens_after: Some(context.token_count),
-                provider_anchor: Some(context.provider_anchor.is_some()),
+                anchor_in_force: Some(context.provider_token_anchor.is_some()),
                 static_overhead: Some(static_overhead),
-                usage_pct_after: Some(context.usage_percentage()),
+                usage_pct_after: Some(context.context_usage_pct()),
                 ..Default::default()
             },
         );
@@ -2205,7 +2206,7 @@ impl AgentService {
                     // `.round()`, not a truncating cast: the compaction log
                     // line formats the same figure with `{:.0}`, and the two
                     // printed different percentages for one event (#1676).
-                    let pct = context.usage_percentage().round() as u32;
+                    let pct = context.context_usage_pct().round() as u32;
                     // #994: never report a compaction the user cannot see the
                     // truth of — a cut summariser produced no summary, and the
                     // confirmation says so instead of implying one exists.
@@ -9744,7 +9745,7 @@ impl AgentService {
             }
             // The idle-spawn gate reads the SAME budget fill as the apply gate
             // (#1030): `budget_token_count(static_overhead) / max_tokens`, not
-            // `usage_percentage()`, which drops the static request overhead
+            // `context_usage_pct()`, which drops the static request overhead
             // while un-anchored and so let the two 65% gates disagree on a
             // first turn.
             let idle_usage_pct = self.budget_usage_pct(session_id, &context);

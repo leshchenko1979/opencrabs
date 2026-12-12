@@ -171,7 +171,7 @@ pub enum ProgressEvent {
         /// the post-apply overhead, the coherent partner of `before_pct`.
         ///
         /// Distinct from `after_pct`, which stays on the ANCHORED basis
-        /// (`usage_percentage()`) because `compaction_reduced` reads it and
+        /// (`context_usage_pct()`) because `compaction_reduced` reads it and
         /// re-basing it would move the non-reducing brake. The card renders
         /// this value, never `after_pct`.
         after_budget_pct: f64,

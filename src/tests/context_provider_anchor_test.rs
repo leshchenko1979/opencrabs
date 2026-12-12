@@ -21,7 +21,7 @@ fn without_a_report_the_estimate_still_governs() {
     let mut c = ctx(1_000);
     c.token_count = 400;
     assert_eq!(c.effective_token_count(), 400, "first turn is unchanged");
-    assert!((c.usage_percentage() - 40.0).abs() < f64::EPSILON);
+    assert!((c.context_usage_pct() - 40.0).abs() < f64::EPSILON);
 }
 
 #[test]
@@ -29,7 +29,7 @@ fn a_reported_count_replaces_the_estimate() {
     let mut c = ctx(1_000_000);
     c.token_count = 660_000;
     assert!(
-        c.usage_percentage() < 66.5,
+        c.context_usage_pct() < 66.5,
         "the estimate alone reads as two thirds full"
     );
 
@@ -37,7 +37,7 @@ fn a_reported_count_replaces_the_estimate() {
 
     assert_eq!(c.effective_token_count(), 1_026_909);
     assert!(
-        c.usage_percentage() > 100.0,
+        c.context_usage_pct() > 100.0,
         "the request the provider actually received is over the limit, and the \
          budget must say so instead of reporting 66%"
     );
@@ -78,7 +78,10 @@ fn trimming_after_the_anchor_lowers_the_budget() {
         400_000,
         "the provider's count moves down by everything we removed"
     );
-    assert!(c.usage_percentage() < 65.0, "and the turn stops compacting");
+    assert!(
+        c.context_usage_pct() < 65.0,
+        "and the turn stops compacting"
+    );
 }
 
 #[test]
@@ -119,7 +122,7 @@ fn compaction_clears_provider_anchor() {
 
     // Stale provider anchor must be dropped so post-compaction budget
     // matches local token count exactly (#211).
-    assert_eq!(c.provider_anchor, None);
+    assert_eq!(c.provider_token_anchor, None);
     assert_eq!(c.effective_token_count(), c.token_count);
     assert!(c.token_count < 100); // 0 budget + short summary
     assert_eq!(c.effective_token_count(), c.token_count);

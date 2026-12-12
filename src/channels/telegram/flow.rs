@@ -1236,7 +1236,7 @@ pub(crate) struct CompactionBreakdown<'a> {
     /// in force after the apply.
     ///
     /// The event's own `after_pct` is deliberately NOT used here: it is the
-    /// ANCHORED basis (`usage_percentage()`), because `compaction_reduced`
+    /// ANCHORED basis (`context_usage_pct()`), because `compaction_reduced`
     /// reads it and re-basing it would move the non-reducing brake. A card
     /// that pairs a budget `before_pct` with an anchored `after_pct` invents a
     /// drop of `static_overhead/window` whenever the session was un-anchored at

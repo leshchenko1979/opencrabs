@@ -49,7 +49,7 @@ fn context_over_95(window: usize) -> (AgentContext, Vec<crate::brain::provider::
     let mut context = AgentContext::new(Uuid::new_v4(), window);
     let mut originals = Vec::new();
     let mut i = 0usize;
-    while context.usage_percentage() <= 95.0 {
+    while context.context_usage_pct() <= 95.0 {
         let msg = crate::brain::provider::Message::user(format!("msg-{i} {}", filler()));
         context.add_message(msg.clone());
         originals.push(msg);
@@ -57,7 +57,7 @@ fn context_over_95(window: usize) -> (AgentContext, Vec<crate::brain::provider::
         assert!(i < 200, "fixture must reach the 90% floor");
     }
     assert!(
-        context.usage_percentage() > 90.0,
+        context.context_usage_pct() > 90.0,
         "the fixture must trip the old 90% floor, or it proves nothing about the order"
     );
     assert!(
@@ -354,8 +354,8 @@ async fn a_failed_summariser_falls_through_to_the_truncation_marker() {
         "the safety net must be what drops the messages"
     );
     assert!(
-        context.usage_percentage() <= 85.0,
+        context.context_usage_pct() <= 85.0,
         "the safety net cuts to 80% of the window (was {:.1}%)",
-        context.usage_percentage()
+        context.context_usage_pct()
     );
 }

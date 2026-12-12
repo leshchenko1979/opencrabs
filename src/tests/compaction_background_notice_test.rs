@@ -227,7 +227,7 @@ impl Provider for AnsweringSummariser {
 ///
 /// Measured on `budget_usage_pct`, the ONE numerator the gate itself reads
 /// (#1030) — the static request overhead it folds in is exactly what the raw
-/// `usage_percentage()` drops, and a fixture built on the wrong one would sit
+/// `context_usage_pct()` drops, and a fixture built on the wrong one would sit
 /// in a band the gate never visits.
 async fn context_in_the_band(service: &AgentService, window: usize) -> AgentContext {
     let session_id = Uuid::new_v4();
@@ -251,7 +251,7 @@ async fn context_in_the_band(service: &AgentService, window: usize) -> AgentCont
 fn context_over_95(window: usize) -> AgentContext {
     let mut context = AgentContext::new(Uuid::new_v4(), window);
     let mut i = 0usize;
-    while context.usage_percentage() <= 95.0 {
+    while context.context_usage_pct() <= 95.0 {
         context.add_message(Message::user(format!("msg-{i} {}", filler())));
         i += 1;
         assert!(i < 400, "fixture must reach the 90% floor");

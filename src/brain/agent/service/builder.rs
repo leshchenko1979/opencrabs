@@ -1845,7 +1845,7 @@ impl AgentService {
 
     /// Tiktoken estimate of system brain plus the tool schemas actually sent for
     /// this session (`tool_schemas_for_session`). Used only while
-    /// `AgentContext::provider_anchor` is unset so budget gates count request
+    /// `AgentContext::provider_token_anchor` is unset so budget gates count request
     /// overhead without double-counting after the provider reports.
     ///
     /// Counted at the session's own model (#1063): this is the static half of

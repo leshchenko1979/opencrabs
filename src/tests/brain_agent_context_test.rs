@@ -56,7 +56,7 @@ fn test_would_exceed_limit() {
 }
 
 #[test]
-fn test_usage_percentage() {
+fn test_context_usage_pct() {
     let session_id = Uuid::new_v4();
     let mut context = AgentContext::new(session_id, 100);
 
@@ -65,7 +65,7 @@ fn test_usage_percentage() {
     let message = Message::user(long_text);
     context.add_message(message);
 
-    let usage = context.usage_percentage();
+    let usage = context.context_usage_pct();
     assert!(usage > 0.0 && usage <= 100.0);
 }
 

@@ -157,12 +157,16 @@ pub(crate) struct CompactionEventFields {
     /// to ride in the budget field, where it read as a fill level and could be
     /// 821 tokens on a 134K window.
     pub summary_input_tokens: Option<usize>,
-    /// Whether a provider-reported anchor was in force (#1037).
+    /// Whether a provider-reported anchor was in force (#1037) — a
+    /// **budget-basis switch**, not a cache anchor: it selects which count the
+    /// budget trusts, and zeroing `static_overhead` is its consequence rather
+    /// than its mechanism. (Renamed from `provider_anchor`, whose name invited
+    /// exactly that misreading.)
     ///
     /// The discriminator between the two regimes: when true, `budget_tokens_*`
     /// is the provider's count moved by our own estimate and `static_overhead`
     /// is 0; when false, `budget_tokens_* == raw_tokens_* + static_overhead`.
-    pub provider_anchor: Option<bool>,
+    pub anchor_in_force: Option<bool>,
     /// Static request overhead added while un-anchored (#1037).
     pub static_overhead: Option<usize>,
     pub messages_before: Option<usize>,
@@ -261,7 +265,7 @@ pub(crate) fn emit_compaction_event(
         raw_tokens_before = ?fields.raw_tokens_before,
         raw_tokens_after = ?fields.raw_tokens_after,
         summary_input_tokens = ?fields.summary_input_tokens,
-        provider_anchor = ?fields.provider_anchor,
+        anchor_in_force = ?fields.anchor_in_force,
         static_overhead = ?fields.static_overhead,
         messages_before = ?fields.messages_before,
         messages_after = ?fields.messages_after,

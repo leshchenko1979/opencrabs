@@ -40,7 +40,7 @@ fn add_tool_round(ctx: &mut AgentContext, id: &str, body: &str) {
 }
 
 fn usage_pct(ctx: &AgentContext) -> f64 {
-    ctx.usage_percentage()
+    ctx.context_usage_pct()
 }
 
 #[tokio::test]

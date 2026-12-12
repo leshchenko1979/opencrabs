@@ -63,7 +63,7 @@ pub struct AgentContext {
     /// calls without pretending we can tokenize the way they do. Stored as
     /// (their count, our estimate at that moment) so the delta works in both
     /// directions: trimming and compaction lower it, appending raises it.
-    pub provider_anchor: Option<(usize, usize)>,
+    pub provider_token_anchor: Option<(usize, usize)>,
 
     /// Set when tier-0 tool-output offloading mutates the live window this tool
     /// loop cycle (#1000 F5). Reset at turn entry; the consolidation-path offload
@@ -92,7 +92,7 @@ impl AgentContext {
             token_count: 0,
             max_tokens,
             model: String::new(),
-            provider_anchor: None,
+            provider_token_anchor: None,
             tier0_offload_this_cycle: false,
         }
     }
@@ -290,7 +290,7 @@ impl AgentContext {
     /// Falls back to the local estimate until a provider has reported one, so
     /// a first turn behaves exactly as before.
     pub fn effective_token_count(&self) -> usize {
-        match self.provider_anchor {
+        match self.provider_token_anchor {
             // Their count, moved by however much our own estimate has shifted
             // since we took it. Every path that trims or appends already
             // maintains `token_count`, so none of them need to know about the
@@ -305,7 +305,7 @@ impl AgentContext {
     /// Window fill for budget gates: provider anchor when set (schemas already
     /// in the provider count), else message estimate plus static request overhead.
     pub fn budget_token_count(&self, static_overhead: usize) -> usize {
-        match self.provider_anchor {
+        match self.provider_token_anchor {
             Some(_) => self.effective_token_count(),
             None => self.token_count.saturating_add(static_overhead),
         }
@@ -315,7 +315,7 @@ impl AgentContext {
     /// numerator every budget gate reads (#1030).
     ///
     /// Both 65 % gates (spawn an idle consolidation, apply one) must read this
-    /// same fill. `usage_percentage()` is `effective_token_count() / max_tokens`
+    /// same fill. `context_usage_pct()` is `effective_token_count() / max_tokens`
     /// and so drops `static_overhead` while un-anchored, which is why the two
     /// gates used to disagree on a first turn. A zero window reports 100 %,
     /// matching the gate sites that already guard the divisor.
@@ -331,8 +331,12 @@ impl AgentContext {
     ///
     /// Returns whether an anchor was cleared. After clearing, emergency
     /// truncation re-evaluates on the local estimate only.
-    pub fn discard_inflated_provider_anchor(&mut self, max_tokens: usize, fraction: f64) -> bool {
-        let Some((reported, estimated_at_anchor)) = self.provider_anchor else {
+    pub fn discard_inflated_provider_token_anchor(
+        &mut self,
+        max_tokens: usize,
+        fraction: f64,
+    ) -> bool {
+        let Some((reported, estimated_at_anchor)) = self.provider_token_anchor else {
             return false;
         };
         let gap = reported.saturating_sub(estimated_at_anchor);
@@ -348,7 +352,7 @@ impl AgentContext {
             max_tokens,
             "Dropping inflated provider budget anchor — re-evaluating context fill on local estimate"
         );
-        self.provider_anchor = None;
+        self.provider_token_anchor = None;
         true
     }
 
@@ -358,11 +362,18 @@ impl AgentContext {
     /// flat overhead to every call would otherwise drag the budget up and
     /// compact a context that never needed it.
     pub fn record_provider_reported_tokens(&mut self, reported: usize) {
-        self.provider_anchor = Some((reported, self.token_count));
+        self.provider_token_anchor = Some((reported, self.token_count));
     }
 
-    /// Get the current token usage percentage
-    pub fn usage_percentage(&self) -> f64 {
+    /// Window fill as the provider's count sees it: `effective_token_count()`
+    /// over the window, **dropping** `static_overhead` while un-anchored.
+    ///
+    /// This is NOT the budget fill. Read [`Self::budget_usage_pct`] for
+    /// anything that gates compaction: the two differ by exactly the static
+    /// request overhead on an un-anchored session, and using this one there is
+    /// the #1030 defect (two 65 % gates disagreeing on a first turn). Use this
+    /// accessor only to report how full the provider believes the window is.
+    pub fn context_usage_pct(&self) -> f64 {
         (self.effective_token_count() as f64 / self.max_tokens as f64) * 100.0
     }
 
@@ -714,7 +725,7 @@ impl AgentContext {
         };
         self.messages.push(summary_msg);
         self.recount_tokens_after_compaction();
-        self.provider_anchor = None;
+        self.provider_token_anchor = None;
         marker_text
     }
 
@@ -749,7 +760,7 @@ impl AgentContext {
         self.messages.push(summary_msg);
         self.messages.extend(tail);
         self.recount_tokens_after_compaction();
-        self.provider_anchor = None;
+        self.provider_token_anchor = None;
         marker_text
     }
 
@@ -769,7 +780,7 @@ impl AgentContext {
             }],
         });
         self.recount_tokens_after_compaction();
-        self.provider_anchor = None;
+        self.provider_token_anchor = None;
         marker.to_string()
     }
 
@@ -998,7 +1009,7 @@ impl AgentContext {
         // Drop the pre-compaction provider anchor: the anchor was taken against
         // the uncompacted prompt and would inflate the post-compaction budget
         // with a stale delta (#211).
-        self.provider_anchor = None;
+        self.provider_token_anchor = None;
         marker_text
     }
 
