@@ -166,13 +166,13 @@ fn test_no_provider_config_guides() {
 fn test_no_brain_preamble_overlap() {
     let tools = load_template();
 
-    // Read the actual BRAIN_PREAMBLE from source.
-    let prompt_builder = fs::read_to_string("src/brain/prompt_builder.rs")
-        .expect("Failed to read prompt_builder.rs");
-
-    // Extract the BRAIN_PREAMBLE constant value from the source.
-    let preamble = extract_const_string(&prompt_builder, "BRAIN_PREAMBLE")
-        .unwrap_or_else(|| panic!("Could not find BRAIN_PREAMBLE constant in prompt_builder.rs"));
+    // Read the assembled preamble directly. It used to be a single `const
+    // BRAIN_PREAMBLE: &str = r#"..."#` literal, so this test parsed the source
+    // file; the preamble is now built by `preamble_sections!` out of 44 named
+    // sections, and there is no such literal to find. Reading the constant
+    // itself is also the stronger check: it measures the bytes the model
+    // actually receives, not a transcription of them.
+    let preamble = crate::brain::prompt_builder::BRAIN_PREAMBLE;
 
     // Extract 4+ word phrases from the preamble and check if they appear in TOOLS.md.
     // We skip short phrases (common words) and focus on meaningful sequences.
@@ -214,67 +214,6 @@ fn test_no_brain_preamble_overlap() {
         overlaps.len(),
         overlaps.join("\n  - ")
     );
-}
-
-/// Extract a Rust string constant value from source code.
-/// Looks for `const NAME: &str = "...";` or `const NAME: &str = r#"..."#;`
-fn extract_const_string(source: &str, const_name: &str) -> Option<String> {
-    let needle = format!("const {const_name}:");
-    let start = source.find(&needle)?;
-    let after = &source[start..];
-
-    // Find the first `=` after the const declaration
-    let eq_pos = after.find('=')?;
-    let after_eq = &after[eq_pos + 1..];
-
-    // Check for raw string literal r#"..."#
-    if let Some(raw_start) = after_eq.find("r#\"") {
-        let content_start = raw_start + 3;
-        let rest = &after_eq[content_start..];
-        let end = rest.find("\"#")?;
-        return Some(rest[..end].to_string());
-    }
-
-    // Check for regular string literal "..."
-    if let Some(quote_start) = after_eq.find('"') {
-        let rest = &after_eq[quote_start + 1..];
-        // Handle escaped quotes by accumulating
-        let mut result = String::new();
-        let mut chars = rest.chars().peekable();
-        while let Some(c) = chars.next() {
-            if c == '\\' {
-                if let Some(&next) = chars.peek() {
-                    match next {
-                        '"' => {
-                            result.push('"');
-                            chars.next();
-                        }
-                        'n' => {
-                            result.push('\n');
-                            chars.next();
-                        }
-                        't' => {
-                            result.push('\t');
-                            chars.next();
-                        }
-                        '\\' => {
-                            result.push('\\');
-                            chars.next();
-                        }
-                        _ => {
-                            result.push(c);
-                        }
-                    }
-                }
-            } else if c == '"' {
-                return Some(result);
-            } else {
-                result.push(c);
-            }
-        }
-    }
-
-    None
 }
 
 /// TOOLS.md must not contain system commands (macOS/Win/Linux).
