@@ -133,7 +133,7 @@ The request the model receives is not one document. It is four **channels**, ass
 
 **Pinned section** — the bytes of the system channel that must not move for the life of a session, because moving them re-bills everything after them. **Volatile section** — the bytes that legitimately change. "Static" is **not** a usable term here: it has meant all three of a token count that includes tools, a byte range that excludes them, and an ordering property, and no reader could tell which. Say **pinned** or **volatile**.
 
-**The volatile set is CLOSED, and it is these six.** Each entry names what moves it and why it cannot move to the message tail; a seventh append is a defect, not a judgement call. The guard is `tests/prompt_system_channel_stability_test.rs`, which asserts byte equality across identical assemblies.
+**The volatile set is CLOSED, and it is these eight.** Each entry names what moves it and why it cannot move to the message tail; a ninth append is a defect, not a judgement call. The guard is `tests/prompt_system_channel_stability_test.rs`, which asserts byte equality across identical assemblies.
 
 Four are written by the builder (`prompt_builder.rs` / `builder.rs::render`):
 
@@ -144,12 +144,14 @@ Four are written by the builder (`prompt_builder.rs` / `builder.rs::render`):
 | Runtime Info | the UTC date rolls; Model/Provider patched per session | sits LAST among the builder's sections, so a rollover re-bills the tail only |
 | lazy-tools append | `set_headless` flips the flag | set once at startup, before the first turn, and the render cache is cleared on the flip |
 
-Two are appended by the tool loop after the builder returns, and both are STABLE WITHIN A SESSION — they change when the session's own state changes, not when a turn runs:
+Four are appended after the builder returns, and all four are STABLE WITHIN A SESSION — they change when the session's own state changes, not when a turn runs:
 
 | Volatile append | Moves when | Why it stays |
 |---|---|---|
+| MiMo tool-call hint (`tool_loop.rs`, `MIMO_TOOL_CALL_HINT`) | the session's model is a MiMo route | model-dependent, and a model swap rebuilds the brain anyway; it exists because that route narrates tool calls instead of emitting them |
 | active skill bodies (`tool_loop.rs`, `active_skill_injection`) | a skill is activated or deactivated in the session | re-injection is what keeps a skill alive across compaction (#219); it is the same bytes every turn in between |
 | retained documents (`tool_loop.rs`, `retained_docs::render`) | a compaction keeps or drops a document | the set only changes AT a compaction, which re-bills everything anyway |
+| pressure warning (`compaction.rs`, `maybe_emit_pressure_warning`) | context crosses into the 55–64% band | throttled to once per band ENTRY, so it fires a handful of times per session at most. It is scaffolding, so it is the next candidate to move to the message tail — `ONTOLOGY.md` §Harness note lists the five kinds that already share one mechanism |
 
 Everything else that changes per turn rides the **messages** channel instead: the time marker, the working directory marker, the recently-accessed path note, recall hits, the plan reminder, and the nudge. The cwd left the system channel in step 5 and the recent-paths note in step 6, both for the same reason — each moves on an ordinary action (`/cd`, a file read), so keeping it in the prefix bought a cache break per action for a value the model reads far more often than it changes.
 

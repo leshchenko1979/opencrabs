@@ -174,9 +174,11 @@ impl LLMRequest {
     /// worth a model that will not act.
     ///
     /// The cache cost of carrying the volatile lines inline is bounded: they are
-    /// the Runtime Info block's per-session header (model, provider, working
-    /// directory, date-only timestamp), so a prefix break costs one re-read per
-    /// session start or working-directory change, not per turn.
+    /// the Runtime Info block's per-session header (model, provider, date-only
+    /// timestamp) plus the four other appends `ONTOLOGY.md` §Request anatomy
+    /// lists as the closed volatile set, so a prefix break costs one re-read per
+    /// session start or file edit, not per turn. The working directory is NOT
+    /// one of them — it rides the newest user message.
     pub fn with_system(mut self, system: impl Into<String>) -> Self {
         self.system = Some(system.into());
         self
