@@ -4,6 +4,7 @@ use super::compaction_notice::CompactionNotifier;
 use super::compaction_prompts::CompactionKind;
 use super::context::ContextManifest;
 use super::failure_window;
+use super::scaffolding::Scaffolding;
 use super::types::*;
 use crate::brain::agent::context::AgentContext;
 use crate::brain::agent::error::{AgentError, Result};
@@ -1071,7 +1072,7 @@ impl AgentService {
                 .await
                 .map_err(AgentError::db)?;
         }
-        context.add_message(Message::user(cont_text));
+        context.add_scaffolding(Scaffolding::continuation(cont_text));
 
         use super::compaction_event::{
             CompactionEventFields, CompactionEventStage, CompactionPath, CompactionTrigger,
@@ -2994,7 +2995,7 @@ impl AgentService {
                     // hit the normal phantom give-up path takes over.
                     phantom_retries_used += 1;
                     phantom_detections_total += 1;
-                    context.add_message(Message::user(super::nudge::no_tool_calls_nudge(
+                    context.add_scaffolding(Scaffolding::nudge(super::nudge::no_tool_calls_nudge(
                         is_local_provider,
                     )));
                     continue;
@@ -6069,7 +6070,7 @@ impl AgentService {
                         }
                         self.persist_sticky_pair(session_id, new_name.clone(), new_model.clone());
                         model_name = new_model;
-                        context.add_message(Message::user(
+                        context.add_scaffolding(Scaffolding::notice(
                             "[System: A different provider is now handling this turn. Invoke the \
                              correct tool through the structured tool-call API now. Do not \
                              narrate.]"
@@ -6259,7 +6260,7 @@ impl AgentService {
                     } else {
                         super::nudge::no_tool_calls_nudge(is_local_provider)
                     };
-                    context.add_message(Message::user(nudge));
+                    context.add_scaffolding(Scaffolding::nudge(nudge));
                     continue;
                 }
 
@@ -6316,7 +6317,7 @@ impl AgentService {
                             );
                         }
                         phantom_retries_used = 0;
-                        context.add_message(Message::user(
+                        context.add_scaffolding(Scaffolding::notice(
                             "[System: You have repeatedly described actions without invoking any \
                              tool. STOP narrating. Pick the correct tool and call it now through the \
                              structured tool-call API. No JSON, no markdown code blocks, only a real \
@@ -6417,7 +6418,7 @@ impl AgentService {
                     }
                     // Add the text-only response as assistant context, then nudge
                     context.add_message(Message::assistant(iteration_text));
-                    context.add_message(Message::user(
+                    context.add_scaffolding(Scaffolding::notice(
                         "[System: Provider account rotation just occurred mid-task. You were \
                          actively executing tools in previous iterations but your last response \
                          contained zero tool calls. This is a continuation — review the conversation \
@@ -6522,7 +6523,7 @@ impl AgentService {
                         {
                             context.add_message(stub);
                         }
-                        context.add_message(Message::user(nudge.to_string()));
+                        context.add_scaffolding(Scaffolding::nudge(nudge.to_string()));
                         continue;
                     }
 
@@ -6699,12 +6700,15 @@ impl AgentService {
                                                         },
                                                     );
                                                 }
-                                                fb_messages.push(Message::user(
-                                                    super::helpers::empty_reasoning_nudge(
-                                                        false, fb_attempt,
+                                                fb_messages.push(
+                                                    Scaffolding::nudge(
+                                                        super::helpers::empty_reasoning_nudge(
+                                                            false, fb_attempt,
+                                                        )
+                                                        .to_string(),
                                                     )
-                                                    .to_string(),
-                                                ));
+                                                    .into_message(),
+                                                );
                                                 continue;
                                             }
                                             tracing::warn!(
@@ -6786,7 +6790,7 @@ impl AgentService {
                             "provider-integrity",
                             Some("model returned tool requests as text; corrective retry"),
                         );
-                        context.add_message(Message::user(
+                        context.add_scaffolding(Scaffolding::notice(
                             "[System: Your previous response contained tool-call JSON as plain \
                              text instead of executable calls. You have access to tools — invoke \
                              them ONLY through the structured function-call API, never as text \
@@ -6922,10 +6926,9 @@ impl AgentService {
                     // rejected), then the anchored nudge replaces the vague
                     // original.
                     context.add_message(Message::assistant(iteration_text.clone()));
-                    context.add_message(Message::user(super::truncation::continuation_nudge(
-                        partial,
-                        Some(&iteration_text),
-                    )));
+                    context.add_scaffolding(Scaffolding::continuation(
+                        super::truncation::continuation_nudge(partial, Some(&iteration_text)),
+                    ));
                     current_iter_is_truncation_continue = true;
                     continue;
                 }
@@ -6971,7 +6974,7 @@ impl AgentService {
                             MERMAID_REGEN_MAX_NUDGES,
                         );
                         context.add_message(Message::assistant(iteration_text));
-                        context.add_message(Message::user(nudge));
+                        context.add_scaffolding(Scaffolding::nudge(nudge));
                         continue;
                     }
                 }
@@ -7025,7 +7028,7 @@ impl AgentService {
                             LOCAL_IMAGE_REGEN_MAX_NUDGES,
                         );
                         context.add_message(Message::assistant(iteration_text));
-                        context.add_message(Message::user(nudge));
+                        context.add_scaffolding(Scaffolding::nudge(nudge));
                         continue;
                     }
                 }
@@ -7073,7 +7076,7 @@ impl AgentService {
                             LOCAL_FILE_REGEN_MAX_NUDGES,
                         );
                         context.add_message(Message::assistant(iteration_text));
-                        context.add_message(Message::user(nudge));
+                        context.add_scaffolding(Scaffolding::nudge(nudge));
                         continue;
                     }
                 }
@@ -7125,7 +7128,7 @@ impl AgentService {
                                 "iteration={iteration}, tools_completed={tool_calls_completed_this_turn}"
                             )),
                         );
-                        context.add_message(Message::user(
+                        context.add_scaffolding(Scaffolding::notice(
                             "[System: You executed tool calls this turn but your final reply \
                              was ONLY a reaction directive. A reaction never replaces the \
                              completion for work you performed. Keep the reaction, and now \
@@ -7168,7 +7171,7 @@ impl AgentService {
                                 },
                             );
                         }
-                        context.add_message(Message::user(
+                        context.add_scaffolding(Scaffolding::notice(
                             "[System: You fetched data via tool calls but ended the turn with NO \
                              text response. The user's request was an analysis task (audit / \
                              review / explain / compare / summarise) where the tool result is \
@@ -7306,7 +7309,7 @@ impl AgentService {
                                 },
                             );
                         }
-                        context.add_message(Message::user(prompt));
+                        context.add_scaffolding(Scaffolding::continuation(prompt));
                         final_response = None;
                         continue;
                     }
@@ -7341,7 +7344,7 @@ impl AgentService {
                             if !iteration_text.trim().is_empty() {
                                 context.add_message(Message::assistant(iteration_text.clone()));
                             }
-                            context.add_message(Message::user(continuation_prompt));
+                            context.add_scaffolding(Scaffolding::continuation(continuation_prompt));
                             final_response = None;
                             continue;
                         }
@@ -7586,7 +7589,7 @@ impl AgentService {
                             },
                         );
                     }
-                    context.add_message(Message::user(
+                    context.add_scaffolding(Scaffolding::notice(
                         "[System: You have executed the identical bash command 3 times in a row. \
                          If you are waiting on or polling a long-running process (e.g. CI checks, \
                          build, tests, server startup), set `background: true` on the `bash` tool \
@@ -7691,7 +7694,7 @@ impl AgentService {
                                     },
                                 );
                             }
-                            context.add_message(Message::user(format!(
+                            context.add_scaffolding(Scaffolding::notice(format!(
                                 "[System: You have issued nearly identical tool calls {} times \
                                  in the last {} steps. They differ only in numbers, counters, \
                                  or whitespace, so they return the same kind of result. \
@@ -7784,7 +7787,7 @@ impl AgentService {
                                 },
                             );
                         }
-                        context.add_message(Message::user(format!(
+                        context.add_scaffolding(Scaffolding::notice(format!(
                             "[System: You have called `{}` with identical arguments {} times in \
                              the last {} steps and it keeps returning the same result. Repeating \
                              the same call will not produce anything new. Use the results you \
@@ -7844,7 +7847,7 @@ impl AgentService {
                             },
                         );
                     }
-                    context.add_message(Message::user(
+                    context.add_scaffolding(Scaffolding::notice(
                         "[System: You have taken multiple screenshots of the same page \
                          without interacting. The screenshots already show what's on \
                          screen — STOP screenshotting. To move forward you must either: \
@@ -8903,7 +8906,7 @@ impl AgentService {
                                 },
                             );
                         }
-                        context.add_message(Message::user(
+                        context.add_scaffolding(Scaffolding::notice(
                             "[System: You have announced essentially the same pending action \
                              repeatedly within this turn without completing it or reporting a \
                              failure. Do NOT announce it again. Either execute it now and \
@@ -8997,7 +9000,7 @@ impl AgentService {
                     } else {
                         super::nudge::no_tool_calls_nudge(is_local_provider)
                     };
-                    context.add_message(Message::user(nudge));
+                    context.add_scaffolding(Scaffolding::nudge(nudge));
                 }
             }
 
@@ -9011,7 +9014,7 @@ impl AgentService {
                     "Identical tool round repeated {} times; injecting a correction",
                     tool_repeat.consecutive()
                 );
-                context.add_message(Message::user(nudge));
+                context.add_scaffolding(Scaffolding::nudge(nudge));
             }
 
             // #920: rule 26 observed mid-turn instead of predicted at turn
@@ -9046,10 +9049,9 @@ impl AgentService {
                             tier,
                             "Delegation threshold crossed with no spawn; nudging in-turn (#920)"
                         );
-                        context.add_message(Message::user(super::nudge::delegation_nudge(
-                            tool_calls_completed_this_turn,
-                            tier,
-                        )));
+                        context.add_scaffolding(Scaffolding::nudge(
+                            super::nudge::delegation_nudge(tool_calls_completed_this_turn, tier),
+                        ));
                     }
                 }
             }
@@ -9072,7 +9074,7 @@ impl AgentService {
                 brain_dir.as_deref(),
             ) {
                 tracing::info!("Injecting mid-turn time notice into context: {notice}");
-                context.add_message(Message::user(notice));
+                context.add_scaffolding(Scaffolding::time_marker(notice));
                 last_time_marker = updated_time;
             }
 
@@ -9428,7 +9430,7 @@ impl AgentService {
                             },
                         );
                     }
-                    context.add_message(Message::user(
+                    context.add_scaffolding(Scaffolding::notice(
                         "[System: You have now announced essentially the same pending action \
                          three times across recent turns without completing it or reporting a \
                          failure. Do NOT announce it again. Either execute it now and report \
