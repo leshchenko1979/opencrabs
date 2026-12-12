@@ -1083,3 +1083,178 @@ fn a_bare_quote_tail_is_still_dropped() {
         "the label must end on something that names work: {out:?}"
     );
 }
+
+// ── #1232: R0 is where the row FINISHES, so the trim must reach it too ──────
+//
+// The rung that fixed #1201 lives inside `head_truncate_with`, which only runs
+// when a label has to be CUT. The reported command fits the 240-byte cap whole
+// (one 123-byte segment), so no rung below R0 ever ran and the closing `'` that
+// ended the payload argument was rendered into the row verbatim — the exact
+// shape the issue complains about, on the one path the fix did not cover.
+//
+// The rule, and why it is not a blanket trim: inside a WRAPPED invocation the
+// trailing quote is the closer of the payload argument, not part of it. But
+// `-50'` and `pull'` are real argument text wearing a closer, and `echo "hi"`
+// legitimately ends on `"` — that quote is content. So a tail is trimmed only
+// when, with its quotes off, what remains is non-empty and carries no letter or
+// digit: `-----"'` is punctuation wearing syntax, and the punctuation is what
+// the row must end on.
+
+/// The reported row, past the point where the payload's own closing dashes sit.
+const FLOW_1232_WRAPPED_TAIL: &str = "ssh mac 'cd ~ && git log --oneline -1 && echo \"----- second leg -----\" && ls -la | head -3 && echo \"----- third leg -----\"'";
+
+#[test]
+fn a_wrapped_payload_tail_renders_its_dashes_not_the_quote_that_closed_it() {
+    // The acceptance line in one assertion pair: the dashes are CONTENT, the
+    // quotes are SYNTAX. The row ends on the former with the latter removed.
+    let out = bash_flow_label(FLOW_1232_WRAPPED_TAIL, BASH_LABEL_CAP);
+    assert!(
+        out.ends_with("-----"),
+        "the payload's closing dashes must be what the row ends on, got: {out:?}"
+    );
+    assert!(
+        !out.ends_with('\'') && !out.ends_with('"'),
+        "the quote that closed the payload is syntax and must not end the row: {out:?}"
+    );
+    // Nothing was cut to achieve this — the trim removes three bytes of syntax,
+    // it does not drop a word — so the marker would still be a lie.
+    assert!(
+        !out.ends_with('…'),
+        "no words were dropped, so nothing may be marked: {out:?}"
+    );
+    assert!(
+        out.contains("third leg"),
+        "the payload's last words must still be there, got: {out:?}"
+    );
+}
+
+#[test]
+fn a_wrapped_tail_trim_keeps_an_argument_that_names_something() {
+    // The guard that keeps this from being a blanket trim. Each tail here is a
+    // real argument (or a bracket / redirect that is part of one) whose closing
+    // quote is the only syntax on it — the argument stays exactly as written.
+    for (cmd, want) in [
+        // A quoted payload whose last word is ordinary text.
+        ("ssh mac 'git pull'", "ssh mac 'git pull'"),
+        // Punctuation, but carrying digits: `-50` is a real argument.
+        (
+            "ssh mac 'docker logs --since 2h --tail -50'",
+            "ssh mac 'docker logs --since 2h --tail -50'",
+        ),
+        // A redirect is part of the argument, never something to cut.
+        ("ssh mac 'ls 2>&1'", "ssh mac 'ls 2>&1'"),
+        // `)` and `]` are argument text, which is why the trim only knows quotes.
+        (
+            "python3 -c 'print(sys.argv)'",
+            "python3 -c 'print(sys.argv)'",
+        ),
+    ] {
+        assert_eq!(
+            bash_flow_label(cmd, BASH_LABEL_CAP),
+            want,
+            "a wrapped tail that names something must be left whole: {cmd:?}"
+        );
+    }
+}
+
+#[test]
+fn a_tail_quote_is_never_trimmed_outside_a_wrapped_invocation() {
+    // `echo "hi"` ends on a `"` that IS the content. Only a wrapped invocation's
+    // trailing quote is the closer of a payload argument, so the trim is gated
+    // on that shape and every one of these comes back byte-identical.
+    for cmd in [
+        "echo \"hi\"",
+        "grep -n \"----- done -----\" src/lib.rs",
+        "printf '%s\\n' \"-----\"",
+        // A payload tail on a NON-wrapped verb: the quotes are still the
+        // caller's syntax, but the rule is keyed on the invocation shape, so
+        // this rung leaves it alone rather than guessing.
+        "cat \"-----\"",
+    ] {
+        assert_eq!(
+            bash_flow_label(cmd, BASH_LABEL_CAP),
+            cmd,
+            "a non-wrapped segment must keep its trailing quote: {cmd:?}"
+        );
+    }
+    // And mid-label quotes are never touched, at any rung.
+    assert_eq!(
+        bash_flow_label("echo \"a; b\"", BASH_LABEL_CAP),
+        "echo \"a; b\"",
+        "a quote inside the label is data and must survive"
+    );
+}
+
+#[test]
+fn a_wrapped_tail_that_is_nothing_but_quotes_never_renders_blank() {
+    // Trimming must never empty a segment: a blank row reads as broken. These
+    // tails are all syntax, so they are returned unchanged.
+    for cmd in ["ssh '", "ssh mac ''", "ssh mac '''", "docker exec c '"] {
+        let out = bash_flow_label(cmd, BASH_LABEL_CAP);
+        assert!(
+            !out.trim().is_empty(),
+            "a quote-only tail must not render a blank row: {cmd:?}"
+        );
+    }
+}
+
+#[test]
+fn a_wrapped_label_that_drops_words_still_carries_the_marker() {
+    // The other half of the acceptance list: when the head cut really does drop
+    // words, the marker has to be there. This payload is 262 bytes — over the
+    // cap — so R0 cannot answer and the wrapped rung cuts it.
+    let cmd = "ssh mac 'cd ~ && git log --oneline -1 && echo \"----- second leg -----\" && ls -la | head -3 && echo \"----- third leg -----\" && systemctl is-active opencrabs-ops opencrabs-family && uptime && free -m | head -3 && df -h / | tail -1 && echo \"----- fourth leg -----\"'";
+    assert!(
+        cmd.len() > BASH_LABEL_CAP,
+        "fixture must reach the cap ladder: {} bytes",
+        cmd.len()
+    );
+    let out = bash_flow_label(cmd, BASH_LABEL_CAP);
+    assert!(
+        out.ends_with('…'),
+        "words were dropped, so the cut must be marked: {out:?}"
+    );
+    assert!(
+        !out.ends_with('\'') && !out.ends_with('"'),
+        "the marker must be the last glyph, not a stray quote: {out:?}"
+    );
+    assert!(out.len() <= BASH_LABEL_CAP, "over the cap: {out:?}");
+}
+
+#[test]
+fn the_wrapped_tail_trim_never_ends_the_row_on_a_quote_at_any_cap() {
+    // The property the issue is really about, swept across every rung: for the
+    // reported command, NO cap in the plausible range may produce a row ending
+    // on the quote that closed the payload.
+    for cap in [40usize, 60, 80, 100, 120, 160, 200, BASH_LABEL_CAP] {
+        let out = bash_flow_label(FLOW_1232_WRAPPED_TAIL, cap);
+        assert!(
+            !out.is_empty(),
+            "cap {cap}: the ladder must never return an empty label"
+        );
+        assert!(
+            !out.ends_with('\'') && !out.ends_with('"'),
+            "cap {cap}: the row ends on the payload's closing quote: {out:?}"
+        );
+        assert!(
+            out.len() <= cap,
+            "cap {cap}: label is {} bytes: {out:?}",
+            out.len()
+        );
+    }
+}
+
+#[test]
+fn the_wrapped_tail_trim_does_not_change_the_status_source() {
+    // #488 reads the redacted command verbatim to find `#` comments, so this
+    // display-only trim must not reach that path — the same guard #1201's
+    // wrapper strip and #1229's option strip both carry.
+    let cmd = "ssh mac 'cd /root/vds-servers && git log --oneline -1 && echo \"----- done -----\"'";
+    let input = serde_json::json!({ "command": cmd });
+    let raw = crate::utils::tool_status_source("bash", &input);
+    assert!(
+        raw.ends_with("-----\"'"),
+        "the status source must stay verbatim, got: {raw:?}"
+    );
+    assert_eq!(raw, cmd, "the status source must be the command unchanged");
+}
