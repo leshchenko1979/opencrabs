@@ -148,7 +148,6 @@ async fn flipping_the_flag_invalidates_the_cached_render() {
     let mut rebuild = BrainRebuild::new(
         BrainLoader::new(dir.path().to_path_buf()),
         None,
-        true,
         false,
         "SEED".to_string(),
         None,

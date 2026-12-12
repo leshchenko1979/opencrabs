@@ -45,7 +45,6 @@ fn render_returns_seed_until_a_brain_file_changes() {
     let rebuild = BrainRebuild::new(
         loader,
         None,
-        true,  // core brain
         false, // no lazy-tools suffix
         "SEED-VERBATIM".to_string(),
         None,  // no live-cwd handle
@@ -78,7 +77,7 @@ fn rebuild_is_cached_after_a_change_until_the_next_change() {
     write_with_mtime(&soul, "--- SOUL.md ---\nv1\n", t0());
 
     let loader = BrainLoader::new(dir.path().to_path_buf());
-    let rebuild = BrainRebuild::new(loader, None, true, false, "SEED".to_string(), None, false);
+    let rebuild = BrainRebuild::new(loader, None, false, "SEED".to_string(), None, false);
 
     // Trigger a rebuild.
     write_with_mtime(
@@ -102,15 +101,7 @@ fn no_rebuild_handle_falls_back_to_static_brain() {
     // seed is what render hands back when the dir has no newer files.
     let dir = TempDir::new().unwrap();
     let loader = BrainLoader::new(dir.path().to_path_buf());
-    let rebuild = BrainRebuild::new(
-        loader,
-        None,
-        true,
-        false,
-        "ONLY-SEED".to_string(),
-        None,
-        false,
-    );
+    let rebuild = BrainRebuild::new(loader, None, false, "ONLY-SEED".to_string(), None, false);
     assert_eq!(rebuild.render(), "ONLY-SEED");
 }
 
@@ -131,7 +122,6 @@ fn render_follows_working_directory_change() {
     let rebuild = BrainRebuild::new(
         loader,
         Some(RuntimeInfo::default()),
-        true,
         false,
         "SEED".to_string(),
         Some(Arc::clone(&cwd)),
@@ -167,7 +157,6 @@ fn render_rebuilds_when_a_directive_file_is_added() {
     let rebuild = BrainRebuild::new(
         loader,
         Some(RuntimeInfo::default()),
-        true,
         false,
         "SEED".to_string(),
         Some(Arc::clone(&cwd)),
