@@ -1371,7 +1371,7 @@ impl SubAgentManager {
             // Most recent first, bounded: a long-lived session accumulates
             // terminal children for the life of the process, and a compaction
             // document has a budget to respect.
-            finished.sort_by(|a, b| b.0.cmp(&a.0));
+            finished.sort_by_key(|(finished_at, _)| std::cmp::Reverse(*finished_at));
             let shown = finished.len().min(FINISHED_CHILDREN_SHOWN);
             if !active.is_empty() {
                 block.push('\n');
