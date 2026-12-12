@@ -128,13 +128,19 @@ mod repository {
     }
 }
 
-// --- Prompt-augmentation tests ---
+// --- Prompt note tests ---
 //
-// `augment_system_with_recent_paths` is the pure render-time function:
-// it appends the "Recently accessed in this project" section to the
-// system prompt, but only for paths that aren't already mentioned in
-// the live messages (so we don't double-list paths the agent just
-// touched in the same uncompacted session).
+// `recent_paths_note` is the pure render-time function: it renders the
+// "Recently accessed in this project" section as a note that rides the MESSAGE
+// tail, beside the cwd marker. It lists only paths that aren't already
+// mentioned in the live messages, so the agent is never told twice about a path
+// it just touched in the same uncompacted session.
+//
+// It takes no base prompt and returns `Option<String>`: the section is no
+// longer welded onto the system channel, because the path set changes on every
+// read or edit, and appending it there re-billed the provider's cached prefix
+// each turn (step 6 of the prompt-surface rework). The byte-equality guard for
+// the system channel lives in `prompt_system_channel_stability_test.rs`.
 
 mod augment {
     use crate::brain::agent::service::AgentService;
@@ -163,34 +169,37 @@ mod augment {
     }
 
     #[test]
-    fn empty_recent_paths_returns_base_unchanged() {
-        let base = Some("BASE PROMPT".to_string());
-        let got = AgentService::augment_system_with_recent_paths(base.clone(), &[], &[]);
-        assert_eq!(got, base);
-    }
-
-    #[test]
-    fn empty_recent_paths_with_no_base_returns_none() {
-        let got = AgentService::augment_system_with_recent_paths(None, &[], &[]);
-        assert_eq!(got, None);
+    fn empty_recent_paths_emit_no_note() {
+        assert_eq!(AgentService::recent_paths_note(&[], &[]), None);
     }
 
     #[test]
     fn surfaces_path_when_not_in_messages() {
         // Cold start: prior session figured out the myapp layout,
         // but this fresh session has no messages mentioning it yet.
-        // The buffer should be surfaced.
+        // The note should be emitted.
         let recent = vec![
             "~/srv/dart/myapp/lib/presentation/propositions_screen/propositions_screen.dart"
                 .to_string(),
         ];
-        let got = AgentService::augment_system_with_recent_paths(Some("BASE".into()), &recent, &[])
-            .expect("section emitted");
-        assert!(got.starts_with("BASE"));
+        let got = AgentService::recent_paths_note(&recent, &[]).expect("note emitted");
         assert!(got.contains("Recently accessed in this project"));
         assert!(got.contains(
             "~/srv/dart/myapp/lib/presentation/propositions_screen/propositions_screen.dart"
         ));
+    }
+
+    #[test]
+    fn note_opens_with_a_newline_so_it_cannot_glue_onto_the_message() {
+        // The note is appended to the user message tail. Without a leading
+        // newline its heading would run into the last word of the prompt.
+        let recent = vec!["~/proj/x.txt".to_string()];
+        let got = AgentService::recent_paths_note(&recent, &[]).expect("note emitted");
+        assert!(
+            got.starts_with('\n'),
+            "note must open with a newline, got {got:?}"
+        );
+        assert!(got.contains("~/proj/x.txt"));
     }
 
     #[test]
@@ -201,10 +210,7 @@ mod augment {
         let messages = vec![Message::assistant(
             "I'll edit ~/srv/rs/opencrabs/src/main.rs next.",
         )];
-        let got =
-            AgentService::augment_system_with_recent_paths(Some("BASE".into()), &recent, &messages);
-        // Filter ate every recent path → no augmentation, base passes through.
-        assert_eq!(got, Some("BASE".into()));
+        assert_eq!(AgentService::recent_paths_note(&recent, &messages), None);
     }
 
     #[test]
@@ -213,9 +219,7 @@ mod augment {
         // not the message text — must still be filtered out.
         let recent = vec!["~/proj/lib/main.dart".to_string()];
         let messages = vec![tool_use_msg("~/proj/lib/main.dart")];
-        let got =
-            AgentService::augment_system_with_recent_paths(Some("BASE".into()), &recent, &messages);
-        assert_eq!(got, Some("BASE".into()));
+        assert_eq!(AgentService::recent_paths_note(&recent, &messages), None);
     }
 
     #[test]
@@ -226,9 +230,7 @@ mod augment {
         let messages = vec![tool_result_msg(
             "~/proj/src/api.rs:42: pub fn handle_request() {}",
         )];
-        let got =
-            AgentService::augment_system_with_recent_paths(Some("BASE".into()), &recent, &messages);
-        assert_eq!(got, Some("BASE".into()));
+        assert_eq!(AgentService::recent_paths_note(&recent, &messages), None);
     }
 
     #[test]
@@ -238,9 +240,7 @@ mod augment {
         // emit a duplicate just because of casing.
         let recent = vec!["~/proj/src/main.rs".to_string()];
         let messages = vec![Message::assistant("Reading ~/Proj/SRC/Main.rs now")];
-        let got =
-            AgentService::augment_system_with_recent_paths(Some("BASE".into()), &recent, &messages);
-        assert_eq!(got, Some("BASE".into()));
+        assert_eq!(AgentService::recent_paths_note(&recent, &messages), None);
     }
 
     #[test]
@@ -252,34 +252,8 @@ mod augment {
             "~/proj/lib/forgotten.dart".to_string(),
         ];
         let messages = vec![Message::user("Please look at ~/proj/lib/known.dart")];
-        let got =
-            AgentService::augment_system_with_recent_paths(Some("BASE".into()), &recent, &messages)
-                .expect("section emitted");
+        let got = AgentService::recent_paths_note(&recent, &messages).expect("note emitted");
         assert!(!got.contains("known.dart"));
         assert!(got.contains("~/proj/lib/forgotten.dart"));
-    }
-
-    #[test]
-    fn appends_with_separating_newline_when_base_is_dense() {
-        // Base prompt without trailing newline must still be cleanly
-        // separated from the appended section.
-        let recent = vec!["~/proj/x.txt".to_string()];
-        let got = AgentService::augment_system_with_recent_paths(
-            Some("BASE NO TRAILING NEWLINE".into()),
-            &recent,
-            &[],
-        )
-        .expect("section emitted");
-        assert!(got.contains("BASE NO TRAILING NEWLINE\n"));
-        assert!(got.contains("Recently accessed in this project"));
-    }
-
-    #[test]
-    fn no_base_emits_section_alone_when_paths_survive() {
-        let recent = vec!["~/proj/x.txt".to_string()];
-        let got = AgentService::augment_system_with_recent_paths(None, &recent, &[])
-            .expect("section emitted");
-        assert!(got.contains("Recently accessed in this project"));
-        assert!(got.contains("~/proj/x.txt"));
     }
 }

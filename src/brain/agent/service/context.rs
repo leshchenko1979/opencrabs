@@ -1201,7 +1201,7 @@ impl AgentService {
         // The recall summary is dropped here: this path has no progress
         // callback, so there is no flow roll to name it in (#928). The recall
         // text itself is unchanged.
-        let (context_user_message, _recall) = Self::augment_user_message(
+        let (mut context_user_message, _recall) = Self::augment_user_message(
             session_id,
             self.plan_session_override,
             &user_message,
@@ -1209,6 +1209,19 @@ impl AgentService {
             Some(&working_directory),
         )
         .await;
+        // Surface a small "Recently accessed" anchor section so the agent
+        // re-uses real paths from prior sessions / pre-compaction turns instead
+        // of hallucinating directory layouts. Filtered against the live
+        // messages so we don't double-list paths the agent just touched in this
+        // same session.
+        //
+        // It rides the MESSAGE TAIL, not the system prompt: the path set changes
+        // whenever the agent reads or edits a file, so welding it onto the
+        // system channel re-billed the whole cached prefix on every tool call.
+        let recent_paths = self.recent_paths_for_dir(&working_directory).await;
+        if let Some(note) = Self::recent_paths_note(&recent_paths, &context.messages) {
+            context_user_message.push_str(&note);
+        }
         let user_msg = Message::user(context_user_message);
         context.add_message(user_msg);
 
@@ -1227,26 +1240,18 @@ impl AgentService {
 
         // Build base LLM request. The output reservation is bounded by this
         // session's active context window so a 200K route keeps input headroom.
+        //
+        // The system channel is the brain EXACTLY as `live_system_brain_for_session`
+        // rendered it — nothing is appended here any more. Every per-turn append
+        // that used to be welded on (the cwd, the recently-accessed paths) now
+        // rides the message tail, so this string changes only when a brain file
+        // or the session's model/provider actually changes.
         let request = LLMRequest::new(model_name.clone(), context.messages.clone())
             .with_max_tokens(self.request_max_tokens_for_session(session_id));
 
-        // Surface a small "Recently accessed" anchor section so the
-        // agent re-uses real paths from prior sessions / pre-compaction
-        // turns instead of hallucinating directory layouts. Filtered
-        // against the live messages so we don't double-list paths the
-        // agent just touched in this same session.
-        let working_directory = self.get_working_directory_for_session(session_id);
-        let recent_paths = self.recent_paths_for_dir(&working_directory).await;
-        let augmented_system = Self::augment_system_with_recent_paths(
-            context.system_brain,
-            &recent_paths,
-            &context.messages,
-        );
-
-        let mut request = if let Some(system) = augmented_system {
-            request.with_system(system)
-        } else {
-            request
+        let mut request = match context.system_brain.clone() {
+            Some(system) => request.with_system(system),
+            None => request,
         };
 
         // Pass working directory so proxy-aware providers can forward it
@@ -1256,19 +1261,26 @@ impl AgentService {
         Ok((model_name, request, message_service, session_service))
     }
 
-    /// Append a "Recently accessed" anchor section to `system_brain`,
-    /// listing only the paths from the persistent recent-paths store
-    /// that don't already appear verbatim in any of the live messages.
-    /// Returns `base` unchanged when there's nothing to surface — keeps
-    /// the prompt clean during normal uncompacted runs where the literal
-    /// tool_call/tool_result blocks already mention the path.
-    pub(crate) fn augment_system_with_recent_paths(
-        base: Option<String>,
+    /// Render the "Recently accessed in this project" anchor note, listing only
+    /// the paths from the persistent recent-paths store that don't already
+    /// appear verbatim in any of the live messages.
+    ///
+    /// Returns `None` when there is nothing to surface — keeps the tail clean
+    /// during normal uncompacted runs where the literal tool_call/tool_result
+    /// blocks already mention the path.
+    ///
+    /// **This is a TAIL note, never a system-prompt append.** It used to be
+    /// welded onto `context.system_brain` as `augment_system_with_recent_paths`,
+    /// which put a value that changes whenever the agent touches a file INSIDE
+    /// the provider's cached prefix: every read/edit re-wrote cached bytes and
+    /// re-billed the whole system channel behind them. The note rides the user
+    /// message instead, where a change costs one message and nothing else.
+    pub(crate) fn recent_paths_note(
         recent_paths: &[String],
         messages: &[Message],
     ) -> Option<String> {
         if recent_paths.is_empty() {
-            return base;
+            return None;
         }
         let context_blob: String = messages
             .iter()
@@ -1288,13 +1300,9 @@ impl AgentService {
             .filter(|p| !context_for_match.contains(&p.to_lowercase()))
             .collect();
         if surviving.is_empty() {
-            return base;
+            return None;
         }
-        let mut out = base.unwrap_or_default();
-        if !out.is_empty() && !out.ends_with('\n') {
-            out.push('\n');
-        }
-        out.push_str(
+        let mut out = String::from(
             "\n--- Recently accessed in this project ---\n\
              (Real paths previously confirmed by read/edit/grep/ls. Prefer these as anchors \
              over guessing from naming conventions.)\n",

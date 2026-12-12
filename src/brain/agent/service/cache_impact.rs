@@ -20,13 +20,18 @@
 //!
 //! **"Kept" is an assumption about THIS module's arithmetic, not a claim that
 //! the system prompt is static.** It is not: within one session the prefix
-//! moves when the working directory changes, when
-//! `AgentService::augment_system_with_recent_paths` (`service/context.rs`)
-//! appends recently-read paths, when `lazy_tools` is appended for a headless
-//! run, when a project-directive scan picks up a different tree, and when the
-//! active skill or tool set changes (the set IS the system prompt, so it is
-//! frozen only *between* compactions). Any of those invalidates the provider's
-//! cached prefix for reasons this module never sees and never charges.
+//! moves when `lazy_tools` is appended for a headless run, when a
+//! project-directive scan picks up a different tree, and when the active skill
+//! or tool set changes (the set IS the system prompt, so it is frozen only
+//! *between* compactions). Any of those invalidates the provider's cached
+//! prefix for reasons this module never sees and never charges.
+//!
+//! The two appends that used to sit in this list — the working directory and
+//! the recently-accessed paths — are gone: both now ride the message tail
+//! (`[Working directory: …]` beside the time marker, and
+//! `AgentService::recent_paths_note` in `service/context.rs`), so touching
+//! either one no longer re-bills the cached prefix. See `ONTOLOGY.md`
+//! §Request anatomy for the permitted exceptions.
 //!
 //! Two mutation classes the issue's table lists are deliberately absent:
 //!

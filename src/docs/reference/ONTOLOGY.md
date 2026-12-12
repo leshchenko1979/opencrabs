@@ -131,7 +131,27 @@ The request the model receives is not one document. It is four **channels**, ass
 | **messages** | the dialogue plus every harness injection | `Message` vec on the request | **no breakpoint at all** on the Anthropic path — the growing history is re-billed every turn |
 | **request metadata** | `working_directory`, `session_id`, `max_tokens` | `LLMRequest` fields (`provider/types.rs`) | `none` — not part of the cached prefix, forwarded as request fields |
 
-**Pinned section** — the bytes of the system channel that must not move for the life of a session, because moving them re-bills everything after them. **Volatile section** — the bytes that legitimately change: project directives (rescanned from the working directory), the commands/skills index, and Runtime Info. "Static" is **not** a usable term here: it has meant all three of a token count that includes tools, a byte range that excludes them, and an ordering property, and no reader could tell which. Say **pinned** or **volatile**.
+**Pinned section** — the bytes of the system channel that must not move for the life of a session, because moving them re-bills everything after them. **Volatile section** — the bytes that legitimately change. "Static" is **not** a usable term here: it has meant all three of a token count that includes tools, a byte range that excludes them, and an ordering property, and no reader could tell which. Say **pinned** or **volatile**.
+
+**The volatile set is CLOSED, and it is these six.** Each entry names what moves it and why it cannot move to the message tail; a seventh append is a defect, not a judgement call. The guard is `tests/prompt_system_channel_stability_test.rs`, which asserts byte equality across identical assemblies.
+
+Four are written by the builder (`prompt_builder.rs` / `builder.rs::render`):
+
+| Volatile append | Moves when | Why it stays |
+|---|---|---|
+| project directive index | a directive file in the working directory is added, edited or removed | the trigger is a FILE EDIT, never a turn — and the value IS the file set |
+| commands / skills index | a skill or command is added | same: a file edit, not a turn |
+| Runtime Info | the UTC date rolls; Model/Provider patched per session | sits LAST among the builder's sections, so a rollover re-bills the tail only |
+| lazy-tools append | `set_headless` flips the flag | set once at startup, before the first turn, and the render cache is cleared on the flip |
+
+Two are appended by the tool loop after the builder returns, and both are STABLE WITHIN A SESSION — they change when the session's own state changes, not when a turn runs:
+
+| Volatile append | Moves when | Why it stays |
+|---|---|---|
+| active skill bodies (`tool_loop.rs`, `active_skill_injection`) | a skill is activated or deactivated in the session | re-injection is what keeps a skill alive across compaction (#219); it is the same bytes every turn in between |
+| retained documents (`tool_loop.rs`, `retained_docs::render`) | a compaction keeps or drops a document | the set only changes AT a compaction, which re-bills everything anyway |
+
+Everything else that changes per turn rides the **messages** channel instead: the time marker, the working directory marker, the recently-accessed path note, recall hits, the plan reminder, and the nudge. The cwd left the system channel in step 5 and the recent-paths note in step 6, both for the same reason — each moves on an ordinary action (`/cd`, a file read), so keeping it in the prefix bought a cache break per action for a value the model reads far more often than it changes.
 
 **Cache regime** — how a provider decides what to reuse, which is per-route and never a property of our code alone. Three values, and a claim that omits the regime is not a claim:
 

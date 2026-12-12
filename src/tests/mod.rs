@@ -837,6 +837,7 @@ pub mod prompt_compiled_features_test;
 pub mod prompt_cwd_out_of_prefix_test;
 pub mod prompt_inline_edit_directive_test;
 pub mod prompt_known_paths_test;
+pub mod prompt_system_channel_stability_test;
 pub mod provider_agent_default_test;
 pub mod provider_by_name_restore_test;
 pub mod provider_config_regression_test;
