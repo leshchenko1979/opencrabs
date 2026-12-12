@@ -31,12 +31,14 @@ const PRE_SHRINK_WHOLE_SHA256: &str =
 /// Byte length of the whole preamble at `bfaed18f2`.
 const PRE_SHRINK_WHOLE_BYTES: usize = 37_505;
 
-/// sha256 of the whole preamble as shipped after the 9b shrink.
+/// sha256 of the whole preamble as shipped after the 9b shrink, then after
+/// #1243 (five literal `\n` in `self_awareness` replaced with real newlines).
 const POST_SHRINK_WHOLE_SHA256: &str =
-    "501b8e276267dcf61dbc29c3f1a5acd85d0d55e46a8c98f6584191d231248c04";
+    "00687be02d94f8fa0a06dcb4d1527d674e77de0709ede7d78fdcb02055d5a52a";
 
-/// Byte length of the whole preamble as shipped after the 9b shrink.
-const POST_SHRINK_WHOLE_BYTES: usize = 30_808;
+/// Byte length of the whole preamble as shipped after the 9b shrink, then
+/// after #1243 (−5 bytes: each two-char `\n` became one real newline).
+const POST_SHRINK_WHOLE_BYTES: usize = 30_803;
 
 /// Sections 9b rewrote in place. Each must hash DIFFERENTLY from its pre-shrink
 /// value, which is how the test knows the shrink actually happened.
@@ -65,6 +67,18 @@ const REMOVED_SECTIONS: &[&str] = &[
 /// Sections 9b ADDED — the one-line index that keeps the relocated playbooks
 /// reachable from the always-loaded surface.
 const ADDED_SECTIONS: &[&str] = &["narrow_trigger_playbooks"];
+
+/// Sections changed AFTER the shrink, by a later fix. Each carries the hash it
+/// was moved to, and is excluded from the "untouched since pre-shrink" sweep —
+/// without this, a deliberate fix reads as drift and the sweep has to be
+/// weakened globally instead of scoped to the one section that moved.
+const POST_FIX_SECTION_SHA256: &[(&str, &str)] = &[
+    // #1243: five literal `\n` sequences replaced with real newlines.
+    (
+        "self_awareness",
+        "06bdcca0e92f22a00448c2cd77abdc98344421b70109b942b8a4f58e3786be75",
+    ),
+];
 
 /// Per-section sha256 in preamble order, captured from `bfaed18f2`.
 const PRE_SHRINK_SECTION_SHA256: &[(&str, &str)] = &[
@@ -298,6 +312,7 @@ fn untouched_sections_still_match_their_pre_shrink_sha256() {
         .iter()
         .copied()
         .filter(|(name, _)| !SHRUNK_SECTIONS.contains(name) && !REMOVED_SECTIONS.contains(name))
+        .filter(|(name, _)| !POST_FIX_SECTION_SHA256.iter().any(|(n, _)| n == name))
         .collect();
 
     let live: Vec<&PreambleSection> = PREAMBLE_SECTIONS
@@ -382,6 +397,68 @@ fn the_shrink_actually_changed_what_it_claims_to_have_changed() {
         REMOVED_SECTIONS.len(),
         ADDED_SECTIONS.len(),
         live.len()
+    );
+}
+
+/// Sections fixed after the shrink still hash to the literal recorded for them.
+/// Without this, excluding them from the untouched sweep would leave them
+/// guarded by nothing at all.
+#[test]
+fn post_fix_sections_match_their_recorded_sha256() {
+    for (name, want_hash) in POST_FIX_SECTION_SHA256 {
+        let section = PREAMBLE_SECTIONS
+            .iter()
+            .find(|s| s.name == *name)
+            .unwrap_or_else(|| panic!("post-fix section {name:?} is missing from the preamble"));
+
+        let got = sha256_hex(section.body.as_bytes());
+        assert_eq!(
+            got, *want_hash,
+            "post-fix section {name:?} drifted: sha256 {got}, expected {want_hash}"
+        );
+    }
+}
+
+/// No section body may carry a literal two-character `\n`. The bodies are raw
+/// strings joined by `concat!`, so a `\n` typed in the source ships as
+/// backslash + `n` and the model reads it as run-on prose (#1243).
+///
+/// One section is exempt BY NAME and BY COUNT: `tool_call_protocol` shows a
+/// `WRONG:` example whose whole point is the bad fenced block, so its two
+/// sequences must stay. Pinning the count is what stops the exemption from
+/// quietly covering a new one.
+#[test]
+fn no_section_body_carries_a_literal_backslash_n() {
+    // Positive control: the instrument must be able to see the sequence at all.
+    assert!(
+        "a\\nb".contains("\\n"),
+        "the literal-backslash-n detector cannot detect the sequence it guards"
+    );
+
+    let mut total = 0usize;
+    let mut unexpected: Vec<(&str, usize)> = Vec::new();
+
+    for section in PREAMBLE_SECTIONS {
+        let count = section.body.matches("\\n").count();
+        if count == 0 {
+            continue;
+        }
+        total += count;
+        if section.name != "tool_call_protocol" {
+            unexpected.push((section.name, count));
+        }
+    }
+
+    assert!(
+        unexpected.is_empty(),
+        "sections carry literal backslash-n instead of a newline: {unexpected:?}"
+    );
+
+    assert_eq!(
+        total, 2,
+        "the exempted WRONG-example in `tool_call_protocol` should carry exactly 2 \
+         literal sequences, found {total} — the exemption now covers more than it was \
+         written for"
     );
 }
 
