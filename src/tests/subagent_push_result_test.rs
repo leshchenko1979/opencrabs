@@ -131,18 +131,116 @@ fn a_failure_message_says_so_rather_than_implying_success() {
     assert!(msg.display_text.contains("deploy"));
 }
 
+/// #1237: the live push keeps the OPENING and the tail of a long report, and
+/// its marker names how much was dropped.
+///
+/// The bug this pins: the push used to keep only the last 4,000 chars and mark
+/// them `…(truncated)` — no count, no opening. The cut landed over the framing
+/// and the headline finding, which is what a parent reads first, and a reader
+/// could not tell a 5-char cut from a 30,000-char one.
 #[test]
-fn a_long_output_keeps_its_tail() {
-    // The conclusion matters more than the opening, matching how the detached
-    // command path truncates.
-    let long: String = std::iter::repeat_n('x', 5000)
-        .chain("THE-CONCLUSION".chars())
-        .collect();
+fn a_long_output_keeps_its_opening_and_its_tail_and_counts_the_gap() {
+    // The middle is the largest segment on purpose: it is the least valuable
+    // part of a report and the only part the bound may drop.
+    let long = format!(
+        "OPENING-MARKER {} MIDDLE-MARKER {} TAIL-MARKER",
+        "h".repeat(20_000),
+        "t".repeat(10_000)
+    );
     let msg = completion_message("big", "ghi789", Ok(&long));
 
-    assert!(msg.context_text.contains("THE-CONCLUSION"));
-    assert!(msg.context_text.contains("truncated"));
-    assert!(msg.context_text.len() < long.len());
+    assert!(
+        msg.context_text.contains("OPENING-MARKER"),
+        "the opening is the framing and the headline finding — a tail-only \
+         bound is exactly what used to throw it away:\n{}",
+        msg.context_text.chars().take(300).collect::<String>()
+    );
+    assert!(
+        msg.context_text.contains("TAIL-MARKER"),
+        "the tail survives too: head AND tail, not tail only"
+    );
+    assert!(
+        !msg.context_text.contains("MIDDLE-MARKER"),
+        "the middle is what a bound drops; keeping it would mean nothing was cut"
+    );
+
+    // The budget is unchanged from before #1237 (4,000 chars, both surfaces),
+    // so the omitted count is computable from the input alone.
+    let omitted = long.chars().count() - 4_000;
+    let marker = format!("…(truncated {omitted} chars)…");
+    assert!(
+        msg.context_text.contains(&marker),
+        "the marker must name the omitted count (`{marker}`):\n{}",
+        msg.context_text.chars().take(300).collect::<String>()
+    );
+    assert!(
+        msg.context_text.len() < long.len(),
+        "the message stays bounded"
+    );
+
+    // #1237 point 3: the marker carries the count and the hint carries the
+    // path, so the path must appear exactly once — a second copy would be the
+    // duplicate the issue asked to verify absent.
+    let path = crate::brain::agent::service::work_status::status_path("ghi789");
+    assert_eq!(
+        msg.context_text
+            .matches(&path.display().to_string())
+            .count(),
+        1,
+        "the persisted-file path is named exactly once:\n{}",
+        msg.context_text
+    );
+}
+
+/// One algorithm for both surfaces: the live push and the durable record carry
+/// the same excerpt, so they cannot describe one report two different ways.
+#[test]
+fn the_live_push_and_the_record_carry_the_same_excerpt() {
+    let long = format!(
+        "OPENING-MARKER {} MIDDLE-MARKER {} TAIL-MARKER",
+        "h".repeat(20_000),
+        "t".repeat(10_000)
+    );
+    let msg = completion_message("big", "ghi789", Ok(&long));
+    let history = msg.history_text.as_deref().expect("a durable record");
+
+    let marker = format!("…(truncated {} chars)…", long.chars().count() - 4_000);
+    assert!(
+        msg.context_text.contains(&marker),
+        "the live push carries the counted marker"
+    );
+    assert!(
+        history.contains(&marker),
+        "and so does the record: same budget, same algorithm, same marker"
+    );
+    for surface in [msg.context_text.as_str(), history] {
+        assert!(
+            surface.contains("OPENING-MARKER"),
+            "both surfaces keep the opening"
+        );
+        assert!(
+            surface.contains("TAIL-MARKER"),
+            "both surfaces keep the tail"
+        );
+    }
+}
+
+/// A short output is carried WHOLE in the live push, with no marker at all: a
+/// truncation note on an untruncated text is its own small lie.
+#[test]
+fn a_short_output_is_carried_whole_with_no_marker() {
+    let msg = completion_message("quick", "id-short", Ok("all good"));
+
+    assert!(msg.context_text.contains("all good"));
+    assert!(
+        !msg.context_text.contains("truncated"),
+        "nothing was cut, so nothing may say it was:\n{}",
+        msg.context_text
+    );
+    assert!(
+        !msg.context_text.contains("Preview truncated"),
+        "and the persisted-file hint must not fire either"
+    );
 }
 
 #[test]
@@ -201,7 +299,7 @@ fn a_completion_persists_a_record_richer_than_its_tag() {
         "a pointer that expires in silence is the same lie one layer down"
     );
 
-    // Head AND tail: `truncate_output` keeps only the last 4,000 chars, so the
+    // Head AND tail: a tail-only bound keeps the last 4,000 chars, so the
     // opening — the framing and the headline — is exactly what used to be lost.
     assert!(
         history.contains("HEADLINE-FINDING"),

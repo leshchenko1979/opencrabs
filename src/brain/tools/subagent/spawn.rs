@@ -32,18 +32,24 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-/// How much of a sub-agent's output the pushed message carries. Enough to act
-/// on, short of pasting a long transcript into the parent's context.
-const PUSHED_OUTPUT_LIMIT: usize = 4000;
-
-/// How much of a long report the DURABLE history record carries (#1024).
+/// How much of a long report an excerpt carries (#1024), head and tail.
 ///
-/// Split into head and tail on purpose: `truncate_output` keeps only the last
-/// 4,000 chars, so a 36k review already loses its opening before it reaches the
-/// transcript — the framing and the headline finding are exactly what a reader
-/// needs first. The middle of a long report is its least valuable part.
+/// Split into head and tail on purpose: a tail-only bound keeps the conclusion
+/// and throws away the opening, and a 36k review's opening is the framing and
+/// the headline finding — exactly what a reader needs first. The middle of a
+/// long report is its least valuable part.
+///
+/// ONE budget for both surfaces that carry a report — the live push's
+/// `context_text` and the durable record's `history_text` (#1237). They used to
+/// bound the same output with two different algorithms and two different
+/// markers, so the message a parent acted on kept only the tail while the record
+/// that survived a compaction kept both ends.
 const HISTORY_HEAD_CHARS: usize = 1500;
 const HISTORY_TAIL_CHARS: usize = 2500;
+
+/// The whole excerpt budget, in chars. Spelled once so the push's
+/// `full_report_hint` fires on exactly the outputs [`history_excerpt`] bounds.
+const EXCERPT_CHARS: usize = HISTORY_HEAD_CHARS + HISTORY_TAIL_CHARS;
 
 /// Build the message a finished sub-agent injects into the session that
 /// spawned it. Pure, so the framing is testable without spawning anything.
@@ -60,7 +66,7 @@ pub fn completion_message(
 ) -> crate::brain::agent::QueuedUserMessage {
     let (context_text, display_text, history_text) = match outcome {
         Ok(output) => {
-            let full_report_hint = if output.chars().count() > PUSHED_OUTPUT_LIMIT {
+            let full_report_hint = if output.chars().count() > EXCERPT_CHARS {
                 let path = crate::brain::agent::service::work_status::status_path(agent_id);
                 format!(
                     "Preview truncated - the FULL untruncated report is persisted in {} \
@@ -70,19 +76,24 @@ pub fn completion_message(
             } else {
                 String::new()
             };
+            // ONE excerpt for both surfaces (#1237). The live push used to
+            // truncate tail-only while the durable record kept head and tail, so
+            // the message a parent acted on dropped the framing and the headline
+            // finding, and its marker carried no count. Same budget either way,
+            // so this costs nothing and keeps the opening.
+            let excerpt = history_excerpt(output);
             (
                 format!(
                     "[System: the sub-agent you spawned has finished.\n\
                      Agent: {label} (id {agent_id})\n\
                      Status: completed\n\
-                     Output:\n{}\n\n\
+                     Output:\n{excerpt}\n\n\
                      {full_report_hint}\
                      Report the result to the user and continue anything that was waiting on it. \
-                     Do not re-spawn the agent — this IS its result.]",
-                    truncate_output(output)
+                     Do not re-spawn the agent — this IS its result.]"
                 ),
                 format!("🤖 sub-agent finished: {label}"),
-                durable_record(label, agent_id, "completed", &history_excerpt(output)),
+                durable_record(label, agent_id, "completed", &excerpt),
             )
         }
         Err(error) => (
@@ -144,12 +155,20 @@ fn durable_record(label: &str, agent_id: &str, state: &str, detail: &str) -> Str
     // the live push is what a compaction erases and this line is exactly what a
     // later turn needs to avoid re-deriving the work by hand.
     //
-    // Absent evidence appends NOTHING, so every existing push-shape assertion
-    // keeps passing byte for byte (the design's own requirement).
+    // #1238: the DETAIL renderer, not the summary. This record is the copy a
+    // parent reads after a compaction, and it is not one `status` call away from
+    // anything — a summary of counts would send it back to the tree, so it gets
+    // each commit's full sha with its subject and the changed paths, the same
+    // block `status` prints. `evidence_detail` is built ON `evidence_line`, so
+    // the summary line it starts with cannot drift from the wake's.
+    //
+    // Absent evidence appends NOTHING (`evidence_detail` is empty for it), so
+    // every existing push-shape assertion keeps passing byte for byte (the
+    // design's own requirement).
     let evidence = crate::brain::agent::service::work_status::WorkStatus::read(agent_id)
         .and_then(|status| status.finish)
         .and_then(|finish| finish.evidence)
-        .map(|evidence| evidence_line(&evidence))
+        .map(|evidence| evidence_detail(&evidence))
         .unwrap_or_default();
     let days = crate::config::Config::current()
         .agent
@@ -250,6 +269,26 @@ pub(crate) fn evidence_line(
 /// Empty for absent evidence, exactly like `evidence_line`: an absent
 /// observation must add no text at all, which is what keeps every pre-#1211
 /// `status` output byte-identical.
+///
+/// # Unobserved fields are NAMED here (#1238)
+///
+/// `evidence_line` prints a clause only when it is `Some`, so a field git could
+/// not be asked about and a field that was never looked at render identically —
+/// `evidence: head 3e4beeaf · 1 commit(s)` says nothing about the tree either
+/// way, and a parent cannot tell whether it was clean or simply not observed,
+/// so it cannot tell what was NOT verified. This block therefore names the two
+/// `Option` fields when they are `None`: `tree: not observed` and
+/// `head: not observed`.
+///
+/// The two LISTS get no such clause. An empty `commits` or `git_changed_paths`
+/// is genuinely ambiguous in the record — no base to compute a range from,
+/// nothing committed, or git unaskable — so labelling it "not observed" would
+/// be a guess dressed as an observation, which is the class of claim the
+/// record's `None`-means-could-not-look rule exists to prevent.
+///
+/// `evidence_line` is deliberately untouched: the wake's first line and
+/// `status`'s first line must stay identical, and only the detail block is
+/// where a reader has asked for the facts.
 pub(crate) fn evidence_detail(
     evidence: &crate::brain::agent::service::work_status::ChildEvidence,
 ) -> String {
@@ -258,6 +297,15 @@ pub(crate) fn evidence_detail(
         return summary;
     }
     let mut out = summary;
+    // What was NOT observed, before the facts. Unreachable for an all-absent
+    // evidence object — that returned above — so this can never turn "nothing
+    // to say" into text, and absent evidence still appends NOTHING.
+    if evidence.head_sha.is_none() {
+        out.push_str("  head: not observed\n");
+    }
+    if evidence.tree_clean.is_none() {
+        out.push_str("  tree: not observed\n");
+    }
     // The FULL sha, not the summary's eight characters: this is the surface a
     // parent reaches for when it wants to `git show` the commit, and the record
     // holds the whole thing.
@@ -274,17 +322,6 @@ pub(crate) fn evidence_detail(
         ));
     }
     out
-}
-
-/// Keep the tail of a long output: the conclusion matters more than the
-/// opening, same as the detached-command completion path.
-fn truncate_output(output: &str) -> String {
-    if output.chars().count() <= PUSHED_OUTPUT_LIMIT {
-        return output.to_string();
-    }
-    let skip = output.chars().count() - PUSHED_OUTPUT_LIMIT;
-    let tail: String = output.chars().skip(skip).collect();
-    format!("…(truncated)\n{tail}")
 }
 
 /// Deliver a finished sub-agent's outcome to the session that spawned it.

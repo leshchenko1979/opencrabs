@@ -552,3 +552,217 @@ async fn status_does_not_render_evidence_for_a_running_child() {
     })
     .await;
 }
+
+// ── #1238: the detail block, and what was NOT observed ───────────────────────
+
+/// The wake's durable record carries the DETAIL, not the terse summary (#1238).
+///
+/// The bug this pins: `durable_record` rendered `evidence_line` — eight-char
+/// shas and counts — while `status` rendered `evidence_detail`, so the copy a
+/// parent keeps after a compaction named no commit and no path. The record is
+/// not one `status` call away from anything, so a summary there is a dead end.
+///
+/// Driven through the real run loop in a real repository, like the `status`
+/// cases above: a hand-stamped `ChildEvidence` would prove the renderer works
+/// and nothing about whether a finished child's record reaches it.
+#[tokio::test]
+async fn the_durable_record_carries_full_shas_subjects_and_paths() {
+    let home = temp_home("durable-detail");
+    with_home_override_async(home.clone(), async {
+        let _iso = isolate(&home);
+        let parent = repo("durable-detail");
+        let agent_id = format!("resumed-{}", Uuid::new_v4());
+        let rig = Rig::new(&agent_id, true);
+
+        let tree = worktree::create(&parent, &agent_id).expect("a tree in a real repo");
+        let base = head_of(&tree.path);
+        std::fs::write(tree.path.join("child.rs"), "fn main() {}\n").expect("child writes");
+        let run = |args: &[&str]| {
+            assert!(
+                Command::new("git")
+                    .args(args)
+                    .current_dir(&tree.path)
+                    .output()
+                    .expect("git runs")
+                    .status
+                    .success(),
+                "git {args:?} failed in the child's tree"
+            );
+        };
+        run(&["add", "-A"]);
+        run(&["commit", "-qm", "the child's work"]);
+        let committed = head_of(&tree.path);
+        assert_ne!(committed, base, "the child moved HEAD");
+
+        let mut record = rig.seed();
+        record
+            .record_worktree(&tree.branch, &tree.path, Some(base.as_str()))
+            .expect("record the tree");
+        let handle = worktree::from_record(&agent_id, &tree.path, Some(base.as_str()))
+            .expect("a handle rebuilt from the record");
+
+        run_child_run(
+            rig.manager.clone(),
+            rig.resumed(
+                FakeRunner::new().writing(tree.path.join("dirty.txt")),
+                Some(handle),
+                Some(tree.path.clone()),
+            ),
+        )
+        .await;
+
+        let msg =
+            crate::brain::tools::subagent::completion_message("worker", &agent_id, Ok("done"));
+        let history = msg.history_text.as_deref().expect("a durable record");
+
+        // The summary line is still there, and unchanged: it is `evidence_line`'s
+        // own shape, which the wake and `status` must keep identical.
+        assert!(
+            history.contains(&format!("evidence: head {} · ", &committed[..8])),
+            "the summary rides at the top of the detail:\n{history}"
+        );
+        // ...and BELOW it, the facts the summary cannot carry.
+        assert!(
+            history.contains(&format!("  commit {committed} the child's work")),
+            "the record must name the commit by its FULL sha with its subject — \
+             eight characters and a count send a parent back to the tree:\n{history}"
+        );
+        assert!(
+            history.contains("  changed: child.rs, dirty.txt"),
+            "and the paths it touched, committed and uncommitted alike:\n{history}"
+        );
+        assert!(
+            !history.contains("not observed"),
+            "both Option fields were observed here, so no not-observed clause:\n{history}"
+        );
+    })
+    .await;
+}
+
+/// A finished child with no evidence on its record appends NOTHING to the
+/// durable record — the #1205/#1211 byte-identical requirement, on the wake's
+/// own surface (#1238).
+///
+/// `durable_record` now renders `evidence_detail`, so this pins that the change
+/// of renderer did not turn "no observation" into text.
+#[tokio::test]
+async fn the_durable_record_appends_nothing_when_there_is_no_evidence() {
+    let home = temp_home("durable-none");
+    with_home_override_async(home.clone(), async {
+        let _iso = isolate(&home);
+        let agent_id = format!("spawned-{}", Uuid::new_v4());
+        let rig = Rig::new(&agent_id, true);
+
+        run_child_run(rig.manager.clone(), rig.created(FakeRunner::new(), None)).await;
+        let record = WorkStatus::read(&agent_id).expect("the record is still on disk");
+        assert!(
+            record
+                .finish
+                .as_ref()
+                .and_then(|f| f.evidence.as_ref())
+                .is_none(),
+            "the premise: this record carries no evidence at all"
+        );
+
+        let msg =
+            crate::brain::tools::subagent::completion_message("worker", &agent_id, Ok("done"));
+        let history = msg.history_text.as_deref().expect("a durable record");
+        for wording in ["evidence", "not observed", "changed:", "  commit "] {
+            assert!(
+                !history.contains(wording),
+                "no evidence on the record must add no wording (`{wording}`), \
+                 got:\n{history}"
+            );
+        }
+        assert!(
+            history.contains("🤖 sub-agent finished: worker"),
+            "the rest of the record is the record it always was:\n{history}"
+        );
+    })
+    .await;
+}
+
+/// An unobserved field is NAMED in the detail block (#1238), so a parent can
+/// tell "the tree was clean" from "git was never asked".
+///
+/// The bug this pins: `evidence_line` prints a clause only for a `Some`, so
+/// `tree_clean: None` and a tree that was never looked at rendered identically
+/// and the reader had no way to see what was NOT verified.
+#[test]
+fn evidence_detail_names_the_fields_that_were_not_observed() {
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+
+    // Git could not be asked about the tree: the summary cannot say either way,
+    // so the detail must say it could not.
+    let unobserved = ChildEvidence {
+        head_sha: Some(sha.to_string()),
+        tree_clean: None,
+        ..ChildEvidence::default()
+    };
+    let detail = evidence_detail(&unobserved);
+    assert!(
+        detail.contains("tree: not observed"),
+        "an unobserved tree must be named, or clean and unasked read the same:\n{detail}"
+    );
+    assert!(
+        !detail.contains("tree clean"),
+        "and it must never be described as clean:\n{detail}"
+    );
+
+    // Observed: the summary's own clause, and NO not-observed line.
+    let observed = ChildEvidence {
+        head_sha: Some(sha.to_string()),
+        tree_clean: Some(true),
+        ..ChildEvidence::default()
+    };
+    let detail = evidence_detail(&observed);
+    assert!(
+        detail.contains("tree clean"),
+        "an observed clean tree renders as the summary says:\n{detail}"
+    );
+    assert!(
+        !detail.contains("not observed"),
+        "nothing was unobserved here:\n{detail}"
+    );
+
+    // The head field, the same way round.
+    let no_head = ChildEvidence {
+        tree_clean: Some(false),
+        ..ChildEvidence::default()
+    };
+    let detail = evidence_detail(&no_head);
+    assert!(
+        detail.contains("head: not observed"),
+        "a sha git could not read must be named too:\n{detail}"
+    );
+    assert!(
+        detail.contains("tree dirty"),
+        "and the field that WAS observed keeps its summary clause:\n{detail}"
+    );
+
+    // The summary itself is untouched: the wake's first line and `status`'s
+    // first line are the same line, so a not-observed clause must not reach it.
+    let line = crate::brain::tools::subagent::spawn::evidence_line(&unobserved);
+    assert_eq!(
+        line,
+        format!("evidence: head {}\n", &sha[..8]),
+        "evidence_line's summary shape is unchanged (#1238)"
+    );
+    assert!(
+        !line.contains("not observed"),
+        "the terse summary stays terse"
+    );
+}
+
+/// Absent evidence renders as the empty string, so `push_str` cannot change a
+/// byte — the constraint `status_appends_nothing_when_the_record_carries_no_evidence`
+/// pins on the `status` side, stated directly for the detail renderer (#1238).
+#[test]
+fn evidence_detail_of_absent_evidence_is_empty() {
+    assert_eq!(
+        evidence_detail(&ChildEvidence::default()),
+        "",
+        "an `evidence: none` line, or a lone `tree: not observed`, would dress a \
+         gap up as a fact"
+    );
+}
