@@ -1267,8 +1267,9 @@ pub(crate) fn push_known_paths(prompt: &mut String) {
          forwarded in a chat channel land here; best-effort store, aged files may be pruned)\n\
          Which PROFILE am I? The profile note above states it; manage profiles with \
          `opencrabs profile list` or relaunch with `-p <name>`. \
-         What PROJECT is this session? Your working directory (Runtime Info above) is the \
-         active project context — confirm with `pwd`; persistent project files live under \
+         What PROJECT is this session? The `[Working directory: …]` marker on each turn's \
+         user message is the live value (and every bash result opens with `cwd=`) — confirm \
+         with `pwd`; persistent project files live under \
          {home}/projects/. When the user asks about \"the project\", resolve it from the \
          working directory, not from memory. \
          When the user asks to check logs, read today's file at \

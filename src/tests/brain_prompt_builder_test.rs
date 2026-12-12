@@ -546,7 +546,15 @@ fn test_build_prompt_with_runtime_info() {
 
     assert!(prompt.contains("claude-sonnet-4-20250514"));
     assert!(prompt.contains("anthropic"));
-    assert!(prompt.contains("/home/user/project"));
+    // The live cwd is deliberately NOT rendered: it moves on every `/cd` and
+    // this block sits inside the provider's cached prefix, so interpolating it
+    // bought one cache break per move. The MECHANISM stays; the value rides the
+    // message tail and every bash result header (`prompt_cwd_out_of_prefix_test`).
+    assert!(
+        !prompt.contains("/home/user/project"),
+        "the live cwd must not be interpolated into the cached prefix"
+    );
+    assert!(prompt.contains("Working directory is per-session and mutable"));
 }
 
 #[test]
