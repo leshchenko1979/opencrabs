@@ -22,7 +22,7 @@ async fn hidden_dir_needs_include_hidden_and_says_so() {
     // Target lives under a HIDDEN dir (mirrors ~/.opencrabs/projects/...).
     let nested = root.join(".opencrabs/projects");
     std::fs::create_dir_all(&nested).expect("mkdir");
-    std::fs::write(nested.join("BRAIN_CONSTITUTION.md"), b"# constitution").expect("write");
+    std::fs::write(nested.join("NESTED_DOC.md"), b"# constitution").expect("write");
 
     // A symlink loop that would hang a symlink-following walk forever.
     std::os::unix::fs::symlink(root, root.join("loop")).expect("symlink");
@@ -40,7 +40,7 @@ async fn hidden_dir_needs_include_hidden_and_says_so() {
 
     let hidden_out = hidden.output;
     assert!(
-        !hidden_out.contains("BRAIN_CONSTITUTION.md"),
+        !hidden_out.contains("NESTED_DOC.md"),
         "the dot-dir must be pruned by default, got: {hidden_out}"
     );
     assert!(
@@ -62,7 +62,7 @@ async fn hidden_dir_needs_include_hidden_and_says_so() {
 
     let found_out = found.output;
     assert!(
-        found_out.contains("BRAIN_CONSTITUTION.md"),
+        found_out.contains("NESTED_DOC.md"),
         "include_hidden must reach the target under a hidden (.opencrabs) dir, \
          and the walk must survive the symlink loop — got: {found_out}"
     );

@@ -92,9 +92,8 @@ The docs and the landing at [opencrabs.com](https://opencrabs.com) are available
 - [OpenCrabs Overview](src/docs/start/OPENCRABS.md)
 
 ### Reference
-- [Ontology](src/docs/reference/ONTOLOGY.md) — shared vocabulary: one concept = one name (SSOT)
+- [Ontology](src/docs/reference/ONTOLOGY.md) — shared vocabulary (one concept = one name) and the request anatomy: channels, pinned vs volatile, cache regimes
 - [Architecture](src/docs/reference/ARCHITECTURE_2026_04_14.md)
-- [Brain Constitution](src/docs/reference/BRAIN_CONSTITUTION.md)
 - [Adding New Providers](src/docs/reference/ADDING_NEW_PROVIDERS.md)
 - [Plan JSON Specification](src/docs/reference/plans/plan-json-spec.md)
 - [Dynamic Workflows Guide](src/docs/reference/DYNAMIC_WORKFLOWS.md) — orchestrate agents with scripts: fan-out, pipelines, structured outputs, checkpointing
@@ -693,7 +692,7 @@ OpenCrabs's behavior lives in plain-markdown **brain files** in `~/.opencrabs/`.
 
 **Generic vs. personal.** The generic files (SOUL/AGENTS/CODE/TOOLS/SECURITY/BOOT) ship as the same templates for everyone (you then customize them); `USER.md` and `MEMORY.md` accumulate per user and stay private. Each file declares its scope in a `> **Owns:**` header at the top, and the discipline is simple: **one kind of content per file, never duplicated across files** — copies drift and go stale. (`HEARTBEAT.md` is a small periodic-task checklist, empty by default.)
 
-> **Deep dive:** for the full directive lifecycle (how directives flow from human/RSI through storage to system prompt), see the [Brain Constitution](src/docs/reference/BRAIN_CONSTITUTION.md).
+> **Deep dive:** for which channel carries which directive and why some prompt blocks are pinned while others are volatile, see the [Ontology's request anatomy](src/docs/reference/ONTOLOGY.md#request-anatomy).
 
 ### Project Directive Files — Auto-Discovery
 

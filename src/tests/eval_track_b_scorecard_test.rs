@@ -1,4 +1,4 @@
-//! The Track B scorecard leg: 60 positive + 15 negative queries over the
+//! The Track B scorecard leg: 59 positive + 15 negative queries over the
 //! committed reference corpus, scored at k=10 by the SHIPPED retrieval (#890
 //! step 3).
 //!
@@ -44,13 +44,13 @@ fn report() -> RecallReport {
     crate::eval::recall::committed_report(K)
 }
 
-/// The dataset is the shape the plan specifies: 60 positives + 15 negatives,
+/// The dataset is the shape the plan specifies: 59 positives + 15 negatives,
 /// scored at k=10. A shrink here would lift every average by dropping the hard
 /// cases, and no other assertion in the suite would see it.
 #[test]
 fn the_dataset_carries_60_positives_and_15_negatives() {
     let r = report();
-    assert_eq!(r.positives(), 60, "60 positive queries");
+    assert_eq!(r.positives(), 59, "59 positive queries");
     assert_eq!(r.negatives, 15, "15 negative queries");
     assert_eq!(r.k, K, "scored at k={K}");
 }
@@ -70,7 +70,7 @@ fn the_scorecard_publishes_recall_mrr_ndcg_and_fpr() {
         );
     }
     assert!(
-        rendered.contains("60 positive queries"),
+        rendered.contains("59 positive queries"),
         "the scorecard must state the positive count it was scored over\n{rendered}"
     );
     assert!(

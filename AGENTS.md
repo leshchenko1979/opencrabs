@@ -4,10 +4,9 @@ Directive file for AI coding agents working in this repo (and a fast index for h
 
 ## Read first
 
-1. **[Ontology](src/docs/reference/ONTOLOGY.md)** — the project's shared vocabulary (SSOT: one concept = one name). Use these exact terms in code, docs, issues, and PRs. New terms go through the ontology.
-2. [Brain Constitution](src/docs/reference/BRAIN_CONSTITUTION.md) — canonical reference for brain files, directives, prompt assembly (AS IS policy).
-3. [CONTRIBUTING.md](CONTRIBUTING.md) — PR requirements and CI gates.
-4. [TESTING.md](TESTING.md) — test conventions and the test battery.
+1. **[Ontology](src/docs/reference/ONTOLOGY.md)** — the project's shared vocabulary (SSOT: one concept = one name) and the request anatomy: the four channels, the pinned/volatile split, the cache regimes. Use these exact terms in code, docs, issues, and PRs. New terms go through the ontology.
+2. [CONTRIBUTING.md](CONTRIBUTING.md) — PR requirements and CI gates.
+3. [TESTING.md](TESTING.md) — test conventions and the test battery.
 
 ## Project layout (map to ontology terms)
 

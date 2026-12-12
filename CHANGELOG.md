@@ -2306,7 +2306,7 @@ housekeeping. Run `git log v0.3.83..v0.5.0 --no-merges` for the full list.
 
 ### 🗑️ Removed
 
-- **`opencli` built-in skill** (#536): dropped the skill whose `SKILL.md` advertised 25+ `opencli-rs` dynamic tools (`hn_top`, `twitter_trending`, `google_news`, and others) that require a separate `opencli-rs` binary and a daemon on port 19825. Nothing shipped or provisioned that binary, so on a stock build the skill loaded a doc describing tools that were never registered. Usage history confirms zero successful executions of any opencli-rs tool. Removed the `BUILTIN_SKILLS` registration, the template directory, and the README and BRAIN_CONSTITUTION references.
+- **`opencli` built-in skill** (#536): dropped the skill whose `SKILL.md` advertised 25+ `opencli-rs` dynamic tools (`hn_top`, `twitter_trending`, `google_news`, and others) that require a separate `opencli-rs` binary and a daemon on port 19825. Nothing shipped or provisioned that binary, so on a stock build the skill loaded a doc describing tools that were never registered. Usage history confirms zero successful executions of any opencli-rs tool. Removed the `BUILTIN_SKILLS` registration, the template directory, and the README and Brain Constitution references.
 
 ### ✨ Features
 
@@ -3096,7 +3096,7 @@ Patch release: restores the Xiaomi keyless collab proxy for the final day of the
 
 ### 📖 Documentation
 
-- `da130901` Brain Constitution added to `src/docs/reference/BRAIN_CONSTITUTION.md`
+- `da130901` Brain Constitution added to the reference docs (retired 2026-12-12; its vocabulary now lives in `src/docs/reference/ONTOLOGY.md`)
 - `eb6378d0` Brain Constitution hyperlink in README + project structure updated
 
 ### 🧹 Miscellaneous

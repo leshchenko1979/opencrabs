@@ -9,7 +9,7 @@
 //!
 //! 1. The guard WORKS — a query that quotes its target is rejected, and a
 //!    scenario-phrased query is accepted.
-//! 2. The committed dataset PASSES it — every one of the 60 positives, checked
+//! 2. The committed dataset PASSES it — every one of the 59 positives, checked
 //!    against the section it labels, plus every negative checked against the
 //!    whole corpus (a negative that overlaps a section is not absent, it is a
 //!    mislabelled positive).
@@ -112,7 +112,7 @@ fn no_committed_query_quotes_its_own_label() {
         }
     }
 
-    assert_eq!(positives, 60, "the dataset carries 60 positive queries");
+    assert_eq!(positives, 59, "the dataset carries 59 positive queries");
     assert!(
         offenders.is_empty(),
         "{} query/queries quote their own target:\n{}",
@@ -165,11 +165,11 @@ fn no_negative_overlaps_any_section() {
 #[test]
 fn the_dataset_is_the_committed_shape() {
     let ds = dataset();
-    assert_eq!(ds.cases.len(), 75, "60 positives + 15 negatives");
+    assert_eq!(ds.cases.len(), 74, "59 positives + 15 negatives");
     assert_eq!(
         ds.cases.iter().filter(|c| !c.is_negative()).count(),
-        60,
-        "the dataset carries 60 positive queries"
+        59,
+        "the dataset carries 59 positive queries"
     );
     assert_eq!(
         ds.cases.iter().filter(|c| c.is_negative()).count(),

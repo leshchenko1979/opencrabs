@@ -88,25 +88,19 @@
     {
       "query": "what is the official vocabulary for the brain concepts",
       "relevant": [
-        "reference/BRAIN_CONSTITUTION \u00b7 1. Glossary"
+        "reference/ONTOLOGY \u00b7 Core concepts"
       ]
     },
     {
       "query": "which files count as directives and where does each one come from",
       "relevant": [
-        "reference/BRAIN_CONSTITUTION \u00b7 2. Directive Sources \u2014 AS IS"
-      ]
-    },
-    {
-      "query": "what is known to be broken in the directive system today",
-      "relevant": [
-        "reference/BRAIN_CONSTITUTION \u00b7 4. Known Gaps (AS IS)"
+        "reference/ONTOLOGY \u00b7 Core concepts"
       ]
     },
     {
       "query": "how are brain files maintained and reviewed over time",
       "relevant": [
-        "reference/BRAIN_CONSTITUTION \u00b7 6. Maintenance Process"
+        "reference/ONTOLOGY \u00b7 Maintenance"
       ]
     },
     {

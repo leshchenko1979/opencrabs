@@ -76,7 +76,7 @@ fn the_shipped_leg_reproduces_the_current_scorecard() {
         report.aggregate.mrr,
         expected
     );
-    assert_eq!(report.positives(), 60, "60 positive queries");
+    assert_eq!(report.positives(), 59, "59 positive queries");
     assert_eq!(report.negatives, 15, "15 negative queries");
 }
 
@@ -182,7 +182,7 @@ fn the_shipped_threshold_starves_most_positives_into_silence() {
         }
     }
 
-    assert_eq!(positives, 60, "60 positives in the committed dataset");
+    assert_eq!(positives, 59, "59 positives in the committed dataset");
     // 52 of 60 when this file was written; 46 after the heading boost. The
     // improvement is real and nowhere near sufficient, which is the point: the
     // floor is a PRODUCTION context budget on a 293-section corpus, and the

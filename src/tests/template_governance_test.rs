@@ -314,8 +314,9 @@ fn memory_index_excludes_dead_files() {
 
 // ── dead brain files are not promised by user-facing docs (#991) ─────────────
 
-/// Files that were removed from the brain-file set. See the Removed Files
-/// ledger in `src/docs/reference/BRAIN_CONSTITUTION.md`.
+/// Files that were removed from the brain-file set. This constant IS the ledger
+/// of those removals — the reference doc that once recorded them is retired, so
+/// the list that the test enforces is the only copy that can drift from reality.
 const DEAD_BRAIN_FILES: &[&str] = &["IDENTITY.md", "VOICE.md", "BOOTSTRAP.md"];
 
 /// User-facing docs must not promise a brain file that no longer exists.
@@ -326,17 +327,13 @@ const DEAD_BRAIN_FILES: &[&str] = &["IDENTITY.md", "VOICE.md", "BOOTSTRAP.md"];
 /// in the workspace tree, so a workspace built by following the docs carried a
 /// file no code path reads, and anything written into it was silently inert.
 ///
-/// `BRAIN_CONSTITUTION.md` is deliberately excluded: it is the ledger that
-/// records these deletions, so naming them is its job. CHANGELOG is excluded
-/// for the same reason, it is history.
+/// CHANGELOG is excluded: it is history, and a changelog line recording that a
+/// file once existed is not a doc promising that it exists now.
 #[test]
 fn user_facing_docs_do_not_reference_dead_brain_files() {
     let mut checked = 0;
     for path in ["README.md", "src/docs/start", TEMPLATE_DIR] {
         for file in markdown_files(Path::new(path)) {
-            if file.ends_with("BRAIN_CONSTITUTION.md") {
-                continue;
-            }
             let content = fs::read_to_string(&file).expect("doc reads");
             for dead in DEAD_BRAIN_FILES {
                 assert!(
