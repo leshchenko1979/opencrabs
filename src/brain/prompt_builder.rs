@@ -74,6 +74,7 @@ pub(crate) const CONTEXTUAL_BRAIN_FILES: &[(&str, &str)] = &[
 /// paragraph could not be measured, attributed to an incident, or removed on its
 /// own — every change was a diff against one opaque blob. It is now a table of
 /// named sections; `BRAIN_PREAMBLE` is the same bytes assembled from them.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct PreambleSection {
     /// Stable identifier. Tests address sections by this name.
     pub name: &'static str,
@@ -96,6 +97,12 @@ macro_rules! preamble_sections {
         $(, ($name:literal, $body:literal))*
         $(,)?
     ) => {
+        // The section table is read by the guards in `src/tests/`
+        // (`preamble_sections_test.rs`); production only needs the assembled
+        // `BRAIN_PREAMBLE`. Allow the unused-in-release warning rather than
+        // hiding the table behind `cfg(test)`, so a future non-test consumer
+        // does not have to move it back out.
+        #[cfg_attr(not(test), allow(dead_code))]
         pub(crate) const PREAMBLE_SECTIONS: &[PreambleSection] = &[
             PreambleSection { name: $name0, body: $body0 },
             $(PreambleSection { name: $name, body: $body }),*

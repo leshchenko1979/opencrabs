@@ -279,6 +279,15 @@ fn assembled_preamble_matches_the_post_shrink_literal() {
         BRAIN_PREAMBLE.len(),
         PRE_SHRINK_WHOLE_BYTES
     );
+
+    // The whole-blob transition, not just the length: if the bytes had merely
+    // been reordered to hit a smaller size, this would still pass, but a
+    // reversion to the pre-shrink literal cannot.
+    assert_ne!(
+        sha256_hex(BRAIN_PREAMBLE.as_bytes()),
+        PRE_SHRINK_WHOLE_SHA256,
+        "the preamble is byte-identical to the pre-shrink literal — the shrink did not land"
+    );
 }
 
 /// Every section 9b was NOT allowed to touch still hashes to its pre-shrink
