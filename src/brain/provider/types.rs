@@ -202,6 +202,38 @@ impl LLMRequest {
         self
     }
 
+    /// The one constructor for a request that belongs to a session.
+    ///
+    /// Every request this agent sends carries the same three pieces of session
+    /// identity, and each was stamped by hand at the call site. Ten of the
+    /// twelve sites sit in `run_tool_loop_inner` — the retry, compaction-retry
+    /// and fallback blocks that rebuild the request mid-turn — and every one of
+    /// them had to remember all three fields. That is a shape with no reason to
+    /// be repeated: the working directory is what proxy-aware providers forward
+    /// and what a `cd` mutates, the session id is what CLI providers isolate a
+    /// conversation with (`--session-id`), and the allowance is bounded by this
+    /// session's own context window.
+    ///
+    /// Why it exists: twelve call sites carried this same three-field stamp by
+    /// hand, ten of them inside `run_tool_loop_inner`'s retry / compaction-retry
+    /// / fallback blocks. Measured at `b814c08bb`, every one of them did stamp
+    /// all three fields correctly, so this is a de-duplication, not a bug fix:
+    /// what it removes is the chance that the NEXT rebuild block forgets the
+    /// pair, which is a silent failure — a retry that resolves paths against no
+    /// directory rather than an error anyone would notice.
+    pub fn for_session(
+        model: impl Into<String>,
+        messages: Vec<Message>,
+        session_id: Uuid,
+        working_directory: &std::path::Path,
+        max_tokens: u32,
+    ) -> Self {
+        let mut request = Self::new(model, messages).with_max_tokens(max_tokens);
+        request.working_directory = Some(working_directory.to_string_lossy().to_string());
+        request.session_id = Some(session_id);
+        request
+    }
+
     /// Turn provider-side reasoning off for this request (#778).
     ///
     /// For a request whose output IS the payload — the compaction

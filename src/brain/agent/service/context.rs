@@ -1246,17 +1246,18 @@ impl AgentService {
         // that used to be welded on (the cwd, the recently-accessed paths) now
         // rides the message tail, so this string changes only when a brain file
         // or the session's model/provider actually changes.
-        let request = LLMRequest::new(model_name.clone(), context.messages.clone())
-            .with_max_tokens(self.request_max_tokens_for_session(session_id));
+        let request = LLMRequest::for_session(
+            model_name.clone(),
+            context.messages.clone(),
+            session_id,
+            &working_directory,
+            self.request_max_tokens_for_session(session_id),
+        );
 
-        let mut request = match context.system_brain.clone() {
+        let request = match context.system_brain.clone() {
             Some(system) => request.with_system(system),
             None => request,
         };
-
-        // Pass working directory so proxy-aware providers can forward it
-        request.working_directory = Some(working_directory.to_string_lossy().to_string());
-        request.session_id = Some(session_id);
 
         Ok((model_name, request, message_service, session_service))
     }
@@ -3037,12 +3038,15 @@ impl AgentService {
         // its way through all 5500 tokens returns no document at all. Measured
         // 2026-10-15: 42 `MaxTokens` stops in one day, 8 of them empty. The
         // summariser formats; it has nothing to reason about.
-        let mut request = LLMRequest::new(effective_model, summary_messages)
-            .with_max_tokens(max_output_tokens)
-            .with_reasoning_disabled()
-            .with_system(prompts.system_prompt().to_string());
-        request.working_directory = Some(working_directory.to_string_lossy().to_string());
-        request.session_id = Some(session_id);
+        let request = LLMRequest::for_session(
+            effective_model,
+            summary_messages,
+            session_id,
+            &working_directory,
+            max_output_tokens,
+        )
+        .with_reasoning_disabled()
+        .with_system(prompts.system_prompt().to_string());
 
         // The summariser's output never reaches a UI: the stream is folded
         // into one response inside `compaction_attempt`, no progress callback

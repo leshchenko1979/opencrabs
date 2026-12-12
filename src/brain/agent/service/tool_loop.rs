@@ -1715,6 +1715,13 @@ impl AgentService {
             // Capture the old title to preserve channel prefix
             let old_title = session.title.clone().unwrap_or_default();
             tokio::spawn(async move {
+                // Deliberately `new`, not `for_session`: this is a one-shot
+                // provider call that never enters the agent loop. It carries no
+                // tools and no system brain, and its output is a title string,
+                // so the session identity the constructor exists to preserve
+                // (cwd for proxy-aware providers, session id for CLI
+                // providers' `--session-id`) buys nothing here — the title
+                // request is not a conversation turn.
                 let title_request = LLMRequest::new(
                     title_model,
                     vec![Message::user(format!(
@@ -2861,14 +2868,13 @@ impl AgentService {
             }
 
             // Build LLM request with tools if available
-            let mut request = LLMRequest::new(model_name.clone(), context.messages.clone())
-                .with_max_tokens(self.request_max_tokens_for_session(session_id));
-            request.working_directory = Some(
-                self.get_working_directory_for_session(session_id)
-                    .to_string_lossy()
-                    .to_string(),
+            let mut request = LLMRequest::for_session(
+                model_name.clone(),
+                context.messages.clone(),
+                session_id,
+                &self.get_working_directory_for_session(session_id),
+                self.request_max_tokens_for_session(session_id),
             );
-            request.session_id = Some(session_id);
 
             if let Some(system) = &context.system_brain {
                 request = request.with_system(system.clone());
@@ -3031,15 +3037,13 @@ impl AgentService {
                             },
                         );
                     }
-                    let mut retry_req =
-                        LLMRequest::new(model_name.clone(), context.messages.clone())
-                            .with_max_tokens(self.request_max_tokens_for_session(session_id));
-                    retry_req.working_directory = Some(
-                        self.get_working_directory_for_session(session_id)
-                            .to_string_lossy()
-                            .to_string(),
+                    let mut retry_req = LLMRequest::for_session(
+                        model_name.clone(),
+                        context.messages.clone(),
+                        session_id,
+                        &self.get_working_directory_for_session(session_id),
+                        self.request_max_tokens_for_session(session_id),
                     );
-                    retry_req.session_id = Some(session_id);
                     if let Some(system) = &context.system_brain {
                         retry_req = retry_req.with_system(system.clone());
                     }
@@ -3140,15 +3144,13 @@ impl AgentService {
                     }
 
                     // Rebuild request with compacted context
-                    let mut retry_req =
-                        LLMRequest::new(model_name.clone(), context.messages.clone())
-                            .with_max_tokens(self.request_max_tokens_for_session(session_id));
-                    retry_req.working_directory = Some(
-                        self.get_working_directory_for_session(session_id)
-                            .to_string_lossy()
-                            .to_string(),
+                    let mut retry_req = LLMRequest::for_session(
+                        model_name.clone(),
+                        context.messages.clone(),
+                        session_id,
+                        &self.get_working_directory_for_session(session_id),
+                        self.request_max_tokens_for_session(session_id),
                     );
-                    retry_req.session_id = Some(session_id);
                     if let Some(system) = &context.system_brain {
                         retry_req = retry_req.with_system(system.clone());
                     }
@@ -3415,15 +3417,13 @@ impl AgentService {
                             );
                         }
 
-                        let mut fb_req =
-                            LLMRequest::new(fb_model.clone(), context.messages.clone())
-                                .with_max_tokens(self.request_max_tokens_for_session(session_id));
-                        fb_req.working_directory = Some(
-                            self.get_working_directory_for_session(session_id)
-                                .to_string_lossy()
-                                .to_string(),
+                        let mut fb_req = LLMRequest::for_session(
+                            fb_model.clone(),
+                            context.messages.clone(),
+                            session_id,
+                            &self.get_working_directory_for_session(session_id),
+                            self.request_max_tokens_for_session(session_id),
                         );
-                        fb_req.session_id = Some(session_id);
                         if let Some(system) = &context.system_brain {
                             fb_req = fb_req.with_system(system.clone());
                         }
@@ -3666,15 +3666,13 @@ impl AgentService {
                         }
 
                         // Rebuild request
-                        let mut retry_req =
-                            LLMRequest::new(model_name.clone(), context.messages.clone())
-                                .with_max_tokens(self.request_max_tokens_for_session(session_id));
-                        retry_req.working_directory = Some(
-                            self.get_working_directory_for_session(session_id)
-                                .to_string_lossy()
-                                .to_string(),
+                        let mut retry_req = LLMRequest::for_session(
+                            model_name.clone(),
+                            context.messages.clone(),
+                            session_id,
+                            &self.get_working_directory_for_session(session_id),
+                            self.request_max_tokens_for_session(session_id),
                         );
-                        retry_req.session_id = Some(session_id);
                         if let Some(system) = &context.system_brain {
                             retry_req = retry_req.with_system(system.clone());
                         }
@@ -3867,17 +3865,13 @@ impl AgentService {
                                 );
                             }
 
-                            let mut fb_req =
-                                LLMRequest::new(fb_model.clone(), context.messages.clone())
-                                    .with_max_tokens(
-                                        self.request_max_tokens_for_session(session_id),
-                                    );
-                            fb_req.working_directory = Some(
-                                self.get_working_directory_for_session(session_id)
-                                    .to_string_lossy()
-                                    .to_string(),
+                            let mut fb_req = LLMRequest::for_session(
+                                fb_model.clone(),
+                                context.messages.clone(),
+                                session_id,
+                                &self.get_working_directory_for_session(session_id),
+                                self.request_max_tokens_for_session(session_id),
                             );
-                            fb_req.session_id = Some(session_id);
                             if let Some(system) = &context.system_brain {
                                 fb_req = fb_req.with_system(system.clone());
                             }
@@ -4112,15 +4106,13 @@ impl AgentService {
                             return Err(AgentError::Cancelled);
                         }
 
-                        let mut retry_req =
-                            LLMRequest::new(model_name.clone(), context.messages.clone())
-                                .with_max_tokens(self.request_max_tokens_for_session(session_id));
-                        retry_req.working_directory = Some(
-                            self.get_working_directory_for_session(session_id)
-                                .to_string_lossy()
-                                .to_string(),
+                        let mut retry_req = LLMRequest::for_session(
+                            model_name.clone(),
+                            context.messages.clone(),
+                            session_id,
+                            &self.get_working_directory_for_session(session_id),
+                            self.request_max_tokens_for_session(session_id),
                         );
-                        retry_req.session_id = Some(session_id);
                         if let Some(system) = &context.system_brain {
                             retry_req = retry_req.with_system(system.clone());
                         }
@@ -4257,17 +4249,13 @@ impl AgentService {
                                 );
                             }
 
-                            let mut fb_req =
-                                LLMRequest::new(fb_model.clone(), context.messages.clone())
-                                    .with_max_tokens(
-                                        self.request_max_tokens_for_session(session_id),
-                                    );
-                            fb_req.working_directory = Some(
-                                self.get_working_directory_for_session(session_id)
-                                    .to_string_lossy()
-                                    .to_string(),
+                            let mut fb_req = LLMRequest::for_session(
+                                fb_model.clone(),
+                                context.messages.clone(),
+                                session_id,
+                                &self.get_working_directory_for_session(session_id),
+                                self.request_max_tokens_for_session(session_id),
                             );
-                            fb_req.session_id = Some(session_id);
                             if let Some(system) = &context.system_brain {
                                 fb_req = fb_req.with_system(system.clone());
                             }
@@ -4488,15 +4476,13 @@ impl AgentService {
                             );
                         }
 
-                        let mut fb_req =
-                            LLMRequest::new(fb_model.clone(), context.messages.clone())
-                                .with_max_tokens(self.request_max_tokens_for_session(session_id));
-                        fb_req.working_directory = Some(
-                            self.get_working_directory_for_session(session_id)
-                                .to_string_lossy()
-                                .to_string(),
+                        let mut fb_req = LLMRequest::for_session(
+                            fb_model.clone(),
+                            context.messages.clone(),
+                            session_id,
+                            &self.get_working_directory_for_session(session_id),
+                            self.request_max_tokens_for_session(session_id),
                         );
-                        fb_req.session_id = Some(session_id);
                         if let Some(system) = &context.system_brain {
                             fb_req = fb_req.with_system(system.clone());
                         }
@@ -6602,17 +6588,13 @@ impl AgentService {
                             let mut fb_attempt: u32 = 0;
                             loop {
                                 fb_attempt += 1;
-                                let mut fb_req =
-                                    LLMRequest::new(fb_model.clone(), fb_messages.clone())
-                                        .with_max_tokens(
-                                            self.request_max_tokens_for_session(session_id),
-                                        );
-                                fb_req.working_directory = Some(
-                                    self.get_working_directory_for_session(session_id)
-                                        .to_string_lossy()
-                                        .to_string(),
+                                let mut fb_req = LLMRequest::for_session(
+                                    fb_model.clone(),
+                                    fb_messages.clone(),
+                                    session_id,
+                                    &self.get_working_directory_for_session(session_id),
+                                    self.request_max_tokens_for_session(session_id),
                                 );
-                                fb_req.session_id = Some(session_id);
                                 if let Some(system) = &context.system_brain {
                                     fb_req = fb_req.with_system(system.clone());
                                 }
