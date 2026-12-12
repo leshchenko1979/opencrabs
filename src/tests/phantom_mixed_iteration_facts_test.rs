@@ -249,7 +249,7 @@ fn the_correction_honours_the_structured_report_carve_out() {
         .split_once("if let Some(violation) = mixed_fact_verdict")
         .expect("correction block not found");
     let (block, _) = rest
-        .split_once("context.add_message(Message::user(nudge));")
+        .split_once("context.add_scaffolding(Scaffolding::nudge(nudge));")
         .expect("correction block never injects its nudge");
     assert!(
         block.contains("violation.structured_report"),
