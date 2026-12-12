@@ -891,8 +891,19 @@ mod status_tool {
         assert!(result.is_err());
     }
 
+    /// #965: an id that belongs to no one is an ANSWER, not a tool failure.
+    ///
+    /// This is the branch the measurement actually landed on. `status` carried
+    /// a 13.5% error rate (33 of 245 calls over 7 days) and a `status` call on a
+    /// nonexistent id was recorded `error` at 11:47:33 on 2026-12-12 — a
+    /// truthful reply to a question, binned as a failure, which is what made
+    /// the rate meaningless and hid the real failures inside it.
+    ///
+    /// Kills the mutant that reverts it to `ToolResult::error`: the text must
+    /// still be carried (it is how the caller self-corrects), and the call must
+    /// no longer count as a failure.
     #[tokio::test]
-    async fn status_nonexistent_returns_error() {
+    async fn status_on_an_unknown_id_is_an_answer_not_a_failure() {
         let mgr = Arc::new(SubAgentManager::new());
         let tool = StatusTool::new(mgr);
         let ctx = test_context();
@@ -901,13 +912,62 @@ mod status_tool {
             .execute(json!({"agent_id": "ghost"}), &ctx)
             .await
             .unwrap();
-        assert!(!result.success);
+
         assert!(
-            result
-                .error
-                .as_ref()
-                .unwrap()
-                .contains("No sub-agent found")
+            result.success,
+            "asking about an id that does not exist is a successful read that \
+             returns 'nothing there', not a tool failure (#965): {:?}",
+            result.error
+        );
+        assert!(
+            result.error.is_none(),
+            "no error slot may be populated on a truthful answer: {:?}",
+            result.error
+        );
+        // The explanation survives the conversion — it is the whole value of
+        // the reply, and a success with an empty body would be worse than the
+        // error it replaced.
+        assert!(
+            result.output.contains("No sub-agent found"),
+            "the answer must say the id did not resolve, got: {}",
+            result.output
+        );
+        assert!(
+            result.output.contains("spawn_agent"),
+            "and must point at the way forward, got: {}",
+            result.output
+        );
+    }
+
+    /// #965: the second non-resolving arm — an id that RESOLVED but has no
+    /// record behind it — is also an answer.
+    ///
+    /// Reachable only through a race (the id resolves from the roster, then the
+    /// record is gone before it is read), so it is pinned as source rather than
+    /// driven: a behavioural test would have to fabricate the interleaving, and
+    /// what actually regresses is somebody flipping this back to `error`.
+    #[test]
+    fn status_answers_instead_of_failing_when_a_resolved_id_has_no_record() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src/brain/tools/subagent_host/status.rs");
+        let src = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+
+        assert!(
+            src.contains("let Some(view) = self.manager.resolve(&agent_id, context.session_id)"),
+            "the unresolved-record arm must still exist to be pinned (#965)"
+        );
+        assert!(
+            !src.contains("no agent {agent_id} belongs to this session"),
+            "that arm must no longer be recorded as a failure (#965)"
+        );
+        // And the genuine failures in the same file are untouched: a malformed
+        // argument is still a `ToolError`, and the ledger/store read is not
+        // silently swallowed.
+        assert!(
+            src.contains(r#"ok_or_else(|| ToolError::InvalidInput("'agent_id' is required""#),
+            "a malformed call is still a hard error — only the informational arm \
+             moved (#965)"
         );
     }
 

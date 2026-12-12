@@ -106,6 +106,33 @@ pub(crate) fn paths(agent_id: &str) -> (String, PathBuf) {
     )
 }
 
+/// The spawn receipt's `Worktree:` line (#965).
+///
+/// A parent plans a fan-out against a FILESYSTEM, and a child that got a
+/// private checkout is not in the parent's directory — so the receipt has to
+/// name the tree the child works in, or the parent plans against files its
+/// child will never touch.
+///
+/// It equally has to name the absence. `None` is a normal outcome (outside a
+/// repository, or when git refuses), not an omission: a parent that reads
+/// silence cannot tell "isolated" from "unstated", and parallelising two
+/// children into the one shared directory is exactly the collision the
+/// checkout exists to prevent.
+///
+/// Both values are read off the HANDLE, which `create` built from [`paths`] —
+/// the one definition. A second `format!("subagent/{agent_id}")` here would
+/// name a branch git never made the moment either definition changed.
+pub(crate) fn receipt_line(tree: Option<&SubagentWorktree>, parent_dir: &Path) -> String {
+    match tree {
+        Some(w) => format!("Worktree: {} at {}", w.branch, w.path.display()),
+        None => format!(
+            "Worktree: none (no private checkout — not a git repo, or git refused) — the \
+             child shares {} with you, so do not run two children on the same files here",
+            parent_dir.display()
+        ),
+    }
+}
+
 /// Cut a private tree for `agent_id`, or `None` to keep using `parent_dir`.
 ///
 /// `None` is a normal outcome, not a failure: outside a repository, or when

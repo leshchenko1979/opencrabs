@@ -199,6 +199,135 @@ fn a_returned_tree_is_not_mentioned_at_all() {
     });
 }
 
+/// #965: the `Worktree:` line a parent reads back in the spawn result.
+///
+/// The defect was SILENCE, not a wrong value. A parent plans a fan-out against
+/// a filesystem, and a child that got a private checkout is not in the parent's
+/// directory — so the receipt has to name the tree, or say outright that there
+/// is none and the child shares the parent's. Both arms are asserted, because
+/// `None` is the case that must be STATED rather than omitted.
+mod spawn_receipt {
+    use super::{TempDir, create, in_isolated_home, repo};
+    use crate::brain::tools::subagent::worktree::{paths, receipt_line};
+
+    /// The `Some` arm: branch AND path, read off the handle `create` returned.
+    #[test]
+    fn a_child_with_a_checkout_is_named_by_branch_and_path() {
+        in_isolated_home(|| {
+            let parent = repo();
+            let wt = create(parent.path(), "5555dddd").expect("worktree in a real repo");
+
+            let line = receipt_line(Some(&wt), parent.path());
+
+            assert!(
+                line.starts_with("Worktree: "),
+                "the line must lead with its label, got: {line}"
+            );
+            assert!(
+                line.contains(&wt.branch),
+                "the branch must be named so the parent can merge it: {line}"
+            );
+            assert!(
+                line.contains(&wt.path.display().to_string()),
+                "the path must be named so the parent can open it: {line}"
+            );
+            assert_eq!(
+                line,
+                format!("Worktree: {} at {}", wt.branch, wt.path.display()),
+                "exactly branch-at-path, so a parent can read it without parsing prose"
+            );
+
+            // One definition of both values (`paths`). A second `format!` that
+            // drifted would fail here rather than quietly naming a tree git
+            // never made.
+            let (branch, path) = paths("5555dddd");
+            assert_eq!(wt.branch, branch, "the branch has ONE definition");
+            assert_eq!(wt.path, path, "the path has ONE definition");
+
+            wt.cleanup();
+        });
+    }
+
+    /// The `None` arm: the parent's directory, NAMED, plus the hazard.
+    ///
+    /// A silent omission is the whole defect, so the assertion is on the
+    /// content of the sentence — not merely that a line exists.
+    #[test]
+    fn a_child_sharing_the_parent_tree_says_so_and_names_the_directory() {
+        let parent = std::path::Path::new("/srv/project");
+
+        let line = receipt_line(None, parent);
+
+        assert!(
+            line.starts_with("Worktree: none"),
+            "the absence must be stated, not omitted, got: {line}"
+        );
+        assert!(
+            line.contains("/srv/project"),
+            "the shared directory must be NAMED — it is where the child works: {line}"
+        );
+        assert!(
+            line.contains("do not run two children on the same files"),
+            "and the parallelisation hazard must be spelled out: {line}"
+        );
+    }
+
+    /// `None` is not hypothetical: it is exactly what a spawn outside a
+    /// repository produces. Driven through `create`, so the arm a real non-repo
+    /// spawn takes is the arm under test.
+    #[test]
+    fn a_non_repo_spawn_receipt_names_the_shared_directory() {
+        let dir = TempDir::new().expect("tempdir");
+
+        let tree = create(dir.path(), "9999eeee");
+
+        assert!(
+            tree.is_none(),
+            "a directory that is not a repository yields no checkout"
+        );
+        let line = receipt_line(tree.as_ref(), dir.path());
+        assert!(
+            line.contains(&dir.path().display().to_string()),
+            "with no tree the receipt still names where the child works: {line}"
+        );
+    }
+
+    /// The line is WIRED INTO the receipt, between `Brain:` and `Talk to it:`,
+    /// and the two fields `plan_card` parses stay first and second.
+    ///
+    /// Pinned as source because the format string is inline in the tool body —
+    /// the same technique `subagent_comm_harmony_test` uses for the ack. The
+    /// order matters twice: `plan_card.rs` splits on `with id: ` to find the
+    /// child id, so the ack must lead and `Session:` follow it; and #965 asks
+    /// for the worktree beside `Brain:`.
+    #[test]
+    fn the_receipt_places_the_worktree_line_after_brain_and_before_the_verbs() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src/brain/tools/subagent_host/spawn.rs");
+        let src = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+
+        assert!(
+            src.contains(
+                r#""Spawned sub-agent '{}' with id: {}\nSession: {}\nAccess: {}\nBrain: {}\n{}\n"#
+            ),
+            "the receipt must keep the ack and `Session:` first and second, and \
+             interpolate the worktree line immediately after `Brain:` (#965, #155)"
+        );
+        assert!(
+            src.contains("worktree_line,"),
+            "the new slot must be fed from `worktree::receipt_line`, not a second \
+             format string that could drift (#965)"
+        );
+        let brain = src.find("Brain: {}\\n{}").expect("the Brain slot");
+        let talk = src.find("Talk to it:").expect("the verbs sentence");
+        assert!(
+            brain < talk,
+            "the worktree line must render above `Talk to it:` (#965)"
+        );
+    }
+}
+
 /// The isolation `in_isolated_home` provides, asserted rather than assumed.
 ///
 /// Nothing in the eight tests above would notice losing it: they hand `create()`

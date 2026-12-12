@@ -115,10 +115,23 @@ impl Tool for StatusTool {
 
         // Same generous resolver as `tell`: exact id, unique id prefix, or
         // unique label, scoped to the caller's own children (#191).
+        //
+        // A non-resolving id is an ANSWER here, not a failure (#965). This is
+        // the branch the measurement actually landed on: 33 of 245 `status`
+        // calls in 7 days were recorded `error`, and a `status` call on a
+        // nonexistent id was one of them at 11:47:33 on 2026-12-12. The
+        // message is `unknown_agent_message`, which exists to be READ and acted
+        // on — it lists the caller's own active ids and labels so the next call
+        // can self-correct. Recording that as a tool error made the error rate
+        // on this tool meaningless and hid real failures inside it.
+        //
+        // `tell` keeps its own `error` for the same text: there, the caller
+        // asked for an ACTION that cannot be performed, which is a refusal.
+        // `status` only asked a question.
         let agent_id = match resolve_agent_id(&self.manager, raw_agent_id, context.session_id) {
             Some(id) => id,
             None => {
-                return Ok(ToolResult::error(unknown_agent_message(
+                return Ok(ToolResult::success(unknown_agent_message(
                     &self.manager,
                     raw_agent_id,
                     context.session_id,
@@ -152,10 +165,23 @@ impl Tool for StatusTool {
             }
         }
 
+        // The id resolved (so it names something the caller spawned, now or
+        // before a restart) but no record can be produced behind it. That is an
+        // ANSWER, not a tool failure (#965): the caller asked a question and got
+        // the true reply. Binning it as `error` is why `status` read as a
+        // 13.5%-failing tool (33 of 245 calls over 7 days) when it was in fact
+        // answering.
+        //
+        // Only the informational arms moved. A genuine failure — malformed
+        // arguments, an unreadable store — still returns `error`.
         let Some(view) = self.manager.resolve(&agent_id, context.session_id) else {
-            return Ok(ToolResult::error(format!(
-                "no agent {agent_id} belongs to this session (after a restart an \
-                 agent is reachable only by its full id)"
+            return Ok(ToolResult::success(format!(
+                "No record for agent {agent_id} in this session. The id resolved to a \
+                 child you spawned, but there is no live entry and no readable status \
+                 record behind it — after a restart an agent is reachable only by its \
+                 full id, and a finished child's record is swept once its retention \
+                 window (7 days by default) has passed. Nothing failed: there is simply \
+                 nothing to report. Spawn a new child if the work still needs doing."
             )));
         };
 

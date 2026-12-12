@@ -669,6 +669,15 @@ impl Tool for SpawnAgentTool {
                 .unwrap_or_else(|| context.working_dir()),
         );
 
+        // #965: what the PARENT is told about this child's filesystem. A parent
+        // plans against a directory, and a child that got a private checkout is
+        // not in the parent's — so the receipt names the branch and path, or
+        // says outright that the child shares the parent's tree. Rendered from
+        // the handle BEFORE it is moved into `ChildLaunch`, and from
+        // `worktree::receipt_line`'s single definition rather than a second
+        // `format!` that could name a tree git never made.
+        let worktree_line = worktree::receipt_line(worktree.as_ref(), &context.working_dir());
+
         // Everything below this line is the RUNTIME's job (#1111): the durable
         // status record, roster registration before the task starts, the
         // prompt → wait → prompt loop, and the single settle on every exit.
@@ -701,7 +710,7 @@ impl Tool for SpawnAgentTool {
         .map_err(ToolError::Execution)?;
 
         Ok(ToolResult::success(format!(
-            "Spawned sub-agent '{}' with id: {}\nSession: {}\nAccess: {}\nBrain: {}\n\
+            "Spawned sub-agent '{}' with id: {}\nSession: {}\nAccess: {}\nBrain: {}\n{}\n\
              Talk to it: `tell {}` steers a running child, answers one parked mid-round, \
              or starts a finished one again with your text; `status {}` reads its record \
              without waiting; it wakes you with its result when it finishes, so there is \
@@ -715,6 +724,7 @@ impl Tool for SpawnAgentTool {
                 "full (minus recursive/dangerous tools)"
             },
             brain::brain_status_label(include_brain),
+            worktree_line,
             agent_id,
             agent_id,
             prompt,

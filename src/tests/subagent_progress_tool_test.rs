@@ -190,19 +190,26 @@ async fn a_parent_cannot_read_another_sessions_agent() {
         .execute(json!({"agent_id": "someone-elses"}), &ctx)
         .await
         .expect("the call itself succeeds; the ANSWER is the refusal");
+    // #965: a non-resolving id is an ANSWER, not a tool failure — `status` only
+    // asked a question, so a truthful reply is a success. What must NOT happen
+    // is the foreign id resolving, and that is what this asserts: the reply is
+    // the scoped not-found listing, carrying none of the other chat's data.
     assert!(
-        !result.success,
-        "a foreign agent id must not resolve, got: {}",
-        result.output
+        result.success,
+        "a read that answers truthfully is a success, got: {:?}",
+        result.error
     );
     assert!(
         result
-            .error
-            .as_deref()
-            .unwrap_or_default()
+            .output
             .contains("No sub-agent found with id or label"),
-        "the refusal must say the id did not resolve IN THIS SCOPE, got: {:?}",
-        result.error
+        "the answer must say the id did not resolve IN THIS SCOPE, got: {}",
+        result.output
+    );
+    assert!(
+        !result.output.contains("stranger"),
+        "and must not leak the foreign child's label: {}",
+        result.output
     );
 }
 
