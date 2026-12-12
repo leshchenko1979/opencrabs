@@ -207,13 +207,12 @@ impl ChannelFactory {
         .await
         .with_system_brain(self.shared_brain.clone())
         // Live brain rebuild (#213): channel agents pick up brain-file
-        // edits on their next turn. Channels use the core brain; the
-        // lazy-tools suffix mirrors the startup assembly. Seeded from
-        // `shared_brain` so nothing is re-read until a file changes.
+        // edits on their next turn. The lazy-tools suffix mirrors the startup
+        // assembly. Seeded from `shared_brain` so nothing is re-read until a
+        // file changes.
         .with_brain_rebuild(
             crate::brain::prompt_builder::BrainLoader::new(self.brain_path.clone()),
             self.runtime_info.get().cloned(),
-            true,
             config.agent.lazy_tools,
         )
         .with_working_directory(self.working_directory.clone())

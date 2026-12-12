@@ -11,7 +11,7 @@
 //! `src/docs/reference/ONTOLOGY.md` §Request anatomy — the SSOT. This block
 //! states only what the code below implements, in the order it implements it.
 //!
-//! `build_core_brain` (`:515`) — the ONE assembler, every surface:
+//! `build_core_brain` — the ONE assembler, every surface:
 //!
 //! | # | Block | Source | Volatility |
 //! |---|---|---|---|
@@ -62,26 +62,6 @@ pub(crate) const CONTEXTUAL_BRAIN_FILES: &[(&str, &str)] = &[
     ("MEMORY.md", "long-term memory"),
     ("BOOT.md", "startup config"),
     ("HEARTBEAT.md", "heartbeat config"),
-];
-
-/// All brain files in assembly order — kept for `build_system_brain` (full mode).
-/// SOUL.md intentionally excluded — injected after these files, before AGENTS.md.
-/// AGENTS.md intentionally excluded — injected after SOUL.md (owns the brain-file
-/// routing model); both are static and precede the volatile sections (#890).
-/// TOOLS.md and CODE.md excluded — they're contextual now.
-/// MEMORY.md is deliberately NOT here (#995). It is the one brain file with no
-/// bound on its size: it is append-only and grows for as long as the agent is
-/// used. Inlining it put the entire file in the system prompt of every
-/// full-mode session, roughly 25k tokens on a mature workspace, whether or not
-/// a single line of it was relevant. Every other surface already treated it as
-/// contextual, so full mode was the odd one out. It now reaches all surfaces
-/// the same way: per-turn recall, plus `load_brain_file` and `index_search`
-/// on demand.
-const BRAIN_FILES: &[(&str, &str)] = &[
-    ("USER.md", "user"),
-    ("SECURITY.md", "security"),
-    ("BOOT.md", "boot"),
-    ("HEARTBEAT.md", "heartbeat"),
 ];
 
 /// Brain preamble — always present regardless of workspace contents.
@@ -436,96 +416,15 @@ impl BrainLoader {
         Some(res.content)
     }
 
-    /// Build the full system brain from workspace files + brain preamble.
+    /// Build the system brain from workspace files + brain preamble.
     ///
-    /// Assembly order — STATIC FIRST, VOLATILE LAST (#890). The system prompt is
-    /// sent as ONE string (#693), so a provider's prefix cache survives only up
-    /// to the first byte that changed. Every section that can change on its own
-    /// schedule must therefore sit AFTER every section that does not:
-    ///
-    /// 1. Brain preamble (hardcoded, always present)
-    /// 2. USER.md — who the human is
-    /// 3. SECURITY.md — security policies
-    /// 4. BOOT/HEARTBEAT — startup config
-    /// 5. SOUL.md — personality, tone
-    /// 6. AGENTS.md — workspace governance + hard rules + brain-file routing
-    /// 7. Project directive files — per working directory
-    /// 8. Commands & skills awareness index — changes when a skill is added
-    /// 9. Runtime info — model, provider, cwd, OS, current date (LAST)
-    ///
-    /// Before #890 the runtime block, the directive index and the skills index
-    /// all sat BEFORE SOUL.md and AGENTS.md (~33.5 KB of static text), so
-    /// adding one skill re-wrote the entire cached prefix plus the conversation,
-    /// and the UTC date rollover did the same every midnight.
-    pub fn build_system_brain(
-        &self,
-        runtime_info: Option<&RuntimeInfo>,
-        can_spawn_agent: bool,
-    ) -> String {
-        let mut prompt = String::with_capacity(8192);
-
-        // 1. Brain preamble — always present, plus the delegation tail when
-        //    this session actually holds `spawn_agent` (see
-        //    `PARENT_AGENT_PREAMBLE`).
-        push_preamble(&mut prompt, can_spawn_agent);
-
-        // 2-4. Brain workspace files (skip missing ones silently)
-        for (filename, label) in BRAIN_FILES {
-            if let Some(content) = self.load_file(filename) {
-                let trimmed = content.trim();
-                if !trimmed.is_empty() {
-                    prompt.push_str(&format!(
-                        "--- {} ({}) ---\n{}\n\n",
-                        filename, label, trimmed
-                    ));
-                }
-            }
-        }
-
-        // 7. SOUL.md — personality, tone. STATIC, so it stays in the cached
-        //    prefix ahead of AGENTS.md.
-        if let Some(content) = self.load_file("SOUL.md") {
-            let trimmed = content.trim();
-            if !trimmed.is_empty() {
-                prompt.push_str(&format!("--- SOUL.md (personality) ---\n{}\n\n", trimmed));
-            }
-        }
-
-        // 8. AGENTS.md — workspace governance + the enforced hard rules +
-        //    brain-file ownership/routing model. Also static: it rides in the
-        //    cached prefix, and only a brain-file edit re-writes from here on.
-        if let Some(content) = self.load_file("AGENTS.md") {
-            let trimmed = content.trim();
-            if !trimmed.is_empty() {
-                prompt.push_str(&format!(
-                    "--- AGENTS.md (workspace governance + enforced hard rules) ---\n{}\n\n",
-                    trimmed
-                ));
-            }
-        }
-
-        // 9. Project directive files — scan the working directory for directive
-        // files (AGENTS.md, CLAUDE.md, .cursorrules, etc.) and list them so the
-        // agent knows to read them when working in this project. VOLATILE: it
-        // changes with the project, so it sits after the static brain.
-        let wd = runtime_info.and_then(|info| info.working_directory.as_deref());
-        self.push_project_directives(&mut prompt, wd);
-
-        // 10. Available commands & skills (awareness layer — see the method).
-        //     VOLATILE: adding one skill rewrites only this tail.
-        self.push_commands_and_skills(&mut prompt);
-
-        // 11. Runtime info LAST (shared with build_core_brain; #671). It carries
-        //     the per-session model/provider and the UTC date, which rolls every
-        //     midnight — placing it last means the rollover costs the tail instead
-        //     of everything after it. The cwd is deliberately absent (see
-        //     `push_runtime_info`).
-        push_runtime_info(&mut prompt, runtime_info);
-
-        prompt
-    }
-
-    /// Build a lean "core" system brain: only USER.md is injected early.
+    /// This is the ONLY assembler. There used to be a second, full-mode one,
+    /// which additionally inlined SECURITY.md, BOOT.md and HEARTBEAT.md — reached
+    /// only by headless one-shot CLI runs and by tests. The owner retired the
+    /// core/non-core split on 2026-12-12: one assembler, and the retained brain is
+    /// `BRAIN_PREAMBLE` + `USER.md` + `SOUL.md` + `AGENTS.md` on every surface.
+    /// The three files it drops reach every surface the same way now, through the
+    /// on-demand index below and `load_brain_file`.
     ///
     /// SOUL.md and AGENTS.md are injected immediately after the core files and
     /// are STATIC, so they ride in the provider's cached prefix. Everything
@@ -578,7 +477,7 @@ impl BrainLoader {
             .collect();
 
         // Discover user-created .md files not in the hardcoded list so the
-        // agent knows the full brain layout (any custom files the user added).
+        // agent knows the whole brain layout (any custom files the user added).
         let mut known: std::collections::HashSet<String> = CORE_BRAIN_FILES
             .iter()
             .chain(CONTEXTUAL_BRAIN_FILES.iter())
@@ -711,8 +610,8 @@ impl BrainLoader {
         //     only this tail, not the ~33 KB of brain text above it.
         self.push_commands_and_skills(&mut prompt);
 
-        // 4. Runtime info LAST (#890; shared with build_system_brain, #671). It
-        //    carries the per-session model/provider/cwd and the UTC date, which
+        // 4. Runtime info LAST (#890; #671). It carries the per-session
+        //    model/provider and the UTC date, which
         //    rolls every midnight — last means that rollover costs the tail
         //    instead of everything after it.
         push_runtime_info(&mut prompt, runtime_info);
@@ -810,8 +709,8 @@ impl BrainLoader {
 ///
 /// The block is IN the system prompt and therefore inside whatever prefix the
 /// provider caches — there is no second, uncached copy (#658's split was removed
-/// for the reason `LLMRequest::with_system` states). Shared by both render sites
-/// and by the tests that locate the block, so a rename cannot drift.
+/// for the reason `LLMRequest::with_system` states). One home, used by the
+/// assembler and by the tests that locate the block, so a rename cannot drift.
 pub const RUNTIME_INFO_HEADER: &str = "--- Runtime Info ---";
 
 /// Strip the FOLLOW-UP SUGGESTIONS paragraph from a rendered brain (#129,
@@ -1022,9 +921,9 @@ pub fn override_runtime_model_provider(brain: &str, model: &str, provider: &str)
 
 /// Render the Runtime Info block: model / provider, the working-directory
 /// MECHANISM (never its live value), the home anchor and expansion rule,
-/// OpenCrabs version, OS, current date, known paths, and compiled features. Shared by both `build_system_brain` and `build_core_brain` so they
+/// OpenCrabs version, OS, current date, known paths, and compiled features. Rendered by `build_core_brain` so every surface
 /// can't drift and BOTH surface compiled features + known paths — the headless
-/// `build_system_brain` path used to omit them (#671).
+/// the headless one-shot path used to omit them (#671).
 ///
 /// Everything here is inside the system prompt, so the per-session values (model,
 /// provider, date) sit in the cached prefix and moving any of them breaks the

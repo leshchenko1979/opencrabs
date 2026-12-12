@@ -374,7 +374,7 @@ fn volatile_sections_follow_the_static_brain_and_runtime_info_is_last() {
         provider: Some("test-provider".to_string()),
         working_directory: Some(proj.to_string_lossy().to_string()),
     };
-    let brain = loader(&dir).build_system_brain(Some(&info), true);
+    let brain = loader(&dir).build_core_brain(Some(&info), true);
 
     // Every section header, in render order. A section header is a line that
     // opens with "--- " and closes with "---" (the preamble carries none).
@@ -435,85 +435,68 @@ fn test_skills_section_absent_from_core_brain() {
     );
 }
 
-#[test]
-fn test_skills_section_absent_from_full_brain() {
-    let dir = TempDir::new().unwrap();
-    let brain = loader(&dir).build_system_brain(None, true);
-    assert!(
-        !brain.contains("--- Available Skills ---"),
-        "skills section must NOT appear in full brain (moved to on-demand via TOOLS.md pointer)"
-    );
-}
+// ── the single assembler: SECURITY/BOOT/HEARTBEAT are on-demand only ──────────
 
-// ── full brain still works (backwards compat) ─────────────────────────────────
-
+/// Owner ruling 2026-12-12 retired the core/non-core split: there is ONE
+/// assembler, and the retained brain is preamble + USER + SOUL + AGENTS.
+/// SECURITY.md, BOOT.md and HEARTBEAT.md used to be inlined by the full-mode
+/// assembler, which only headless one-shot CLI runs and tests reached. They are
+/// now contextual on every surface — listed in the index, loaded on demand.
 #[test]
-fn test_full_brain_injects_bounded_files_but_never_memory() {
+fn test_security_boot_heartbeat_are_never_inlined_but_stay_indexed() {
     let dir = TempDir::new().unwrap();
     write(&dir, "SOUL.md", "core soul");
     write(&dir, "USER.md", "Name: Alice");
-    write(&dir, "SECURITY.md", "no exfiltration");
+    write(&dir, "AGENTS.md", "workspace rules");
+    write(&dir, "SECURITY.md", "SECURITY_POLICY_TEXT");
+    write(&dir, "BOOT.md", "BOOT_STARTUP_TEXT");
+    write(&dir, "HEARTBEAT.md", "HEARTBEAT_TEXT");
     write(&dir, "MEMORY.md", "long term memory content");
-    let brain = loader(&dir).build_system_brain(None, true);
+
+    let brain = loader(&dir).build_core_brain(None, true);
+
+    // The retained four ARE inline.
     assert!(
-        brain.contains("Name: Alice"),
-        "full brain must include USER.md"
+        brain.contains("You are OpenCrabs"),
+        "preamble must be inline"
     );
+    assert!(brain.contains("Name: Alice"), "USER.md must be inline");
+    assert!(brain.contains("core soul"), "SOUL.md must be inline");
     assert!(
-        brain.contains("no exfiltration"),
-        "full brain must include SECURITY.md"
+        brain.contains("workspace rules"),
+        "AGENTS.md must be inline — it owns the enforced hard rules"
     );
-    // MEMORY.md is the one brain file with no bound on its size: append-only
-    // and growing for as long as the agent is used. Inlining it meant a mature
-    // workspace carried the whole file (~99 KB, roughly 25k tokens) in every
-    // full-mode system prompt regardless of relevance, while every other
-    // surface already treated it as contextual (#995). It now reaches all
-    // surfaces the same way: per-turn recall plus the on-demand tools.
-    assert!(
-        !brain.contains("long term memory content"),
-        "full brain must NOT inline MEMORY.md, it is unbounded and contextual"
-    );
+
+    // The three the ruling drops are NOT, in any form.
+    for (needle, file) in [
+        ("SECURITY_POLICY_TEXT", "SECURITY.md"),
+        ("BOOT_STARTUP_TEXT", "BOOT.md"),
+        ("HEARTBEAT_TEXT", "HEARTBEAT.md"),
+        ("long term memory content", "MEMORY.md"),
+    ] {
+        assert!(
+            !brain.contains(needle),
+            "{file} must NOT be inlined — it is contextual on every surface"
+        );
+    }
+
+    // But each one is still discoverable: the index names the file so the
+    // agent knows it exists and can `load_brain_file` it.
+    for file in ["SECURITY.md", "BOOT.md", "HEARTBEAT.md", "MEMORY.md"] {
+        assert!(
+            brain.contains(file),
+            "{file} must still be listed in the Available Context Files index"
+        );
+    }
 }
 
-// ── core vs full comparison ───────────────────────────────────────────────────
-
-/// Demonstrates the token saving: the core brain must be strictly smaller
-/// than the full brain when contextual files are populated.
-#[test]
-fn test_core_brain_is_smaller_than_full_brain_when_contextual_files_exist() {
-    let dir = TempDir::new().unwrap();
-    write(&dir, "SOUL.md", "I am a crab.");
-    write(&dir, "USER.md", "Name: Alice\n".repeat(100).as_str()); // 1 200 chars
-    write(&dir, "MEMORY.md", "project notes\n".repeat(200).as_str()); // 2 800 chars
-    write(&dir, "AGENTS.md", "workspace rules\n".repeat(50).as_str());
-    // SECURITY.md and BOOT.md carry the difference now that MEMORY.md is
-    // contextual on every surface (#995). Without them full and core inline
-    // the same set and the comparison stops exercising anything.
-    write(
-        &dir,
-        "SECURITY.md",
-        "no exfiltration\n".repeat(100).as_str(),
-    );
-    write(&dir, "BOOT.md", "startup steps\n".repeat(100).as_str());
-
-    let core_len = loader(&dir).build_core_brain(None, true).len();
-    let full_len = loader(&dir).build_system_brain(None, true).len();
-
-    assert!(
-        core_len < full_len,
-        "core brain ({} bytes) must be smaller than full brain ({} bytes)",
-        core_len,
-        full_len
-    );
-}
-
-// ── build_system_brain regression tests (recovered from #248) ────────────────
+// ── assembler regression tests (recovered from #248) ────────────────────────
 
 #[test]
 fn test_build_prompt_no_files() {
     let dir = TempDir::new().unwrap();
     let loader = BrainLoader::new(dir.path().to_path_buf());
-    let prompt = loader.build_system_brain(None, true);
+    let prompt = loader.build_core_brain(None, true);
 
     // Should contain brain preamble even with no brain files
     assert!(prompt.contains("You are OpenCrabs"));
@@ -526,7 +509,7 @@ fn test_build_prompt_with_soul() {
     std::fs::write(dir.path().join("SOUL.md"), "I am a helpful crab.").unwrap();
 
     let loader = BrainLoader::new(dir.path().to_path_buf());
-    let prompt = loader.build_system_brain(None, true);
+    let prompt = loader.build_core_brain(None, true);
 
     assert!(prompt.contains("You are OpenCrabs"));
     assert!(prompt.contains("I am a helpful crab."));
@@ -542,7 +525,7 @@ fn test_build_prompt_with_runtime_info() {
         provider: Some("anthropic".to_string()),
         working_directory: Some("/home/user/project".to_string()),
     };
-    let prompt = loader.build_system_brain(Some(&info), true);
+    let prompt = loader.build_core_brain(Some(&info), true);
 
     assert!(prompt.contains("claude-sonnet-4-20250514"));
     assert!(prompt.contains("anthropic"));
@@ -563,7 +546,7 @@ fn test_skips_empty_files() {
     std::fs::write(dir.path().join("SOUL.md"), "  \n  ").unwrap();
 
     let loader = BrainLoader::new(dir.path().to_path_buf());
-    let prompt = loader.build_system_brain(None, true);
+    let prompt = loader.build_core_brain(None, true);
 
     // Should NOT contain SOUL.md section header for empty content
     // (the filename may appear in BRAIN_PREAMBLE tool docs, so check for the section format)
@@ -735,53 +718,45 @@ fn preamble_advertises_run_code_but_not_execute_code() {
 }
 
 // ── capability-gated parent preamble ─────────────────────────────────────────
-// The delegation tail is owed only to a session that holds `spawn_agent`. Both
-// builders take the flag, so both must gate identically — a gate added to one
-// and forgotten on the other would leave the leak half-closed.
+// The delegation tail is owed only to a session that holds `spawn_agent`, and
+// the gate is read from the tool REGISTRY rather than guessed. A gate that
+// leaked would tell a child to spawn — the one mistake that is not recoverable.
 
 #[test]
 fn parent_preamble_is_absent_without_the_capability() {
     let dir = TempDir::new().unwrap();
-    for brain in [
-        loader(&dir).build_core_brain(None, false),
-        loader(&dir).build_system_brain(None, false),
-    ] {
-        assert!(
-            !brain.contains("Sub-agents ride the same rails"),
-            "a session without spawn_agent must not be told about the sub-agent roster"
-        );
-        assert!(
-            !brain.contains("never a longer timeout"),
-            "a session without spawn_agent must not be told to delegate long work"
-        );
-        // The universal LARGE FILES block still rides: a child writes files too.
-        assert!(
-            brain.contains("LARGE FILES ARE WRITTEN IN PARTS"),
-            "the file-splitting block is universal and must survive the gate"
-        );
-    }
+    let brain = loader(&dir).build_core_brain(None, false);
+    assert!(
+        !brain.contains("Sub-agents ride the same rails"),
+        "a session without spawn_agent must not be told about the sub-agent roster"
+    );
+    assert!(
+        !brain.contains("never a longer timeout"),
+        "a session without spawn_agent must not be told to delegate long work"
+    );
+    // The universal LARGE FILES block still rides: a child writes files too.
+    assert!(
+        brain.contains("LARGE FILES ARE WRITTEN IN PARTS"),
+        "the file-splitting block is universal and must survive the gate"
+    );
 }
 
 #[test]
 fn parent_preamble_is_present_with_the_capability() {
     let dir = TempDir::new().unwrap();
-    for brain in [
-        loader(&dir).build_core_brain(None, true),
-        loader(&dir).build_system_brain(None, true),
-    ] {
-        assert!(
-            brain.contains("Sub-agents ride the same rails"),
-            "a session holding spawn_agent is owed the sub-agent roster"
-        );
-        assert!(
-            brain.contains("never a longer timeout"),
-            "a session holding spawn_agent is owed the delegation rule"
-        );
-        assert!(
-            brain.contains("LARGE FILES ARE WRITTEN IN PARTS"),
-            "the universal block is unaffected by the gate"
-        );
-    }
+    let brain = loader(&dir).build_core_brain(None, true);
+    assert!(
+        brain.contains("Sub-agents ride the same rails"),
+        "a session holding spawn_agent is owed the sub-agent roster"
+    );
+    assert!(
+        brain.contains("never a longer timeout"),
+        "a session holding spawn_agent is owed the delegation rule"
+    );
+    assert!(
+        brain.contains("LARGE FILES ARE WRITTEN IN PARTS"),
+        "the universal block is unaffected by the gate"
+    );
 }
 
 #[test]

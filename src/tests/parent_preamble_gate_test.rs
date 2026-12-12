@@ -90,12 +90,7 @@ async fn service(dir: &TempDir) -> AgentService {
     let context = ServiceContext::new(db.pool().clone());
     let svc = AgentService::new_for_test(Arc::new(MockProvider), context)
         .await
-        .with_brain_rebuild(
-            BrainLoader::new(dir.path().to_path_buf()),
-            None,
-            true,
-            false,
-        );
+        .with_brain_rebuild(BrainLoader::new(dir.path().to_path_buf()), None, false);
     // `new_for_test` carries no startup brain, so the seed is the empty string.
     // Make it stale before returning: otherwise the first `render()` returns
     // "" and a `!contains(TAIL)` assertion passes without the gate ever

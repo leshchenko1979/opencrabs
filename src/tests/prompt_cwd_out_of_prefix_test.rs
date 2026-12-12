@@ -44,7 +44,7 @@ fn the_system_prompt_is_byte_identical_across_working_directories() {
             working_directory: Some(collapse_home(dir)),
         };
         let loader = BrainLoader::new(brain_dir.path().to_path_buf());
-        loader.build_system_brain(Some(&info), true)
+        loader.build_core_brain(Some(&info), true)
     };
 
     let a = render(one.path());

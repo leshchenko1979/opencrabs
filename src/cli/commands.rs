@@ -804,7 +804,7 @@ pub(crate) async fn cmd_run(
     // The delegation tail follows the registry, not a guess: this one-shot
     // session holds `spawn_agent` iff the core registration above added it.
     let mut system_brain =
-        brain_loader.build_system_brain(Some(&runtime_info), tool_registry.has_tool("spawn_agent"));
+        brain_loader.build_core_brain(Some(&runtime_info), tool_registry.has_tool("spawn_agent"));
     if config.agent.lazy_tools {
         // Headless one-shot (#129): the roster drops the interactive-only
         // pair, matching the registry gate below.
@@ -941,7 +941,7 @@ pub(crate) async fn cmd_acp(config: &crate::config::Config, model: Option<String
         )),
     };
     let mut system_brain =
-        brain_loader.build_system_brain(Some(&runtime_info), tool_registry.has_tool("spawn_agent"));
+        brain_loader.build_core_brain(Some(&runtime_info), tool_registry.has_tool("spawn_agent"));
     if config.agent.lazy_tools {
         system_brain.push_str(&crate::brain::tools::catalog::tool_access_prompt(true));
     }
@@ -1176,7 +1176,7 @@ pub(crate) async fn cmd_agent_interactive(
     // Feedback/performance digest stays out of the LLM context — it's a
     // maintenance warning in ~/.opencrabs/rsi/digest.md, not conversation input.
     let mut system_brain =
-        brain_loader.build_system_brain(Some(&runtime_info), tool_registry.has_tool("spawn_agent"));
+        brain_loader.build_core_brain(Some(&runtime_info), tool_registry.has_tool("spawn_agent"));
     if config.agent.lazy_tools {
         system_brain.push_str(&crate::brain::tools::catalog::tool_access_prompt(false));
     }

@@ -1395,7 +1395,6 @@ async fn cmd_chat_inner(
             .with_brain_rebuild(
                 brain_loader.clone(),
                 Some(runtime_info.clone()),
-                true,
                 config.agent.lazy_tools,
             )
             .with_tool_registry(shared_tool_registry.clone())

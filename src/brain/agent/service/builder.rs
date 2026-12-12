@@ -58,8 +58,6 @@ pub(crate) struct RetainedSetEnforcement {
 struct BrainRebuildInner {
     loader: crate::brain::prompt_builder::BrainLoader,
     runtime_info: Option<crate::brain::prompt_builder::RuntimeInfo>,
-    /// `true` → `build_core_brain` (TUI/channels), `false` → `build_system_brain`.
-    core: bool,
     /// Append `LAZY_TOOLS_PROMPT` after the brain, matching startup assembly.
     lazy_tools: bool,
     /// Headless surface (#129): the lazy-tools roster filters out the
@@ -107,7 +105,6 @@ impl BrainRebuild {
     pub fn new(
         loader: crate::brain::prompt_builder::BrainLoader,
         runtime_info: Option<crate::brain::prompt_builder::RuntimeInfo>,
-        core: bool,
         lazy_tools: bool,
         seed: String,
         live_cwd: Option<Arc<std::sync::RwLock<std::path::PathBuf>>>,
@@ -124,7 +121,6 @@ impl BrainRebuild {
             inner: Arc::new(BrainRebuildInner {
                 loader,
                 runtime_info,
-                core,
                 lazy_tools,
                 headless: Arc::new(std::sync::atomic::AtomicBool::new(headless)),
                 // The registry has not been attached yet at construction
@@ -208,13 +204,9 @@ impl BrainRebuild {
         // delegation tail and the tool roster must not be able to disagree
         // within a single render.
         let can_spawn_agent = i.can_spawn_agent.load(std::sync::atomic::Ordering::SeqCst);
-        let mut brain = if i.core {
-            i.loader
-                .build_core_brain(runtime_info.as_ref(), can_spawn_agent)
-        } else {
-            i.loader
-                .build_system_brain(runtime_info.as_ref(), can_spawn_agent)
-        };
+        let mut brain = i
+            .loader
+            .build_core_brain(runtime_info.as_ref(), can_spawn_agent);
         if i.lazy_tools {
             brain.push_str(&crate::brain::tools::catalog::tool_access_prompt(
                 i.headless.load(std::sync::atomic::Ordering::SeqCst),
@@ -1229,14 +1221,12 @@ impl AgentService {
     /// Enable live brain rebuilding from disk (#213). Call AFTER
     /// `with_system_brain` — the already-assembled brain is used as the seed
     /// so the first turns return it verbatim (warm prompt cache) until a brain
-    /// file actually changes on disk. `core` picks `build_core_brain` (TUI /
-    /// channels) vs `build_system_brain`; `lazy_tools` re-appends the lazy-tools
+    /// file actually changes on disk. `lazy_tools` re-appends the lazy-tools
     /// prompt to match the startup assembly.
     pub fn with_brain_rebuild(
         mut self,
         loader: crate::brain::prompt_builder::BrainLoader,
         runtime_info: Option<crate::brain::prompt_builder::RuntimeInfo>,
-        core: bool,
         lazy_tools: bool,
     ) -> Self {
         let seed = self.default_system_brain.clone().unwrap_or_default();
@@ -1250,7 +1240,6 @@ impl AgentService {
         self.brain_rebuild = Some(BrainRebuild::new(
             loader,
             runtime_info,
-            core,
             lazy_tools,
             seed,
             live_cwd,

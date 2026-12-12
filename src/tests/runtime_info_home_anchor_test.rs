@@ -16,8 +16,8 @@
 //! was the loudest example — every `bash` call to a sister project
 //! failed with the wrong username.
 //!
-//! Both render paths (`build_system_brain` and `build_core_brain`) must
-//! emit the anchor lines so neither code path regresses again.
+//! The one assembler must emit the anchor lines so the regression cannot
+//! return through any surface.
 
 use crate::brain::prompt_builder::{BrainLoader, RuntimeInfo};
 use tempfile::TempDir;
@@ -39,10 +39,10 @@ fn runtime_info_with_collapsed_wd() -> RuntimeInfo {
 }
 
 #[test]
-fn full_brain_renders_home_anchor_when_wd_present() {
+fn the_assembler_renders_the_home_anchor() {
     let (_dir, loader) = loader();
     let info = runtime_info_with_collapsed_wd();
-    let prompt = loader.build_system_brain(Some(&info), true);
+    let prompt = loader.build_core_brain(Some(&info), true);
 
     // The live cwd is NOT rendered (step 5): it moves on every `/cd`, and this
     // block is inside the provider's cached prefix, so interpolating it bought a
@@ -72,10 +72,10 @@ fn full_brain_renders_home_anchor_when_wd_present() {
 }
 
 #[test]
-fn full_brain_renders_path_expansion_rule() {
+fn the_assembler_renders_the_path_expansion_rule() {
     let (_dir, loader) = loader();
     let info = runtime_info_with_collapsed_wd();
-    let prompt = loader.build_system_brain(Some(&info), true);
+    let prompt = loader.build_core_brain(Some(&info), true);
 
     // The actual rule the model needs to follow.
     assert!(
@@ -94,23 +94,6 @@ fn full_brain_renders_path_expansion_rule() {
 }
 
 #[test]
-fn core_brain_renders_home_anchor_when_wd_present() {
-    // build_core_brain is a separate render path used in lean prompts —
-    // it must include the same anchors or Telegram (which uses it
-    // sometimes via the agent service) regresses.
-    let (_dir, loader) = loader();
-    let info = runtime_info_with_collapsed_wd();
-    let prompt = loader.build_core_brain(Some(&info), true);
-
-    assert!(prompt.contains("Working directory is per-session and mutable"));
-    assert!(!prompt.contains("~/srv/rs/opencrabs"));
-    let home = dirs::home_dir().expect("home dir");
-    assert!(prompt.contains(&format!("Home: {}", home.display())));
-    assert!(prompt.contains("Path expansion:"));
-    assert!(prompt.contains("the shell expands `~` for you"));
-}
-
-#[test]
 fn anchors_render_without_a_working_directory() {
     // The anchors used to be gated on `working_directory.is_some()`, because
     // they were emitted directly under the rendered cwd line. That line is gone
@@ -124,7 +107,7 @@ fn anchors_render_without_a_working_directory() {
         provider: None,
         working_directory: None,
     };
-    let prompt = loader.build_system_brain(Some(&info), true);
+    let prompt = loader.build_core_brain(Some(&info), true);
 
     assert!(
         prompt.contains("Working directory is per-session and mutable"),
@@ -141,7 +124,7 @@ fn no_anchor_when_runtime_info_absent() {
     // When the caller passes None for runtime_info we shouldn't render
     // the section at all (let alone the anchor).
     let (_dir, loader) = loader();
-    let prompt = loader.build_system_brain(None, true);
+    let prompt = loader.build_core_brain(None, true);
 
     assert!(!prompt.contains("--- Runtime Info ---"));
     assert!(!prompt.contains("Home: "));
@@ -149,46 +132,36 @@ fn no_anchor_when_runtime_info_absent() {
 }
 
 /// Issue #183: the agent hallucinated its version because the system prompt
-/// carried no ground truth. Both Runtime Info render paths must now surface
-/// the compile-time `CARGO_PKG_VERSION` so a direct "what version are you?"
-/// is answerable without the /doctor workaround.
+/// carried no ground truth. The assembler must surface the compile-time
+/// `CARGO_PKG_VERSION` so a direct "what version are you?" is answerable
+/// without the /doctor workaround.
 #[test]
-fn both_render_paths_include_the_binary_version() {
+fn the_assembler_surfaces_the_binary_version() {
     let (_dir, loader) = loader();
     let info = runtime_info_with_collapsed_wd();
     let version = env!("CARGO_PKG_VERSION");
 
-    let system = loader.build_system_brain(Some(&info), true);
+    let prompt = loader.build_core_brain(Some(&info), true);
     assert!(
-        system.contains(&format!("OpenCrabs version: v{version}")),
-        "build_system_brain must surface the running binary's version (#183)"
-    );
-
-    let core = loader.build_core_brain(Some(&info), true);
-    assert!(
-        core.contains(&format!("OpenCrabs version: v{version}")),
-        "build_core_brain (lean prompt) must surface the version too (#183)"
+        prompt.contains(&format!("OpenCrabs version: v{version}")),
+        "the assembler must surface the running binary's version (#183)"
     );
 }
 
-/// build_system_brain (headless CLI path) used to omit compiled features that
-/// build_core_brain rendered, so headless agents couldn't tell which Cargo
-/// features are in the binary. Both builds share `push_runtime_info` now (#671).
+/// The headless CLI path used to omit compiled features that the interactive
+/// path rendered, so headless agents couldn't tell which Cargo features are in
+/// the binary. One assembler, one `push_runtime_info` (#671).
 #[test]
-fn both_render_paths_surface_compiled_features() {
+fn the_assembler_surfaces_compiled_features() {
     use crate::brain::prompt_builder::compiled_features;
     if compiled_features().is_empty() {
         return; // nothing compiled in (e.g. --no-default-features) — nothing to assert
     }
     let (_dir, loader) = loader();
     let info = runtime_info_with_collapsed_wd();
-    for brain in [
-        loader.build_system_brain(Some(&info), true),
-        loader.build_core_brain(Some(&info), true),
-    ] {
-        assert!(
-            brain.contains("Built-in features compiled into this binary"),
-            "both brain builds must surface compiled features (#671)"
-        );
-    }
+    let brain = loader.build_core_brain(Some(&info), true);
+    assert!(
+        brain.contains("Built-in features compiled into this binary"),
+        "the assembler must surface compiled features (#671)"
+    );
 }

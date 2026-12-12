@@ -50,28 +50,24 @@ fn contains_seconds_time(s: &str) -> bool {
 fn runtime_info_carries_date_only() {
     // #153: system prompt carries date-only. The block must render a YYYY-MM-DD
     // line without volatile time-of-day (seconds absent).
-    for brain in [
-        loader().1.build_system_brain(Some(&runtime_info()), true),
-        loader().1.build_core_brain(Some(&runtime_info()), true),
-    ] {
-        assert!(
-            brain.contains("Current date:"),
-            "expected date-only line, got:\n{}",
-            brain
-                .lines()
-                .filter(|l| l.contains("date") || l.contains("Runtime"))
-                .collect::<Vec<_>>()
-                .join("\n")
-        );
-        assert!(
-            !brain.contains("Current date & time:"),
-            "system prompt should not contain volatile time-of-day"
-        );
-        assert!(
-            !contains_seconds_time(&brain),
-            "system prompt must not include HH:MM:SS"
-        );
-    }
+    let brain = loader().1.build_core_brain(Some(&runtime_info()), true);
+    assert!(
+        brain.contains("Current date:"),
+        "expected date-only line, got:\n{}",
+        brain
+            .lines()
+            .filter(|l| l.contains("date") || l.contains("Runtime"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    assert!(
+        !brain.contains("Current date & time:"),
+        "system prompt should not contain volatile time-of-day"
+    );
+    assert!(
+        !contains_seconds_time(&brain),
+        "system prompt must not include HH:MM:SS"
+    );
 }
 
 #[test]
@@ -81,8 +77,8 @@ fn the_system_prompt_is_byte_stable_across_builds() {
     // the provider's cached prefix survives the turn. A volatile value anywhere
     // in the prompt shows up here as a diff rather than as a silent cache miss.
     let (_dir, loader) = loader();
-    let a = loader.build_system_brain(Some(&runtime_info()), true);
-    let b = loader.build_system_brain(Some(&runtime_info()), true);
+    let a = loader.build_core_brain(Some(&runtime_info()), true);
+    let b = loader.build_core_brain(Some(&runtime_info()), true);
     assert_eq!(
         a, b,
         "the system prompt must be byte-stable across builds on the same UTC day"

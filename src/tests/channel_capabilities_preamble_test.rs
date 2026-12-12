@@ -78,15 +78,9 @@ fn test_brain_loader_does_not_inject_channel_capabilities() {
     let temp_dir = TempDir::new().unwrap();
     let loader = BrainLoader::new(temp_dir.path().to_path_buf());
 
-    assert!(!has_telegram_channel_capabilities(
-        &loader.build_core_brain(None, true)
-    ));
-    assert!(!has_telegram_channel_capabilities(
-        &loader.build_system_brain(None, true)
-    ));
-    assert!(!has_channel_file_delivery(
-        &loader.build_core_brain(None, true)
-    ));
+    let brain = loader.build_core_brain(None, true);
+    assert!(!has_telegram_channel_capabilities(&brain));
+    assert!(!has_channel_file_delivery(&brain));
 }
 
 #[test]
