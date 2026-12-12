@@ -737,7 +737,7 @@ fn digest_message(
     crate::brain::agent::service::types::QueuedUserMessage::system(
         format!("[System: child watchdog] {body}"),
         format!(
-            "\u{1f50d} {n} unfinished child(ren), {m} run(s) · idle {idle}",
+            "\u{1f50d} {n} unfinished child(ren), {m} run(s) · turn ended {idle} ago",
             n = children.len(),
             m = runs.len()
         ),
@@ -1866,6 +1866,79 @@ mod tests {
             got[0].contains("NOTHING WAS STOPPED"),
             "the header must state that nothing was stopped:\n{}",
             got[0]
+        );
+    }
+
+    /// THE HEADER MUST NAME ITS SUBJECT (#1234).
+    ///
+    /// `idle` is the PARENT's turn age, but the header rendered it bare —
+    /// `… · idle 10m00s` — directly beside `N unfinished child(ren)`, which
+    /// reads as "the child has been idle 10 minutes". A reader spent a `status`
+    /// call disproving a hang the message never claimed: measured 2026-12-10,
+    /// five digests headed `idle 10m00s` while `status` on the same child read
+    /// 61 tool calls, last activity 8 seconds earlier.
+    ///
+    /// The body always named the subject ("Your turn in session … ended … ago");
+    /// only the header dropped it. This pins the header's subject so a later
+    /// wording change cannot silently restore the misleading shape.
+    ///
+    /// The recorder here keeps `display_text`, not `context_text` — the header
+    /// is the display tag, which is exactly why no existing test covered it.
+    #[test]
+    fn digest_header_names_the_turn_as_the_interval_s_owner() {
+        let _guard = super::super::restart_recovery::test_guard();
+        isolate("digest_header_subject");
+        let parent = Uuid::new_v4();
+
+        let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        let cb: crate::brain::agent::service::MessageEnqueueCallback = Arc::new(
+            move |_id: Uuid, msg: crate::brain::agent::service::QueuedUserMessage| {
+                if let Ok(mut v) = sink.lock() {
+                    v.push(msg.display_text);
+                }
+            },
+        );
+        crate::brain::agent::service::session_routes::register_session_route(parent, cb);
+        crate::brain::agent::service::session_routes::register_turn_probe(
+            parent,
+            Arc::new(|| false),
+        );
+
+        let m = Arc::new(SubAgentManager::new());
+        let mut child = SubAgent::new("hdr1", "builder", Uuid::new_v4(), parent);
+        child.spawned_at = Utc::now() - chrono::Duration::seconds(900);
+        m.insert(child);
+        let roster = roster(std::slice::from_ref(&m));
+
+        let mut st = State::default();
+        let now = Utc::now();
+        digest_pass(&mut st, &roster, &[], now, 600, 600);
+        digest_pass(
+            &mut st,
+            &roster,
+            &[],
+            now + chrono::Duration::seconds(601),
+            600,
+            600,
+        );
+
+        let got = seen.lock().expect("seen");
+        assert_eq!(got.len(), 1, "one digest");
+        let header = &got[0];
+        assert!(
+            header.contains("turn ended"),
+            "the interval must be attributed to the parent's TURN, not rendered \
+             bare beside the unfinished children — that shape reads as a child \
+             hang detector:\n{header}"
+        );
+        assert!(
+            header.contains("ago"),
+            "and must read as an elapsed interval, not a state:\n{header}"
+        );
+        assert!(
+            !header.contains("run(s) · idle "),
+            "the bare `· idle <interval>` shape is the defect (#1234):\n{header}"
         );
     }
 
