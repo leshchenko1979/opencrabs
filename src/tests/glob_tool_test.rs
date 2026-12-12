@@ -1,9 +1,10 @@
 //! Regression tests for the glob tool's bounded walk.
 //!
-//! A `**/*BRAIN*CONSTITUTION*` glob once ran for 16+ minutes in production: the
-//! old implementation drove the walk with the `glob` crate, which follows
-//! symlinks (a loop never terminates), has no time/entry bound, and ran on the
-//! async executor. The rewrite walks with a bounded, symlink-safe walker.
+//! A recursive `**/*` glob over a workspace holding a symlink loop once ran for
+//! 16+ minutes in production: the old implementation drove the walk with the
+//! `glob` crate, which follows symlinks (a loop never terminates), has no
+//! time/entry bound, and ran on the async executor. The rewrite walks with a
+//! bounded, symlink-safe walker.
 
 use crate::brain::tools::glob::GlobTool;
 use crate::brain::tools::{Tool, ToolExecutionContext};
@@ -32,7 +33,7 @@ async fn hidden_dir_needs_include_hidden_and_says_so() {
     // names what it skipped and how to search it.
     let hidden = GlobTool
         .execute(
-            serde_json::json!({ "pattern": "**/*BRAIN*CONSTITUTION*" }),
+            serde_json::json!({ "pattern": "**/*NESTED*DOC*" }),
             &ctx_in(root),
         )
         .await
@@ -52,7 +53,7 @@ async fn hidden_dir_needs_include_hidden_and_says_so() {
     let found = GlobTool
         .execute(
             serde_json::json!({
-                "pattern": "**/*BRAIN*CONSTITUTION*",
+                "pattern": "**/*NESTED*DOC*",
                 "include_hidden": true
             }),
             &ctx_in(root),

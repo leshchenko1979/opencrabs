@@ -57,6 +57,16 @@ pub(crate) const RECALL_MAX_CHARS: usize = 1200;
 /// Track B recall is capped at 11/60 even at floor 0.05, where everything
 /// fires: what limits it is the RANKING, which is #911's subject, not this
 /// constant's.
+///
+/// The corpus moved on 2026-12-12: retiring the directive-constitution doc took
+/// Track B from 312 to 304 sections and the dataset from 60 to 59 positives.
+/// At the shipped floor the leg now fires **13 of 59** and lands **4 of 59** on
+/// the gold section at rank one (was 14/60 and 5/60). The 0.45 starvation
+/// figure in the table is from the old corpus and is NOT re-measured here;
+/// `the_shipped_floor_does_not_starve_track_b` asserts only that 0.45 is
+/// strictly worse, so it does not pin a stale count. Do not read the table
+/// above as current: it is the measurement that CHOSE 0.38, and the choice
+/// stands.
 pub(crate) const RECALL_MIN_SCORE: f64 = 0.38;
 
 /// Lower bound the configurable floor is clamped to (#912).

@@ -8,14 +8,14 @@
 //! The first fix (the heading boost in `section_rank`) lifted the same leg to
 //! 0.083 with depth, corpus and threshold untouched. The decomposition below is
 //! still the map of what remains: the injection window is still 2 sections
-//! wide, and the floor still starves most of a 293-section corpus.
+//! wide, and the floor still starves most of a 304-section corpus.
 //!
 //! 1. DEPTH — the leg asked for `RECALL_MAX_SECTIONS` (2) sections no matter
 //!    what `k` said, then scored that two-element list at k=10. `k` was inert.
 //!    FIXED: the scorecard now reads `score_recall_at_depth`, which retrieves
 //!    the cutoff it names. The production window keeps its cap on purpose, so
 //!    both halves of this defect are pinned below.
-//! 2. THRESHOLD — with the shipped `RECALL_MIN_SCORE` on a 293-section corpus,
+//! 2. THRESHOLD — with the shipped `RECALL_MIN_SCORE` on a 304-section corpus,
 //!    most positives come back EMPTY. The 0.017 is the one query that survived.
 //! 3. RANKER — with the floor removed and full depth, every gold is
 //!    retrievable, but deep: the ranker is weak, not broken.
@@ -58,12 +58,17 @@ fn ids(sections: &[crate::brain::brain_sections::Section]) -> Vec<String> {
 /// boost (`section_rank::HEADING_BOOST`) then lifted the same leg to `5/60`
 /// without touching depth or the corpus, which is the smallest possible proof
 /// that the ranker — not the metric — was the lever.
+///
+/// It is `4/59` since 2026-12-12: retiring the superseded directive constitution
+/// doc took the corpus from 312 to 304 sections and retired one positive
+/// outright, and the query that left was one of the five this leg used to
+/// score.
 #[test]
 fn the_shipped_leg_reproduces_the_current_scorecard() {
     let report = score_recall(&dataset(), CORPUS, PUBLISHED_K, RECALL_MIN_SCORE);
-    // Five of sixty positives now retrieve their single gold section at rank
-    // one, so every metric lands on exactly 5/60.
-    let expected = 5.0 / 60.0;
+    // Four of fifty-nine positives retrieve their single gold section at rank
+    // one, so every metric lands on exactly 4/59.
+    let expected = 4.0 / 59.0;
     assert!(
         (report.aggregate.recall - expected).abs() < 1e-9,
         "current recall@10 was {:.4}, expected {:.4}",
@@ -155,7 +160,7 @@ fn no_query_can_return_more_than_the_injection_window() {
 
 /// DEFECT 2 — the shipped floor starves the corpus.
 ///
-/// On 293 sections, `RECALL_MIN_SCORE` rejects most positives outright: they
+/// On 304 sections, `RECALL_MIN_SCORE` rejects most positives outright: they
 /// come back with an empty ranking, which scores zero on every metric. This is
 /// the largest single contributor to the 0.017, and it is a PRODUCTION
 /// threshold, so the same starvation applies to automatic recall on every turn.
@@ -183,9 +188,10 @@ fn the_shipped_threshold_starves_most_positives_into_silence() {
     }
 
     assert_eq!(positives, 59, "59 positives in the committed dataset");
-    // 52 of 60 when this file was written; 46 after the heading boost. The
+    // 52 of 60 when this file was written; 46 after the heading boost, and 46
+    // of 59 since the 2026-12-12 retirement (13 fire, 46 do not). The
     // improvement is real and nowhere near sufficient, which is the point: the
-    // floor is a PRODUCTION context budget on a 293-section corpus, and the
+    // floor is a PRODUCTION context budget on a 304-section corpus, and the
     // remainder of the gap is the ranker's, not the threshold's.
     assert!(
         empty >= 45,

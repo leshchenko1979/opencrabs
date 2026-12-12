@@ -48,7 +48,7 @@ fn report() -> RecallReport {
 /// scored at k=10. A shrink here would lift every average by dropping the hard
 /// cases, and no other assertion in the suite would see it.
 #[test]
-fn the_dataset_carries_60_positives_and_15_negatives() {
+fn the_dataset_carries_59_positives_and_15_negatives() {
     let r = report();
     assert_eq!(r.positives(), 59, "59 positive queries");
     assert_eq!(r.negatives, 15, "15 negative queries");
@@ -117,14 +117,16 @@ fn a_mutated_ranking_moves_the_scorecard() {
 /// The shipped floor must not STARVE the large corpus (#912).
 ///
 /// The floor is corpus calibration, not a product truth: the same number admits
-/// a different fraction of a 13-section MEMORY.md and a 293-section corpus. This
+/// a different fraction of a 13-section MEMORY.md and a 304-section corpus. This
 /// pins the count of Track B positives that return a NON-EMPTY ranking at the
 /// compiled default, so moving the constant — or changing the ranker under it —
 /// fails here and forces a re-measure rather than silently emptying rankings.
 ///
-/// Measured 14/60 at 0.38 (#912 sweep, recorded in `RECALL_MIN_SCORE`'s doc
-/// comment). 0.45 starves it to 6/60, which the second assertion uses to prove
-/// this pin can actually see starvation.
+/// Measured 13/59 at 0.38 after the 2026-12-12 doc retirement took the corpus
+/// from 312 to 304 sections and the dataset from 60 to 59 positives (it read
+/// 14/60 before, on the #912 sweep recorded in `RECALL_MIN_SCORE`'s doc
+/// comment). 0.45 starves it far below this, which the second assertion uses to
+/// prove the pin can actually see starvation.
 #[test]
 fn the_shipped_floor_does_not_starve_track_b() {
     const CORPUS: &str = include_str!("../eval/fixtures/track_b_corpus.md");
@@ -146,8 +148,8 @@ fn the_shipped_floor_does_not_starve_track_b() {
 
     let shipped = fired(RECALL_MIN_SCORE);
     assert_eq!(
-        shipped, 14,
-        "the shipped floor {RECALL_MIN_SCORE} must leave 14 of 60 Track B positives \
+        shipped, 13,
+        "the shipped floor {RECALL_MIN_SCORE} must leave 13 of 59 Track B positives \
          with a non-empty ranking; a change here is a floor or ranker move that owes \
          a re-measure of the sweep in RECALL_MIN_SCORE's doc comment"
     );

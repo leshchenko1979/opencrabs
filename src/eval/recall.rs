@@ -219,7 +219,7 @@ impl RecallReport {
 /// would be a guard for a number nobody publishes.
 ///
 /// This reads the RANKER leg ([`score_recall_at_depth`]), not the production
-/// window: Track B's subject is ranking quality over a 293-section corpus, and
+/// window: Track B's subject is ranking quality over a 304-section corpus, and
 /// the injection window is narrower than any cutoff it publishes (#899).
 #[cfg(test)]
 pub fn committed_report(k: usize) -> RecallReport {

@@ -3168,8 +3168,9 @@ pub struct MemoryConfig {
     /// lives here and not in the binary. The score is BM25 divided by query
     /// length with the IDF scale removed, so the SAME number admits a different
     /// fraction of every corpus it meets: at `0.38` the 13-section MEMORY.md
-    /// recalls 1.000 with FPR 0.167, while the 293-section reference corpus
-    /// starves 46 of 60 positives into an empty ranking (#912). One compiled
+    /// recalls 1.000 with FPR 0.167, while the 304-section reference corpus
+    /// starves 46 of 59 positives into an empty ranking (#912; re-measured
+    /// 2026-12-12 — it read 304 sections and 60 positives before). One compiled
     /// number cannot serve both, and the exact digit is not a truth worth
     /// freezing: on the memory pair every value from 0.38 to ~0.45 scores
     /// identically, so it is a plateau rather than a point.
