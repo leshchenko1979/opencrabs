@@ -1029,3 +1029,57 @@ fn a_wrapped_statement_is_marked_only_when_words_were_dropped() {
         "a label that fits must not be marked as cut, got: {short:?}"
     );
 }
+
+// ── #1232: the head cut must not drop the payload's last word ───────────────
+
+/// The row from the report: a wrapped ssh payload ending `-----"'`.
+///
+/// The tail loop discarded any word holding no alphanumeric, and a payload's
+/// final word is routinely closing dashes plus the quotes that closed it — so
+/// real content went with the syntax, and the row ended mid-payload with no
+/// marker because the trimmed length was what the marker test compared against.
+const FLOW_1232_TAIL: &str = "ssh mac 'cd ~ && git log --oneline -1 && echo \"----- second leg -----\" && ls -la | head -3 && echo \"----- third leg -----\"'";
+
+#[test]
+fn a_head_cut_keeps_the_payloads_last_word_minus_its_quotes() {
+    let out = bash_flow_label(FLOW_1232_TAIL, BASH_LABEL_CAP);
+    assert!(
+        out.contains("third leg"),
+        "the payload's last words must survive the cut, got: {out:?}"
+    );
+    assert!(
+        out.ends_with("-----") || out.ends_with('…'),
+        "the closing dashes are content, not syntax, so the label ends on them \
+         or on a marker — never on a bare quote: {out:?}"
+    );
+    assert!(
+        !out.ends_with('\'') && !out.ends_with('"'),
+        "a label must never end on the quote that closed the payload: {out:?}"
+    );
+}
+
+#[test]
+fn a_head_cut_that_drops_nothing_carries_no_marker() {
+    // This payload fits the 160-byte head budget whole, so nothing is cut and
+    // the marker would be a lie.
+    let out = bash_flow_label(FLOW_1232_TAIL, BASH_LABEL_CAP);
+    assert!(
+        !out.ends_with('…'),
+        "nothing was dropped, so nothing may be marked: {out:?}"
+    );
+}
+
+#[test]
+fn a_bare_quote_tail_is_still_dropped() {
+    // The #1201 case the loop exists for: a segment whose last word is nothing
+    // but the closing quote. That word goes, and the label ends on content.
+    let out = shorten_segment("timeout 120 ssh host run-the-thing '");
+    assert!(
+        !out.ends_with('\'') && !out.ends_with('"'),
+        "a bare closing quote must not end the label: {out:?}"
+    );
+    assert!(
+        tail_token(&out).chars().any(char::is_alphanumeric),
+        "the label must end on something that names work: {out:?}"
+    );
+}
