@@ -744,21 +744,62 @@ fn a_single_segment_ssh_wrap_over_the_cap_keeps_its_host_and_payload() {
 }
 
 #[test]
-fn a_multi_segment_command_still_uses_the_tail_biased_rung() {
-    // Regression guard for the rung itself: R1's tail bias is CORRECT when there
-    // is more than one segment (the last argument identifies the segment), so
-    // #1229 must not have flattened it into a head cut everywhere.
+fn a_multi_segment_command_keeps_leading_statements_whole() {
+    // #1240: R1 shortens EVERY segment, and for a script the middle of a
+    // statement is the statement. R2 built from R0 keeps leading statements
+    // readable and counts the rest, so the row still names the work.
     let out = bash_flow_label(
         "cd /tmp/af-flowlabel && git add src/utils/command_label.rs src/utils/tool_context.rs src/tests/command_label_test.rs && git commit -m \"feat(telegram): name the work in bash flow rows via a cap ladder (#1135)\" && git push origin fix/flow-bash-label 2>&1 | tail -5 && git log --oneline -1; echo \"RC=$?\"",
         BASH_LABEL_CAP,
     );
     assert!(
-        out.contains(" … "),
-        "a multi-segment command must still reach R1's head … tail shape, got: {out:?}"
+        out.contains("git add src/utils/command_label.rs"),
+        "a leading statement must survive WHOLE, got: {out:?}"
     );
     assert!(
-        out.contains("git push"),
-        "the segments that name the work must survive, got: {out:?}"
+        out.contains("more"),
+        "the dropped statements must be counted, got: {out:?}"
+    );
+    assert!(
+        !out.contains(" … "),
+        "no statement may be shortened once a whole-statement rung fits, got: {out:?}"
+    );
+    assert!(out.len() <= BASH_LABEL_CAP, "over the cap: {out:?}");
+}
+
+/// The command from the report (#1240): ten statements, cap 240.
+///
+/// The shas are FULL-LENGTH on purpose. The first cut of this fixture used the
+/// 9-char abbreviations from the conversation and measured 207 B — under the cap,
+/// so `bash_flow_label` returned R0 verbatim and the test passed without ever
+/// reaching the rung it exists to exercise. The reported command carried 40-char
+/// shas (that is where its ~250 B came from); at 303 B it descends to R2 and the
+/// assertions below actually bite.
+const FLOW_1240_TEN: &str = "for s in 7095254291234567890abcdef1234567890abcdef 98608ae6b1234567890abcdef1234567890abcdef; do printf '#%s: ' \"$s\"; git merge-base --is-ancestor \"$s\" 16eb0abc01234567890abcdef1234567890abcdef; done; echo; git log --oneline -1 98608ae6b; git log --oneline -1 709525429; echo; ssh mac 'cd ~ && git pull'";
+
+#[test]
+fn a_long_script_row_never_guts_every_statement() {
+    // The reported row was ten fragments — `git merge-base … 16eb0abc0`,
+    // `git log … 709525429` — each with its middle deleted, so the row named
+    // none of the work. The invocation is what identifies the statement.
+    assert!(
+        FLOW_1240_TEN.len() > BASH_LABEL_CAP,
+        "fixture must reach the cap ladder: {} bytes",
+        FLOW_1240_TEN.len()
+    );
+    let out = bash_flow_label(FLOW_1240_TEN, BASH_LABEL_CAP);
+    assert!(
+        !out.contains("git merge-base … "),
+        "the statement's argument must not be deleted, got: {out:?}"
+    );
+    assert!(
+        !out.contains("git log … "),
+        "the statement's argument must not be deleted, got: {out:?}"
+    );
+    // Whatever survives must be a WHOLE statement, and the rest counted.
+    assert!(
+        out.contains("more"),
+        "dropped statements must be counted, got: {out:?}"
     );
     assert!(out.len() <= BASH_LABEL_CAP, "over the cap: {out:?}");
 }
