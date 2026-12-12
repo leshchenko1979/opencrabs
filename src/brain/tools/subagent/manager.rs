@@ -1325,7 +1325,7 @@ impl SubAgentManager {
         // own copy of that predicate and its `_ => continue` arm would silently
         // drop any non-terminal state added to the enum later — the exact defect
         // `SubAgentState::label` exists to prevent (#1080).
-        let (active, finished): (Vec<_>, Vec<_>) = {
+        let (active, mut finished): (Vec<_>, Vec<_>) = {
             let agents = self.agents.read().expect("subagent manager lock poisoned");
             let mut active = Vec::new();
             let mut finished = Vec::new();
