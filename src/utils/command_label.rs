@@ -509,6 +509,25 @@ pub fn bash_flow_label(command: &str, cap: usize) -> String {
         return r0_label;
     }
 
+    // R2 comes BEFORE R1 for a multi-segment command (#1240).
+    //
+    // R1 shortens EVERY segment to `first two words … last word`. That is right
+    // for one statement whose middle is a path already covered by its tail, and
+    // wrong for a script: the middle of `git merge-base --is-ancestor "$s"
+    // 16eb0abc0` IS the call. A ten-statement command therefore came back as ten
+    // gutted fragments — `git merge-base … 16eb0abc0` — and the row named none
+    // of the work. R2 already degrades the right way (keep leading statements
+    // whole, count the rest), but it was built FROM R1 and inherited the
+    // mutilation. Built from R0 it keeps readable statements instead.
+    //
+    // Measured on the reported 250 B command (cap 240): R2 from R0 renders 187 B
+    // with four whole statements and `+2 more`; R1 renders every statement
+    // shortened. Same cap, same rung count — only the source changes.
+    let single = r0.len() == 1;
+    if !single && let Some(label) = keep_leading_whole(&r0, cap) {
+        return label;
+    }
+
     // R1 — drop each segment's middle arguments, keeping its last one.
     //
     // The discriminator is PER SEGMENT, not "one segment or many" (#1229).
@@ -526,7 +545,6 @@ pub fn bash_flow_label(command: &str, cap: usize) -> String {
     // having more than one statement. `is_wrapped_invocation` names the shape
     // that actually needs the head, so a wrapped statement is head-truncated
     // wherever it appears in the command.
-    let single = r0.len() == 1;
     let r1: Vec<String> = r0
         .iter()
         .map(|s| {
@@ -543,37 +561,11 @@ pub fn bash_flow_label(command: &str, cap: usize) -> String {
         return r1_label;
     }
 
-    // R2 — as many leading segments as fit, plus a count of the rest.
-    let mut kept: Vec<&str> = Vec::new();
-    for (i, seg) in r1.iter().enumerate() {
-        let remaining_after = r1.len() - i - 1;
-        let tail = if remaining_after > 0 {
-            format!(" +{} more", remaining_after)
-        } else {
-            String::new()
-        };
-        let mut candidate = kept.join("; ");
-        if !candidate.is_empty() {
-            candidate.push_str("; ");
-        }
-        candidate.push_str(seg);
-        candidate.push_str(&tail);
-        if fits(&candidate, cap) {
-            kept.push(seg.as_str());
-        } else {
-            break;
-        }
-    }
-    if !kept.is_empty() {
-        let remaining = r1.len() - kept.len();
-        let label = if remaining > 0 {
-            format!("{} +{} more", kept.join("; "), remaining)
-        } else {
-            kept.join("; ")
-        };
-        if fits(&label, cap) {
-            return label;
-        }
+    // R2 — as many leading segments as fit, plus a count of the rest. Reached
+    // only for a ONE-segment command here (the multi-segment case returned
+    // above from R0), where R1's head cut is still the wrong shape for the cap.
+    if let Some(label) = keep_leading_whole(&r1, cap) {
+        return label;
     }
 
     // R3 — the total fallback: a segment longer than the whole cap still has to
@@ -593,6 +585,44 @@ pub fn bash_flow_label(command: &str, cap: usize) -> String {
 /// The cap check every rung uses, so there is exactly one definition of "fits".
 fn fits(label: &str, cap: usize) -> bool {
     label.len() <= cap
+}
+
+/// Keep as many leading segments WHOLE as fit, and count the rest (#1240).
+///
+/// The degrade that reads: a reader can parse four complete statements and an
+/// honest `+2 more`, where ten half-statements name nothing. `None` means not
+/// even the first segment fits, so the caller falls through to a clipping rung
+/// rather than returning a label the cap would reject.
+fn keep_leading_whole(segments: &[String], cap: usize) -> Option<String> {
+    let mut kept: Vec<&str> = Vec::new();
+    for (i, seg) in segments.iter().enumerate() {
+        let remaining_after = segments.len() - i - 1;
+        let tail = if remaining_after > 0 {
+            format!(" +{} more", remaining_after)
+        } else {
+            String::new()
+        };
+        let mut candidate = kept.join("; ");
+        if !candidate.is_empty() {
+            candidate.push_str("; ");
+        }
+        candidate.push_str(seg);
+        candidate.push_str(&tail);
+        if !fits(&candidate, cap) {
+            break;
+        }
+        kept.push(seg.as_str());
+    }
+    if kept.is_empty() {
+        return None;
+    }
+    let remaining = segments.len() - kept.len();
+    let label = if remaining > 0 {
+        format!("{} +{} more", kept.join("; "), remaining)
+    } else {
+        kept.join("; ")
+    };
+    fits(&label, cap).then_some(label)
 }
 
 /// Total byte cap for a `run_code` label rendered in a channel flow row (#1181).
