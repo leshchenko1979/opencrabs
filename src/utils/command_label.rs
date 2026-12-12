@@ -494,6 +494,16 @@ pub fn bash_flow_label(command: &str, cap: usize) -> String {
     } else {
         stripped
     };
+    // R0 is where most rows FINISH, and a wrapped invocation's last word is
+    // routinely the punctuation tail of its payload wearing the quotes that
+    // closed the argument (#1232). Trimming here — not only inside
+    // `head_truncate_with` — is what makes the row end on content when NOTHING
+    // had to be cut: the reported 123-byte segment fits the cap whole, so no
+    // rung below ever runs and the tail quote reached the row untouched.
+    let r0: Vec<String> = r0
+        .into_iter()
+        .map(|s| trim_wrapped_punctuation_tail(&s))
+        .collect();
     let r0_label = r0.join("; ");
     if fits(&r0_label, cap) {
         return r0_label;
@@ -874,6 +884,46 @@ fn is_tail_syntax(word: &str) -> bool {
     trimmed
         .chars()
         .all(|c| matches!(c, ';' | '|' | '&' | '(' | ')' | '<' | '>' | '\\'))
+}
+
+/// Drop the closing quotes a wrapped payload leaves glued to a punctuation-only
+/// last word (#1232).
+///
+/// R0 is where most rows FINISH, so a trim that lives only inside
+/// `head_truncate_with` never runs for a payload that already fits the cap. The
+/// reported command is exactly that: one 123-byte segment, well under the
+/// 240-byte cap, returned verbatim — and it ended on the `'` that closed the
+/// payload argument instead of on the payload's own closing dashes. The row must
+/// end on content, with the syntax around it removed.
+///
+/// Narrow on three counts, each of which is a case that must NOT be trimmed:
+///
+/// * Only a WRAPPED invocation (`is_wrapped_invocation`), where the trailing
+///   quote is the closer of the payload argument. `echo "hi"` legitimately ends
+///   on `"` — that quote is content — so a non-wrapped segment is untouched.
+/// * Only when the quote-stripped remainder is non-empty and carries no
+///   alphanumeric: the `-----"'` shape. `pull'` and `-50'` are real argument
+///   text wearing a closer, and R0's job is to keep the argument as written.
+/// * Never when the word is nothing but quotes: a row must never render blank.
+fn trim_wrapped_punctuation_tail(segment: &str) -> String {
+    if !is_wrapped_invocation(segment) {
+        return segment.to_string();
+    }
+    let Some((head, last)) = segment.rsplit_once(char::is_whitespace) else {
+        // A single-word segment has no payload tail to close.
+        return segment.to_string();
+    };
+    let trimmed = trim_tail_quote(last);
+    // Nothing to remove, or nothing left once it is gone.
+    if trimmed == last || trimmed.is_empty() {
+        return segment.to_string();
+    }
+    // A word that still names something after the quotes come off is an
+    // argument, not a payload's punctuation tail: leave it whole.
+    if trimmed.chars().any(char::is_alphanumeric) {
+        return segment.to_string();
+    }
+    format!("{} {}", head.trim_end(), trimmed)
 }
 
 /// Byte budget for a head-truncated segment: enough for a command word and one
