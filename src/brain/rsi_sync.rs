@@ -103,6 +103,7 @@ const TRACKED: &[TrackedTemplate] = &[
     md!("SECURITY.md"),
     md!("BOOT.md"),
     md!("HEARTBEAT.md"),
+    md!("PROMPT-PLAYBOOKS.md"),
     // Config examples — merged by key, additively, shipped at the repo root
     // with a `.example` suffix the local copy does not carry.
     toml_example!("usage_pricing.toml"),

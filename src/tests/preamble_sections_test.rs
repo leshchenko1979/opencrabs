@@ -1,38 +1,73 @@
-//! Guard for the preamble's named-section split (#1241, step 9a).
+//! Guard for the preamble's named-section split and its shrink (#1241, 9a + 9b).
 //!
-//! `BRAIN_PREAMBLE` used to be one 37,505-byte literal. Step 9a restructured it
-//! into 44 named sections assembled by `preamble_sections!`, on the promise that
-//! the assembled bytes are IDENTICAL — a pure structural change with no content
-//! movement. This test is that promise's proof, and it has two halves:
+//! **9a** split one 37,505-byte literal into named sections with byte identity
+//! promised and proven. **9b** then deliberately changed those bytes, removing
+//! 6,697 B (17.9%) of duplication. So this file pins TWO states and the
+//! TRANSITION between them, and a test that only re-derived today's bytes would
+//! prove nothing:
 //!
-//! 1. Each section's body is hashed and compared against a sha256 captured from
-//!    the pre-split literal, so a section's text cannot drift, and no section can
-//!    be silently swapped for another.
-//! 2. The joined sections are hashed and compared against the whole-blob sha256
-//!    from the same pre-split literal.
+//! 1. `PRE_SHRINK_SECTION_SHA256` / `PRE_SHRINK_WHOLE_*` are literals captured
+//!    from `bfaed18f2`, the commit BEFORE the shrink. They are never regenerated
+//!    from the code they guard — a regenerated guard guards nothing.
+//! 2. `POST_SHRINK_WHOLE_*` pins the shipped bytes, so a later refactor cannot
+//!    drift the preamble silently.
+//! 3. `SHRUNK_SECTIONS` / `REMOVED_SECTIONS` name exactly what 9b was allowed to
+//!    touch. Every other section must still hash to its pre-shrink value, every
+//!    rewritten one must DIFFER from it, and every removed one must be gone.
+//!    That last half is what makes this a measurement rather than a tautology:
+//!    if a shrink silently reverted, the "must differ" assertion fires.
 //!
-//! The literals below were generated from `765f9fb05:src/brain/prompt_builder.rs`
-//! — the commit BEFORE the split — not from the post-split source. A hash table
-//! regenerated from the code it guards would assert only that the code agrees
-//! with itself.
-//!
-//! Step 9b deliberately changes these bytes. When it does, it regenerates the
-//! table from the pre-9b source in the same commit that moves the text, so the
-//! guard keeps measuring a real transition instead of being relaxed.
+//! When the next deliberate change lands, it moves these literals forward in the
+//! same commit that moves the text.
 
 use sha2::{Digest, Sha256};
 
-use crate::brain::prompt_builder::{BRAIN_PREAMBLE, PREAMBLE_SECTIONS};
+use crate::brain::prompt_builder::{BRAIN_PREAMBLE, PREAMBLE_SECTIONS, PreambleSection};
 
-/// sha256 of the whole preamble literal at `765f9fb05`, before the split.
-const PRE_SPLIT_WHOLE_SHA256: &str =
+/// sha256 of the whole preamble at `bfaed18f2`, before the 9b shrink.
+const PRE_SHRINK_WHOLE_SHA256: &str =
     "c91bd45f2c643341bd0b27a8bc96b0faa8c485f06926e4a1b15a0f92b0599d40";
 
-/// sha256 of the whole preamble literal at `765f9fb05`, in bytes.
-const PRE_SPLIT_WHOLE_BYTES: usize = 37_505;
+/// Byte length of the whole preamble at `bfaed18f2`.
+const PRE_SHRINK_WHOLE_BYTES: usize = 37_505;
 
-/// Per-section sha256, in preamble order, captured from the same pre-split source.
-const PRE_SPLIT_SECTION_SHA256: &[(&str, &str)] = &[
+/// sha256 of the whole preamble as shipped after the 9b shrink.
+const POST_SHRINK_WHOLE_SHA256: &str =
+    "501b8e276267dcf61dbc29c3f1a5acd85d0d55e46a8c98f6584191d231248c04";
+
+/// Byte length of the whole preamble as shipped after the 9b shrink.
+const POST_SHRINK_WHOLE_BYTES: usize = 30_808;
+
+/// Sections 9b rewrote in place. Each must hash DIFFERENTLY from its pre-shrink
+/// value, which is how the test knows the shrink actually happened.
+const SHRUNK_SECTIONS: &[&str] = &[
+    "finish_with_words",
+    "plan_mode_two_tracks",
+    "track_selection_table",
+    "when_to_use_plan_tool",
+    "structured_output_is_a_file",
+    "plan_operations",
+];
+
+/// Sections 9b deleted outright — absorbed into a survivor or relocated to
+/// `PROMPT-PLAYBOOKS.md`. None may reappear.
+const REMOVED_SECTIONS: &[&str] = &[
+    "tool_catalog",
+    "vision_fallback",
+    "voice_audio",
+    "finishing_a_turn",
+    "motion_graphics",
+    "rsi_tools",
+    "rsi_tracking",
+    "rsi_cadence",
+];
+
+/// Sections 9b ADDED — the one-line index that keeps the relocated playbooks
+/// reachable from the always-loaded surface.
+const ADDED_SECTIONS: &[&str] = &["narrow_trigger_playbooks"];
+
+/// Per-section sha256 in preamble order, captured from `bfaed18f2`.
+const PRE_SHRINK_SECTION_SHA256: &[(&str, &str)] = &[
     (
         "identity",
         "db546b96306527f702bf38a2549c2dbb4a6e2b972b906c95e91f29b5b6f92608",
@@ -221,62 +256,129 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// The split is a partition, not a rewrite: the joined sections are the same
-/// bytes, in the same order, as the single literal they replaced.
+/// The shipped preamble is exactly the bytes 9b left behind.
 #[test]
-fn assembled_preamble_is_byte_identical_to_the_pre_split_literal() {
+fn assembled_preamble_matches_the_post_shrink_literal() {
     assert_eq!(
         BRAIN_PREAMBLE.len(),
-        PRE_SPLIT_WHOLE_BYTES,
-        "assembled preamble is {} bytes, the pre-split literal was {}",
+        POST_SHRINK_WHOLE_BYTES,
+        "assembled preamble is {} bytes, expected {}",
         BRAIN_PREAMBLE.len(),
-        PRE_SPLIT_WHOLE_BYTES
+        POST_SHRINK_WHOLE_BYTES
     );
 
     let got = sha256_hex(BRAIN_PREAMBLE.as_bytes());
     assert_eq!(
-        got, PRE_SPLIT_WHOLE_SHA256,
-        "assembled preamble sha256 {got} does not match the pre-split literal"
+        got, POST_SHRINK_WHOLE_SHA256,
+        "assembled preamble sha256 {got} does not match the shipped literal"
+    );
+
+    assert!(
+        BRAIN_PREAMBLE.len() < PRE_SHRINK_WHOLE_BYTES,
+        "the shrink did not shrink: {} bytes now, {} before",
+        BRAIN_PREAMBLE.len(),
+        PRE_SHRINK_WHOLE_BYTES
     );
 }
 
-/// Each section's body still hashes to what it hashed before the split, and the
-/// section table is exactly the 44 sections in the captured order. This is what
-/// catches a section's text changing while the total happens to stay equal.
+/// Every section 9b was NOT allowed to touch still hashes to its pre-shrink
+/// value, in its original relative order.
 #[test]
-fn every_section_body_matches_its_pre_split_sha256() {
+fn untouched_sections_still_match_their_pre_shrink_sha256() {
+    let pre: Vec<(&str, &str)> = PRE_SHRINK_SECTION_SHA256
+        .iter()
+        .copied()
+        .filter(|(name, _)| !SHRUNK_SECTIONS.contains(name) && !REMOVED_SECTIONS.contains(name))
+        .collect();
+
+    let live: Vec<&PreambleSection> = PREAMBLE_SECTIONS
+        .iter()
+        .filter(|s| pre.iter().any(|(name, _)| *name == s.name))
+        .collect();
+
     assert_eq!(
-        PREAMBLE_SECTIONS.len(),
-        PRE_SPLIT_SECTION_SHA256.len(),
-        "section count changed: {} sections now, {} captured",
-        PREAMBLE_SECTIONS.len(),
-        PRE_SPLIT_SECTION_SHA256.len()
+        live.len(),
+        pre.len(),
+        "{} untouched sections captured, {} present — one was dropped or renamed",
+        pre.len(),
+        live.len()
     );
 
-    for (i, (section, (want_name, want_hash))) in PREAMBLE_SECTIONS
-        .iter()
-        .zip(PRE_SPLIT_SECTION_SHA256.iter())
-        .enumerate()
-    {
+    for i in 0..pre.len() {
+        let (want_name, want_hash) = pre[i];
+        let section = live[i];
+
         assert_eq!(
-            section.name, *want_name,
-            "section #{i} is named {:?}, expected {:?} — sections were reordered",
-            section.name, want_name
+            section.name, want_name,
+            "section order changed at #{i}: found {:?}, expected {want_name:?}",
+            section.name
         );
 
         let got = sha256_hex(section.body.as_bytes());
         assert_eq!(
-            got, *want_hash,
-            "section {:?} body changed: sha256 {got}, expected {want_hash}",
+            got, want_hash,
+            "untouched section {:?} drifted: sha256 {got}, expected {want_hash}",
             section.name
         );
     }
 }
 
-/// The join separator is load-bearing: `concat!` inserts exactly `\n\n` between
-/// bodies and nothing at the end. A section carrying its own trailing newline,
-/// or a changed separator, would still produce a plausible-looking prompt while
-/// silently moving bytes — this pins the shape directly.
+/// The transition itself: every rewritten section must differ from its
+/// pre-shrink bytes, and every removed section must be gone. A shrink that
+/// silently reverted would fail the first half.
+#[test]
+fn the_shrink_actually_changed_what_it_claims_to_have_changed() {
+    let live: Vec<&str> = PREAMBLE_SECTIONS.iter().map(|s| s.name).collect();
+
+    for name in SHRUNK_SECTIONS {
+        let (_, pre_hash) = PRE_SHRINK_SECTION_SHA256
+            .iter()
+            .copied()
+            .find(|(n, _)| n == name)
+            .unwrap_or_else(|| panic!("{name:?} is not in the pre-shrink table"));
+
+        let section = PREAMBLE_SECTIONS
+            .iter()
+            .find(|s| s.name == *name)
+            .unwrap_or_else(|| panic!("rewritten section {name:?} is missing from the preamble"));
+
+        let got = sha256_hex(section.body.as_bytes());
+        assert_ne!(
+            got, pre_hash,
+            "section {name:?} was listed as rewritten but is byte-identical to its \
+             pre-shrink body — the cut did not land"
+        );
+    }
+
+    for name in REMOVED_SECTIONS {
+        assert!(
+            !live.contains(name),
+            "section {name:?} was removed by the shrink but is back in the preamble"
+        );
+    }
+
+    for name in ADDED_SECTIONS {
+        assert!(
+            live.contains(name),
+            "section {name:?} was added by the shrink but is missing from the preamble"
+        );
+    }
+
+    let expected = PRE_SHRINK_SECTION_SHA256.len() - REMOVED_SECTIONS.len() + ADDED_SECTIONS.len();
+    assert_eq!(
+        live.len(),
+        expected,
+        "expected {expected} sections ({} pre-shrink, {} removed, {} added), found {}",
+        PRE_SHRINK_SECTION_SHA256.len(),
+        REMOVED_SECTIONS.len(),
+        ADDED_SECTIONS.len(),
+        live.len()
+    );
+}
+
+/// The join separator is load-bearing: bodies join with exactly `\n\n` and the
+/// last one carries no trailing newline. A section that grew its own newline
+/// would still produce a plausible prompt while moving bytes.
 #[test]
 fn sections_join_with_exactly_one_blank_line_and_no_trailing_newline() {
     let joined = PREAMBLE_SECTIONS
@@ -292,7 +394,7 @@ fn sections_join_with_exactly_one_blank_line_and_no_trailing_newline() {
 
     assert!(
         !BRAIN_PREAMBLE.ends_with('\n'),
-        "assembled preamble ends with a newline; the pre-split literal did not"
+        "assembled preamble ends with a newline"
     );
 
     for section in PREAMBLE_SECTIONS {

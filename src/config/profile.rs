@@ -473,6 +473,10 @@ pub(crate) fn seed_brain_templates(profile_dir: &Path) {
             "HEARTBEAT.md",
             include_str!("../docs/reference/templates/HEARTBEAT.md"),
         ),
+        (
+            "PROMPT-PLAYBOOKS.md",
+            include_str!("../docs/reference/templates/PROMPT-PLAYBOOKS.md"),
+        ),
     ];
 
     for (filename, content) in TEMPLATES {

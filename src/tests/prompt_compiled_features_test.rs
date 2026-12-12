@@ -218,35 +218,48 @@ fn brain_preamble_references_compiled_features_line() {
     );
 }
 
+/// The vision-fallback text moved to `PROMPT-PLAYBOOKS.md` (step 9b, #1241): it
+/// fires on a narrow trigger, so every turn was paying ~1,093 bytes for it. What
+/// the always-loaded prompt must still do is NAME the file and the trigger — a
+/// playbook the agent never learns about is a policy that silently vanished.
 #[test]
-fn brain_preamble_has_vision_fallback_directive() {
+fn brain_preamble_routes_vision_fallback_to_the_playbook() {
     use crate::brain::prompt_builder::BRAIN_PREAMBLE;
     assert!(
-        BRAIN_PREAMBLE.contains("VISION FALLBACK"),
-        "preamble must include the VISION FALLBACK section header so the agent \
-         self-extracts media when analyze_image/analyze_video isn't exposed by \
-         the harness"
+        BRAIN_PREAMBLE.contains("PROMPT-PLAYBOOKS.md"),
+        "preamble must name PROMPT-PLAYBOOKS.md, or the relocated vision \
+         fallback is unreachable from the always-loaded surface"
+    );
+    let lower = BRAIN_PREAMBLE.to_lowercase();
+    assert!(
+        lower.contains("analyze_image") && lower.contains("analyze_video"),
+        "preamble must name the media tools whose absence triggers the fallback"
+    );
+    assert!(
+        lower.contains("image") && lower.contains("video"),
+        "preamble must name the triggers (an attached image or video)"
     );
 }
 
+/// The recovery recipe (read the image, extract frames with ffmpeg, never
+/// describe media from its filename) now lives in the playbook. This asserts it
+/// is still there — and that the template ships, so `load_brain_file` can
+/// actually find it.
 #[test]
-fn brain_preamble_vision_fallback_names_ffmpeg_frame_extraction() {
-    use crate::brain::prompt_builder::BRAIN_PREAMBLE;
-    let lower = BRAIN_PREAMBLE.to_lowercase();
-    // The concrete recovery: read images directly, extract video frames with
-    // ffmpeg. Both must be named so the agent doesn't reason abstractly and
-    // doesn't fall back to describing media from its filename (hallucination).
+fn playbook_carries_the_vision_fallback_recovery_recipe() {
+    let playbook = include_str!("../docs/reference/templates/PROMPT-PLAYBOOKS.md");
+    let lower = playbook.to_lowercase();
     assert!(
         lower.contains("ffmpeg"),
-        "vision-fallback directive must name ffmpeg for video frame extraction"
+        "playbook must name ffmpeg for video frame extraction"
     );
     assert!(
         lower.contains("analyze_image") && lower.contains("analyze_video"),
-        "vision-fallback directive must reference both media tools it stands in for"
+        "playbook must reference both media tools it stands in for"
     );
     assert!(
         lower.contains("filename"),
-        "directive must forbid describing media from its filename"
+        "playbook must forbid describing media from its filename"
     );
 }
 
@@ -289,22 +302,30 @@ fn preamble_teaches_configure_not_reimplement() {
     );
 }
 
+/// Same relocation as the vision block: the always-loaded prompt names the
+/// trigger, the playbook carries the STT/TTS guidance.
 #[test]
-fn preamble_has_voice_audio_directive_naming_local_stt() {
+fn preamble_routes_voice_notes_to_the_playbook_which_names_local_stt() {
     use crate::brain::prompt_builder::BRAIN_PREAMBLE;
     assert!(
-        BRAIN_PREAMBLE.contains("VOICE / AUDIO INPUT"),
-        "preamble must include the VOICE / AUDIO INPUT directive so a voice \
-         note routes to STT configuration, not a homegrown transcriber"
+        BRAIN_PREAMBLE.contains("PROMPT-PLAYBOOKS.md"),
+        "preamble must name the playbook so an untranscribed voice note routes \
+         to it instead of to a homegrown transcriber"
     );
-    let lower = BRAIN_PREAMBLE.to_lowercase();
+    assert!(
+        BRAIN_PREAMBLE.to_lowercase().contains("voice note"),
+        "preamble must name the voice-note trigger explicitly"
+    );
+
+    let playbook = include_str!("../docs/reference/templates/PROMPT-PLAYBOOKS.md");
+    let lower = playbook.to_lowercase();
     assert!(
         lower.contains("local-stt"),
-        "voice directive must name the compiled local-stt backend as the offline default"
+        "playbook must name the compiled local-stt backend as the offline default"
     );
     assert!(
         lower.contains("transcri"), // transcribe / transcription / transcriber
-        "voice directive must forbid building a transcription service"
+        "playbook must forbid building a transcription service"
     );
 }
 
