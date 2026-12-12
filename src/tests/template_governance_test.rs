@@ -510,22 +510,24 @@ fn templates_tools_md_matches_the_core_tool_catalog() {
 
     // Backticked identifiers only: the paragraph also carries prose and a
     // `[agent] codemode_enabled` flag, neither of which is a tool name.
-    let mut listed: HashSet<&str> = HashSet::new();
+    let mut listed: HashSet<String> = HashSet::new();
     let mut current = String::new();
     let mut in_code = false;
     for ch in paragraph.chars() {
         match ch {
             '`' => {
                 if in_code {
-                    let name = current.trim();
+                    // `mem::take` so the token is owned: a borrow of `current`
+                    // here would outlive the `clear`/`push` on the next arm.
+                    let token = std::mem::take(&mut current);
+                    let name = token.trim();
                     if !name.is_empty()
                         && name
                             .chars()
                             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
                     {
-                        listed.insert(name);
+                        listed.insert(name.to_string());
                     }
-                    current.clear();
                 }
                 in_code = !in_code;
             }
@@ -534,10 +536,10 @@ fn templates_tools_md_matches_the_core_tool_catalog() {
         }
     }
 
-    let catalog: HashSet<&str> = CORE_TOOLS.iter().copied().collect();
+    let catalog: HashSet<String> = CORE_TOOLS.iter().map(|s| s.to_string()).collect();
     assert!(!catalog.is_empty(), "CORE_TOOLS must not be empty");
 
-    let missing: Vec<&str> = catalog.difference(&listed).copied().collect();
+    let missing: Vec<&String> = catalog.difference(&listed).collect();
     assert!(
         missing.is_empty(),
         "TOOLS.md's core paragraph omits {missing:?} — they are in CORE_TOOLS, so \
@@ -545,7 +547,7 @@ fn templates_tools_md_matches_the_core_tool_catalog() {
          does not"
     );
 
-    let invented: Vec<&str> = listed.difference(&catalog).copied().collect();
+    let invented: Vec<&String> = listed.difference(&catalog).collect();
     assert!(
         invented.is_empty(),
         "TOOLS.md's core paragraph advertises {invented:?}, which is not in \
