@@ -593,6 +593,13 @@ impl Tool for SpawnAgentTool {
                     // #129: a sub-agent is a headless session (owner ruling C)
                     // — backstop flag so interactive-only tools hard-error.
                     .with_headless(true)
+                    // #1247: and it is a CHILD session, declared here because
+                    // this is the one place a child's service is built. The
+                    // turn loop reads this flag to decide the mid-run progress
+                    // nudge (#1245); inferring it from `subagent_manager`
+                    // answered "no" for every child, because that handle is
+                    // only wired on root-side constructors.
+                    .with_child_session(true)
                     // #1121: the child's tool loop drains the SAME steering
                     // channel the parked branch reads, so a `tell` is delivered
                     // between tool iterations instead of only after the child

@@ -2411,12 +2411,14 @@ impl AgentService {
         // then silence over exactly the stretch the parent most needs to see.
         // `tools_since_report` counts COMPLETED calls since the child's own
         // last `report_progress` and is zeroed by it, so the nudge never asks
-        // for work already reported; `progress_nudge_tier_fired` bounds it to
-        // one message per tier, so a long run is not nagged every iteration.
-        // Both live in memory — reading the ledger back per tool call would be
-        // a tail plus a status read on every iteration of every child (#1145).
-        let mut tools_since_report: usize = 0;
-        let mut progress_nudge_tier_fired: u8 = 0;
+        // for work already reported; the fired tier bounds it to one message
+        // per tier, so a long run is not nagged every iteration. Both live in
+        // memory — reading the ledger back per tool call would be a tail plus a
+        // status read on every iteration of every child (#1145).
+        // #1247: the arithmetic itself lives in `nudge::ProgressNudgeState` so
+        // the acceptance criteria (one nudge at 15, one at 30, a report zeroing
+        // both) are exercised directly rather than re-implemented in a test.
+        let mut progress_state = super::nudge::ProgressNudgeState::default();
         // #955: the `slash_command` `/compact` arm cannot compact from inside
         // its own call — a tool handler holds no `&mut AgentContext` — so it
         // flags its result and the loop performs the compaction at the next
@@ -9061,10 +9063,29 @@ impl AgentService {
             // `delegation_nudge_tier` bounds it to one message per tier, so a
             // 40-call turn receives two lines, never one per iteration.
             {
+                // NOTE (#1247): this probe answers from the PARENT's manager,
+                // which is `None` inside a child's own service — so where this
+                // block actually runs it can only ever say "no". The term that
+                // really keeps a child off the delegation branch is the
+                // registry guard beside it (`spawn_agent` is stripped from
+                // every child registry). It is kept because it is still correct
+                // for the case it names: a session that HOLDS the tool yet is
+                // registered as someone's child.
                 let is_subagent = self
                     .subagent_manager
                     .as_ref()
                     .is_some_and(|m| m.find_by_session(session_id).is_some());
+                // #1247: the child predicate for the arm BELOW is a DECLARED
+                // fact stamped by the builder that constructs the child — never
+                // an inference from the manager. Probing the manager here is
+                // precisely what made the #1245 progress nudge unreachable in
+                // every child: `subagent_manager` is `None` in a child's own
+                // service, so the arm was dead code behind a green suite. Two
+                // separate bindings on purpose: `is_subagent` above answers
+                // "may not spawn", this one answers "has a parent to report
+                // to", and conflating them is how the dead predicate read as
+                // right.
+                let is_child_session = self.child_session;
                 if !is_subagent && self.tool_registry.has_tool("spawn_agent") {
                     let tier = super::nudge::delegation_nudge_tier(
                         tool_calls_completed_this_turn,
@@ -9083,13 +9104,18 @@ impl AgentService {
                             super::nudge::delegation_nudge(tool_calls_completed_this_turn, tier),
                         ));
                     }
-                } else if is_subagent && self.tool_registry.has_tool("report_progress") {
-                    // #1245: the child half. A sub-agent holds no `spawn_agent`
-                    // and so takes no delegation branch; what it does hold is
-                    // the one channel its parent can actually see, and measured
-                    // it uses that channel 2.13 times over a whole life — the
-                    // first minute and then silence, exactly where a parent
-                    // wants to be able to steer.
+                } else if is_child_session && self.tool_registry.has_tool("report_progress") {
+                    // #1245: the child half. A child session holds no
+                    // `spawn_agent` and so takes no delegation branch; what it
+                    // does hold is the one channel its parent can actually see,
+                    // and measured it uses that channel 2.13 times over a whole
+                    // life — the first minute and then silence, exactly where a
+                    // parent wants to be able to steer.
+                    //
+                    // #1247: the gate is `is_child_session`, the builder's
+                    // declared flag. A root session therefore takes NEITHER arm
+                    // and is never nudged to report progress to a parent it
+                    // does not have.
                     //
                     // The counter is in memory and is reset by the child's own
                     // `report_progress`, both facts read off the batch above, so
@@ -9101,26 +9127,21 @@ impl AgentService {
                     // The registry guard mirrors the delegation one: a child
                     // stripped of `report_progress` must not be told to call a
                     // tool it cannot see.
-                    if reported_this_batch {
-                        tools_since_report = 0;
-                        progress_nudge_tier_fired = 0;
-                    } else {
-                        tools_since_report = tools_since_report.saturating_add(batch_tool_calls);
-                    }
-                    let tier = super::nudge::progress_nudge_tier(
-                        tools_since_report,
-                        progress_nudge_tier_fired,
-                    );
-                    if tier > progress_nudge_tier_fired {
-                        progress_nudge_tier_fired = tier;
+                    //
+                    // #1247: the per-batch arithmetic (reset on a report,
+                    // otherwise accumulate, then tier) lives in
+                    // `ProgressNudgeState::advance` so the acceptance criteria
+                    // are exercised on the code the loop actually runs.
+                    let tier = progress_state.advance(batch_tool_calls, reported_this_batch);
+                    if tier > 0 {
                         tracing::info!(
                             target: "progress",
-                            tools_since_report,
+                            tools_since_report = progress_state.since_report,
                             tier,
                             "Sub-agent silent past the report threshold; nudging in-turn (#1245)"
                         );
                         context.add_scaffolding(Scaffolding::nudge(super::nudge::progress_nudge(
-                            tools_since_report,
+                            progress_state.since_report,
                             tier,
                         )));
                     }

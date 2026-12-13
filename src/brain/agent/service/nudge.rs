@@ -516,6 +516,53 @@ pub(crate) fn progress_nudge_tier(tools_since_report: usize, already_fired: u8) 
     already_fired
 }
 
+/// The turn-scoped state the child progress nudge carries, and the ONE place
+/// its per-batch arithmetic lives (#1245, #1247).
+///
+/// Pure and `Copy`, so the loop mutates it in place and a test can replay a
+/// whole run through the SAME code the loop runs. That matters more than it
+/// looks: the acceptance criteria for this mechanism are stated as sequences
+/// ("nudged at 15, again at 30"; "a report resets both counters"), and a test
+/// that re-implemented the arithmetic would pass while the loop did something
+/// else.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ProgressNudgeState {
+    /// Completed tool calls since the child's last `report_progress`.
+    pub(crate) since_report: usize,
+    /// Highest tier already emitted since that report.
+    pub(crate) fired: u8,
+}
+
+impl ProgressNudgeState {
+    /// Advance by one tool batch and answer the tier to emit.
+    ///
+    /// `batch_calls` is how many calls the batch contained; `reported` whether
+    /// it contained a `report_progress` at all (name-only: a report that
+    /// errored still counts as having spoken).
+    ///
+    /// A report zeroes BOTH counters for the whole batch — its own call is not
+    /// unreported work — and answers `0`. Otherwise the batch's calls
+    /// accumulate and the answer is the tier earned by THIS batch, already
+    /// recorded in `fired` so it can never fire twice: `1` at
+    /// [`PROGRESS_NUDGE_AT`], `2` at [`PROGRESS_NUDGE_AGAIN_AT`], `0` when this
+    /// batch earned nothing new.
+    pub(crate) fn advance(&mut self, batch_calls: usize, reported: bool) -> u8 {
+        if reported {
+            self.since_report = 0;
+            self.fired = 0;
+            return 0;
+        }
+        self.since_report = self.since_report.saturating_add(batch_calls);
+        let tier = progress_nudge_tier(self.since_report, self.fired);
+        if tier > self.fired {
+            self.fired = tier;
+            tier
+        } else {
+            0
+        }
+    }
+}
+
 /// The message itself. It names the count the child cannot see and what the
 /// parent can and cannot observe, because the failure is not laziness — a child
 /// mid-run believes its work is visible, and the ledger is the only part that

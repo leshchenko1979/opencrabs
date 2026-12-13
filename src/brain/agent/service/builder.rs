@@ -539,6 +539,27 @@ pub struct AgentService {
     /// backstop behind the registry-level exclusion. Default `false`.
     pub(super) headless: bool,
 
+    /// Whether this service is a SUB-AGENT session rather than a root (#1247).
+    ///
+    /// A DECLARED fact, stamped by the constructor that builds the child
+    /// (`subagent_host/spawn.rs`, and `subagent_host/resume_run.rs` beside it),
+    /// and read by the turn loop to decide the mid-run progress nudge.
+    ///
+    /// Deliberately not inferred from `subagent_manager`: that handle is only
+    /// wired by ROOT-side constructors, so inside a child's own service it is
+    /// `None` and every probe of it answered "not a child" — the #1247 defect,
+    /// where the #1245 nudge was dead code behind a green suite. Also
+    /// deliberately not a proxy for "may this session spawn" — that is what
+    /// `ToolExecutionContext.subagent_manager` means to the plan and bash
+    /// tools, and overloading one flag with both meanings is how the wrong
+    /// predicate read as plausible.
+    ///
+    /// A plain `bool`, unlike `headless`: nothing toggles it at runtime (a
+    /// session is a child for its whole life), so the `Arc<AtomicBool>` the
+    /// headless flag needs for the factory's post-construction flip would be
+    /// machinery with no writer. Default `false` — a root.
+    pub(super) child_session: bool,
+
     /// When true, suppress the playful post-compaction narration.
     /// Mirrors `[agent] silent_compaction` from config.toml. Default
     /// is `false` — users have called out the post-compaction
@@ -923,6 +944,12 @@ impl AgentService {
             audit_recording: config.features.audit_recording,
             claude_turn_tasks: std::sync::Mutex::default(),
             headless: false,
+            // #1247: a root by default. Only the child constructors
+            // (`subagent_host/spawn.rs`, `subagent_host/resume_run.rs`) flip
+            // this, so "is this a child?" is a declared fact at the one place
+            // a child is built rather than an inference from an optional
+            // handle that is `None` exactly where it was being probed.
+            child_session: false,
             silent_compaction: config.agent.silent_compaction,
             compaction_summariser_model: config.agent.compaction_summariser_model.clone(),
             background_compaction: config.agent.background_compaction,
@@ -1409,6 +1436,26 @@ impl AgentService {
     /// the flag the builder actually stamped rather than trust the argument.
     pub fn is_headless(&self) -> bool {
         self.headless
+    }
+
+    /// Mark this service as a SUB-AGENT session (#1247).
+    ///
+    /// Set by the child's own builder chain — `subagent_host/spawn.rs` and the
+    /// resume path — and read by the turn loop to decide the progress nudge.
+    /// Sibling of [`with_headless`](Self::with_headless), which is set at the
+    /// same two sites, but a separate flag on purpose: `headless` also covers
+    /// CLI one-shot runs, cron ticks and the RSI engine, none of which has a
+    /// parent to report to, so it cannot answer "is there a parent watching?".
+    pub fn with_child_session(mut self, child_session: bool) -> Self {
+        self.child_session = child_session;
+        self
+    }
+
+    /// Whether this service is a sub-agent session (#1247). Exposed so the
+    /// wiring tests can observe the flag the builder actually stamped, the
+    /// same way [`is_headless`](Self::is_headless) is.
+    pub fn is_child_session(&self) -> bool {
+        self.child_session
     }
 
     /// Set the approval callback for interactive tool approval
