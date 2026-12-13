@@ -33,13 +33,16 @@ const PRE_SHRINK_WHOLE_BYTES: usize = 37_505;
 
 /// sha256 of the whole preamble as shipped after the 9b shrink, then after
 /// #1243 (five literal `\n` in `self_awareness` replaced with real newlines),
-/// then after the #1241 repetition cut (−641 B).
+/// then after the #1241 repetition cut (−641 B), then after #1246 step 7
+/// (+297 B: all ten plan operations named, the research path that never
+/// existed dropped).
 const POST_SHRINK_WHOLE_SHA256: &str =
-    "e3259bd6bf1e4a1c7e99945afbf3db3c33dec491ffe396b501c8d380e3b9d4d5";
+    "bbcb565575991bdfccfcb18c1dbf2492bd45118a15937c708c71c4da9b3b7381";
 
 /// Byte length of the whole preamble as shipped after the 9b shrink, then
-/// after #1243 (−5 B), then after the repetition cut (−641 B).
-const POST_SHRINK_WHOLE_BYTES: usize = 30_162;
+/// after #1243 (−5 B), then after the repetition cut (−641 B), then after
+/// #1246 step 7 (+297 B).
+const POST_SHRINK_WHOLE_BYTES: usize = 30_459;
 
 /// Sections 9b rewrote in place. Each must hash DIFFERENTLY from its pre-shrink
 /// value, which is how the test knows the shrink actually happened.
