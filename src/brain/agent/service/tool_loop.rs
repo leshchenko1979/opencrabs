@@ -2405,6 +2405,18 @@ impl AgentService {
         // tier so a long turn is never nagged into noise.
         let mut spawned_this_turn = false;
         let mut delegation_nudge_tier_fired: u8 = 0;
+        // #1245: the child half of the same idea. `report_progress` is a
+        // child's only channel to its parent mid-run, and measured it is used
+        // 2.13 times per child over a whole life — one line near the start,
+        // then silence over exactly the stretch the parent most needs to see.
+        // `tools_since_report` counts COMPLETED calls since the child's own
+        // last `report_progress` and is zeroed by it, so the nudge never asks
+        // for work already reported; `progress_nudge_tier_fired` bounds it to
+        // one message per tier, so a long run is not nagged every iteration.
+        // Both live in memory — reading the ledger back per tool call would be
+        // a tail plus a status read on every iteration of every child (#1145).
+        let mut tools_since_report: usize = 0;
+        let mut progress_nudge_tier_fired: u8 = 0;
         // #955: the `slash_command` `/compact` arm cannot compact from inside
         // its own call — a tool handler holds no `&mut AgentContext` — so it
         // flags its result and the loop performs the compaction at the next
@@ -7878,6 +7890,24 @@ impl AgentService {
                 tool_uses.first().map(|(_, name, _)| name.clone()),
             );
 
+            // #1245: the same timing problem for the child's own channel, and
+            // the same reason to take the measurement HERE. A `report_progress`
+            // in this batch means the child has just spoken, so the counter
+            // restarts and the nudge never asks again for work already
+            // reported. The test is off the names still in `tool_uses`, for the
+            // same reason the spawn flag is: the parallel path consumes the
+            // batch, and a six-call round would otherwise be invisible.
+            //
+            // Name-only, not success-only: a child that called
+            // `report_progress` and got an error back still took the action,
+            // and nagging it for work it just did is the noise this mechanism
+            // cannot afford. The increment beside it counts ATTEMPTS for the
+            // mirror-image reason — a child failing the same command twenty
+            // times is exactly the one whose parent most needs a line.
+            let batch_tool_calls = tool_uses.len();
+            let reported_this_batch = tool_uses
+                .iter()
+                .any(|(_, name, _)| name == "report_progress");
             // #920: note a spawn in this batch BEFORE dispatch, because the
             // parallel path consumes `tool_uses`. A call that then fails still
             // counts as having taken the advice.
@@ -9052,6 +9082,47 @@ impl AgentService {
                         context.add_scaffolding(Scaffolding::nudge(
                             super::nudge::delegation_nudge(tool_calls_completed_this_turn, tier),
                         ));
+                    }
+                } else if is_subagent && self.tool_registry.has_tool("report_progress") {
+                    // #1245: the child half. A sub-agent holds no `spawn_agent`
+                    // and so takes no delegation branch; what it does hold is
+                    // the one channel its parent can actually see, and measured
+                    // it uses that channel 2.13 times over a whole life — the
+                    // first minute and then silence, exactly where a parent
+                    // wants to be able to steer.
+                    //
+                    // The counter is in memory and is reset by the child's own
+                    // `report_progress`, both facts read off the batch above, so
+                    // the parallel path cannot hide either one. Nothing is read
+                    // from the ledger: `activity_of()` does a tail plus a status
+                    // read per call, which is far too much to run on every
+                    // iteration of every child (#1145).
+                    //
+                    // The registry guard mirrors the delegation one: a child
+                    // stripped of `report_progress` must not be told to call a
+                    // tool it cannot see.
+                    if reported_this_batch {
+                        tools_since_report = 0;
+                        progress_nudge_tier_fired = 0;
+                    } else {
+                        tools_since_report = tools_since_report.saturating_add(batch_tool_calls);
+                    }
+                    let tier = super::nudge::progress_nudge_tier(
+                        tools_since_report,
+                        progress_nudge_tier_fired,
+                    );
+                    if tier > progress_nudge_tier_fired {
+                        progress_nudge_tier_fired = tier;
+                        tracing::info!(
+                            target: "progress",
+                            tools_since_report,
+                            tier,
+                            "Sub-agent silent past the report threshold; nudging in-turn (#1245)"
+                        );
+                        context.add_scaffolding(Scaffolding::nudge(super::nudge::progress_nudge(
+                            tools_since_report,
+                            tier,
+                        )));
                     }
                 }
             }

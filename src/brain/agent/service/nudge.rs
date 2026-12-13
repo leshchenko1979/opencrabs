@@ -470,3 +470,74 @@ pub(crate) fn delegation_nudge(tools_done: usize, tier: u8) -> String {
         )
     }
 }
+
+// ── Mid-run progress nudge for sub-agents (#1245) ──
+//
+// `report_progress` is the only channel a child has to its parent while it is
+// still working, and measured over seven days on the live box it is used 196
+// times across 92 of 172 children — 2.13 calls per child over a whole life.
+// That is one line near the start and then silence, and the silence covers
+// exactly the stretch a parent wants to see. The prose half was already fixed
+// (#984): the answer channel carries a cadence clause telling a child to add a
+// line before its final message. That clause fires at the END of a run, the
+// least useful moment, because the parent is about to receive the result
+// anyway.
+//
+// Nothing nudged the child DURING the run. This does, on the same mechanism as
+// the delegation nudge above: a count the model cannot observe itself, said
+// out loud at the instant it becomes true. The counter is in-memory and reset
+// by the child's own `report_progress`, so the nudge never asks twice for work
+// it has already reported, and no ledger is read per iteration.
+
+/// Completed tool calls, since the child's last `report_progress`, after which
+/// the first progress nudge fires.
+pub(crate) const PROGRESS_NUDGE_AT: usize = 15;
+
+/// The same count at which the firmer nudge fires. A child this far past its
+/// last report has gone quiet for a long stretch of real work.
+pub(crate) const PROGRESS_NUDGE_AGAIN_AT: usize = 30;
+
+/// Which progress nudge a child has earned, as a tier: `0` none, `1` the
+/// threshold nudge, `2` the firm one. Pure so the decision is testable without
+/// driving a provider or a live loop.
+///
+/// `already_fired` is the highest tier already emitted since the last report,
+/// so each tier fires once and a child that keeps working is never re-nagged on
+/// every iteration. It mirrors [`delegation_nudge_tier`] exactly, with the
+/// reset expressed by the caller: a `report_progress` zeroes both the count and
+/// this tier, so a child that has just spoken starts over at `0`.
+pub(crate) fn progress_nudge_tier(tools_since_report: usize, already_fired: u8) -> u8 {
+    if tools_since_report >= PROGRESS_NUDGE_AGAIN_AT && already_fired < 2 {
+        return 2;
+    }
+    if tools_since_report >= PROGRESS_NUDGE_AT && already_fired < 1 {
+        return 1;
+    }
+    already_fired
+}
+
+/// The message itself. It names the count the child cannot see and what the
+/// parent can and cannot observe, because the failure is not laziness — a child
+/// mid-run believes its work is visible, and the ledger is the only part that
+/// is.
+///
+/// Tier 2 carries the same escape hatch every other correction in this module
+/// does: a child genuinely at the end of its work is not forced into a
+/// pointless call to satisfy a counter.
+pub(crate) fn progress_nudge(tools_since_report: usize, tier: u8) -> String {
+    if tier >= 2 {
+        format!(
+            "[System: {tools_since_report} tool calls since your last report_progress. Your \
+             parent can only see your ledger, not your work — from its side this run has been \
+             silent for a long stretch, and a parent that cannot see progress cannot steer it. \
+             Add one line now: what you have finished, and what you are doing next.{FINISHED_ESCAPE}]"
+        )
+    } else {
+        format!(
+            "[System: {tools_since_report} tool calls since your last report_progress. Your \
+             parent can only see your ledger, not your work — one line now (what you finished, \
+             what you are doing next) is the whole difference between a run it can steer and one \
+             that arrives opaque at the end.]"
+        )
+    }
+}
