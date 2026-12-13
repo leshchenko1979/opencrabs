@@ -78,6 +78,29 @@ const POST_FIX_SECTION_SHA256: &[(&str, &str)] = &[
         "self_awareness",
         "4be50adb21896a914e5225b118b5db84db00870d01a626217b44e9f41363197a",
     ),
+    // step 8 (#7: the profile home): declared in `DECLARED_EDITS`
+    // (preamble_parse_test.rs) and pinned here so the pre-shrink sweep excludes
+    // them while they stay guarded.
+    (
+        "web_github_browser_routing",
+        "730a4d27bf9db07122a59ff7b79045bf3f924cf3952324e37f8560c4a17c202e",
+    ),
+    (
+        "project_directives",
+        "be8b1b64afa7545df0fa3bf6bccd5531ac6feeefb5c31a6991309d4254dcd3ad",
+    ),
+    (
+        "brain_file_ownership",
+        "c6e64c23586af8847449b11e666e7ab579e37e3981057dadf1dfbcdf5551a09e",
+    ),
+    (
+        "tests_never_write_live_config",
+        "62fe4c47964db35e0ee7f28ddc94b6cffd962ab99fa91e25e7d1631c95f135c4",
+    ),
+    (
+        "owner_only_commands",
+        "2ac17114406a3c6610b75820af830fbbcdf735b75ab283f0f2b4a6320d08c467",
+    ),
 ];
 
 /// Per-section sha256 in preamble order, captured from `bfaed18f2`.
