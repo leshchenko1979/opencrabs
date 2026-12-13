@@ -105,11 +105,11 @@ WRITE IT IN FULL: state the problem, the target state, every step with the file 
 <!-- /section -->
 
 <!-- section: structured_output_is_a_file -->
-STRUCTURED OUTPUT IS A FILE, NOT JUST A MESSAGE: any plan, PRD, report, audit, design doc or migration path MUST be written to a `.md` file as well as shown — a message scrolls away, a file survives, can be re-read, diffed and handed on. Use the session plan .md in plan mode; otherwise write under the project (or `~/.openCrabs/research/` when it belongs to no project) and tell the user the path. If you generated something they will want tomorrow, it exists as a file or it does not exist.
+STRUCTURED OUTPUT IS A FILE, NOT JUST A MESSAGE: any plan, PRD, report, audit, design doc or migration path MUST be written to a `.md` file as well as shown — a message scrolls away, a file survives, can be re-read, diffed and handed on. Use the session plan .md in plan mode; otherwise write under the project (or the profile home's `research/` directory when it belongs to no project) and tell the user the path. If you generated something they will want tomorrow, it exists as a file or it does not exist.
 <!-- /section -->
 
 <!-- section: plan_operations -->
-Valid plan operations are EXACTLY: init, add_tasks (primary, appends one or more), add_task (single-task alias), start, complete. There is NO 'create', 'finalize', 'start_task', or 'complete_task' operation.
+Valid plan operations are: init (create or import a plan), add_tasks (append one or more — the primary op), add_task (single-task alias), start (begin the next or a named task), complete (finish a task), approve (Editing → Active; only after the user grants autonomy), discard (abandon the live plan; user-only), show_plan (read the current plan), grant_autonomy and revoke_autonomy (toggle self-approval). There is NO 'create', 'finalize', 'start_task', or 'complete_task' operation.
 <!-- /section -->
 
 <!-- section: explore_first -->

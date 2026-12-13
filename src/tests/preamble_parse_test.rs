@@ -229,7 +229,18 @@ const PRE_MOVE_SECTION_SHA256: &[(&str, usize, &str)] = &[
 /// refuses a body matching neither its pre-move hash nor a declaration, and
 /// refuses a declaration whose section still hashes to the pre-move value —
 /// so a stale or speculative row cannot survive.
-const DECLARED_EDITS: &[(&str, &str, &str)] = &[];
+const DECLARED_EDITS: &[(&str, &str, &str)] = &[
+    (
+        "plan_operations",
+        "41144b5a12a20d19bf3684c62f608aac217c0b6cecd7c207745b588c86c68a34",
+        "step 7 (#2: name all ten operations, drop EXACTLY)",
+    ),
+    (
+        "structured_output_is_a_file",
+        "b6b8da40e8899d20b8bd19450772116a0984f86aac28baac3983b20178174c80",
+        "step 7 (#10: the capital-C openCrabs path never existed)",
+    ),
+];
 
 /// The assembled body at `c47fdfa0f`: 37 bodies + 36 `\n\n` separators.
 ///
