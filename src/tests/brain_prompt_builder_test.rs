@@ -67,9 +67,14 @@ fn test_core_brain_contains_preamble() {
 
 #[test]
 fn test_core_brain_forbids_tests_writing_the_live_config() {
-    // The rule that closed #1399 lives in the always-loaded preamble, not
-    // only in an on-demand brain file: an agent writing a test must see it
-    // before it reaches for the wizard's save without a home override.
+    // The rule lives in the always-loaded preamble, not only in an on-demand
+    // brain file: an agent writing a test must see it before it reaches for
+    // the wizard's save without a home override.
+    //
+    // The sentinels are the rule's OPERATIVE text — the override it must use
+    // and the guard that catches a leak. The old `#1399` pointer was incident
+    // narrative and was removed from the preamble on owner order; asserting a
+    // changelog reference here only re-pinned what that order deleted.
     let dir = TempDir::new().unwrap();
     let brain = loader(&dir).build_core_brain(None, true);
     assert!(
@@ -77,8 +82,8 @@ fn test_core_brain_forbids_tests_writing_the_live_config() {
         "the live-config test rule must be in the preamble"
     );
     assert!(
-        brain.contains("with_home_override") && brain.contains("#1399"),
-        "the rule must name the override the test must use"
+        brain.contains("with_home_override") && brain.contains("cfg(test)"),
+        "the rule must name the override a test must use and the guard that catches a leak"
     );
 }
 
