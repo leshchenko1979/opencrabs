@@ -447,11 +447,20 @@ async fn headless_design_init_is_refused_under_the_default_gate() {
 #[tokio::test]
 async fn interactive_design_init_still_waits_for_approval() {
     // The other arm of the regression guard: the headless carve-out must
-    // not over-refuse. An INTERACTIVE session (headless = false) under the
-    // default gate still enters the design leg and waits for a human —
-    // which is correct, because a human is there to approve it.
+    // not over-refuse. An INTERACTIVE session (headless = false, and NOT
+    // tool auto-approve) under the default gate still enters the design leg
+    // and waits for a human — which is correct, because a human is there to
+    // approve it.
+    //
+    // #1244: this test used to build its context with `with_auto_approve(true)`
+    // while claiming to be interactive. Auto-approve is exactly the marker of
+    // an UNATTENDED surface, so the two claims contradicted each other and the
+    // test codified the hang. The yolo arm is now refused outright — see
+    // `yolo_design_init_is_refused_under_the_default_gate` below — and this
+    // one is genuinely interactive, which keeps its #374 create-response
+    // coverage (the label convention is stated BEFORE the write) alive.
     in_temp_home(async {
-        let ctx = ToolExecutionContext::new(Uuid::new_v4()).with_auto_approve(true);
+        let ctx = ToolExecutionContext::new(Uuid::new_v4());
         let tool = PlanTool;
 
         let input = json!({
@@ -495,6 +504,48 @@ async fn interactive_design_init_still_waits_for_approval() {
         );
         assert!(plan.pending_approval);
         assert_eq!(plan.approval_source, None);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn yolo_design_init_is_refused_under_the_default_gate() {
+    // #1244: the counterpart to `interactive_design_init_still_waits_for_approval`.
+    // Tool auto-approve is the unattended marker (yolo / cron / `run` / a2a),
+    // and the design track can only leave Editing through a human Approve that
+    // such a surface cannot send. Under the DEFAULT gate this used to fall
+    // through to `pending_approval = true` and hang until the process timed out
+    // (`rc=124`). It must refuse instead, naming both ways forward.
+    in_temp_home(async {
+        let ctx = ToolExecutionContext::new(Uuid::new_v4()).with_auto_approve(true);
+        let tool = PlanTool;
+
+        let input = json!({
+            "operation": "init",
+            "title": "Yolo design plan",
+            "mode": "design"
+        });
+
+        let result = tool.execute(input, &ctx).await.unwrap();
+        assert!(
+            !result.success,
+            "a yolo session must be refused the design leg under the default \
+             gate — got: {}",
+            result.output
+        );
+        let err = result.error.unwrap_or_default();
+        assert!(
+            err.contains("checklist"),
+            "refusal names the alternative, got: {err}"
+        );
+        assert!(
+            err.contains("/plan"),
+            "refusal names /plan as the review gate, got: {err}"
+        );
+        assert!(
+            load_plan(ctx.session_id).await.is_none(),
+            "a refused init must leave no plan behind"
+        );
     })
     .await;
 }
