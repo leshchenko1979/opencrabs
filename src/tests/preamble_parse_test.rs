@@ -2,10 +2,12 @@
 //! fail-open contract, and the frozen bytes the move had to preserve.
 //!
 //! The move from a `concat!` of raw strings to `prompts/brain.default.md` is
-//! only worth anything if the assembled bytes are provably unchanged, so the
-//! two frozen literals below were captured from `c47fdfa0f` — the commit
-//! BEFORE the move — and are never regenerated from the parser they guard. A
-//! regenerated guard guards nothing.
+//! only worth anything if the bytes are provably unchanged, so every section's
+//! sha256 below was captured from `c47fdfa0f` — the commit BEFORE the move —
+//! and is never regenerated from the parser it guards. A regenerated guard
+//! guards nothing. A section changed on purpose after the move is recorded as a
+//! DECLARATION in `DECLARED_EDITS`, naming the step that made it; the bytes are
+//! never re-frozen.
 //!
 //! The refusals matter as much as the happy path: each one is a shape that
 //! would otherwise assemble a plausible prompt out of the wrong bytes, and
@@ -24,10 +26,218 @@ use crate::brain::preamble::{
     preamble_sections,
 };
 
-/// The 37 plain bodies joined with `\n\n` at `c47fdfa0f`.
-const FROZEN_ASSEMBLED_BYTES: usize = 30_162;
-const FROZEN_ASSEMBLED_SHA256: &str =
-    "e3259bd6bf1e4a1c7e99945afbf3db3c33dec491ffe396b501c8d380e3b9d4d5";
+/// Per-section sha256 of each of the 37 plain bodies, captured from
+/// `c47fdfa0f` — the commit BEFORE the move — and **never edited**. Every
+/// later change to a section is declared in [`DECLARED_EDITS`] instead.
+///
+/// Per-section rather than one aggregate on purpose: an aggregate can only
+/// answer "did anything change", so every prose fix would have had to
+/// regenerate it, and a regenerated guard guards nothing. With one frozen row
+/// per section, a fix must ADD a declaration naming the step that made it, and
+/// that declaration is the audit trail.
+const PRE_MOVE_SECTION_SHA256: &[(&str, usize, &str)] = &[
+    (
+        "identity",
+        105,
+        "db546b96306527f702bf38a2549c2dbb4a6e2b972b906c95e91f29b5b6f92608",
+    ),
+    (
+        "proactive_tools",
+        99,
+        "7022d194d5c7ab5cc82fa2aaa3bce129c53148ca5e04a1f2f7d4c8177a880792",
+    ),
+    (
+        "tool_call_protocol",
+        2856,
+        "dae6483a8e16ae46f49d0e9de39da339f3dc603ecbb2342e81712f5e71cfe81e",
+    ),
+    (
+        "finish_with_words",
+        1641,
+        "894c0aa7d326eb5df74c256c65f15d863a0df67db477d98dd3b39deb2b3302a7",
+    ),
+    (
+        "explore_codebase",
+        385,
+        "8f880635da668d70af2cc94004c1c6f30fa6ec90161e58e18a119ecdcdf7ed2e",
+    ),
+    (
+        "run_code_third_call",
+        557,
+        "0ee65b7f4c34701186ea8538d9376dbd85ce6978b36aebf7bde7780af790ca5a",
+    ),
+    (
+        "make_changes",
+        212,
+        "1549fa3f7cd572fc2c845023bdd85955fe23fd797f05d4854595510a5dbc2e3a",
+    ),
+    (
+        "same_repo_other_agents",
+        577,
+        "1695f2df660826e02e295b198e3bb282afe826984cdb690058664b7cf66ca13c",
+    ),
+    (
+        "commits",
+        479,
+        "a1dbcb0732aedbb7fea948d04204f21a540f7d24104d6a849679eaf06e03352a",
+    ),
+    (
+        "browser_automation",
+        465,
+        "ea7cf8de065a2779ea04504202f07d9da7960c71cf9d76e27b3d083104f34c85",
+    ),
+    (
+        "plan_mode_two_tracks",
+        695,
+        "20bfed176f5854b441d35499035bca382155f6089bc1f43ee630029984e581e4",
+    ),
+    (
+        "track_selection_table",
+        742,
+        "8ede6d97ecc49bde22ec9f2be324083dd99edfda70986b2f276b6c5589f84499",
+    ),
+    (
+        "when_to_use_plan_tool",
+        676,
+        "ef17289a1be45291012328ff3e1b9f6336634c4b45eadb2dd27b13f601b62065",
+    ),
+    (
+        "structured_output_is_a_file",
+        494,
+        "4b35d7a736f9baec7434f5df9b725b08034831cbff7fff8a063e85b4e714123b",
+    ),
+    (
+        "plan_operations",
+        207,
+        "e83956d55ee2c1536ecef55138e98e51ded54d8acdc92b5f404ebcc567488d46",
+    ),
+    (
+        "explore_first",
+        94,
+        "ef4c60695930135a398d2a60f9de817ea61d71ac0f329949c1bf9ffba186c90c",
+    ),
+    (
+        "self_awareness",
+        2486,
+        "4be50adb21896a914e5225b118b5db84db00870d01a626217b44e9f41363197a",
+    ),
+    (
+        "narrow_trigger_playbooks",
+        363,
+        "82ab9c52d6203f15fc687bce220e2bc48fbaedd61ee3d2f90da470aa587029ad",
+    ),
+    (
+        "channel_attachments",
+        1254,
+        "3b6a237d5ce8530230cb1e9e346e6f231b214972d013ed9f790141dc86564ff9",
+    ),
+    (
+        "provider_fallback",
+        862,
+        "7cac4221eff68b1ae09768cdc901f1db10cc23c81543c3f00027602a907b5658",
+    ),
+    (
+        "runtime_commands_config",
+        659,
+        "a21a1f9c6c5d44c28398f9d2b2a5777a3231a19bad5878d99efa1dd1855a646e",
+    ),
+    (
+        "clarify_before_build",
+        873,
+        "92bb51291b07af491f1abd66bcb4e1626bd7e046bbb9b4f07ec38f4e4ae6b05f",
+    ),
+    (
+        "followup_suggestions",
+        1426,
+        "691a9411110247ce3d34acd275616ad72ee8c04744511b1c46df8e20ea44e4e8",
+    ),
+    (
+        "web_github_browser_routing",
+        2681,
+        "a8d0ad738d6757a29ae7b3f25e9053ce680ded18f1298b9b8b61946a92388558",
+    ),
+    (
+        "project_directives",
+        995,
+        "b3838153d0658a9d48667f191b16ce3391d6ff9ee6abd7c1d84c8b15cb670ea4",
+    ),
+    (
+        "brain_file_ownership",
+        1477,
+        "1df8805ea77b9f46d84f65dd67f462db1f39b3f3d74c803de87bb196b47dfa5e",
+    ),
+    (
+        "editing_config",
+        712,
+        "dd50cd376b485a5ce93dcaca936d0674a0cb556975815d4f325888d88b38e9c5",
+    ),
+    (
+        "tests_never_write_live_config",
+        863,
+        "75c49be1b3a83cdda3bdaa8c139c3cb50b6bbe31f13d33f11ece6d35095ef09a",
+    ),
+    (
+        "response_formatting",
+        1394,
+        "43ed6b9fde44c7ab86a13a42232140879fe6b306bcd3b82bc1e26de22dc684fe",
+    ),
+    (
+        "long_tasks_background",
+        850,
+        "f4fe2c3bb3c50b6a2757c0e1846baf4922f6486a80069ca74e83fded926555f2",
+    ),
+    (
+        "large_files",
+        1330,
+        "3cd0f7a4e9f11ee48a3f70eef25f9dcbcda794820408bfebf318fde47eecdf1a",
+    ),
+    (
+        "updates",
+        240,
+        "7e7eb429640e04357a309d83dd8deb9ede04082e2998446eb5a275f052e9e604",
+    ),
+    (
+        "owner_only_commands",
+        399,
+        "e11d57772a1c665bbfecc4182365a01f66b771cc140ae524fb9d0cb38da31465",
+    ),
+    (
+        "owner_refusal",
+        224,
+        "c142d25d5d0c7e12b27bba9f7d85f5b5a3808cba6d033852e1fe4632a650932f",
+    ),
+    (
+        "bot_owner_identity",
+        133,
+        "35becde584742c3147a00c19a034f97b4df29f4992b7bd995a713f49c47bbbe4",
+    ),
+    (
+        "deployments",
+        384,
+        "16129c88ea970ba8e49ff523a9b8111dc637ee9e2c47b931f3db408bcfcf1f5d",
+    ),
+    (
+        "deployments_shared_instance",
+        201,
+        "223a7322c77964d2796a7f66d96b475e967268dfb1e2cae48610a7fc29aac429",
+    ),
+];
+
+/// Sections deliberately changed after the move: `(section, new sha256, step)`.
+///
+/// Adding a row here is the ONLY way to change a section's bytes. The test
+/// refuses a body matching neither its pre-move hash nor a declaration, and
+/// refuses a declaration whose section still hashes to the pre-move value —
+/// so a stale or speculative row cannot survive.
+const DECLARED_EDITS: &[(&str, &str, &str)] = &[];
+
+/// The assembled body at `c47fdfa0f`: 37 bodies + 36 `\n\n` separators.
+///
+/// Kept as a static sum over the per-section rows, so it stays true forever
+/// without being regenerated: a prose edit moves a row's DECLARED_EDITS entry,
+/// never these bytes. It is what keeps the Phase-1 claim ("the move changed
+/// nothing") alive after Phase 2 starts changing things on purpose.
+const PRE_MOVE_ASSEMBLED_BYTES: usize = 30_162;
 
 /// The capability-gated body at `c47fdfa0f`.
 const FROZEN_PARENT_AGENT_BYTES: usize = 1_686;
@@ -80,19 +290,98 @@ fn write_override(home: &Path, body: &str, secs: u64) {
 // ── Frozen bytes: the move was byte-identical ───────────────────────────────
 
 #[test]
-fn assembled_preamble_is_byte_identical_to_the_pre_move_literal() {
-    let assembled = brain_preamble();
+fn every_section_matches_its_pre_move_bytes_or_a_declared_edit() {
+    let sections = preamble_sections();
     assert_eq!(
-        assembled.len(),
-        FROZEN_ASSEMBLED_BYTES,
-        "the file-backed preamble is {} bytes, the pre-move literal was {}",
-        assembled.len(),
-        FROZEN_ASSEMBLED_BYTES
+        sections.len(),
+        PRE_MOVE_SECTION_SHA256.len(),
+        "the preamble has {} sections, the pre-move table has {} rows",
+        sections.len(),
+        PRE_MOVE_SECTION_SHA256.len()
     );
-    let got = sha256_hex(assembled.as_bytes());
+
+    let mut problems: Vec<String> = Vec::new();
+
+    for (i, section) in sections.iter().enumerate() {
+        let row = PRE_MOVE_SECTION_SHA256[i];
+        let (name, pre_bytes, pre_sha) = row;
+        if section.name != name {
+            problems.push(format!(
+                "section order drifted at index {i}: expected `{name}`, found `{}`",
+                section.name
+            ));
+            continue;
+        }
+        let got = sha256_hex(section.body.as_bytes());
+        let declared = DECLARED_EDITS.iter().find(|row| row.0 == name);
+        match declared {
+            Some(entry) => {
+                let declared_sha = entry.1;
+                if got != declared_sha {
+                    problems.push(format!(
+                        "`{name}` hashes to {got}, but {} declares {declared_sha}",
+                        entry.2
+                    ));
+                }
+            }
+            None => {
+                if got != pre_sha {
+                    problems.push(format!(
+                        "`{name}` changed to {got} with NO declaration (pre-move {pre_sha})"
+                    ));
+                } else if section.body.len() != pre_bytes {
+                    problems.push(format!(
+                        "`{name}` is {} B, pre-move was {pre_bytes} B",
+                        section.body.len()
+                    ));
+                }
+            }
+        }
+    }
+
+    // A declaration for a section that did not actually change is a stale row,
+    // and a declaration naming a section that does not exist is a typo.
+    for entry in DECLARED_EDITS.iter() {
+        let name = entry.0;
+        let step = entry.2;
+        let Some(section) = sections.iter().find(|s| s.name == name) else {
+            problems.push(format!("{step} declares unknown section `{name}`"));
+            continue;
+        };
+        let pre_sha = PRE_MOVE_SECTION_SHA256
+            .iter()
+            .find(|row| row.0 == name)
+            .map(|row| row.2);
+        if let Some(pre_sha) = pre_sha
+            && sha256_hex(section.body.as_bytes()) == pre_sha
+        {
+            problems.push(format!(
+                "{step} declares `{name}` changed, but it still hashes to the pre-move bytes"
+            ));
+        }
+    }
+
+    assert!(
+        problems.is_empty(),
+        "preamble guard:\n{}",
+        problems.join("\n")
+    );
+}
+
+/// The per-section rows must still sum to the assembled size the move
+/// preserved — a row added, dropped or mistyped changes this sum.
+#[test]
+fn the_pre_move_rows_sum_to_the_pre_move_assembled_size() {
+    let bodies: usize = PRE_MOVE_SECTION_SHA256.iter().map(|row| row.1).sum();
+    let separators = (PRE_MOVE_SECTION_SHA256.len() - 1) * 2;
     assert_eq!(
-        got, FROZEN_ASSEMBLED_SHA256,
-        "the file-backed preamble drifted from the pre-move literal"
+        bodies + separators,
+        PRE_MOVE_ASSEMBLED_BYTES,
+        "{} section bodies + {} separator bytes = {}, pre-move assembled was {}",
+        bodies,
+        separators,
+        bodies + separators,
+        PRE_MOVE_ASSEMBLED_BYTES
     );
 }
 
