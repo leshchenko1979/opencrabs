@@ -257,8 +257,8 @@ const DECLARED_EDITS: &[(&str, &str, &str)] = &[
     ),
     (
         "tests_never_write_live_config",
-        "62fe4c47964db35e0ee7f28ddc94b6cffd962ab99fa91e25e7d1631c95f135c4",
-        "step 8 (#7: the profile home, not a hardcoded root)",
+        "cdd4a367a54eaa7a8a761623c275c2a8e8bcc6a17b43a124820992bea87b74c3",
+        "step 12 (remove incident narrative)",
     ),
     (
         "web_github_browser_routing",
@@ -272,8 +272,8 @@ const DECLARED_EDITS: &[(&str, &str, &str)] = &[
     ),
     (
         "tool_call_protocol",
-        "a5140f93c3b0f1e15e1925192607abe8b684554032868639cd6eb90e5d29d9cd",
-        "step 9 (#4: scope the code-block ban to tool substitution; #9: a reaction-only channel directive wins)",
+        "ea27a6fbc1cea0bdb5090ff05cc8c929d3de2c17382a70ef3f0ea27d2dd08d91",
+        "step 12 (remove incident narrative)",
     ),
     (
         "clarify_before_build",
@@ -292,8 +292,13 @@ const DECLARED_EDITS: &[(&str, &str, &str)] = &[
     ),
     (
         "long_tasks_background",
-        "e22d9ebe63e7d4871644316c4fea98547674a4cc6713f41faf481f1a756a2579",
-        "step 11 (#3: genericise the cargo examples)",
+        "dc5cb38033dd232d30c7ef0d9db06eed833b96343f5b00b60090e0f321adc5e5",
+        "step 12 (remove incident narrative)",
+    ),
+    (
+        "narrow_trigger_playbooks",
+        "5bc78bd4b683ed81da01edbe84da168c37f69a21ca1c0bb50957023c69e13a25",
+        "step 12 (remove incident narrative)",
     ),
 ];
 
@@ -305,10 +310,13 @@ const DECLARED_EDITS: &[(&str, &str, &str)] = &[
 /// nothing") alive after Phase 2 starts changing things on purpose.
 const PRE_MOVE_ASSEMBLED_BYTES: usize = 30_162;
 
-/// The capability-gated body at `c47fdfa0f`.
-const FROZEN_PARENT_AGENT_BYTES: usize = 1_686;
+/// The capability-gated body after the incident narrative was removed.
+///
+/// It was 1_686 B / `d67f3e74…` at `c47fdfa0f`; the narrative sweep took nine
+/// bytes out of it ("any more"), so the literal moves with the text.
+const FROZEN_PARENT_AGENT_BYTES: usize = 1_677;
 const FROZEN_PARENT_AGENT_SHA256: &str =
-    "d67f3e747342794c61d041c36276d2f7f6964b90112e242409e035c4a635cce2";
+    "1c1bf6255f7d2411b9a89c003993ac7b2d37cb306e0b38d8dc5826cdbd4db9ee";
 
 /// The accepted-override cache is process-global and holds ONE entry, so the
 /// tests that write it are serialized against each other here. Without this,

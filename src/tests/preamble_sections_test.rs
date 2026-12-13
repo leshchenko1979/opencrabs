@@ -70,7 +70,7 @@ const POST_FIX_SECTION_SHA256: &[(&str, &str)] = &[
     // rule → one), keeping every load-bearing phrase.
     (
         "tool_call_protocol",
-        "a5140f93c3b0f1e15e1925192607abe8b684554032868639cd6eb90e5d29d9cd",
+        "ea27a6fbc1cea0bdb5090ff05cc8c929d3de2c17382a70ef3f0ea27d2dd08d91",
     ),
     // #1243: five literal `\n` replaced with real newlines, then #1241 merged
     // the two "tool_search before you start" items into one.
@@ -95,7 +95,7 @@ const POST_FIX_SECTION_SHA256: &[(&str, &str)] = &[
     ),
     (
         "tests_never_write_live_config",
-        "62fe4c47964db35e0ee7f28ddc94b6cffd962ab99fa91e25e7d1631c95f135c4",
+        "cdd4a367a54eaa7a8a761623c275c2a8e8bcc6a17b43a124820992bea87b74c3",
     ),
     (
         "owner_only_commands",
@@ -111,7 +111,7 @@ const POST_FIX_SECTION_SHA256: &[(&str, &str)] = &[
     // pinned here so the pre-shrink sweep excludes them while they stay guarded.
     (
         "long_tasks_background",
-        "e22d9ebe63e7d4871644316c4fea98547674a4cc6713f41faf481f1a756a2579",
+        "dc5cb38033dd232d30c7ef0d9db06eed833b96343f5b00b60090e0f321adc5e5",
     ),
 ];
 
