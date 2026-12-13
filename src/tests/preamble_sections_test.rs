@@ -9,8 +9,10 @@
 //! 1. `PRE_SHRINK_SECTION_SHA256` / `PRE_SHRINK_WHOLE_*` are literals captured
 //!    from `bfaed18f2`, the commit BEFORE the shrink. They are never regenerated
 //!    from the code they guard — a regenerated guard guards nothing.
-//! 2. `POST_SHRINK_WHOLE_*` pins the shipped bytes, so a later refactor cannot
-//!    drift the preamble silently.
+//! 2. The shipped bytes are pinned by PARTS — a frozen row per untouched
+//!    section, a `DECLARED_EDITS` row per deliberate change — so a later
+//!    refactor cannot drift the preamble silently, and a deliberate one must
+//!    say so. There is no aggregate literal to regenerate (#1246).
 //! 3. `SHRUNK_SECTIONS` / `REMOVED_SECTIONS` name exactly what 9b was allowed to
 //!    touch. Every other section must still hash to its pre-shrink value, every
 //!    rewritten one must DIFFER from it, and every removed one must be gone.
@@ -30,19 +32,6 @@ const PRE_SHRINK_WHOLE_SHA256: &str =
 
 /// Byte length of the whole preamble at `bfaed18f2`.
 const PRE_SHRINK_WHOLE_BYTES: usize = 37_505;
-
-/// sha256 of the whole preamble as shipped after the 9b shrink, then after
-/// #1243 (five literal `\n` in `self_awareness` replaced with real newlines),
-/// then after the #1241 repetition cut (−641 B), then after #1246 step 7
-/// (+297 B: all ten plan operations named, the research path that never
-/// existed dropped).
-const POST_SHRINK_WHOLE_SHA256: &str =
-    "bbcb565575991bdfccfcb18c1dbf2492bd45118a15937c708c71c4da9b3b7381";
-
-/// Byte length of the whole preamble as shipped after the 9b shrink, then
-/// after #1243 (−5 B), then after the repetition cut (−641 B), then after
-/// #1246 step 7 (+297 B).
-const POST_SHRINK_WHOLE_BYTES: usize = 30_459;
 
 /// Sections 9b rewrote in place. Each must hash DIFFERENTLY from its pre-shrink
 /// value, which is how the test knows the shrink actually happened.
@@ -281,23 +270,22 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// The shipped preamble is exactly the bytes 9b left behind.
+/// The assembly is smaller than the pre-shrink literal, and is not it.
+///
+/// This test used to pin the whole-blob sha256 and byte count as literals. They
+/// were retired in #1246: Phase 2 changes the prose in five more steps, and an
+/// aggregate literal would have had to be regenerated from the code it guards
+/// at every one of them — and a regenerated guard guards nothing.
+///
+/// No byte stops being pinned. Each body is either in
+/// `PRE_SHRINK_SECTION_SHA256` (frozen, never regenerated) or named in
+/// `DECLARED_EDITS`, and
+/// `sections_join_with_exactly_one_blank_line_and_no_trailing_newline` proves
+/// the join, so the assembly is fully determined by parts that are each guarded
+/// on their own terms. What is left here is the relationship those parts cannot
+/// express: the whole shrank, and it is not a reversion to the old literal.
 #[test]
-fn assembled_preamble_matches_the_post_shrink_literal() {
-    assert_eq!(
-        brain_preamble().len(),
-        POST_SHRINK_WHOLE_BYTES,
-        "assembled preamble is {} bytes, expected {}",
-        brain_preamble().len(),
-        POST_SHRINK_WHOLE_BYTES
-    );
-
-    let got = sha256_hex(brain_preamble().as_bytes());
-    assert_eq!(
-        got, POST_SHRINK_WHOLE_SHA256,
-        "assembled preamble sha256 {got} does not match the shipped literal"
-    );
-
+fn the_assembly_shrank_and_is_not_the_pre_shrink_literal() {
     assert!(
         brain_preamble().len() < PRE_SHRINK_WHOLE_BYTES,
         "the shrink did not shrink: {} bytes now, {} before",
