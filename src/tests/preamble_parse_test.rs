@@ -275,6 +275,21 @@ const DECLARED_EDITS: &[(&str, &str, &str)] = &[
         "a5140f93c3b0f1e15e1925192607abe8b684554032868639cd6eb90e5d29d9cd",
         "step 9 (#4: scope the code-block ban to tool substitution; #9: a reaction-only channel directive wins)",
     ),
+    (
+        "clarify_before_build",
+        "87a78a849f1e22bd10853f2eece366370607cfaa25cb5ab5229cfa959ae4a410",
+        "step 10 (#1: checklist track also waits for Approve; #6: signal not keyword; #8: questions scoped)",
+    ),
+    (
+        "plan_mode_two_tracks",
+        "be2433214fe93053c7e3edb7f6dfe363fb23d512ea15082d292ef07c871c171a",
+        "step 10 (#1: checklist track also waits for Approve; #6: signal not keyword; #8: questions scoped)",
+    ),
+    (
+        "track_selection_table",
+        "13c4dda59d7ec80ac966640f53404f402e228f79b151bdbdaf3af7b284ce3036",
+        "step 10 (#1: checklist track also waits for Approve; #6: signal not keyword; #8: questions scoped)",
+    ),
 ];
 
 /// The assembled body at `c47fdfa0f`: 37 bodies + 36 `\n\n` separators.

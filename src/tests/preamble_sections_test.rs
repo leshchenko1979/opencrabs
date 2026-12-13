@@ -101,6 +101,12 @@ const POST_FIX_SECTION_SHA256: &[(&str, &str)] = &[
         "owner_only_commands",
         "2ac17114406a3c6610b75820af830fbbcdf735b75ab283f0f2b4a6320d08c467",
     ),
+    // step 10 (#1: checklist track also waits for Approve; #6: signal not keyword; #8: questions scoped): declared in `DECLARED_EDITS` (preamble_parse_test.rs) and
+    // pinned here so the pre-shrink sweep excludes them while they stay guarded.
+    (
+        "clarify_before_build",
+        "87a78a849f1e22bd10853f2eece366370607cfaa25cb5ab5229cfa959ae4a410",
+    ),
 ];
 
 /// Per-section sha256 in preamble order, captured from `bfaed18f2`.
