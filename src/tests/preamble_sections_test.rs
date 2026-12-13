@@ -32,13 +32,14 @@ const PRE_SHRINK_WHOLE_SHA256: &str =
 const PRE_SHRINK_WHOLE_BYTES: usize = 37_505;
 
 /// sha256 of the whole preamble as shipped after the 9b shrink, then after
-/// #1243 (five literal `\n` in `self_awareness` replaced with real newlines).
+/// #1243 (five literal `\n` in `self_awareness` replaced with real newlines),
+/// then after the #1241 repetition cut (−641 B).
 const POST_SHRINK_WHOLE_SHA256: &str =
-    "00687be02d94f8fa0a06dcb4d1527d674e77de0709ede7d78fdcb02055d5a52a";
+    "e3259bd6bf1e4a1c7e99945afbf3db3c33dec491ffe396b501c8d380e3b9d4d5";
 
 /// Byte length of the whole preamble as shipped after the 9b shrink, then
-/// after #1243 (−5 bytes: each two-char `\n` became one real newline).
-const POST_SHRINK_WHOLE_BYTES: usize = 30_803;
+/// after #1243 (−5 B), then after the repetition cut (−641 B).
+const POST_SHRINK_WHOLE_BYTES: usize = 30_162;
 
 /// Sections 9b rewrote in place. Each must hash DIFFERENTLY from its pre-shrink
 /// value, which is how the test knows the shrink actually happened.
@@ -73,10 +74,17 @@ const ADDED_SECTIONS: &[&str] = &["narrow_trigger_playbooks"];
 /// without this, a deliberate fix reads as drift and the sweep has to be
 /// weakened globally instead of scoped to the one section that moved.
 const POST_FIX_SECTION_SHA256: &[(&str, &str)] = &[
-    // #1243: five literal `\n` sequences replaced with real newlines.
+    // #1241: the "don't fake execution" bullets merged (four statements of one
+    // rule → one), keeping every load-bearing phrase.
+    (
+        "tool_call_protocol",
+        "dae6483a8e16ae46f49d0e9de39da339f3dc603ecbb2342e81712f5e71cfe81e",
+    ),
+    // #1243: five literal `\n` replaced with real newlines, then #1241 merged
+    // the two "tool_search before you start" items into one.
     (
         "self_awareness",
-        "06bdcca0e92f22a00448c2cd77abdc98344421b70109b942b8a4f58e3786be75",
+        "4be50adb21896a914e5225b118b5db84db00870d01a626217b44e9f41363197a",
     ),
 ];
 
