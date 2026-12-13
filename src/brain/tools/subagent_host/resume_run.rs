@@ -308,6 +308,12 @@ pub(crate) async fn resume_child(
                 .with_working_directory(child_dir.clone())
                 // #129: a resumed child is still headless (owner ruling C).
                 .with_headless(true)
+                // #1247: and still a CHILD session — a resumed child runs the
+                // same turn loop and owes its parent the same mid-run progress
+                // nudge (#1245). Without this the flag would be set on the
+                // spawn path only, and every `tell`-resumed child would go
+                // silent past the threshold again.
+                .with_child_session(true)
                 // #1121: the resumed child's tool loop drains the same steering
                 // channel the parked branch reads, so a message lands between tool
                 // iterations rather than waiting for the child to park.
