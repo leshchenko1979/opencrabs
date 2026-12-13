@@ -228,13 +228,15 @@ async fn checklist_init_editing_creates_no_design_md() {
 }
 
 #[tokio::test]
-async fn design_init_waits_in_editing_under_auto_approve_when_gate_on() {
-    // #20: the rush-refusal existed because tool auto-approve used to
-    // auto-activate design plans. With `plan_require_approval` on (the
-    // default) the plan gate no longer inherits the tool approval policy, so
-    // an agent-initiated design in yolo is harmless — it parks in Editing for
-    // explicit approval exactly like a checklist. The refusal survives only
-    // under the escape hatch (plan_approval_gate_test).
+async fn design_init_refused_under_auto_approve_even_with_gate_on() {
+    // #1244: tool auto-approve marks an UNATTENDED surface (yolo / cron /
+    // run / a2a). The design track parks in Editing for a human Approve, and
+    // that surface has no human to press it — so the plan strands and the
+    // process hangs to its timeout (`rc=124`). The refusal is therefore the
+    // law's, not the escape hatch's: it holds regardless of
+    // `plan_require_approval`, because the hatch only ever said "checklists
+    // need no review pause" and never spoke about a design card. The
+    // /plan-armed brake below is the one way in.
     in_temp_home(async {
         let tool = PlanTool;
         let ctx = ToolExecutionContext::new(uuid::Uuid::new_v4()).with_auto_approve(true);
@@ -245,24 +247,28 @@ async fn design_init_waits_in_editing_under_auto_approve_when_gate_on() {
         )
         .await;
         assert!(
-            ok,
-            "gate-on yolo design init must succeed and wait, got: {msg}"
+            !ok,
+            "yolo design init must be refused under auto-approve, got: {msg}"
         );
         assert!(
-            plan_md_path(ctx.session_id).await.exists(),
-            "design init must create its .md"
+            msg.contains("checklist"),
+            "refusal must name the checklist alternative, got: {msg}"
         );
-        assert_eq!(
-            plan_mode_state(ctx.session_id).await,
-            PlanModeState::PostInitEditing
+        assert!(
+            msg.contains("/plan"),
+            "refusal must name /plan as the review gate, got: {msg}"
         );
-        let plan = load_plan(ctx.session_id).await.unwrap();
-        assert_eq!(plan.status, PlanStatus::Editing);
-        assert!(plan.pending_approval);
-        assert!(plan.approved_at.is_none());
+        assert!(
+            load_plan(ctx.session_id).await.is_none(),
+            "a refused init must leave no plan behind"
+        );
+        assert!(
+            !plan_md_path(ctx.session_id).await.exists(),
+            "a refused init must not write a design .md"
+        );
 
         // Keyword soft-nudge origin (user typed plan-shaped words, never the
-        // slash): same contract — parks in Editing.
+        // slash) does NOT arm the brake: same refusal.
         let ctx_nudge =
             ToolExecutionContext::new(uuid::Uuid::new_v4()).with_auto_approve(true);
         set_pre_init_editing(ctx_nudge.session_id).await.unwrap();
@@ -273,14 +279,17 @@ async fn design_init_waits_in_editing_under_auto_approve_when_gate_on() {
         )
         .await;
         assert!(
-            ok,
-            "nudge-origin yolo design must park in Editing, got: {msg}"
+            !ok,
+            "nudge-origin yolo design must be refused (only /plan arms it), \
+             got: {msg}"
         );
-        let nudge_plan = load_plan(ctx_nudge.session_id).await.unwrap();
-        assert_eq!(nudge_plan.status, PlanStatus::Editing);
+        assert!(
+            load_plan(ctx_nudge.session_id).await.is_none(),
+            "a refused nudge init must leave no plan behind"
+        );
 
         // Checklist stays allowed under auto-approve (fresh session — the
-        // design plan above is live in ctx, reinit there is refused).
+        // design init above is refused, so nothing is live here).
         let ctx_checklist = ToolExecutionContext::new(uuid::Uuid::new_v4());
         let (ok, _) = run(
             &tool,

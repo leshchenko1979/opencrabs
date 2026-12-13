@@ -2254,8 +2254,14 @@ impl Tool for PlanTool {
                             crate::utils::plan_files::pre_init_origin(plan_sid).await,
                             crate::utils::plan_files::PreInitOrigin::Slash
                         );
-                    let yolo_design_refused =
-                        context.auto_approve && !require_approval && !slash_armed;
+                    // #1244: the escape hatch does NOT re-open the design
+                    // track. `plan_require_approval = false` says "checklists
+                    // need no review pause"; it says nothing about a design
+                    // card, which under auto-approve would fall through to
+                    // `pending_approval` and wait for an Approve that no
+                    // unattended surface can send. The refusal is the law's,
+                    // not the hatch's.
+                    let yolo_design_refused = context.auto_approve && !slash_armed;
                     let unattended_design_refused = context.headless && !slash_armed;
                     if design && (yolo_design_refused || unattended_design_refused) {
                         return Ok(ToolResult::error(
