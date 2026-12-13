@@ -26,7 +26,7 @@
 //! 2. The four phantom-detection gates inside `tool_uses.is_empty()`
 //!    all check `phantom_eligible`, not the bare `!is_cli_provider`
 //!    that produced the false positive.
-//! 3. The BRAIN_PREAMBLE "FINISHING A TURN" directive lands in the
+//! 3. The brain_preamble() "FINISHING A TURN" directive lands in the
 //!    system prompt every turn, telling the model what shape the
 //!    final acknowledgement should take. Without this the model
 //!    still narrates after a successful tool call; the safe-guard
@@ -34,7 +34,10 @@
 //!    multi-paragraph wrap-ups before the loop ends.
 
 const TOOL_LOOP_SRC: &str = include_str!("../brain/agent/service/tool_loop.rs");
-const PROMPT_BUILDER_SRC: &str = include_str!("../brain/prompt_builder.rs");
+// The directive lives in the preamble FILE since #1246, so the sentinel reads
+// that file: reading `prompt_builder.rs` would now assert against a source
+// that no longer carries the text — a vacuous pass.
+const PREAMBLE_SRC: &str = include_str!("../../prompts/brain.default.md");
 
 #[test]
 fn counter_declared_at_turn_scope_not_iteration_scope() {
@@ -149,23 +152,23 @@ fn brain_preamble_directs_clear_acknowledgement_not_silent_close() {
     // Pin the key phrases that prevent the regression from sneaking
     // back via a refactor.
     assert!(
-        PROMPT_BUILDER_SRC.contains("FINISHING A TURN"),
-        "BRAIN_PREAMBLE must carry the FINISHING A TURN directive header"
+        PREAMBLE_SRC.contains("FINISHING A TURN"),
+        "brain_preamble() must carry the FINISHING A TURN directive header"
     );
     assert!(
-        PROMPT_BUILDER_SRC.contains("never disappear silently"),
+        PREAMBLE_SRC.contains("never disappear silently"),
         "directive header must forbid empty closes — the bug it was added to prevent"
     );
     assert!(
-        PROMPT_BUILDER_SRC.contains("never end with empty content"),
+        PREAMBLE_SRC.contains("never end with empty content"),
         "directive must explicitly forbid `finish_reason: stop` with no text"
     );
     assert!(
-        PROMPT_BUILDER_SRC.contains("Empty completions"),
+        PREAMBLE_SRC.contains("Empty completions"),
         "directive must call out empty completions as a failure mode, not a valid close"
     );
     assert!(
-        PROMPT_BUILDER_SRC.contains("Do NOT run \"verification\" tool calls"),
+        PREAMBLE_SRC.contains("Do NOT run \"verification\" tool calls"),
         "directive must forbid verification re-runs — the secondary loop pattern"
     );
 }

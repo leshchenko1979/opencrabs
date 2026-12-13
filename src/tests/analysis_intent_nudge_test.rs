@@ -2,7 +2,7 @@
 //! empty-analysis nudge that uses it.
 //!
 //! Regression context: commit e843f405 added a "FINISHING A TURN"
-//! directive to BRAIN_PREAMBLE telling the model to end with a
+//! directive to brain_preamble() telling the model to end with a
 //! one-line "Done." after successful tool calls. That worked for
 //! side-effect tasks (commit / push / edit) but overshot into
 //! data-analysis tasks ("audit the PR", "compare A and B",
@@ -16,7 +16,7 @@
 //! 1. `is_analysis_intent` recognises analysis-shaped user
 //!    requests at a word boundary. Matched verbs trigger the
 //!    runtime nudge when a turn ends empty after tool calls.
-//! 2. The `FINISHING A TURN` directive in BRAIN_PREAMBLE now
+//! 2. The `FINISHING A TURN` directive in brain_preamble() now
 //!    splits into two cases: side-effect tasks get a one-liner,
 //!    analysis tasks must produce real text answers using the
 //!    fetched data.
@@ -27,7 +27,10 @@
 
 use crate::brain::agent::service::is_analysis_intent;
 
-const PROMPT_BUILDER_SRC: &str = include_str!("../brain/prompt_builder.rs");
+// The directive lives in the preamble FILE since #1246, so the sentinel reads
+// that file: reading `prompt_builder.rs` would now assert against a source
+// that no longer carries the text — a vacuous pass.
+const PREAMBLE_SRC: &str = include_str!("../../prompts/brain.default.md");
 const TOOL_LOOP_SRC: &str = include_str!("../brain/agent/service/tool_loop.rs");
 
 #[test]
@@ -132,21 +135,21 @@ fn brain_preamble_splits_finishing_a_turn_into_two_cases() {
     // had the side-effect branch and produced the empty-analysis
     // regression.
     assert!(
-        PROMPT_BUILDER_SRC.contains("SIDE-EFFECT tasks"),
+        PREAMBLE_SRC.contains("SIDE-EFFECT tasks"),
         "directive must label the side-effect branch"
     );
     assert!(
-        PROMPT_BUILDER_SRC.contains("DATA-FETCH / ANALYSIS tasks"),
+        PREAMBLE_SRC.contains("DATA-FETCH / ANALYSIS tasks"),
         "directive must label the analysis branch — the gap that produced \
          the empty-text-after-tool-calls regression"
     );
     assert!(
-        PROMPT_BUILDER_SRC.contains("INPUT to your answer"),
+        PREAMBLE_SRC.contains("INPUT to your answer"),
         "directive must spell out that for analysis tasks the fetched data \
          is INPUT, not the answer itself"
     );
     assert!(
-        PROMPT_BUILDER_SRC.contains("\"Done.\" after `gh pr view` is WRONG"),
+        PREAMBLE_SRC.contains("\"Done.\" after `gh pr view` is WRONG"),
         "directive must call out the specific failure shape from the user incident"
     );
 }

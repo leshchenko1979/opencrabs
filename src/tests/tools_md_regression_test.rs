@@ -3,7 +3,7 @@
 //! These tests enforce that:
 //! 1. TOOLS.md stays concise (under 100 lines)
 //! 2. No failure timestamps or log entries
-//! 3. No content duplicated from BRAIN_PREAMBLE (system prompt)
+//! 3. No content duplicated from brain_preamble() (system prompt)
 //! 4. No raw HTML or stack traces
 
 use std::fs;
@@ -67,7 +67,7 @@ fn test_no_raw_html_or_traces() {
     }
 }
 
-/// TOOLS.md must not duplicate BRAIN_PREAMBLE content.
+/// TOOLS.md must not duplicate brain_preamble() content.
 /// The system prompt already has: search routing, GitHub routing, browser routing,
 /// tool parameter list, RSI instructions, plan tool usage.
 /// Allow mentions in the "What doesn't belong" boundary section.
@@ -89,7 +89,7 @@ fn test_no_preamble_duplicates() {
     for section in &bad_sections {
         assert!(
             !content.contains(section),
-            "TOOLS.md has section '{section}' which duplicates BRAIN_PREAMBLE content."
+            "TOOLS.md has section '{section}' which duplicates brain_preamble() content."
         );
     }
 }
@@ -159,20 +159,20 @@ fn test_no_provider_config_guides() {
     }
 }
 
-/// Cross-reference TOOLS.md against the live BRAIN_PREAMBLE in prompt_builder.rs.
-/// Extracts the actual preamble from source code and checks for significant phrase overlap.
+/// Cross-reference TOOLS.md against the live brain_preamble().
+/// Extracts the actual preamble from the accessor and checks for significant phrase overlap.
 /// This catches duplication in BOTH directions: preamble→TOOLS.md and TOOLS.md→preamble.
 #[test]
 fn test_no_brain_preamble_overlap() {
     let tools = load_template();
 
-    // Read the assembled preamble directly. It used to be a single `const
-    // BRAIN_PREAMBLE: &str = r#"..."#` literal, so this test parsed the source
-    // file; the preamble is now built by `preamble_sections!` out of 44 named
-    // sections, and there is no such literal to find. Reading the constant
-    // itself is also the stronger check: it measures the bytes the model
+    // Read the assembled preamble directly. It used to be a single literal in
+    // this file, so this test parsed the source; the text now lives in
+    // `prompts/brain.default.md` as named sections and is assembled by the
+    // `preamble` module, so there is no literal here to find. Reading the
+    // accessor is also the stronger check: it measures the bytes the model
     // actually receives, not a transcription of them.
-    let preamble = crate::brain::prompt_builder::BRAIN_PREAMBLE;
+    let preamble = crate::brain::prompt_builder::brain_preamble();
 
     // Extract 4+ word phrases from the preamble and check if they appear in TOOLS.md.
     // We skip short phrases (common words) and focus on meaningful sequences.
@@ -206,11 +206,11 @@ fn test_no_brain_preamble_overlap() {
     // but flag systematic duplication
     assert!(
         overlaps.len() <= 3,
-        "TOOLS.md and BRAIN_PREAMBLE have {} overlapping 5-word phrases (max 3 allowed). \
+        "TOOLS.md and brain_preamble() have {} overlapping 5-word phrases (max 3 allowed). \
          This indicates content duplication between the system prompt and TOOLS.md. \
          Overlapping phrases:\n  - {}\n\n\
          Either remove from TOOLS.md (preamble already covers it) or remove from \
-         BRAIN_PREAMBLE (TOOLS.md is the authoritative source).",
+         brain_preamble() (TOOLS.md is the authoritative source).",
         overlaps.len(),
         overlaps.join("\n  - ")
     );

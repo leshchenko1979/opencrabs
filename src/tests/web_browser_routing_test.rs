@@ -9,7 +9,7 @@
 //!
 //! These tests pin three contracts that together force the routing:
 //!
-//! 1. `BRAIN_PREAMBLE` carries the WEB / GITHUB / BROWSER ROUTING
+//! 1. `brain_preamble()` carries the WEB / GITHUB / BROWSER ROUTING
 //!    block so the rule lands in the system prompt every turn
 //!    (not just when the user has loaded `TOOLS.md`).
 //! 2. `browser_navigate.description` calls out research / GitHub
@@ -22,7 +22,7 @@
 //! constructor needs an `Arc<BrowserManager>`, which costs a real
 //! Chrome handshake we don't want in a unit test.
 
-use crate::brain::prompt_builder::BRAIN_PREAMBLE;
+use crate::brain::prompt_builder::brain_preamble;
 use crate::brain::tools::Tool;
 use crate::brain::tools::bash::BashTool;
 use crate::brain::tools::brave_search::BraveSearchTool;
@@ -38,23 +38,23 @@ fn brain_preamble_carries_routing_block() {
     // and the "last resort" framing for browser. Without all three,
     // the model still has freedom to misroute.
     assert!(
-        BRAIN_PREAMBLE.contains("WEB / GITHUB / BROWSER ROUTING"),
-        "the routing section header must be present in BRAIN_PREAMBLE \
+        brain_preamble().contains("WEB / GITHUB / BROWSER ROUTING"),
+        "the routing section header must be present in brain_preamble() \
          so the rule reaches the model every turn"
     );
     assert!(
-        BRAIN_PREAMBLE.contains("exa_search")
-            && BRAIN_PREAMBLE.contains("brave_search")
-            && BRAIN_PREAMBLE.contains("web_search"),
+        brain_preamble().contains("exa_search")
+            && brain_preamble().contains("brave_search")
+            && brain_preamble().contains("web_search"),
         "preamble must name all three search tools so the model knows \
          the preference order"
     );
     assert!(
-        BRAIN_PREAMBLE.contains("`gh` CLI"),
+        brain_preamble().contains("`gh` CLI"),
         "preamble must name the gh CLI as the GitHub surface"
     );
     assert!(
-        BRAIN_PREAMBLE.contains("last resort"),
+        brain_preamble().contains("last resort"),
         "browser must be framed as a last resort, not just an option"
     );
 }
@@ -133,12 +133,12 @@ fn brain_preamble_routes_specific_url_content_to_http_request() {
     // covered open-ended queries, but reading a SPECIFIC URL the user handed
     // over had no documented home, so the model defaulted to the browser.
     assert!(
-        BRAIN_PREAMBLE.contains("http_request"),
+        brain_preamble().contains("http_request"),
         "preamble must name http_request as the surface for fetching a \
          specific URL's content"
     );
     assert!(
-        BRAIN_PREAMBLE.contains("check the website content"),
+        brain_preamble().contains("check the website content"),
         "preamble must explicitly route the 'check the website content' \
          phrasing away from the browser"
     );

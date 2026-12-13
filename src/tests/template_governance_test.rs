@@ -67,11 +67,11 @@ fn enforced_gates_live_in_agents_not_soul() {
 
 #[test]
 fn preamble_and_rsi_route_hard_rules_to_agents() {
-    use crate::brain::prompt_builder::BRAIN_PREAMBLE;
+    use crate::brain::prompt_builder::brain_preamble;
     assert!(
-        BRAIN_PREAMBLE.contains("AGENTS.md")
-            && BRAIN_PREAMBLE.contains("hard rules")
-            && BRAIN_PREAMBLE.contains("Always-loaded"),
+        brain_preamble().contains("AGENTS.md")
+            && brain_preamble().contains("hard rules")
+            && brain_preamble().contains("Always-loaded"),
         "preamble must route hard rules to the always-loaded AGENTS.md"
     );
     const RSI_SRC: &str = include_str!("../brain/rsi.rs");
@@ -250,9 +250,9 @@ fn boot_md_is_seeded_and_dead_files_are_not() {
 
 #[test]
 fn preamble_carries_brain_file_ownership_map() {
-    use crate::brain::prompt_builder::BRAIN_PREAMBLE;
+    use crate::brain::prompt_builder::brain_preamble;
     assert!(
-        BRAIN_PREAMBLE.contains("BRAIN FILE OWNERSHIP"),
+        brain_preamble().contains("BRAIN FILE OWNERSHIP"),
         "the system preamble must teach the agent the brain-file ownership map"
     );
     for f in [
@@ -264,12 +264,12 @@ fn preamble_carries_brain_file_ownership_map() {
         "BOOT.md",
     ] {
         assert!(
-            BRAIN_PREAMBLE.contains(f),
+            brain_preamble().contains(f),
             "preamble ownership map must name {f}"
         );
     }
     assert!(
-        BRAIN_PREAMBLE.contains("never") && BRAIN_PREAMBLE.contains("duplicat"),
+        brain_preamble().contains("never") && brain_preamble().contains("duplicat"),
         "preamble must state that a rule is never duplicated across files"
     );
 }

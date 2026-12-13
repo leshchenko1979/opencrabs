@@ -553,7 +553,7 @@ fn test_skips_empty_files() {
     let prompt = loader.build_core_brain(None, true);
 
     // Should NOT contain SOUL.md section header for empty content
-    // (the filename may appear in BRAIN_PREAMBLE tool docs, so check for the section format)
+    // (the filename may appear in brain_preamble() tool docs, so check for the section format)
     assert!(!prompt.contains("--- SOUL.md ("));
 }
 
@@ -592,7 +592,7 @@ fn test_override_runtime_model_provider_noop_without_section() {
 
 #[test]
 fn preamble_instructs_clarifying_before_implementation() {
-    let brain = crate::brain::prompt_builder::BRAIN_PREAMBLE;
+    let brain = crate::brain::prompt_builder::brain_preamble();
     assert!(
         brain.contains("CLARIFY BEFORE YOU BUILD"),
         "the clarify instruction must survive preamble edits"
@@ -608,7 +608,7 @@ fn the_clarify_instruction_carries_its_own_brakes() {
     // An agent that interviews before every small task is unusable, so the
     // exemptions are load-bearing, not decoration. Losing them in a future
     // edit would be worse than not having the instruction at all.
-    let brain = crate::brain::prompt_builder::BRAIN_PREAMBLE;
+    let brain = crate::brain::prompt_builder::brain_preamble();
     let section = brain
         .split("CLARIFY BEFORE YOU BUILD")
         .nth(1)
@@ -635,7 +635,7 @@ fn the_clarify_instruction_carries_its_own_brakes() {
 
 #[test]
 fn followup_guidance_is_free_of_magic_numbers() {
-    let preamble = crate::brain::prompt_builder::BRAIN_PREAMBLE;
+    let preamble = crate::brain::prompt_builder::brain_preamble();
     let line = preamble
         .lines()
         .find(|l| l.starts_with("FOLLOW-UP SUGGESTIONS"))
@@ -664,7 +664,7 @@ fn followup_guidance_is_free_of_magic_numbers() {
 
 #[test]
 fn strip_followup_suggestions_removes_the_paragraph() {
-    let preamble = crate::brain::prompt_builder::BRAIN_PREAMBLE;
+    let preamble = crate::brain::prompt_builder::brain_preamble();
     let stripped = crate::brain::prompt_builder::strip_followup_suggestions(preamble);
     assert!(
         !stripped.contains("FOLLOW-UP SUGGESTIONS"),
@@ -715,7 +715,7 @@ fn strip_followup_suggestions_is_idempotent_on_custom_brains() {
 /// the drift this pair exists to catch.
 #[test]
 fn preamble_advertises_run_code_but_not_execute_code() {
-    let preamble = crate::brain::prompt_builder::BRAIN_PREAMBLE;
+    let preamble = crate::brain::prompt_builder::brain_preamble();
 
     assert!(
         preamble.contains("run_code` is for"),

@@ -22,7 +22,7 @@
 
 use sha2::{Digest, Sha256};
 
-use crate::brain::prompt_builder::{BRAIN_PREAMBLE, PREAMBLE_SECTIONS, PreambleSection};
+use crate::brain::prompt_builder::{PreambleSection, brain_preamble, preamble_sections};
 
 /// sha256 of the whole preamble at `bfaed18f2`, before the 9b shrink.
 const PRE_SHRINK_WHOLE_SHA256: &str =
@@ -282,23 +282,23 @@ fn sha256_hex(bytes: &[u8]) -> String {
 #[test]
 fn assembled_preamble_matches_the_post_shrink_literal() {
     assert_eq!(
-        BRAIN_PREAMBLE.len(),
+        brain_preamble().len(),
         POST_SHRINK_WHOLE_BYTES,
         "assembled preamble is {} bytes, expected {}",
-        BRAIN_PREAMBLE.len(),
+        brain_preamble().len(),
         POST_SHRINK_WHOLE_BYTES
     );
 
-    let got = sha256_hex(BRAIN_PREAMBLE.as_bytes());
+    let got = sha256_hex(brain_preamble().as_bytes());
     assert_eq!(
         got, POST_SHRINK_WHOLE_SHA256,
         "assembled preamble sha256 {got} does not match the shipped literal"
     );
 
     assert!(
-        BRAIN_PREAMBLE.len() < PRE_SHRINK_WHOLE_BYTES,
+        brain_preamble().len() < PRE_SHRINK_WHOLE_BYTES,
         "the shrink did not shrink: {} bytes now, {} before",
-        BRAIN_PREAMBLE.len(),
+        brain_preamble().len(),
         PRE_SHRINK_WHOLE_BYTES
     );
 
@@ -306,7 +306,7 @@ fn assembled_preamble_matches_the_post_shrink_literal() {
     // been reordered to hit a smaller size, this would still pass, but a
     // reversion to the pre-shrink literal cannot.
     assert_ne!(
-        sha256_hex(BRAIN_PREAMBLE.as_bytes()),
+        sha256_hex(brain_preamble().as_bytes()),
         PRE_SHRINK_WHOLE_SHA256,
         "the preamble is byte-identical to the pre-shrink literal — the shrink did not land"
     );
@@ -323,7 +323,7 @@ fn untouched_sections_still_match_their_pre_shrink_sha256() {
         .filter(|(name, _)| !POST_FIX_SECTION_SHA256.iter().any(|(n, _)| n == name))
         .collect();
 
-    let live: Vec<&PreambleSection> = PREAMBLE_SECTIONS
+    let live: Vec<&PreambleSection> = preamble_sections()
         .iter()
         .filter(|s| pre.iter().any(|(name, _)| *name == s.name))
         .collect();
@@ -360,7 +360,7 @@ fn untouched_sections_still_match_their_pre_shrink_sha256() {
 /// silently reverted would fail the first half.
 #[test]
 fn the_shrink_actually_changed_what_it_claims_to_have_changed() {
-    let live: Vec<&str> = PREAMBLE_SECTIONS.iter().map(|s| s.name).collect();
+    let live: Vec<&str> = preamble_sections().iter().map(|s| s.name).collect();
 
     for name in SHRUNK_SECTIONS {
         let (_, pre_hash) = PRE_SHRINK_SECTION_SHA256
@@ -369,7 +369,7 @@ fn the_shrink_actually_changed_what_it_claims_to_have_changed() {
             .find(|(n, _)| n == name)
             .unwrap_or_else(|| panic!("{name:?} is not in the pre-shrink table"));
 
-        let section = PREAMBLE_SECTIONS
+        let section = preamble_sections()
             .iter()
             .find(|s| s.name == *name)
             .unwrap_or_else(|| panic!("rewritten section {name:?} is missing from the preamble"));
@@ -414,7 +414,7 @@ fn the_shrink_actually_changed_what_it_claims_to_have_changed() {
 #[test]
 fn post_fix_sections_match_their_recorded_sha256() {
     for (name, want_hash) in POST_FIX_SECTION_SHA256 {
-        let section = PREAMBLE_SECTIONS
+        let section = preamble_sections()
             .iter()
             .find(|s| s.name == *name)
             .unwrap_or_else(|| panic!("post-fix section {name:?} is missing from the preamble"));
@@ -446,7 +446,7 @@ fn no_section_body_carries_a_literal_backslash_n() {
     let mut total = 0usize;
     let mut unexpected: Vec<(&str, usize)> = Vec::new();
 
-    for section in PREAMBLE_SECTIONS {
+    for section in preamble_sections() {
         let count = section.body.matches("\\n").count();
         if count == 0 {
             continue;
@@ -475,23 +475,24 @@ fn no_section_body_carries_a_literal_backslash_n() {
 /// would still produce a plausible prompt while moving bytes.
 #[test]
 fn sections_join_with_exactly_one_blank_line_and_no_trailing_newline() {
-    let joined = PREAMBLE_SECTIONS
+    let joined = preamble_sections()
         .iter()
         .map(|s| s.body)
         .collect::<Vec<_>>()
         .join("\n\n");
 
     assert_eq!(
-        joined, BRAIN_PREAMBLE,
-        "BRAIN_PREAMBLE is not its sections joined by exactly one blank line"
+        joined,
+        brain_preamble(),
+        "brain_preamble() is not its sections joined by exactly one blank line"
     );
 
     assert!(
-        !BRAIN_PREAMBLE.ends_with('\n'),
+        !brain_preamble().ends_with('\n'),
         "assembled preamble ends with a newline"
     );
 
-    for section in PREAMBLE_SECTIONS {
+    for section in preamble_sections() {
         assert!(
             !section.body.is_empty(),
             "section {:?} is empty — an empty body adds stray separators",

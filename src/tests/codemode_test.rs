@@ -616,18 +616,18 @@ async fn run_code_is_not_read_only_and_agrees_with_its_bindings() {
 /// No prompt surface still calls `run_code`'s bound set "read-only".
 ///
 /// The hint above is the machine-readable half of the same claim; this is the
-/// prose half, and it is the half that reaches the MODEL. `BRAIN_PREAMBLE` said
+/// prose half, and it is the half that reaches the MODEL. `brain_preamble()` said
 /// "calls read-only tools directly" in both the third-call rule and the tool
 /// list, which after the widening is the same false claim `read_only: true` was:
 /// a model that reads it plans a program that only reads, and is then surprised
 /// by a notify or a spawn. Two separate strings, so both are pinned.
 #[test]
 fn no_prompt_surface_still_calls_run_codes_bindings_read_only() {
-    let preamble = crate::brain::prompt_builder::BRAIN_PREAMBLE;
+    let preamble = crate::brain::prompt_builder::brain_preamble();
     let tool = RunCodeTool::new(DEFAULT_CODEMODE_TIMEOUT_SECS);
     let description = tool.description();
     for (surface, text) in [
-        ("BRAIN_PREAMBLE", preamble),
+        ("brain_preamble()", preamble),
         ("run_code description", description),
     ] {
         assert!(
@@ -1024,7 +1024,7 @@ fn empty_programs_are_rejected_at_validation() {
 /// The description must state the WHEN, the boundaries, and the cost.
 ///
 /// No prompt-size budget test exists in this tree (the closest, in
-/// `tools_md_regression_test.rs`, compares TOOLS.md against `BRAIN_PREAMBLE`
+/// `tools_md_regression_test.rs`, compares TOOLS.md against `brain_preamble()`
 /// only), so this asserts the CONTENT the design requires instead of inventing
 /// a budget: what it is for, what it cannot do, and that calls cost real work.
 #[test]

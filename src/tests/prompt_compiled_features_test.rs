@@ -184,13 +184,13 @@ fn push_compiled_features_emits_nothing_when_no_features() {
     }
 }
 
-// ── Self-awareness directive in BRAIN_PREAMBLE ──────────────────
+// ── Self-awareness directive in brain_preamble() ──────────────────
 
 #[test]
 fn brain_preamble_has_self_awareness_directive() {
-    use crate::brain::prompt_builder::BRAIN_PREAMBLE;
+    use crate::brain::prompt_builder::brain_preamble;
     assert!(
-        BRAIN_PREAMBLE.contains("SELF-AWARENESS"),
+        brain_preamble().contains("SELF-AWARENESS"),
         "preamble must include the SELF-AWARENESS section header so \
          the agent treats the check-first rule as load-bearing, not \
          buried prose"
@@ -199,8 +199,8 @@ fn brain_preamble_has_self_awareness_directive() {
 
 #[test]
 fn brain_preamble_tells_agent_to_check_tool_list_first() {
-    use crate::brain::prompt_builder::BRAIN_PREAMBLE;
-    let lower = BRAIN_PREAMBLE.to_lowercase();
+    use crate::brain::prompt_builder::brain_preamble;
+    let lower = brain_preamble().to_lowercase();
     assert!(
         lower.contains("check your tool list") || lower.contains("check what you already have"),
         "preamble must explicitly tell the agent to check available \
@@ -210,9 +210,9 @@ fn brain_preamble_tells_agent_to_check_tool_list_first() {
 
 #[test]
 fn brain_preamble_references_compiled_features_line() {
-    use crate::brain::prompt_builder::BRAIN_PREAMBLE;
+    use crate::brain::prompt_builder::brain_preamble;
     assert!(
-        BRAIN_PREAMBLE.contains("Built-in features"),
+        brain_preamble().contains("Built-in features"),
         "preamble must reference the Runtime Info line that lists \
          compiled features so the agent knows where to look"
     );
@@ -224,13 +224,13 @@ fn brain_preamble_references_compiled_features_line() {
 /// playbook the agent never learns about is a policy that silently vanished.
 #[test]
 fn brain_preamble_routes_vision_fallback_to_the_playbook() {
-    use crate::brain::prompt_builder::BRAIN_PREAMBLE;
+    use crate::brain::prompt_builder::brain_preamble;
     assert!(
-        BRAIN_PREAMBLE.contains("PROMPT-PLAYBOOKS.md"),
+        brain_preamble().contains("PROMPT-PLAYBOOKS.md"),
         "preamble must name PROMPT-PLAYBOOKS.md, or the relocated vision \
          fallback is unreachable from the always-loaded surface"
     );
-    let lower = BRAIN_PREAMBLE.to_lowercase();
+    let lower = brain_preamble().to_lowercase();
     assert!(
         lower.contains("analyze_image") && lower.contains("analyze_video"),
         "preamble must name the media tools whose absence triggers the fallback"
@@ -265,11 +265,11 @@ fn playbook_carries_the_vision_fallback_recovery_recipe() {
 
 #[test]
 fn brain_preamble_names_concrete_capabilities_users_might_ask_to_reimplement() {
-    use crate::brain::prompt_builder::BRAIN_PREAMBLE;
+    use crate::brain::prompt_builder::brain_preamble;
     // The user incident was specifically STT/TTS. Other common ones:
     // browser automation, messaging channels. List the headline cases
     // so the agent recognizes the pattern without abstract reasoning.
-    let lower = BRAIN_PREAMBLE.to_lowercase();
+    let lower = brain_preamble().to_lowercase();
     assert!(
         lower.contains("stt"),
         "STT must be named as a check-first example"
@@ -284,8 +284,8 @@ fn brain_preamble_names_concrete_capabilities_users_might_ask_to_reimplement() {
 
 #[test]
 fn preamble_teaches_configure_not_reimplement() {
-    use crate::brain::prompt_builder::BRAIN_PREAMBLE;
-    let lower = BRAIN_PREAMBLE.to_lowercase();
+    use crate::brain::prompt_builder::brain_preamble;
+    let lower = brain_preamble().to_lowercase();
     // The third capability state: compiled but unconfigured.
     assert!(
         lower.contains("unconfigured"),
@@ -306,14 +306,14 @@ fn preamble_teaches_configure_not_reimplement() {
 /// trigger, the playbook carries the STT/TTS guidance.
 #[test]
 fn preamble_routes_voice_notes_to_the_playbook_which_names_local_stt() {
-    use crate::brain::prompt_builder::BRAIN_PREAMBLE;
+    use crate::brain::prompt_builder::brain_preamble;
     assert!(
-        BRAIN_PREAMBLE.contains("PROMPT-PLAYBOOKS.md"),
+        brain_preamble().contains("PROMPT-PLAYBOOKS.md"),
         "preamble must name the playbook so an untranscribed voice note routes \
          to it instead of to a homegrown transcriber"
     );
     assert!(
-        BRAIN_PREAMBLE.to_lowercase().contains("voice note"),
+        brain_preamble().to_lowercase().contains("voice note"),
         "preamble must name the voice-note trigger explicitly"
     );
 

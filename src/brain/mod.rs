@@ -15,6 +15,7 @@ pub mod hints;
 pub mod memory_recall;
 pub mod mission_control;
 pub mod plans;
+pub mod preamble;
 pub mod prompt_builder;
 pub mod provider;
 pub mod provider_spec;
