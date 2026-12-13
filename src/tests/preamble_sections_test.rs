@@ -70,7 +70,7 @@ const POST_FIX_SECTION_SHA256: &[(&str, &str)] = &[
     // rule → one), keeping every load-bearing phrase.
     (
         "tool_call_protocol",
-        "dae6483a8e16ae46f49d0e9de39da339f3dc603ecbb2342e81712f5e71cfe81e",
+        "a5140f93c3b0f1e15e1925192607abe8b684554032868639cd6eb90e5d29d9cd",
     ),
     // #1243: five literal `\n` replaced with real newlines, then #1241 merged
     // the two "tool_search before you start" items into one.

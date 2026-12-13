@@ -265,6 +265,16 @@ const DECLARED_EDITS: &[(&str, &str, &str)] = &[
         "730a4d27bf9db07122a59ff7b79045bf3f924cf3952324e37f8560c4a17c202e",
         "step 8 (#7: the profile home, not a hardcoded root)",
     ),
+    (
+        "finish_with_words",
+        "f4b9359f0b761cc23520d442cf1f2232a3d3891504b5a9fbd4fabbbd90453253",
+        "step 9 (#4: scope the code-block ban to tool substitution; #9: a reaction-only channel directive wins)",
+    ),
+    (
+        "tool_call_protocol",
+        "a5140f93c3b0f1e15e1925192607abe8b684554032868639cd6eb90e5d29d9cd",
+        "step 9 (#4: scope the code-block ban to tool substitution; #9: a reaction-only channel directive wins)",
+    ),
 ];
 
 /// The assembled body at `c47fdfa0f`: 37 bodies + 36 `\n\n` separators.
