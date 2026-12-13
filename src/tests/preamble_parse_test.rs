@@ -240,6 +240,31 @@ const DECLARED_EDITS: &[(&str, &str, &str)] = &[
         "b6b8da40e8899d20b8bd19450772116a0984f86aac28baac3983b20178174c80",
         "step 7 (#10: the capital-C openCrabs path never existed)",
     ),
+    (
+        "brain_file_ownership",
+        "c6e64c23586af8847449b11e666e7ab579e37e3981057dadf1dfbcdf5551a09e",
+        "step 8 (#7: the profile home, not a hardcoded root)",
+    ),
+    (
+        "owner_only_commands",
+        "2ac17114406a3c6610b75820af830fbbcdf735b75ab283f0f2b4a6320d08c467",
+        "step 8 (#7: the profile home, not a hardcoded root)",
+    ),
+    (
+        "project_directives",
+        "be8b1b64afa7545df0fa3bf6bccd5531ac6feeefb5c31a6991309d4254dcd3ad",
+        "step 8 (#7: the profile home, not a hardcoded root)",
+    ),
+    (
+        "tests_never_write_live_config",
+        "62fe4c47964db35e0ee7f28ddc94b6cffd962ab99fa91e25e7d1631c95f135c4",
+        "step 8 (#7: the profile home, not a hardcoded root)",
+    ),
+    (
+        "web_github_browser_routing",
+        "730a4d27bf9db07122a59ff7b79045bf3f924cf3952324e37f8560c4a17c202e",
+        "step 8 (#7: the profile home, not a hardcoded root)",
+    ),
 ];
 
 /// The assembled body at `c47fdfa0f`: 37 bodies + 36 `\n\n` separators.
