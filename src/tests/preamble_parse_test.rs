@@ -290,6 +290,11 @@ const DECLARED_EDITS: &[(&str, &str, &str)] = &[
         "13c4dda59d7ec80ac966640f53404f402e228f79b151bdbdaf3af7b284ce3036",
         "step 10 (#1: checklist track also waits for Approve; #6: signal not keyword; #8: questions scoped)",
     ),
+    (
+        "long_tasks_background",
+        "e22d9ebe63e7d4871644316c4fea98547674a4cc6713f41faf481f1a756a2579",
+        "step 11 (#3: genericise the cargo examples)",
+    ),
 ];
 
 /// The assembled body at `c47fdfa0f`: 37 bodies + 36 `\n\n` separators.

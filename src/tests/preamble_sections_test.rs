@@ -107,6 +107,12 @@ const POST_FIX_SECTION_SHA256: &[(&str, &str)] = &[
         "clarify_before_build",
         "87a78a849f1e22bd10853f2eece366370607cfaa25cb5ab5229cfa959ae4a410",
     ),
+    // step 11 (#3: genericise the cargo examples): declared in `DECLARED_EDITS` (preamble_parse_test.rs) and
+    // pinned here so the pre-shrink sweep excludes them while they stay guarded.
+    (
+        "long_tasks_background",
+        "e22d9ebe63e7d4871644316c4fea98547674a4cc6713f41faf481f1a756a2579",
+    ),
 ];
 
 /// Per-section sha256 in preamble order, captured from `bfaed18f2`.
