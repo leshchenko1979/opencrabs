@@ -1177,6 +1177,7 @@ pub mod restart_recovery_test;
 pub mod restart_replay_context_test;
 pub mod review_instructions_test;
 pub mod shell_scan_test;
+pub mod skill_aux_injection_bound_test;
 pub mod skill_gate_test;
 pub mod skill_size_warning_test;
 #[cfg(feature = "slack")]

@@ -36,7 +36,7 @@ fn skill(name: &str) -> Skill {
 fn render(session_id: Uuid, skills: &[Skill]) -> String {
     let active = seen_skills::active_for_session(session_id);
     let aux = seen_skills::aux_seen_for_session(session_id);
-    active_skill_bodies(&active, skills, &aux)
+    active_skill_bodies(&active, skills, &aux, 200_000)
 }
 
 // ---------------------------------------------------------------- promotion

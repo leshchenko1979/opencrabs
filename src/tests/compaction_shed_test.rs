@@ -265,14 +265,14 @@ fn a_mid_session_slash_leaves_the_render_byte_identical() {
     let active: HashSet<String> = ["alpha".to_string()].into_iter().collect();
     let aux: HashMap<String, Vec<String>> = HashMap::new();
 
-    let first = active_skill_injection(&active, &skills, &aux).section;
+    let first = active_skill_injection(&active, &skills, &aux, 200_000).section;
 
     // The agent invokes `/beta` mid-session: SEEN only, never ACTIVE.
     seen_skills::mark_seen(sid, "beta");
 
     // The ACTIVE set is unchanged, so the render must be byte-identical —
     // not merely equivalent, because a prefix cache compares bytes.
-    let second = active_skill_injection(&active, &skills, &aux).section;
+    let second = active_skill_injection(&active, &skills, &aux, 200_000).section;
     assert_eq!(
         first, second,
         "a mid-session SEEN mark must not move the system prompt: the ACTIVE set is \
@@ -309,8 +309,8 @@ fn two_renders_of_a_frozen_set_are_identical() {
     let mut aux: HashMap<String, Vec<String>> = HashMap::new();
     aux.insert("alpha".to_string(), vec!["procedure.md".to_string()]);
 
-    let a = active_skill_injection(&active, &skills, &aux).section;
-    let b = active_skill_injection(&active, &skills, &aux).section;
+    let a = active_skill_injection(&active, &skills, &aux, 200_000).section;
+    let b = active_skill_injection(&active, &skills, &aux, 200_000).section;
     assert_eq!(
         a, b,
         "the render must not depend on call order or elapsed time"
