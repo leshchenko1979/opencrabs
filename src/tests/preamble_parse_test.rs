@@ -379,7 +379,7 @@ fn every_section_matches_its_pre_move_bytes_or_a_declared_edit() {
     let sections = preamble_sections();
     let live: Vec<_> = sections
         .iter()
-        .filter(|s| !OWNER_REMOVED_SECTIONS.iter().any(|n| *n == s.name))
+        .filter(|s| !OWNER_REMOVED_SECTIONS.contains(&s.name))
         .collect();
 
     // 37 frozen rows minus the 9 the owner removed (#1251).
