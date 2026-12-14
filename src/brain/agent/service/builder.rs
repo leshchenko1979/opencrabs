@@ -1868,7 +1868,7 @@ impl AgentService {
     /// provider's actual reported value verbatim.
     ///
     /// For compaction / budget gates before the first provider report, use
-    /// [`Self::base_context_tokens_for_session`].
+    /// [`Self::tool_schema_tokens_for_session`].
     ///
     /// History note: 2026-05-24 a calibration system tried to predict
     /// this floor from a learned `real/local` ratio per provider; it
@@ -1878,28 +1878,32 @@ impl AgentService {
         0
     }
 
-    /// Tiktoken estimate of system brain plus the tool schemas actually sent for
-    /// this session (`tool_schemas_for_session`). Used only while
-    /// `AgentContext::provider_token_anchor` is unset so budget gates count request
-    /// overhead without double-counting after the provider reports.
+    /// Tiktoken estimate of the tool schemas actually sent for this session
+    /// (`tool_schemas_for_session`) — the static request overhead the budget
+    /// gates add while `AgentContext::provider_token_anchor` is unset.
+    ///
+    /// The system brain is deliberately NOT part of this number: the tool loop
+    /// already adds it to [`AgentContext::token_count`] at turn start, so
+    /// counting it here as well made the gate's numerator charge the brain
+    /// twice — 18,643 tokens / 9.32 pts of a 200,000-token window on the
+    /// measured session (#1253). This function measures only the half that
+    /// `token_count` does not carry.
     ///
     /// Counted at the session's own model (#1063): this is the static half of
     /// the same numerator [`AgentContext::token_count`] supplies, so the two
     /// must share one encoding or the gate measures a request in two
-    /// vocabularies. `provider_model_for_session` is read once, up front, so
-    /// the closures below never hold a provider lock.
-    pub fn base_context_tokens_for_session(&self, session_id: uuid::Uuid) -> u32 {
+    /// vocabularies. `provider_model_for_session` is read once, up front.
+    pub fn tool_schema_tokens_for_session(&self, session_id: uuid::Uuid) -> u32 {
         use crate::brain::tokenizer::count_tokens_for_model;
         let model = self.provider_model_for_session(session_id);
-        let system_tokens = self
-            .default_system_brain
-            .as_deref()
-            .map(|brain| count_tokens_for_model(brain, &model))
-            .unwrap_or(0);
         let schemas = self.tool_schemas_for_session(session_id);
-        let tool_tokens =
-            count_tokens_for_model(&serde_json::to_string(&schemas).unwrap_or_default(), &model);
-        (system_tokens + tool_tokens) as u32
+        if schemas.is_empty() {
+            // Nothing is sent, so there is nothing to charge: the serialized
+            // empty vec (`[]`) would otherwise bill one token for a request
+            // that carries no tools field at all.
+            return 0;
+        }
+        count_tokens_for_model(&serde_json::to_string(&schemas).unwrap_or_default(), &model) as u32
     }
 
     /// Get the default model for this provider. Mirrors `provider_name()`
