@@ -140,6 +140,12 @@ fn compiled_default_body_matches_the_pre_move_const_or_a_declared_edit() {
         "the `telegram_capabilities` body still hashes to the pre-move value; \
          the declaration for {TELEGRAM_BODY_DECLARED_EDIT} is stale"
     );
+    assert_ne!(
+        telegram.len(),
+        PRE_MOVE_TELEGRAM_BODY_BYTES,
+        "the `telegram_capabilities` body still has the pre-move length; \
+         the declaration for {TELEGRAM_BODY_DECLARED_EDIT} is stale"
+    );
     assert_eq!(
         telegram_sha, TELEGRAM_BODY_DECLARED_EDIT_SHA256,
         "the `telegram_capabilities` body matches neither the pre-move hash \
@@ -157,6 +163,12 @@ fn assembled_block_matches_the_pre_move_bytes_or_a_declared_edit() {
         telegram_sha, PRE_MOVE_TELEGRAM_BLOCK_SHA256,
         "the assembled Telegram block still hashes to the pre-move value; \
          the declaration for {TELEGRAM_BLOCK_DECLARED_EDIT} is stale"
+    );
+    assert_ne!(
+        telegram.len(),
+        PRE_MOVE_TELEGRAM_BLOCK_BYTES,
+        "the assembled Telegram block still has the pre-move length; the \
+         declaration for {TELEGRAM_BLOCK_DECLARED_EDIT} is stale"
     );
     assert_eq!(
         telegram_sha, TELEGRAM_BLOCK_DECLARED_EDIT_SHA256,
