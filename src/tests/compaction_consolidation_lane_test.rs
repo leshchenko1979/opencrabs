@@ -370,6 +370,24 @@ fn floor_rows(events: &[ProgressEvent]) -> Vec<f64> {
         .collect()
 }
 
+/// Every `CompactionFloor` row's `(floor_pct, largest_term, largest_tokens,
+/// gate_pct)` in order — the four fields the card row renders from.
+fn floor_event_rows(events: &[ProgressEvent]) -> Vec<(f64, String, usize, f64)> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            ProgressEvent::CompactionFloor {
+                floor_pct,
+                largest_term,
+                largest_tokens,
+                gate_pct,
+                ..
+            } => Some((*floor_pct, largest_term.clone(), *largest_tokens, *gate_pct)),
+            _ => None,
+        })
+        .collect()
+}
+
 fn progress_recorder() -> (ProgressCallback, Arc<Mutex<Vec<ProgressEvent>>>) {
     let log = Arc::new(Mutex::new(Vec::new()));
     let sink = log.clone();
@@ -479,11 +497,202 @@ async fn a_floor_above_the_gate_refuses_once_and_announces_once() {
         (rows[0] - floor.floor_pct).abs() < 0.01,
         "the row names the floor the refusal computed"
     );
+    // The event is what the card renders from, so its term fields must carry
+    // the floor's own largest term — not a default and not the first declared
+    // term. A card row naming the wrong term reads as true and is useless, and
+    // the log would disagree with it.
+    let card = floor_event_rows(&events);
+    assert_eq!(card.len(), 1, "one refusal event: {events:?}");
+    let (card_pct, card_term, card_tokens, card_gate) = &card[0];
+    assert!(
+        (card_pct - floor.floor_pct).abs() < 0.01,
+        "the event carries the floor the refusal computed"
+    );
+    assert_eq!(
+        (card_term.as_str(), *card_tokens),
+        floor.largest_term(),
+        "the refusal event must carry the floor's largest term and its token count"
+    );
+    assert_eq!(
+        *card_gate, COMPACTION_TARGET_PCT,
+        "the event carries the gate the floor is above"
+    );
+    // The card row renders FROM this event, so the rendered line must name the
+    // same term the event carries — not a hardcoded one.
+    let rendered = crate::channels::telegram::flow::compaction_floor_line(
+        *card_pct,
+        card_term,
+        *card_tokens,
+        *card_gate,
+    );
+    assert!(
+        rendered.contains(card_term.as_str()),
+        "the card row must name the event's largest term ({card_term}): {rendered}"
+    );
+    assert!(
+        rendered.contains(&card_tokens.to_string()),
+        "the card row must print that term's token count in full ({card_tokens}): {rendered}"
+    );
+    assert_eq!(
+        rendered.lines().count(),
+        1,
+        "exactly ONE card line: {rendered:?}"
+    );
     assert!(
         !events
             .iter()
             .any(|e| matches!(e, ProgressEvent::Compacting { .. })),
         "no pass was spawned, so no ⏳ compacting line may appear: {events:?}"
+    );
+}
+
+// ── #1255: the compaction CARD row — what an operator actually reads ───────
+
+/// The rendered card row for the measured session `40427d4f`.
+///
+/// The refusal EVENT is only half the contract; the card is the surface that
+/// stayed silent through six measured passes. This pins the line Telegram's
+/// progress/resume arms render through `flow::compaction_floor_line`: ONE line
+/// naming the floor percentage, the largest irreducible term and its token
+/// count in full (no "152K" — the row exists to reconcile against a gate), and
+/// the gate the floor is above.
+///
+/// The measured terms are the issue's own and they reconcile exactly:
+/// `(159,618 − 2,933 − 4,712) = 151,973` skill/brain, `2,892` document,
+/// `34,815` static overhead, floor `189,680` = `94.84%` of the 200K window,
+/// against the `65%` gate.
+#[test]
+fn compaction_floor_card_row_names_the_floor_and_its_largest_term() {
+    let floor = CompactionFloor {
+        skill_or_brain_tokens: 151_973,
+        document_tokens: 2_892,
+        static_overhead_tokens: 34_815,
+        floor_tokens: 189_680,
+        floor_pct: 94.84,
+    };
+    assert_eq!(
+        floor.floor_tokens,
+        floor.skill_or_brain_tokens + floor.document_tokens + floor.static_overhead_tokens,
+        "the measured floor is the sum of its three terms: 189,680"
+    );
+    assert_eq!(
+        floor.largest_term(),
+        ("skill/brain", 151_973),
+        "the measured floor's largest term is the brain/skill block"
+    );
+    assert!(
+        floor.above_gate(COMPACTION_TARGET_PCT),
+        "a 94.84% floor is above the {COMPACTION_TARGET_PCT}% gate: no pass can reach it"
+    );
+
+    let (term, tokens) = floor.largest_term();
+    let line = crate::channels::telegram::flow::compaction_floor_line(
+        floor.floor_pct,
+        term,
+        tokens,
+        COMPACTION_TARGET_PCT,
+    );
+
+    assert_eq!(
+        line, "⛔ compact refused: floor 94.8% — skill/brain 151973 tok; the gate needs 65%",
+        "the card row must name the floor, the largest term in full, and the gate"
+    );
+    assert_eq!(line.lines().count(), 1, "exactly ONE card line: {line:?}");
+    assert!(!line.contains('\n'), "the row must not wrap: {line:?}");
+    assert!(
+        line.contains("94.8%"),
+        "the floor percentage must be legible: {line}"
+    );
+    assert!(
+        line.contains("skill/brain"),
+        "the largest term must be named: {line}"
+    );
+    assert!(
+        line.contains("151973"),
+        "the term's token count must be printed in full, not abbreviated: {line}"
+    );
+    assert!(
+        line.contains("65%"),
+        "the gate the floor is above must be named: {line}"
+    );
+}
+
+/// The row names the ACTUAL largest term, not the first declared one (#1255).
+///
+/// `CompactionFloor::largest_term` picks the biggest of the three terms, so a
+/// floor whose static overhead dwarfs the brain must render "static overhead",
+/// and one whose document dwarfs both must render "document". A row hardcoding
+/// the declaration order would name a 1,000-token term as the reason a
+/// 50,000-token floor cannot come down — true-looking and useless.
+#[test]
+fn compaction_floor_card_row_names_the_actual_largest_term_not_the_first() {
+    // Static overhead 50,000 dwarfs skill/brain 1,000. Window 60,000 so the
+    // 53,892 floor is above the gate, as a refusal row's must be.
+    let overhead_wins = CompactionFloor {
+        skill_or_brain_tokens: 1_000,
+        document_tokens: 2_892,
+        static_overhead_tokens: 50_000,
+        floor_tokens: 53_892,
+        floor_pct: 89.82,
+    };
+    assert!(
+        overhead_wins.above_gate(COMPACTION_TARGET_PCT),
+        "probe: the fixture floor must be above the gate"
+    );
+    assert_eq!(
+        overhead_wins.largest_term(),
+        ("static overhead", 50_000),
+        "static overhead is the largest term here, not the first declared"
+    );
+    let (term, tokens) = overhead_wins.largest_term();
+    let line = crate::channels::telegram::flow::compaction_floor_line(
+        overhead_wins.floor_pct,
+        term,
+        tokens,
+        COMPACTION_TARGET_PCT,
+    );
+    assert_eq!(
+        line, "⛔ compact refused: floor 89.8% — static overhead 50000 tok; the gate needs 65%",
+        "the row must name the actual largest term"
+    );
+    assert_eq!(line.lines().count(), 1, "exactly ONE card line: {line:?}");
+    assert!(
+        !line.contains("skill/brain"),
+        "the first-declared term must NOT be named when it is not the largest: {line}"
+    );
+    assert!(
+        line.contains("static overhead"),
+        "the actual largest term must be named: {line}"
+    );
+    assert!(
+        line.contains("50000"),
+        "the actual largest term's count must be printed in full: {line}"
+    );
+
+    // The middle-declared term wins next: document 500 beats both others.
+    let document_wins = CompactionFloor {
+        skill_or_brain_tokens: 10,
+        document_tokens: 500,
+        static_overhead_tokens: 400,
+        floor_tokens: 910,
+        floor_pct: 75.83,
+    };
+    assert_eq!(document_wins.largest_term(), ("document", 500));
+    let (term, tokens) = document_wins.largest_term();
+    let line = crate::channels::telegram::flow::compaction_floor_line(
+        document_wins.floor_pct,
+        term,
+        tokens,
+        COMPACTION_TARGET_PCT,
+    );
+    assert_eq!(
+        line, "⛔ compact refused: floor 75.8% — document 500 tok; the gate needs 65%",
+        "the middle term must render when it is the largest"
+    );
+    assert_eq!(line.lines().count(), 1, "exactly ONE card line: {line:?}");
+    assert!(
+        !line.contains("skill/brain") && !line.contains("static overhead"),
+        "neither other term may be named when the document is the largest: {line}"
     );
 }
 
