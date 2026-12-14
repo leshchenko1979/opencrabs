@@ -860,16 +860,18 @@ pub(crate) fn must_wait_for_compaction(phase: BudgetPhase, usage_pct: f64) -> bo
 
 impl AgentService {
     /// The static request overhead the budget gates add while un-anchored
-    /// (#1030): the system brain plus the tool schemas actually sent, which the
-    /// provider's own count already includes once it has reported one. Zero
-    /// once `provider_token_anchor` is set.
+    /// (#1030): the tool schemas actually sent. The system brain is NOT in this
+    /// term — `token_count` already carries it, so adding it here charged the
+    /// brain twice and overstated the gate by its own count (#1253). Zero once
+    /// `provider_token_anchor` is set (the provider's count includes the
+    /// schemas).
     pub(crate) fn static_overhead_for_session(
         &self,
         session_id: Uuid,
         context: &AgentContext,
     ) -> usize {
         if context.provider_token_anchor.is_none() {
-            self.base_context_tokens_for_session(session_id) as usize
+            self.tool_schema_tokens_for_session(session_id) as usize
         } else {
             0
         }

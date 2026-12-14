@@ -4744,12 +4744,12 @@ impl AgentService {
             // some MLX streaming paths drop the final usage chunk).
             //
             // The fallback must match the server's `prompt_tokens` semantic:
-            // messages + system prompt + tool schemas. `base_context_tokens()`
-            // already sums system + tool schemas, so we add
-            // `context.token_count` (messages) on top. Previously we only
-            // added tool tokens and dropped the 20k system prompt baseline,
-            // producing a ~20k undercount that made the UI ctx counter
-            // display 7k when the real prompt was 23k+ (post-compaction).
+            // messages + system prompt + tool schemas. `context.token_count`
+            // already carries the system brain and the messages, so the one
+            // thing missing from it is the tool schemas —
+            // `tool_schema_tokens_for_session` supplies exactly those and
+            // nothing else (#1253: the brain used to be in that baseline too,
+            // which charged it twice).
             //
             // Two different numbers come out of one usage report and they must
             // not be conflated (#1636):
@@ -4781,13 +4781,13 @@ impl AgentService {
             let is_claude_cli = self.provider_for_session(session_id).name() == "claude-cli";
             let reported_usage = response.usage.context_input() > 0;
             let tiktoken_estimate = || {
-                let baseline = self.base_context_tokens_for_session(session_id);
-                let estimate = context.token_count as u32 + baseline;
+                let schema_tokens = self.tool_schema_tokens_for_session(session_id);
+                let estimate = context.token_count as u32 + schema_tokens;
                 tracing::debug!(
-                    "Provider reported no usage, using tiktoken estimate: {} ({} msg + {} baseline (system + tool schemas))",
+                    "Provider reported no usage, using tiktoken estimate: {} ({} context incl. system brain + {} tool schemas)",
                     estimate,
                     context.token_count,
-                    baseline
+                    schema_tokens
                 );
                 estimate
             };

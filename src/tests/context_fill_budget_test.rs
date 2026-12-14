@@ -64,7 +64,7 @@ fn budget_usage_pct_reports_full_on_a_zero_window() {
 }
 
 #[tokio::test]
-async fn base_context_tokens_for_session_counts_sent_tool_schemas() {
+async fn tool_schema_tokens_for_session_counts_sent_tool_schemas() {
     let provider = Arc::new(MockProvider);
     let db = Database::connect_in_memory().await.unwrap();
     db.run_migrations().await.unwrap();
@@ -84,31 +84,76 @@ async fn base_context_tokens_for_session_counts_sent_tool_schemas() {
         .await
         .with_system_brain("Brain.".to_string())
         .with_tool_registry(registry);
-    let base_bare = bare.base_context_tokens_for_session(session_id);
-    let base_tools = with_tools.base_context_tokens_for_session(session_id);
+    let base_bare = bare.tool_schema_tokens_for_session(session_id);
+    let base_tools = with_tools.tool_schema_tokens_for_session(session_id);
+
+    // #1253: the system brain is NOT in this term. It is already inside
+    // `AgentContext::token_count`, so a brain-only service with no tools must
+    // report exactly zero — that is what stops the gate charging it twice.
+    assert_eq!(
+        base_bare, 0,
+        "a brain-only service sends no schemas and must report 0, got {base_bare}"
+    );
     assert!(
         base_tools > base_bare,
         "session tool schemas ({base_tools}) must exceed brain-only ({base_bare})"
     );
 }
 
+/// A tool whose schema is big enough that the two encodings' gap dwarfs the
+/// `+ 4` style constants in the arithmetic — the #1063 test needs a schema
+/// term, and the brain can no longer supply one (#1253 removed it).
+struct BigSchemaTool;
+
+#[async_trait::async_trait]
+impl crate::brain::tools::Tool for BigSchemaTool {
+    fn name(&self) -> &str {
+        "big_schema_tool"
+    }
+
+    fn description(&self) -> &str {
+        "big"
+    }
+
+    fn input_schema(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "notes": {
+                    "type": "string",
+                    "description":
+                        "compactionTargetPct backpressureCeilingPct preTruncatePct ".repeat(50),
+                }
+            }
+        })
+    }
+
+    fn capabilities(&self) -> Vec<crate::brain::tools::r#trait::ToolCapability> {
+        vec![]
+    }
+
+    async fn execute(
+        &self,
+        _input: serde_json::Value,
+        _ctx: &crate::brain::tools::ToolExecutionContext,
+    ) -> crate::brain::tools::error::Result<crate::brain::tools::ToolResult> {
+        Ok(crate::brain::tools::ToolResult::success("ok".to_string()))
+    }
+}
+
 /// #1063: the static overhead half of the gate's numerator is counted at the
 /// session's own model, not with one global cl100k tokenizer.
 ///
-/// Behavioural, through the real function: the brain's contribution is
-/// isolated by differencing a service WITH the brain against one with an empty
-/// brain under the SAME session model. Both carry the same tool registry, so
-/// the schema term cancels and what is left is the brain counted by whichever
-/// encoding `base_context_tokens_for_session` reached — a cl100k-only
-/// implementation cannot produce the o200k number for the Claude session.
+/// Behavioural, through the real function. Since #1253 the static overhead is
+/// the schema term alone, so the schema is what this isolates: one registry
+/// with one big-schema tool, the same registry for both sessions, and only the
+/// session's model differs. A cl100k-only implementation cannot produce the
+/// o200k number for the Claude session.
 #[tokio::test]
-async fn base_context_tokens_for_session_counts_at_the_sessions_model() {
+async fn tool_schema_tokens_for_session_counts_at_the_sessions_model() {
     use crate::brain::tokenizer::{count_tokens, count_tokens_for_model};
+    use crate::brain::tools::Tool as _;
 
-    // Repeated so the two encodings' gap is far larger than the `+ 4` style
-    // constants elsewhere in the arithmetic, and so an accidental coincidence
-    // cannot pass for the fix.
-    let brain = "compactionTargetPct backpressureCeilingPct preTruncatePct ".repeat(50);
     const CLAUDE: &str = "claude-opus-4-7";
 
     let db = Database::connect_in_memory().await.unwrap();
@@ -116,40 +161,119 @@ async fn base_context_tokens_for_session_counts_at_the_sessions_model() {
     let service_context = ServiceContext::new(db.pool().clone());
 
     let registry = Arc::new(ToolRegistry::new());
-    registry.register(Arc::new(MockTool));
+    registry.register(Arc::new(BigSchemaTool));
 
-    let with_brain = AgentService::new_for_test(Arc::new(MockProvider), service_context.clone())
-        .await
-        .with_system_brain(brain.clone())
-        .with_tool_registry(registry.clone());
-    let empty_brain = AgentService::new_for_test(Arc::new(MockProvider), service_context)
+    let mut config = crate::config::Config::default();
+    config.agent.approval_policy = "ask".to_string();
+    // lazy_tools would filter the non-core test tool out of the sent set.
+    config.agent.lazy_tools = false;
+    let service = AgentService::new(Arc::new(MockProvider), service_context, &config)
         .await
         .with_tool_registry(registry);
 
     let claude_session = Uuid::new_v4();
     let gpt_session = Uuid::new_v4();
-    for service in [&with_brain, &empty_brain] {
-        service.set_session_model(claude_session, CLAUDE.to_string());
-        service.set_session_model(gpt_session, "gpt-4o".to_string());
-    }
+    service.set_session_model(claude_session, CLAUDE.to_string());
+    service.set_session_model(gpt_session, "gpt-4o".to_string());
 
-    let claude_brain = with_brain.base_context_tokens_for_session(claude_session)
-        - empty_brain.base_context_tokens_for_session(claude_session);
-    let gpt_brain = with_brain.base_context_tokens_for_session(gpt_session)
-        - empty_brain.base_context_tokens_for_session(gpt_session);
+    // The exact schemas the request would carry — one tool, so the registry's
+    // map ordering cannot vary the serialization.
+    let sent = vec![crate::brain::provider::Tool {
+        name: "big_schema_tool".to_string(),
+        description: "big".to_string(),
+        input_schema: BigSchemaTool.input_schema(),
+    }];
+    let json = serde_json::to_string(&sent).unwrap();
+
+    let claude_schemas = service.tool_schema_tokens_for_session(claude_session);
+    let gpt_schemas = service.tool_schema_tokens_for_session(gpt_session);
 
     assert_eq!(
-        gpt_brain as usize,
-        count_tokens(&brain),
-        "a GPT session must still count its brain with cl100k_base"
+        gpt_schemas as usize,
+        count_tokens(&json),
+        "a GPT session must count its schemas with cl100k_base"
     );
     assert_eq!(
-        claude_brain as usize,
-        count_tokens_for_model(&brain, CLAUDE),
-        "a Claude session must count its brain with o200k_base (#1063)"
+        claude_schemas as usize,
+        count_tokens_for_model(&json, CLAUDE),
+        "a Claude session must count its schemas with o200k_base (#1063)"
     );
     assert!(
-        claude_brain < gpt_brain,
-        "the mechanism, as a number: o200k={claude_brain}, cl100k={gpt_brain}"
+        claude_schemas < gpt_schemas,
+        "the mechanism, as a number: o200k={claude_schemas}, cl100k={gpt_schemas}"
+    );
+}
+
+/// #1253, the defect itself: `budget_token_count` charged the system brain
+/// twice while the provider anchor was unset — once inside
+/// `AgentContext::token_count` (the tool loop adds the brain at turn start)
+/// and again inside the static overhead. On the measured session that was
+/// 18,643 tokens / 9.32 points of a 200,000-token window.
+///
+/// Pins the numerator to `messages + brain + schemas`: the brain exactly once.
+#[tokio::test]
+async fn budget_token_count_does_not_charge_the_brain_twice() {
+    let db = Database::connect_in_memory().await.unwrap();
+    db.run_migrations().await.unwrap();
+    let service_context = ServiceContext::new(db.pool().clone());
+
+    let registry = Arc::new(ToolRegistry::new());
+    registry.register(Arc::new(MockTool));
+    let mut config = crate::config::Config::default();
+    config.agent.approval_policy = "ask".to_string();
+    config.agent.lazy_tools = false;
+    let service = AgentService::new(Arc::new(MockProvider), service_context, &config)
+        .await
+        .with_tool_registry(registry);
+
+    let session_id = Uuid::new_v4();
+    // Both halves of the numerator must be counted in the same vocabulary
+    // (#1063), so the service is told the same model the context was built at.
+    service.set_session_model(session_id, "gpt-4o".to_string());
+    let brain = "Brain.".to_string();
+    let mut ctx = AgentContext::new(session_id, 200_000)
+        .with_model("gpt-4o")
+        .with_system_brain(brain.clone());
+    ctx.add_message(Message::user("hello".to_string()));
+
+    // The brain is already inside token_count, counted once.
+    let brain_tokens = AgentContext::estimate_tokens_for(&brain, &ctx.model);
+    assert!(
+        ctx.token_count > brain_tokens,
+        "token_count ({}) must already carry the brain ({brain_tokens}) plus the message",
+        ctx.token_count
+    );
+
+    assert!(ctx.provider_token_anchor.is_none());
+    let overhead = service.static_overhead_for_session(session_id, &ctx);
+    let schemas = service.tool_schema_tokens_for_session(session_id) as usize;
+    assert!(
+        schemas > 0,
+        "the registered tool must contribute a schema term"
+    );
+
+    assert_eq!(
+        overhead, schemas,
+        "the static overhead is the schema term alone, never the brain"
+    );
+    assert_eq!(
+        ctx.budget_token_count(overhead),
+        ctx.token_count + schemas,
+        "the gate numerator is messages + brain + schemas"
+    );
+    assert_ne!(
+        ctx.budget_token_count(overhead),
+        ctx.token_count + brain_tokens + schemas,
+        "charging the brain a second time is the #1253 defect"
+    );
+
+    // Once the provider reports, its count already includes the schemas and
+    // the overhead term must drop to zero rather than be added on top.
+    let local = ctx.token_count;
+    ctx.record_provider_reported_tokens(local + 50_000);
+    assert_eq!(
+        service.static_overhead_for_session(session_id, &ctx),
+        0,
+        "an anchored context carries the schemas in the provider's own count"
     );
 }

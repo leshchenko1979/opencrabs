@@ -272,7 +272,7 @@ impl AgentService {
     /// Family-aware since #1063: counted with the active model's encoding, so
     /// the ceiling describes the same vocabulary as the request it bounds.
     /// This takes no session id, so it reads the service's default model —
-    /// `base_context_tokens_for_session` is the per-session form.
+    /// `tool_schema_tokens_for_session` is the per-session form.
     pub(super) fn actual_tool_schema_tokens(&self) -> usize {
         crate::brain::tokenizer::count_tokens_for_model(
             &serde_json::to_string(&self.tool_registry.get_tool_definitions()).unwrap_or_default(),
