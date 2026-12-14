@@ -566,6 +566,59 @@ impl AgentContext {
         scope
     }
 
+    /// #1255 — the request's TRUE floor: what a compaction pass cannot remove.
+    ///
+    /// `compaction_scope_with` above compares `segments + expected` (the floor
+    /// of the MESSAGES, measured from zero) against a headroom target, and so
+    /// reports enormous headroom on a window that cannot come down at all. The
+    /// floor a request actually lands on is three irreducible terms:
+    ///
+    /// - `token_count − segments − delta`: everything in `token_count` that is
+    ///   not a message — the system brain and the skill section it carries.
+    ///   No compaction rewrites the system prompt, so no pass can shrink it.
+    /// - `expected`: the continuation document the pass writes in place of the
+    ///   delta. A pass that removes the delta still pays for this.
+    /// - `static_overhead`: the tool schemas (and the brain, while the budget is
+    ///   un-anchored) the request carries on top of `token_count`.
+    ///
+    /// Session `40427d4f` measured (159,618 − 2,933 − 4,712) + 2,892 + 34,815 =
+    /// **189,680** = 94.84% of a 200K window: above the 65% gate no matter what
+    /// the summariser writes, which is why six passes netted +401 tokens. A
+    /// floor above the gate is a refusal, not a scope — see
+    /// `CompactionOutcome::FloorAboveGate`.
+    pub(crate) fn true_floor(
+        &self,
+        expected_summary_tokens: usize,
+        static_overhead: usize,
+    ) -> CompactionFloor {
+        let segments = self.segments_token_count();
+        let delta = self.delta_token_count();
+        // `token_count` is the brain plus the messages, so what is left after
+        // removing the two message spans is the part no compaction can touch.
+        // Saturating: a context whose `token_count` was set or anchored
+        // independently of its messages must not underflow into a huge floor.
+        let irreducible = self
+            .token_count
+            .saturating_sub(segments)
+            .saturating_sub(delta);
+        let document = expected_summary_tokens;
+        let floor_tokens = irreducible
+            .saturating_add(document)
+            .saturating_add(static_overhead);
+        let floor_pct = if self.max_tokens == 0 {
+            100.0
+        } else {
+            (floor_tokens as f64 / self.max_tokens as f64) * 100.0
+        };
+        CompactionFloor {
+            skill_or_brain_tokens: irreducible,
+            document_tokens: document,
+            static_overhead_tokens: static_overhead,
+            floor_tokens,
+            floor_pct,
+        }
+    }
+
     /// The default-policy scope decision: the measured prior for a document
     /// size, no escalation. Callers that track a session's history use
     /// [`Self::compaction_scope_with`] with its own numbers.
@@ -1110,6 +1163,57 @@ pub(crate) fn delta_segment_marker_banner() -> String {
 /// Inverted on purpose: tagging the one new marker type keeps every legacy
 /// marker (and every legacy DB stream) behaving exactly as before.
 pub(crate) const SEGMENT_SENTINEL: &str = "DELTA SEGMENT.";
+
+/// The request's TRUE floor, term by term (#1255).
+///
+/// Produced by [`AgentContext::true_floor`] and read by the refusal in
+/// `enforce_context_budget`: when `floor_pct` is above the compaction gate no
+/// pass can bring the window down, so the harness declines to spawn one and
+/// names the terms instead. Every field is a token count on the SAME budget
+/// basis the gate measures (`budget_token_count`), so the three terms sum to
+/// `floor_tokens` and the percentages reconcile against `max_tokens`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct CompactionFloor {
+    /// `token_count − segments − delta`: the system brain and the skill
+    /// section it carries. No compaction rewrites the system prompt.
+    pub(crate) skill_or_brain_tokens: usize,
+    /// The continuation document the pass writes in place of the delta
+    /// (`CompactionState::expected_summary_tokens`).
+    pub(crate) document_tokens: usize,
+    /// Tool schemas, plus the brain while the budget is un-anchored
+    /// (`AgentService::static_overhead_for_session`).
+    pub(crate) static_overhead_tokens: usize,
+    /// The sum of the three terms — what the request lands on after a pass.
+    pub(crate) floor_tokens: usize,
+    /// `floor_tokens` as a percentage of `max_tokens` (100% on a zero window,
+    /// matching `budget_usage_pct`).
+    pub(crate) floor_pct: f64,
+}
+
+impl CompactionFloor {
+    /// The largest term, named for a card row. Ties resolve in declaration
+    /// order (brain/skill, then document, then overhead) so the row is stable
+    /// across runs.
+    pub(crate) fn largest_term(&self) -> (&'static str, usize) {
+        let terms = [
+            ("skill/brain", self.skill_or_brain_tokens),
+            ("document", self.document_tokens),
+            ("static overhead", self.static_overhead_tokens),
+        ];
+        let mut best = terms[0];
+        for term in terms[1..].iter().copied() {
+            if term.1 > best.1 {
+                best = term;
+            }
+        }
+        best
+    }
+
+    /// Whether this floor is above the compaction gate — the refusal condition.
+    pub(crate) fn above_gate(&self, gate_pct: f64) -> bool {
+        self.floor_pct > gate_pct
+    }
+}
 
 /// What a compaction summarises (#1649).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

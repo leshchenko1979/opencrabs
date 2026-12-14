@@ -1134,6 +1134,35 @@ pub(crate) fn compacting_flow_line(
     format!("⏳ compact: {:.0}% 🧠", usage_pct)
 }
 
+/// Flow-block body line for a compaction REFUSED on the true floor (#1255).
+///
+/// The refusal is not progress, so it renders no fill arrow: it renders the
+/// ARITHMETIC that made a pass pointless — the floor as a percentage of the
+/// window, the largest irreducible term behind it, and the gate the floor is
+/// above. Without this row a lane that declines to compact looks identical to
+/// one that simply had nothing to do, which is how six measured passes of
+/// session `40427d4f` rendered six "⏳ compact: N%" lines and never once said
+/// why the fill would not move.
+///
+/// `largest_term` is named by the brain (`CompactionFloor::largest_term`), not
+/// chosen here: the term with the biggest token count is the one an operator
+/// can act on, and the choice must be the same on every surface.
+///
+/// The token count is printed in full rather than through
+/// `format_token_count`: this row exists to reconcile against a gate, and
+/// "35K" cannot be checked against the numbers in the log.
+pub(crate) fn compaction_floor_line(
+    floor_pct: f64,
+    largest_term: &str,
+    largest_tokens: usize,
+    gate_pct: f64,
+) -> String {
+    format!(
+        "⛔ compact refused: floor {:.1}% — {} {} tok; the gate needs {:.0}%",
+        floor_pct, largest_term, largest_tokens, gate_pct,
+    )
+}
+
 /// Flow-block body line posted when compaction finishes (#29).
 pub(crate) fn compacted_flow_line(
     before_pct: f64,

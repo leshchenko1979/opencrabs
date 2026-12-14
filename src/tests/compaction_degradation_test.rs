@@ -382,6 +382,10 @@ fn only_fill_measured_triggers_arm_the_brakes() {
         CompactionTrigger::Emergency,
         CompactionTrigger::LoopGuard,
         CompactionTrigger::NonReducing,
+        // #1255: the refusal fires at the gate on a fill measurement, so it
+        // belongs with the pressure-driven paths — not with the two excluded
+        // triggers that measure nothing.
+        CompactionTrigger::FloorAboveGate,
         CompactionTrigger::BackgroundApply,
         CompactionTrigger::Tier0ToolOffload,
     ] {

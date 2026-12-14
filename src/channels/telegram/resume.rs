@@ -1020,6 +1020,29 @@ pub(crate) async fn resume_session_inner(
                     s.display_queue.push(DisplayItem::System(line));
                 }
             }
+            // Compaction refused on the true floor (#1255). Ported for parity
+            // with `progress.rs`: a resumed turn re-runs the same gate, and
+            // without this arm the resumed turn would go silent about the
+            // refusal exactly as the pre-#1255 loop went silent about six
+            // passes. Ungated for the reason given there — it is a diagnostic,
+            // not compaction chrome.
+            ProgressEvent::CompactionFloor {
+                floor_pct,
+                largest_term,
+                largest_tokens,
+                gate_pct,
+                floor_tokens: _,
+            } => {
+                let line = crate::channels::telegram::flow::compaction_floor_line(
+                    floor_pct,
+                    &largest_term,
+                    largest_tokens,
+                    gate_pct,
+                );
+                if let Ok(mut s) = st.lock() {
+                    s.display_queue.push(DisplayItem::System(line));
+                }
+            }
             ProgressEvent::SuggestedOptions(options) => {
                 // Stash only (#724): buttons must be the FINAL message in the
                 // chat, so render_suggestions runs after deliver_final_response

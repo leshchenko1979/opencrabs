@@ -315,6 +315,32 @@ pub enum ProgressEvent {
     RecallLine {
         line: String,
     },
+    /// #1255: compaction was REFUSED because the request's true floor is above
+    /// the gate, so no summariser pass can bring the window down.
+    ///
+    /// A user-facing row, not just a log line: a lane that compacts forever
+    /// gives the operator no signal that the FLOOR is the problem, and the six
+    /// measured passes of session `40427d4f` netted +401 tokens with nothing
+    /// on the card to say so. Carries the floor and its LARGEST term, which is
+    /// what makes the arithmetic legible ("floor 94.8% — static overhead 34,815
+    /// tok; the gate needs 65%").
+    ///
+    /// Fields rather than a rendered string: the channel decides the wording
+    /// (`telegram::flow::compaction_floor_line`), and the numbers stay
+    /// inspectable by a surface that wants its own phrasing.
+    CompactionFloor {
+        /// The floor as a percentage of the window (`CompactionFloor::floor_pct`).
+        floor_pct: f64,
+        /// The floor in tokens, on the budget basis the gate measures.
+        floor_tokens: usize,
+        /// Name of the largest irreducible term — `"skill/brain"`,
+        /// `"document"` or `"static overhead"`.
+        largest_term: String,
+        /// That term's token count.
+        largest_tokens: usize,
+        /// The gate the floor is above (`request_budget::COMPACTION_TARGET_PCT`).
+        gate_pct: f64,
+    },
     /// Optional follow-up suggestions the user MAY accept or ignore, surfaced
     /// by the `suggest_options` tool (non-blocking). The TUI renders one
     /// option as ghost text in the input (Tab fills it) and several as a

@@ -103,6 +103,18 @@ pub(crate) enum CompactionOutcome {
     /// re-summarising", this one says "compaction itself is adding to the
     /// window", which is the only case where doing LESS is the fix.
     NonReducingBrake,
+    /// #1255: compaction was REFUSED because the request's TRUE FLOOR is above
+    /// the gate — no pass can bring this window down, so spawning one would
+    /// spend a provider call to learn what the arithmetic already says.
+    ///
+    /// Session `40427d4f` (2026-12-13): six passes, three of them increasing
+    /// the fill, net +401 tokens on a 200K window whose floor was 94.84%. The
+    /// selector had reported a 5,825-token floor against a 100,000-token target
+    /// because it measured the MESSAGES from zero and dropped both the brain
+    /// and the static request overhead; [`AgentContext::true_floor`] is that
+    /// missing quantity, carried here so the marker can name each irreducible
+    /// term.
+    FloorAboveGate(crate::brain::agent::context::CompactionFloor),
 }
 
 impl CompactionOutcome {
@@ -164,6 +176,30 @@ impl CompactionOutcome {
                  conversation.]",
                 streak = COMPACTION_NON_REDUCING_BRAKE_STREAK,
             ),
+            // #1255: the refusal's own marker. It names the floor and each
+            // irreducible term, because "compaction declined" without the
+            // arithmetic reads as a bug — the model's next move depends on
+            // knowing that the window CANNOT come down by summarising, so the
+            // only way forward is to finish the step or tell the user.
+            Self::FloorAboveGate(floor) => {
+                let terms = format!(
+                    "skill/brain {a} tok, document {b} tok, static overhead {c} tok",
+                    a = floor.skill_or_brain_tokens,
+                    b = floor.document_tokens,
+                    c = floor.static_overhead_tokens,
+                );
+                format!(
+                    "[CONTEXT COMPACTION SUSPENDED — The conversation crossed the compaction \
+                     threshold{trigger}, but this request's floor is {floor_pct:.1}% of the \
+                     window ({floor_tokens} tok) — above the {gate:.0}% gate — so no summariser \
+                     pass can bring it down. Nothing was summarised: the floor is {terms}. \
+                     Compacting again would spend a call to relearn that. Finish or abandon the \
+                     step you are on, and tell the user plainly what is blocking you.]",
+                    floor_pct = floor.floor_pct,
+                    floor_tokens = floor.floor_tokens,
+                    gate = super::request_budget::COMPACTION_TARGET_PCT,
+                )
+            }
         }
     }
 }
@@ -205,6 +241,18 @@ pub(crate) struct CompactionState {
     pub(crate) recent_summary_tokens: [usize; RECENT_SUMMARY_CAPACITY],
     /// Count of valid entries in `recent_summary_tokens`.
     pub(crate) recent_summary_len: u8,
+    /// #1255: has this session already been told that its TRUE FLOOR is above
+    /// the compaction gate?
+    ///
+    /// The gate is re-entered on EVERY tool iteration, so a refusal that
+    /// announced itself each time would put a `SUSPENDED` marker row and a card
+    /// line into the window per iteration — the same six-row noise the six
+    /// passes produced, except a marker row COSTS tokens instead of spending a
+    /// provider call, so it would grow the very fill it is reporting on. The
+    /// refusal is a statement of arithmetic that does not change until the
+    /// window does, so it is announced once per episode and cleared when the
+    /// gate stops firing or a real pass lands.
+    pub(crate) floor_refusal_announced: bool,
 }
 
 impl Default for CompactionState {
@@ -215,6 +263,7 @@ impl Default for CompactionState {
             last_summary_tokens: 0,
             recent_summary_tokens: [0; RECENT_SUMMARY_CAPACITY],
             recent_summary_len: 0,
+            floor_refusal_announced: false,
         }
     }
 }
@@ -961,6 +1010,11 @@ impl AgentService {
             // happens once the problem is back and would leave a stale streak
             // to brake on.
             self.reset_compaction_non_reducing(session_id);
+            // #1255: and the floor-refusal episode too. A window that has come
+            // back under the gate is no longer described by the arithmetic this
+            // session was last told about, so the next climb gets its own
+            // announcement instead of inheriting a stale "already announced".
+            self.reset_floor_refusal_announced(session_id);
             // The failure-only safety net may have dropped messages to get us
             // here. The marker still has to land even though no summariser ran.
             return truncated.then_some(CompactionOutcome::Truncated);
@@ -1087,6 +1141,116 @@ impl AgentService {
             // call describing a context the first one is about to replace.
             return truncated.then_some(CompactionOutcome::Truncated);
         }
+
+        // #1255 — the TRUE FLOOR, and the refusal it earns.
+        //
+        // Every branch above measures the window; none asks whether the window
+        // CAN come down. `compaction_scope_with` compares `segments + expected`
+        // — the floor of the MESSAGES, from zero — against a 50% headroom
+        // target, so session `40427d4f` printed "floor after delta 5825 (target
+        // 100000)" and spawned six passes on a request whose real floor was
+        // 94.84%. Three of those six passes INCREASED the fill; the six netted
+        // +401 tokens. A pass that cannot reach the gate is a provider call
+        // spent to relearn arithmetic the harness already has.
+        //
+        // Placed HERE, below the in-flight guard and above the GateFire record:
+        // below the guard so a visit that re-enters the gate while a summariser
+        // runs does not announce a refusal it is not making, and above the
+        // record so a refusal emits its OWN event instead of a gate-fire that
+        // then produces nothing.
+        //
+        // The 90%+ safety net is untouched: `safety_truncate_to_80` still runs
+        // below when every summariser attempt has failed, and the emergency
+        // path never reaches this function. A session whose floor is above the
+        // gate can still be cut; what it can no longer do is pretend that
+        // summarising will cut it.
+        let floor = context.true_floor(
+            self.compaction_state(session_id).expected_summary_tokens(),
+            static_overhead,
+        );
+        if floor.above_gate(super::request_budget::COMPACTION_TARGET_PCT) {
+            let (largest_term, largest_tokens) = floor.largest_term();
+            // The floor may still be movable without a summary — a window
+            // pinned by a few outsized messages is exactly the shape this
+            // refusal describes, and `safety_truncate_to_80` is the free
+            // recovery that costs no provider call. It runs on EVERY visit, not
+            // just the announcing one: the fill keeps growing between tool
+            // iterations, so a cut that could not reach 80% a moment ago may
+            // reach it now.
+            if safety_truncate_to_80(context, effective_max) {
+                truncated = true;
+                tracing::warn!(
+                    "Compaction refused (#1255): context still over the 80% ceiling — \
+                     safety-truncated without a summary"
+                );
+            }
+            // Announced ONCE per episode (#1255). The gate is re-entered on
+            // every tool iteration and the floor does not move between them, so
+            // a refusal that returned an outcome each time would persist a
+            // `SUSPENDED` marker row PLUS its continuation prompt per iteration
+            // — twelve rows for the six-pass replay, and every one of them
+            // costs window tokens, so the refusal would grow the fill it is
+            // reporting on. Later visits still run the free truncation above
+            // and still return a marker if it cut something; they just do not
+            // re-announce arithmetic that has not changed.
+            if self.compaction_state(session_id).floor_refusal_announced {
+                return truncated.then_some(CompactionOutcome::Truncated);
+            }
+            tracing::warn!(
+                "Compaction refused (#1255): the request's floor is {:.1}% ({} tok) — above the \
+                 {:.0}% gate — so no summariser pass can bring this window down. Terms: \
+                 skill/brain {} tok, document {} tok, static overhead {} tok (largest: {} {} tok)",
+                floor.floor_pct,
+                floor.floor_tokens,
+                super::request_budget::COMPACTION_TARGET_PCT,
+                floor.skill_or_brain_tokens,
+                floor.document_tokens,
+                floor.static_overhead_tokens,
+                largest_term,
+                largest_tokens,
+            );
+            emit_compaction_event(
+                CompactionEventStage::Suppress,
+                session_id,
+                &CompactionEventFields {
+                    trigger: Some(CompactionTrigger::FloorAboveGate),
+                    path: Some(if self.background_compaction {
+                        CompactionPath::Background
+                    } else {
+                        CompactionPath::Sync
+                    }),
+                    phase: Some(phase),
+                    outcome: Some(CompactionOutcomeKind::FloorAboveGate),
+                    usage_pct_before: Some(usage_pct),
+                    budget_tokens_before: Some(context.budget_token_count(static_overhead)),
+                    raw_tokens_before: Some(context.token_count),
+                    anchor_in_force: Some(context.provider_token_anchor.is_some()),
+                    static_overhead: Some(static_overhead),
+                    messages_before: Some(context.messages.len()),
+                    model: Some(model_name.to_string()),
+                    ..Default::default()
+                },
+            );
+            if let Some(cb) = progress_callback {
+                cb(
+                    session_id,
+                    ProgressEvent::CompactionFloor {
+                        floor_pct: floor.floor_pct,
+                        floor_tokens: floor.floor_tokens,
+                        largest_term: largest_term.to_string(),
+                        largest_tokens,
+                        gate_pct: super::request_budget::COMPACTION_TARGET_PCT,
+                    },
+                );
+            }
+            self.note_floor_refusal_announced(session_id);
+            return Some(CompactionOutcome::FloorAboveGate(floor));
+        }
+        // The floor is below the gate, so whatever refusal episode this session
+        // was in is over: the arithmetic that justified it no longer holds, and
+        // the next time it does the refusal must be announced again rather than
+        // swallowed by a stale flag (#1255).
+        self.reset_floor_refusal_announced(session_id);
 
         tracing::warn!("{}", gate_warn_message(usage_pct));
         emit_compaction_event(
@@ -1468,6 +1632,11 @@ impl AgentService {
         if let Ok(mut map) = self.last_compaction_elapsed.write() {
             map.insert(session_id, elapsed);
         }
+        // #1255: a real pass just landed, so the arithmetic a floor refusal was
+        // quoting no longer describes this window — the episode is over and the
+        // next one gets its own announcement rather than being swallowed by a
+        // flag left over from before the window moved.
+        self.reset_floor_refusal_announced(session_id);
         // #438 S1: a compaction just completed — raise this session's streak.
         // The streak is cleared by the next committed tool result, so a value
         // that keeps climbing means the compaction produced no work (the #226
@@ -1489,16 +1658,39 @@ impl AgentService {
         // welded into the window — so the prior describes the bytes the window
         // pays for, not the model's raw output.
         let after_pct = context.context_usage_pct();
+        // #1255: the brake must compare like with like.
+        //
+        // `before_pct` is handed in by every caller as a BUDGET percentage
+        // (`budget_usage_pct`, #1030) — the number the gate itself measured —
+        // while the `after_pct` above is the ANCHORED basis
+        // (`context_usage_pct()`), which DROPS `static_overhead` on an
+        // un-anchored session. Comparing them makes a compaction that freed
+        // nothing read as a reclaim of exactly `static_overhead / window`
+        // points: on the measured 200K session with 34,815 tokens of overhead
+        // that is 17.4 points of phantom saving, so the non-reducing brake
+        // could never arm on the very sessions it exists to stop (#1255's
+        // six-pass replay is that shape — three passes RAISED the fill and the
+        // streak still reset).
+        //
+        // So `compaction_reduced` now reads the budget pair, and `after_pct`
+        // keeps its anchored basis for the card (which renders
+        // `after_budget_pct` anyway, #1208) and the record (#1037).
         // #1037: two "after" quantities, each named for what it is.
         //
         // The local `after_pct` keeps the ANCHORED basis (`context_usage_pct()`)
-        // it has always had, because `compaction_reduced` below reads it and
-        // re-basing it moves the non-reducing brake — a behaviour change this
-        // issue does not make. The record therefore gets its own percentage on
-        // the budget basis, so the log line is internally coherent: both
-        // percentages reconcile against the `budget_tokens_*` beside them, and
-        // `provider_token_anchor` says which regime produced that basis (true = the
-        // provider's own count, false = `raw_tokens_*` + `static_overhead`).
+        // for the card and the record — #1208 makes the card render
+        // `after_budget_pct` instead, and the event carries both. The record
+        // gets its own percentage on the budget basis, so the log line is
+        // internally coherent: both percentages reconcile against the
+        // `budget_tokens_*` beside them, and `provider_token_anchor` says which
+        // regime produced that basis (true = the provider's own count, false =
+        // `raw_tokens_*` + `static_overhead`).
+        //
+        // #1255 is the one place the brake reads the budget basis instead:
+        // `compaction_reduced` compares the budget BEFORE against the budget
+        // AFTER, because the before figure every caller passes is already a
+        // budget percentage (#1037's own rule for the record, applied to the
+        // decision).
         //
         // Measured with the overhead in force NOW, not the before one: applying
         // a compaction clears any provider anchor, so a session that was
@@ -1520,7 +1712,10 @@ impl AgentService {
         self.note_compaction_reduction(
             session_id,
             AgentContext::estimate_tokens_for(measured, &model),
-            compaction_reduced(before_pct, after_pct),
+            // #1255: one basis for both halves of the comparison — see the
+            // `after_pct` comment above. `after_budget_pct` is the same
+            // quantity `before_pct` is.
+            compaction_reduced(before_pct, after_budget_pct),
             !applied.truncated,
             // #1210: the #833 streak is a brake on the AUTOMATIC path, so only
             // a trigger that fired on a fill measurement may arm it — the same

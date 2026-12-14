@@ -1092,10 +1092,16 @@ impl AgentService {
             _ => {
                 if matches!(
                     outcome,
-                    CompactionOutcome::LoopGuard | CompactionOutcome::NonReducingBrake
+                    CompactionOutcome::LoopGuard
+                        | CompactionOutcome::NonReducingBrake
+                        | CompactionOutcome::FloorAboveGate(_)
                 ) {
                     let trigger = match outcome {
                         CompactionOutcome::LoopGuard => CompactionTrigger::LoopGuard,
+                        // #1255: a refusal for the floor's own reason is a
+                        // distinct record, not the non-reducing brake — the
+                        // evidence is arithmetic, not a streak of passes.
+                        CompactionOutcome::FloorAboveGate(_) => CompactionTrigger::FloorAboveGate,
                         _ => CompactionTrigger::NonReducing,
                     };
                     emit_compaction_event(

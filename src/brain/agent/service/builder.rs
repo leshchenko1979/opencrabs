@@ -2511,6 +2511,34 @@ impl AgentService {
         }
     }
 
+    /// #1255: record that this session's floor refusal has been announced.
+    ///
+    /// The gate is re-entered on EVERY tool iteration, and the floor does not
+    /// move between them, so without this the refusal would persist a
+    /// `SUSPENDED` marker row and post a card line per iteration — six rows
+    /// for the six-pass replay, except that a marker row COSTS window tokens,
+    /// so the "refusal" would grow the fill it is reporting on.
+    pub(crate) fn note_floor_refusal_announced(&self, session_id: Uuid) {
+        let mut map = self
+            .session_compaction_state
+            .write()
+            .expect("session_compaction_state lock poisoned");
+        map.entry(session_id).or_default().floor_refusal_announced = true;
+    }
+
+    /// #1255: end a floor-refusal episode, so the next one is announced again.
+    ///
+    /// Called where the episode genuinely ends: the gate stopped firing (the
+    /// window came down by some other means), or a real compaction pass landed
+    /// and moved the arithmetic the refusal was quoting.
+    pub(crate) fn reset_floor_refusal_announced(&self, session_id: Uuid) {
+        if let Ok(mut map) = self.session_compaction_state.write()
+            && let Some(entry) = map.get_mut(&session_id)
+        {
+            entry.floor_refusal_announced = false;
+        }
+    }
+
     /// #438 S1: read the session's compaction trend. Absent entry reads as the
     /// default (no compactions yet), so callers need no `Option` handling.
     pub(crate) fn compaction_state(&self, session_id: Uuid) -> CompactionState {
