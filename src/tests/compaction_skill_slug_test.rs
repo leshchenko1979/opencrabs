@@ -120,7 +120,7 @@ fn documented_manifest_spelling_selects_the_skill_body() {
     // Exactly what `parse_context_manifest` yields for a `- canarya` entry.
     let active = set_of(&["canarya"]);
 
-    let section = active_skill_bodies(&active, &skills, &std::collections::HashMap::new());
+    let section = active_skill_bodies(&active, &skills, &std::collections::HashMap::new(), 200_000);
 
     assert!(
         section.contains("BODY-OF-canarya"),
@@ -141,7 +141,7 @@ fn slash_spelling_normalises_to_the_same_identity() {
 
     assert_eq!(active.iter().next().map(String::as_str), Some("canarya"));
 
-    let section = active_skill_bodies(&active, &skills, &std::collections::HashMap::new());
+    let section = active_skill_bodies(&active, &skills, &std::collections::HashMap::new(), 200_000);
     assert!(
         section.contains("BODY-OF-canarya"),
         "slash spelling must resolve to the same skill, got: {section:?}"
@@ -165,13 +165,19 @@ fn both_spellings_collapse_to_one_key() {
 fn inactive_skills_contribute_nothing() {
     let skills = vec![skill("canarya"), skill("miidas")];
 
-    let none = active_skill_bodies(&set_of(&[]), &skills, &std::collections::HashMap::new());
+    let none = active_skill_bodies(
+        &set_of(&[]),
+        &skills,
+        &std::collections::HashMap::new(),
+        200_000,
+    );
     assert!(none.is_empty(), "empty active set must yield no section");
 
     let other = active_skill_bodies(
         &set_of(&["miidas"]),
         &skills,
         &std::collections::HashMap::new(),
+        200_000,
     );
     assert!(!other.contains("BODY-OF-canarya"));
     assert!(other.contains("BODY-OF-miidas"));
@@ -196,7 +202,7 @@ fn reinject_consumed_auxiliary_files() {
     let mut seen_aux = std::collections::HashMap::new();
     seen_aux.insert("opencrabs-dev".to_string(), vec!["editor.md".to_string()]);
 
-    let section = active_skill_bodies(&active, &skills, &seen_aux);
+    let section = active_skill_bodies(&active, &skills, &seen_aux, 200_000);
     assert!(section.contains("--- Active Skill: /opencrabs-dev ---"));
     assert!(section.contains("--- Active Auxiliary: editor.md ---\nEDITOR-PROCEDURE"));
     assert!(
@@ -223,6 +229,7 @@ fn injection_reports_the_slug_it_rendered_and_the_section_size() {
         &set_of(&["canarya"]),
         &skills,
         &std::collections::HashMap::new(),
+        200_000,
     );
 
     assert_eq!(out.injected, vec!["canarya".to_string()]);
@@ -241,6 +248,7 @@ fn injection_reports_the_slug_it_rendered_and_the_section_size() {
         &set_of(&["canarya"]),
         &skills,
         &std::collections::HashMap::new(),
+        200_000,
     );
     assert_eq!(
         out.section, wrapper,
@@ -257,6 +265,7 @@ fn a_phantom_active_slug_is_reported_as_unresolved() {
         &set_of(&["canarya", "ghost"]),
         &skills,
         &std::collections::HashMap::new(),
+        200_000,
     );
 
     assert_eq!(out.injected, vec!["canarya".to_string()]);
@@ -279,6 +288,7 @@ fn an_all_phantom_active_set_reports_every_slug_and_renders_nothing() {
         &set_of(&["ghost-a", "ghost-b"]),
         &skills,
         &std::collections::HashMap::new(),
+        200_000,
     );
 
     assert!(out.section.is_empty(), "nothing resolved, nothing rendered");
@@ -302,7 +312,7 @@ fn auxiliary_files_do_not_add_phantom_injected_entries() {
     let mut seen_aux = std::collections::HashMap::new();
     seen_aux.insert("opencrabs-dev".to_string(), vec!["editor.md".to_string()]);
 
-    let out = active_skill_injection(&set_of(&["opencrabs-dev"]), &[s], &seen_aux);
+    let out = active_skill_injection(&set_of(&["opencrabs-dev"]), &[s], &seen_aux, 200_000);
 
     assert_eq!(
         out.injected,

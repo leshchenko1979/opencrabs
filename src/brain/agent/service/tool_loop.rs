@@ -1939,8 +1939,12 @@ impl AgentService {
             // Emitted even when `system_brain` is None: a resolved section with
             // nowhere to append is its own failure mode, and a line printed only
             // on success would hide it.
-            let injection =
-                crate::brain::skills::active_skill_injection(&active_skills, &skills, &seen_aux);
+            let injection = crate::brain::skills::active_skill_injection(
+                &active_skills,
+                &skills,
+                &seen_aux,
+                context.max_tokens,
+            );
             let appended = if !injection.section.is_empty()
                 && let Some(ref mut brain) = context.system_brain
             {

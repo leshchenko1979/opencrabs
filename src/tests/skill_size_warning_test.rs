@@ -45,7 +45,7 @@ fn active(items: &[&str]) -> HashSet<String> {
 }
 
 fn inject(skills: &[Skill], seen_aux: &HashMap<String, Vec<String>>) -> String {
-    active_skill_bodies(&active(&["canarya"]), skills, seen_aux)
+    active_skill_bodies(&active(&["canarya"]), skills, seen_aux, 200_000)
 }
 
 /// The fixture is only meaningful if its line count is what it claims — guard
@@ -208,7 +208,7 @@ fn warning_survives_the_compaction_manifest_injection_path() {
     let mut seen_aux = HashMap::new();
     seen_aux.insert("canarya".to_string(), vec!["editor.md".to_string()]);
 
-    let section = active_skill_bodies(&manifest_active, &skills, &seen_aux);
+    let section = active_skill_bodies(&manifest_active, &skills, &seen_aux, 200_000);
 
     assert!(
         section.contains("SKILL SIZE WARNING"),

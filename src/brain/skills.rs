@@ -815,6 +815,102 @@ fn skill_size_warning(label: &str, body: &str) -> Option<String> {
     ))
 }
 
+/// #1254: the token ceiling on ONE auxiliary document's contribution to the
+/// system-prompt re-injection.
+///
+/// 4 000 tokens is 1/8 of the 30 000-token retained-set budget at a 200 000
+/// token window (`RETAINED_SET_BUDGET_RATIO = 0.15`). The render path caps each
+/// auxiliary body at this many tokens, truncated on a line boundary with an
+/// elision marker that names the file, the retained range and the total, so the
+/// model can `read_file` the remainder with an offset instead of assuming it
+/// saw everything.
+///
+/// The registered set is NOT changed by this cap: the whole-file read path and
+/// the shed order still see the full body. The cap bounds the RENDER, which is
+/// already a pure function of the set, so it costs no prefix-cache miss.
+pub const AUX_BODY_MAX_TOKENS: usize = 4_000;
+
+/// The largest number of leading lines of `body` whose token count fits within
+/// `max_tokens`, never exceeding the body's own line count.
+///
+/// Truncation is on a LINE boundary so the retained text is a prefix of whole
+/// lines the model can resume from with `read_file(start_line=kept)`.
+fn aux_lines_within_tokens(body: &str, max_tokens: usize) -> usize {
+    let lines: Vec<&str> = body.lines().collect();
+    let total = lines.len();
+    if total == 0 || max_tokens == 0 {
+        return 0;
+    }
+    if crate::brain::tokenizer::count_tokens(body) <= max_tokens {
+        return total;
+    }
+    let mut lo = 0usize;
+    let mut hi = total;
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        let prefix = lines[..mid].join("\n");
+        if crate::brain::tokenizer::count_tokens(&prefix) <= max_tokens {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    lo
+}
+
+/// The explicit elision marker for a truncated auxiliary body.
+///
+/// Names the file, the retained range and the total, and gives the exact
+/// 0-indexed `start_line` a `read_file` call needs to fetch the remainder.
+fn aux_elision_marker(file: &str, kept: usize, total: usize, reason: &str) -> String {
+    let remaining = total.saturating_sub(kept);
+    let retained = if kept == 0 {
+        format!("no lines of {total} retained")
+    } else {
+        format!("retained lines 1-{kept} of {total}")
+    };
+    format!(
+        "[auxiliary elided: {file} — {retained} ({reason}); read the remainder with \
+         read_file(start_line={kept}, line_count={remaining}) — start_line is 0-indexed]"
+    )
+}
+
+/// The one-line index entry rendered when the aggregate auxiliary budget is
+/// exhausted: the file is NAMED rather than silently vanishing.
+fn aux_elided_index_entry(name: &str, lines: usize) -> String {
+    format!("\n\n--- Active Auxiliary (elided): {name}, {lines} lines ---")
+}
+
+/// Render one auxiliary entry: its header, `kept` leading lines of its body
+/// (all of them when `kept == total`), the elision marker when truncated, and
+/// the #406 size warning — which is kept as-is (a signal, not the mechanism).
+fn render_aux_entry(
+    aux: &AuxiliaryFile,
+    kept: usize,
+    total: usize,
+    reason: Option<&str>,
+) -> String {
+    let mut out = format!("\n\n--- Active Auxiliary: {} ---\n", aux.name);
+    if kept >= total {
+        out.push_str(&aux.body);
+    } else {
+        let lines: Vec<&str> = aux.body.lines().collect();
+        out.push_str(&lines[..kept.min(lines.len())].join("\n"));
+        out.push_str("\n\n");
+        out.push_str(&aux_elision_marker(
+            &aux.name,
+            kept,
+            total,
+            reason.unwrap_or("render cap"),
+        ));
+    }
+    if let Some(warning) = skill_size_warning(&aux.name, &aux.body) {
+        out.push_str("\n\n");
+        out.push_str(&warning);
+    }
+    out
+}
+
 /// #947: what one injection pass actually put into the system prompt.
 ///
 /// The section's SIZE and its COVERAGE are carried out of the renderer
@@ -847,50 +943,217 @@ pub struct SkillInjection {
 /// form: the manifest said "active", the matcher disagreed, and the failure
 /// was invisible. Extracted from the tool loop so that exact failure mode is
 /// directly testable.
+///
+/// #1254: the AUXILIARY re-injection is BOUNDED here, at render time:
+/// - per file: an auxiliary body contributes at most [`AUX_BODY_MAX_TOKENS`]
+///   tokens, truncated on a line boundary with an explicit elision marker;
+/// - aggregate: the whole auxiliary block contributes at most
+///   `configured_retained_set_budget_tokens(max_tokens)` minus the cost of the
+///   whole-skill bodies, floored at zero. Once exhausted, remaining files
+///   render as a one-line index entry rather than vanishing.
+///
+/// The outcome depends only on `(active set, aux set, max_tokens)`: active
+/// skills and each skill's auxiliary list are sorted before rendering, so
+/// `HashMap` iteration order cannot decide which file gets the last token.
 pub fn active_skill_injection(
     active_skills: &std::collections::HashSet<String>,
     skills: &[Skill],
     seen_aux: &std::collections::HashMap<String, Vec<String>>,
+    max_tokens: usize,
 ) -> SkillInjection {
-    let mut section = String::new();
-    let mut injected: Vec<String> = Vec::new();
-    for skill in skills {
-        if active_skills.contains(&skill.name) {
-            injected.push(skill.name.clone());
-            // `prompt_body()` now carries BOTH the review-gate reminder for
-            // flagged skills AND the #406 size warning: #520 moved the warning
-            // onto the method so every injection path inherits it. Emitting it
-            // again here would double it on this path.
-            let body = skill.prompt_body();
-            section.push_str(&format!(
-                "\n\n--- Active Skill: {} ---\n{}",
-                skill.slash_name, body
-            ));
+    let budget = configured_retained_set_budget_tokens(max_tokens);
+    active_skill_injection_with_budget(active_skills, skills, seen_aux, budget)
+}
 
-            // Reinject consumed auxiliary files (issue #216).
-            if let Some(files) = seen_aux.get(&skill.name) {
-                for file_name in files {
-                    if let Some(aux) = skill.auxiliary_files.iter().find(|a| &a.name == file_name) {
-                        // #406: auxiliary documents carry the same signal as
-                        // main bodies — the opencrabs-dev aux pair is 533 and
-                        // 657 lines, so an aux-only breach is the common case.
-                        // (`CHANGELOG.md` is never injected: `discover_aux_files`
-                        // excludes it by exact name, so it needs no special case
-                        // here.)
-                        let warning = skill_size_warning(&aux.name, &aux.body);
-                        section.push_str(&format!(
-                            "\n\n--- Active Auxiliary: {} ---\n{}",
-                            aux.name, aux.body
-                        ));
-                        if let Some(warning) = warning {
-                            section.push_str("\n\n");
-                            section.push_str(&warning);
-                        }
-                    }
+/// The bounded render against an EXPLICIT retained-set budget, in tokens.
+///
+/// Split out so the cap is directly testable without depending on the
+/// operator's `[agent] injection_budget_ratio`: the production entry point
+/// [`active_skill_injection`] derives this number from `max_tokens`, and this
+/// function is the same renderer with the derivation supplied by the caller.
+///
+/// The budget is the WHOLE retained set (whole-skill bodies plus the auxiliary
+/// block), not an auxiliary-only allowance: the skill bodies are charged first
+/// and the auxiliary block spends what is left, which is what makes the two
+/// shares of one envelope rather than two independent caps.
+pub fn active_skill_injection_with_budget(
+    active_skills: &std::collections::HashSet<String>,
+    skills: &[Skill],
+    seen_aux: &std::collections::HashMap<String, Vec<String>>,
+    budget_tokens: usize,
+) -> SkillInjection {
+    render_skill_injection(active_skills, skills, seen_aux, Some(budget_tokens))
+}
+
+/// The shared renderer. `aux_budget` is `None` for the UNBOUNDED measurement
+/// the shed order reads (it must see the registered set's true cost), and
+/// `Some(tokens)` for the bounded request-path render.
+fn render_skill_injection(
+    active_skills: &std::collections::HashSet<String>,
+    skills: &[Skill],
+    seen_aux: &std::collections::HashMap<String, Vec<String>>,
+    aux_budget: Option<usize>,
+) -> SkillInjection {
+    // Render order is sorted by canonical slug, so the section is a pure
+    // function of the active SET rather than of the caller's slice order.
+    let mut active_skills_sorted: Vec<&Skill> = skills
+        .iter()
+        .filter(|skill| active_skills.contains(&skill.name))
+        .collect();
+    active_skills_sorted.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let mut injected: Vec<String> = Vec::new();
+    let mut skill_only = String::new();
+    for skill in &active_skills_sorted {
+        injected.push(skill.name.clone());
+        // `prompt_body()` now carries BOTH the review-gate reminder for
+        // flagged skills AND the #406 size warning: #520 moved the warning
+        // onto the method so every injection path inherits it. Emitting it
+        // again here would double it on this path.
+        let body = skill.prompt_body();
+        skill_only.push_str(&format!(
+            "\n\n--- Active Skill: {} ---\n{}",
+            skill.slash_name, body
+        ));
+    }
+
+    // Each skill's auxiliary list is sorted (and deduplicated) before the
+    // aggregate cap is applied, so the outcome does not depend on `HashMap`
+    // iteration order or on the order `mark_aux_seen` happened to record.
+    let mut aux_lists: Vec<Vec<&AuxiliaryFile>> = Vec::new();
+    for skill in active_skills_sorted.iter().copied() {
+        let mut files: Vec<&String> = seen_aux
+            .get(&skill.name)
+            .map(|files| files.iter().collect())
+            .unwrap_or_default();
+        files.sort();
+        files.dedup();
+        let entries: Vec<&AuxiliaryFile> = files
+            .into_iter()
+            .filter_map(|file_name| skill.auxiliary_files.iter().find(|a| &a.name == file_name))
+            .collect();
+        aux_lists.push(entries);
+    }
+
+    let mut section = skill_only;
+
+    // #1254: the one-line index entries an exhausted budget leaves behind are
+    // PAID FOR UP FRONT. Without this reservation the bound would be soft by
+    // exactly the cost of the entries that replace the elided bodies — a file
+    // that could not be afforded would push the section over the very budget
+    // that refused it. Naming a file is the irreducible cost of never going
+    // silent, so it is charged before any body competes for the remainder.
+    // `None` for the measurement pass: it renders verbatim and has no budget
+    // to reserve against, so it must not pay for the count either.
+    let index_reserve: usize = aux_budget
+        .map(|_| {
+            aux_lists
+                .iter()
+                .flatten()
+                .map(|aux| {
+                    crate::brain::tokenizer::count_tokens(&aux_elided_index_entry(
+                        &aux.name,
+                        aux.body.lines().count(),
+                    ))
+                })
+                .sum()
+        })
+        .unwrap_or(0);
+
+    // Remaining aggregate budget for the auxiliary block, measured from the
+    // ACTUAL section bytes so the bound is a measured bound, not a sum of
+    // estimates. `None` means the unbounded measurement pass.
+    let mut remaining: Option<usize> = aux_budget.map(|budget| {
+        budget
+            .saturating_sub(index_reserve)
+            .saturating_sub(crate::brain::tokenizer::count_tokens(&section))
+    });
+
+    for auxes in &aux_lists {
+        for aux in auxes.iter().copied() {
+            let total = aux.body.lines().count();
+            let Some(budget) = aux_budget else {
+                // Measurement pass: render verbatim (pre-#1254 shape).
+                section.push_str(&render_aux_entry(aux, total, total, None));
+                continue;
+            };
+            // What the BODIES may spend: the configured budget less the
+            // already-committed index reserve.
+            let body_budget = budget.saturating_sub(index_reserve);
+            let rem = remaining.unwrap_or(0);
+            if rem == 0 {
+                // Exhausted: a one-line index entry, never silence. Already
+                // paid for out of `index_reserve`.
+                section.push_str(&aux_elided_index_entry(&aux.name, total));
+                // Re-measure rather than trust the reserve arithmetic: the
+                // section is what is actually charged, so it is what decides
+                // how much the next file may spend.
+                remaining = Some(
+                    body_budget.saturating_sub(crate::brain::tokenizer::count_tokens(&section)),
+                );
+                continue;
+            }
+            // Per-file cap first, bounded by what the aggregate budget has left.
+            let per_file_cap = AUX_BODY_MAX_TOKENS.min(rem);
+            let kept_by_cap = aux_lines_within_tokens(&aux.body, per_file_cap);
+            // Why a truncation happened: the tighter of the two bounds.
+            let reason_for = |kept: usize| -> Option<String> {
+                if kept >= total {
+                    return None;
+                }
+                if kept == kept_by_cap && per_file_cap == AUX_BODY_MAX_TOKENS {
+                    Some(format!("per-file cap {AUX_BODY_MAX_TOKENS} tokens"))
+                } else {
+                    Some(format!("aggregate retained-set budget {budget} tokens"))
+                }
+            };
+
+            let reason = reason_for(kept_by_cap);
+            let candidate = render_aux_entry(aux, kept_by_cap, total, reason.as_deref());
+            let trial = format!("{section}{candidate}");
+            let trial_tokens = crate::brain::tokenizer::count_tokens(&trial);
+            if trial_tokens <= body_budget {
+                section = trial;
+                remaining = Some(body_budget.saturating_sub(trial_tokens));
+                continue;
+            }
+
+            // The aggregate budget cannot pay for the per-file-capped entry.
+            // Binary-search the largest line prefix whose ENTIRE entry (header
+            // + body + marker + warning) fits in the budget.
+            let mut lo = 0usize;
+            let mut hi = kept_by_cap;
+            let mut best: Option<(String, usize)> = None;
+            while lo <= hi {
+                let mid = lo.midpoint(hi);
+                let mid_reason = reason_for(mid);
+                let entry = render_aux_entry(aux, mid, total, mid_reason.as_deref());
+                let trial = format!("{section}{entry}");
+                let tokens = crate::brain::tokenizer::count_tokens(&trial);
+                if tokens <= body_budget {
+                    best = Some((trial, tokens));
+                    lo = mid + 1;
+                } else if mid == 0 {
+                    break;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            match best {
+                Some((trial, tokens)) => {
+                    section = trial;
+                    remaining = Some(body_budget.saturating_sub(tokens));
+                }
+                None => {
+                    // Not even a zero-line entry fits: name it in the index,
+                    // which `index_reserve` has already paid for.
+                    section.push_str(&aux_elided_index_entry(&aux.name, total));
+                    remaining = Some(0);
                 }
             }
         }
     }
+
     injected.sort();
     let mut unresolved: Vec<String> = active_skills
         .iter()
@@ -914,8 +1177,9 @@ pub fn active_skill_bodies(
     active_skills: &std::collections::HashSet<String>,
     skills: &[Skill],
     seen_aux: &std::collections::HashMap<String, Vec<String>>,
+    max_tokens: usize,
 ) -> String {
-    active_skill_injection(active_skills, skills, seen_aux).section
+    active_skill_injection(active_skills, skills, seen_aux, max_tokens).section
 }
 
 /// #438 A6: the share of the model's window the RETAINED set (`active_skills`
@@ -1030,12 +1294,19 @@ pub fn retained_doc_budget_floor(max_tokens: usize) -> usize {
 /// Measuring the RENDERED block rather than summing raw file sizes keeps the
 /// number honest — `prompt_body()` adds the review-gate reminder, and the
 /// window pays for that too.
+///
+/// #1254: this is the UNBOUNDED measurement — the registered set's true cost,
+/// not the capped request-path render. The shed order must see what was
+/// registered or it would stop shedding while the set is still over budget;
+/// the render-time cap is a separate bound that applies to the request path.
 pub fn retained_set_tokens(
     active_skills: &std::collections::HashSet<String>,
     skills: &[Skill],
     seen_aux: &std::collections::HashMap<String, Vec<String>>,
 ) -> usize {
-    crate::brain::tokenizer::count_tokens(&active_skill_bodies(active_skills, skills, seen_aux))
+    crate::brain::tokenizer::count_tokens(
+        &render_skill_injection(active_skills, skills, seen_aux, None).section,
+    )
 }
 
 /// #438 A5: which entries to drop, in order, to bring the retained set back
