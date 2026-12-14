@@ -16,10 +16,12 @@
 //! 1. `is_analysis_intent` recognises analysis-shaped user
 //!    requests at a word boundary. Matched verbs trigger the
 //!    runtime nudge when a turn ends empty after tool calls.
-//! 2. The `FINISHING A TURN` directive in brain_preamble() now
-//!    splits into two cases: side-effect tasks get a one-liner,
-//!    analysis tasks must produce real text answers using the
-//!    fetched data.
+//! 2. The `FINISHING A TURN` directive in brain_preamble() split
+//!    into two cases: side-effect tasks get a one-liner, analysis
+//!    tasks must produce real text answers using the fetched data.
+//!    The owner removed that section in #1251, so the directive text
+//!    is no longer sentinel'd here — the runtime nudge below is the
+//!    surviving half of the fix, and it stands on its own.
 //! 3. Source-level sentinel asserts the nudge wiring in
 //!    `run_tool_loop_inner` continues to gate on
 //!    `is_analysis_intent` + empty iteration_text + tool-success
@@ -27,10 +29,6 @@
 
 use crate::brain::agent::service::is_analysis_intent;
 
-// The directive lives in the preamble FILE since #1246, so the sentinel reads
-// that file: reading `prompt_builder.rs` would now assert against a source
-// that no longer carries the text — a vacuous pass.
-const PREAMBLE_SRC: &str = include_str!("../../prompts/brain.default.md");
 const TOOL_LOOP_SRC: &str = include_str!("../brain/agent/service/tool_loop.rs");
 
 #[test]
@@ -127,32 +125,6 @@ fn empty_or_whitespace_input_returns_false() {
 }
 
 // ── Directive + runtime wiring sentinels ────────────────────────
-
-#[test]
-fn brain_preamble_splits_finishing_a_turn_into_two_cases() {
-    // The directive must explicitly carry BOTH the side-effect
-    // and data-analysis branches. Earlier wording (pre-fix) only
-    // had the side-effect branch and produced the empty-analysis
-    // regression.
-    assert!(
-        PREAMBLE_SRC.contains("SIDE-EFFECT tasks"),
-        "directive must label the side-effect branch"
-    );
-    assert!(
-        PREAMBLE_SRC.contains("DATA-FETCH / ANALYSIS tasks"),
-        "directive must label the analysis branch — the gap that produced \
-         the empty-text-after-tool-calls regression"
-    );
-    assert!(
-        PREAMBLE_SRC.contains("INPUT to your answer"),
-        "directive must spell out that for analysis tasks the fetched data \
-         is INPUT, not the answer itself"
-    );
-    assert!(
-        PREAMBLE_SRC.contains("\"Done.\" after `gh pr view` is WRONG"),
-        "directive must call out the specific failure shape from the user incident"
-    );
-}
 
 #[test]
 fn tool_loop_wires_analysis_nudge_at_turn_end_site() {

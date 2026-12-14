@@ -218,26 +218,29 @@ fn brain_preamble_references_compiled_features_line() {
     );
 }
 
-/// The vision-fallback text moved to `PROMPT-PLAYBOOKS.md` (step 9b, #1241): it
-/// fires on a narrow trigger, so every turn was paying ~1,093 bytes for it. What
-/// the always-loaded prompt must still do is NAME the file and the trigger — a
-/// playbook the agent never learns about is a policy that silently vanished.
+/// `PROMPT-PLAYBOOKS.md` must stay REACHABLE from the always-loaded surface.
+///
+/// Before #1251 the preamble carried a `narrow_trigger_playbooks` index line
+/// naming this file; the owner removed that section, so the one surviving
+/// pointer is the "Load proactively when:" block `build_core_brain` emits for a
+/// profile that actually has the file on disk. A playbook the agent never
+/// learns about is a policy that silently vanished, so this pins both halves:
+/// the file is registered as a contextual brain file, and the builder emits the
+/// trigger line for it. Source-level (`include_str!`) because building the
+/// block needs a live profile home with the file present.
 #[test]
-fn brain_preamble_routes_vision_fallback_to_the_playbook() {
-    use crate::brain::prompt_builder::brain_preamble;
+fn the_playbook_stays_reachable_from_the_always_loaded_surface() {
+    let builder = include_str!("../brain/prompt_builder.rs");
     assert!(
-        brain_preamble().contains("PROMPT-PLAYBOOKS.md"),
-        "preamble must name PROMPT-PLAYBOOKS.md, or the relocated vision \
-         fallback is unreachable from the always-loaded surface"
-    );
-    let lower = brain_preamble().to_lowercase();
-    assert!(
-        lower.contains("analyze_image") && lower.contains("analyze_video"),
-        "preamble must name the media tools whose absence triggers the fallback"
+        builder.contains("PROMPT-PLAYBOOKS.md"),
+        "prompt_builder must still register PROMPT-PLAYBOOKS.md — otherwise \
+         load_brain_file cannot find it"
     );
     assert!(
-        lower.contains("image") && lower.contains("video"),
-        "preamble must name the triggers (an attached image or video)"
+        builder.contains("RSI review → load PROMPT-PLAYBOOKS.md BEFORE answering"),
+        "the 'Load proactively when:' block must name the playbook AND its \
+         triggers, or the relocated playbooks are unreachable from the \
+         always-loaded surface now that the preamble index is gone (#1251)"
     );
 }
 
@@ -302,21 +305,17 @@ fn preamble_teaches_configure_not_reimplement() {
     );
 }
 
-/// Same relocation as the vision block: the always-loaded prompt names the
-/// trigger, the playbook carries the STT/TTS guidance.
+/// The voice-note guidance lives in the playbook, and this pins the playbook's
+/// half of it.
+///
+/// This used to also assert that `brain_preamble()` named `PROMPT-PLAYBOOKS.md`.
+/// The owner removed the `narrow_trigger_playbooks` index section in #1251, so
+/// the preamble no longer names the file; the surviving pointer is the
+/// "Load proactively when:" block `build_core_brain` emits for a profile that
+/// actually has the file on disk. The playbook content is still the contract
+/// that matters here, so it is pinned directly.
 #[test]
-fn preamble_routes_voice_notes_to_the_playbook_which_names_local_stt() {
-    use crate::brain::prompt_builder::brain_preamble;
-    assert!(
-        brain_preamble().contains("PROMPT-PLAYBOOKS.md"),
-        "preamble must name the playbook so an untranscribed voice note routes \
-         to it instead of to a homegrown transcriber"
-    );
-    assert!(
-        brain_preamble().to_lowercase().contains("voice note"),
-        "preamble must name the voice-note trigger explicitly"
-    );
-
+fn playbook_names_local_stt_and_forbids_a_homegrown_transcriber() {
     let playbook = include_str!("../docs/reference/templates/PROMPT-PLAYBOOKS.md");
     let lower = playbook.to_lowercase();
     assert!(

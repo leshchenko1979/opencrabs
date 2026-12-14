@@ -7,22 +7,22 @@
 //! cause: the tool descriptions said WHAT each tool did but never
 //! WHEN to pick it, and the brain preamble had no routing rule.
 //!
-//! These tests pin three contracts that together force the routing:
+//! These tests pin the contracts that force the routing:
 //!
-//! 1. `brain_preamble()` carries the WEB / GITHUB / BROWSER ROUTING
-//!    block so the rule lands in the system prompt every turn
-//!    (not just when the user has loaded `TOOLS.md`).
-//! 2. `browser_navigate.description` calls out research / GitHub
+//! 1. `browser_navigate.description` calls out research / GitHub
 //!    as the wrong use case — the model sees this in its tool list.
-//! 3. The search tools + `bash` carry positive guidance ("prefer
+//! 2. The search tools + `bash` carry positive guidance ("prefer
 //!    me for X") so the routing rule has somewhere to land.
+//!
+//! The preamble's own WEB / GITHUB / BROWSER ROUTING block used to be the
+//! third leg of this; the owner removed that section in #1251, so the tool
+//! descriptions are the whole routing contract now and are pinned harder.
 //!
 //! `browser_navigate.description` is checked via `include_str!` of
 //! the source file rather than instantiating the tool — the real
 //! constructor needs an `Arc<BrowserManager>`, which costs a real
 //! Chrome handshake we don't want in a unit test.
 
-use crate::brain::prompt_builder::brain_preamble;
 use crate::brain::tools::Tool;
 use crate::brain::tools::bash::BashTool;
 use crate::brain::tools::brave_search::BraveSearchTool;
@@ -31,33 +31,6 @@ use crate::brain::tools::http::HttpClientTool;
 use crate::brain::tools::web_search::WebSearchTool;
 
 const BROWSER_NAVIGATE_SRC: &str = include_str!("../brain/tools/browser/navigate.rs");
-
-#[test]
-fn brain_preamble_carries_routing_block() {
-    // The block must include all three surfaces (search / gh / browser)
-    // and the "last resort" framing for browser. Without all three,
-    // the model still has freedom to misroute.
-    assert!(
-        brain_preamble().contains("WEB / GITHUB / BROWSER ROUTING"),
-        "the routing section header must be present in brain_preamble() \
-         so the rule reaches the model every turn"
-    );
-    assert!(
-        brain_preamble().contains("exa_search")
-            && brain_preamble().contains("brave_search")
-            && brain_preamble().contains("web_search"),
-        "preamble must name all three search tools so the model knows \
-         the preference order"
-    );
-    assert!(
-        brain_preamble().contains("`gh` CLI"),
-        "preamble must name the gh CLI as the GitHub surface"
-    );
-    assert!(
-        brain_preamble().contains("last resort"),
-        "browser must be framed as a last resort, not just an option"
-    );
-}
 
 #[test]
 fn browser_navigate_description_warns_against_research_misuse() {
@@ -123,24 +96,6 @@ fn brave_search_description_announces_preference_over_web_search() {
         desc.contains("current events") || desc.contains("news"),
         "brave_search must surface its strength (current events / news) \
          so the model knows when to pick it over exa: {desc}"
-    );
-}
-
-#[test]
-fn brain_preamble_routes_specific_url_content_to_http_request() {
-    // Regression (2026-06-19): the agent reached for `browser_navigate` when
-    // the user "just said to check the website content". Research routing
-    // covered open-ended queries, but reading a SPECIFIC URL the user handed
-    // over had no documented home, so the model defaulted to the browser.
-    assert!(
-        brain_preamble().contains("http_request"),
-        "preamble must name http_request as the surface for fetching a \
-         specific URL's content"
-    );
-    assert!(
-        brain_preamble().contains("check the website content"),
-        "preamble must explicitly route the 'check the website content' \
-         phrasing away from the browser"
     );
 }
 

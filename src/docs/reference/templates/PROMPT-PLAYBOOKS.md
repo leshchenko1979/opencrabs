@@ -3,7 +3,7 @@ description: Playbooks for narrow-trigger tasks — vision fallback, voice/audio
 ---
 # PROMPT PLAYBOOKS
 
-> **Owns:** the long-form guidance for tasks that fire on a narrow trigger — an attached image or video, a voice note, a motion-graphics render, an RSI review. These blocks used to ride the system preamble, so every session paid ~3,667 bytes on every turn to serve a handful of turns that needed them. The preamble keeps a one-line index naming this file; load it with `load_brain_file name="PROMPT-PLAYBOOKS.md"` (or `query="vision"` for one section) when the trigger fires.
+> **Owns:** the long-form guidance for tasks that fire on a narrow trigger — an attached image or video, a voice note, a motion-graphics render, an RSI review. These blocks used to ride the system preamble, so every session paid ~3,667 bytes on every turn to serve a handful of turns that needed them. The always-loaded prompt names this file in its "Load proactively when:" block (the preamble's own one-line index was removed by #1251); load it with `load_brain_file name="PROMPT-PLAYBOOKS.md"` (or `query="vision"` for one section) when the trigger fires.
 
 ## Vision fallback — when analyze_image / analyze_video isn't in your toolset
 

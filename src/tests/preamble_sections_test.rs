@@ -36,7 +36,6 @@ const PRE_SHRINK_WHOLE_BYTES: usize = 37_505;
 /// Sections 9b rewrote in place. Each must hash DIFFERENTLY from its pre-shrink
 /// value, which is how the test knows the shrink actually happened.
 const SHRUNK_SECTIONS: &[&str] = &[
-    "finish_with_words",
     "plan_mode_two_tracks",
     "track_selection_table",
     "when_to_use_plan_tool",
@@ -59,7 +58,28 @@ const REMOVED_SECTIONS: &[&str] = &[
 
 /// Sections 9b ADDED — the one-line index that keeps the relocated playbooks
 /// reachable from the always-loaded surface.
+///
+/// `narrow_trigger_playbooks` was added by 9b and removed by #1251, so it stays
+/// here as the historical record of what 9b did while the "must be present"
+/// loop skips it (see [`OWNER_REMOVED_SECTIONS`]).
 const ADDED_SECTIONS: &[&str] = &["narrow_trigger_playbooks"];
+
+/// Sections the owner ordered removed on 2026-12-14 (#1251). They leave the
+/// live preamble, so the count model subtracts them as well, and the pre-shrink
+/// sweep skips their frozen rows — but `PRE_SHRINK_SECTION_SHA256` keeps every
+/// row, because it is a record of what `bfaed18f2` contained, not a
+/// description of today.
+const OWNER_REMOVED_SECTIONS: &[&str] = &[
+    "proactive_tools",
+    "finish_with_words",
+    "explore_codebase",
+    "make_changes",
+    "browser_automation",
+    "narrow_trigger_playbooks",
+    "web_github_browser_routing",
+    "deployments",
+    "deployments_shared_instance",
+];
 
 /// Sections changed AFTER the shrink, by a later fix. Each carries the hash it
 /// was moved to, and is excluded from the "untouched since pre-shrink" sweep —
@@ -77,13 +97,6 @@ const POST_FIX_SECTION_SHA256: &[(&str, &str)] = &[
     (
         "self_awareness",
         "4be50adb21896a914e5225b118b5db84db00870d01a626217b44e9f41363197a",
-    ),
-    // step 8 (#7: the profile home): declared in `DECLARED_EDITS`
-    // (preamble_parse_test.rs) and pinned here so the pre-shrink sweep excludes
-    // them while they stay guarded.
-    (
-        "web_github_browser_routing",
-        "730a4d27bf9db07122a59ff7b79045bf3f924cf3952324e37f8560c4a17c202e",
     ),
     (
         "project_directives",
@@ -346,6 +359,7 @@ fn untouched_sections_still_match_their_pre_shrink_sha256() {
         .iter()
         .copied()
         .filter(|(name, _)| !SHRUNK_SECTIONS.contains(name) && !REMOVED_SECTIONS.contains(name))
+        .filter(|(name, _)| !OWNER_REMOVED_SECTIONS.contains(name))
         .filter(|(name, _)| !POST_FIX_SECTION_SHA256.iter().any(|(n, _)| n == name))
         .collect();
 
@@ -416,20 +430,28 @@ fn the_shrink_actually_changed_what_it_claims_to_have_changed() {
     }
 
     for name in ADDED_SECTIONS {
+        // `narrow_trigger_playbooks` was added by 9b and removed by #1251, so it
+        // is still listed as an addition but is no longer expected to be live.
+        if OWNER_REMOVED_SECTIONS.contains(name) {
+            continue;
+        }
         assert!(
             live.contains(name),
             "section {name:?} was added by the shrink but is missing from the preamble"
         );
     }
 
-    let expected = PRE_SHRINK_SECTION_SHA256.len() - REMOVED_SECTIONS.len() + ADDED_SECTIONS.len();
+    let expected = PRE_SHRINK_SECTION_SHA256.len() - REMOVED_SECTIONS.len() + ADDED_SECTIONS.len()
+        - OWNER_REMOVED_SECTIONS.len();
     assert_eq!(
         live.len(),
         expected,
-        "expected {expected} sections ({} pre-shrink, {} removed, {} added), found {}",
+        "expected {expected} sections ({} pre-shrink, {} removed, {} added, {} owner-removed), \
+         found {}",
         PRE_SHRINK_SECTION_SHA256.len(),
         REMOVED_SECTIONS.len(),
         ADDED_SECTIONS.len(),
+        OWNER_REMOVED_SECTIONS.len(),
         live.len()
     );
 }

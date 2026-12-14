@@ -35,6 +35,11 @@ use crate::brain::preamble::{
 /// regenerate it, and a regenerated guard guards nothing. With one frozen row
 /// per section, a fix must ADD a declaration naming the step that made it, and
 /// that declaration is the audit trail.
+///
+/// The rows are a record of what `c47fdfa0f` contained, NOT a description of
+/// today: a section the owner later removes keeps its row here and is named in
+/// [`OWNER_REMOVED_SECTIONS`] instead. Deleting a row would shrink the
+/// historical record and make the surviving sum meaningless.
 const PRE_MOVE_SECTION_SHA256: &[(&str, usize, &str)] = &[
     (
         "identity",
@@ -261,16 +266,6 @@ const DECLARED_EDITS: &[(&str, &str, &str)] = &[
         "step 12 (remove incident narrative)",
     ),
     (
-        "web_github_browser_routing",
-        "730a4d27bf9db07122a59ff7b79045bf3f924cf3952324e37f8560c4a17c202e",
-        "step 8 (#7: the profile home, not a hardcoded root)",
-    ),
-    (
-        "finish_with_words",
-        "c883ec543da1728a72a3647d8dfbfddcc650bff537d2d1d7c107e0b4e5c389e9",
-        "step 16 (owner: the closing text owes no sha — drop it from the side-effect values)",
-    ),
-    (
         "tool_call_protocol",
         "ea27a6fbc1cea0bdb5090ff05cc8c929d3de2c17382a70ef3f0ea27d2dd08d91",
         "step 12 (remove incident narrative)",
@@ -296,11 +291,6 @@ const DECLARED_EDITS: &[(&str, &str, &str)] = &[
         "step 12 (remove incident narrative)",
     ),
     (
-        "narrow_trigger_playbooks",
-        "5bc78bd4b683ed81da01edbe84da168c37f69a21ca1c0bb50957023c69e13a25",
-        "step 12 (remove incident narrative)",
-    ),
-    (
         "when_to_use_plan_tool",
         "f154f9c9158fa97b9803e18c2e980839a4ca98fce25a943541d1a1df6d9f5734",
         "step 15 (owner: the user DOES read the card — name what it trims, not what they cannot see)",
@@ -314,6 +304,22 @@ const DECLARED_EDITS: &[(&str, &str, &str)] = &[
 /// never these bytes. It is what keeps the Phase-1 claim ("the move changed
 /// nothing") alive after Phase 2 starts changing things on purpose.
 const PRE_MOVE_ASSEMBLED_BYTES: usize = 30_162;
+
+/// Sections the owner ordered removed on 2026-12-14 (#1251). They leave the
+/// live preamble, so the per-section sweep skips their frozen rows — but the
+/// rows themselves stay, because the pre-move table is a record of what
+/// `c47fdfa0f` contained, not a description of today.
+const OWNER_REMOVED_SECTIONS: &[&str] = &[
+    "proactive_tools",
+    "finish_with_words",
+    "explore_codebase",
+    "make_changes",
+    "browser_automation",
+    "narrow_trigger_playbooks",
+    "web_github_browser_routing",
+    "deployments",
+    "deployments_shared_instance",
+];
 
 /// The capability-gated body after the incident narrative was removed.
 ///
@@ -371,34 +377,56 @@ fn write_override(home: &Path, body: &str, secs: u64) {
 #[test]
 fn every_section_matches_its_pre_move_bytes_or_a_declared_edit() {
     let sections = preamble_sections();
+    let live: Vec<_> = sections
+        .iter()
+        .filter(|s| !OWNER_REMOVED_SECTIONS.iter().any(|n| *n == s.name))
+        .collect();
+
+    // 37 frozen rows minus the 9 the owner removed (#1251).
     assert_eq!(
-        sections.len(),
+        live.len(),
+        PRE_MOVE_SECTION_SHA256.len() - OWNER_REMOVED_SECTIONS.len(),
+        "the preamble has {} live sections, the pre-move table has {} rows minus {} \
+         owner-removed",
+        live.len(),
         PRE_MOVE_SECTION_SHA256.len(),
-        "the preamble has {} sections, the pre-move table has {} rows",
-        sections.len(),
-        PRE_MOVE_SECTION_SHA256.len()
+        OWNER_REMOVED_SECTIONS.len()
     );
+
+    // Order is part of the contract, so compare the live names against the
+    // non-removed pre-move names positionally.
+    let expected_order: Vec<&str> = PRE_MOVE_SECTION_SHA256
+        .iter()
+        .map(|row| row.0)
+        .filter(|name| !OWNER_REMOVED_SECTIONS.contains(name))
+        .collect();
 
     let mut problems: Vec<String> = Vec::new();
 
-    for (i, section) in sections.iter().enumerate() {
-        let row = PRE_MOVE_SECTION_SHA256[i];
-        let (name, pre_bytes, pre_sha) = row;
-        if section.name != name {
+    for (i, section) in live.iter().enumerate() {
+        let name = section.name;
+        let Some(row) = PRE_MOVE_SECTION_SHA256.iter().find(|row| row.0 == name) else {
             problems.push(format!(
-                "section order drifted at index {i}: expected `{name}`, found `{}`",
-                section.name
+                "section `{name}` has no pre-move row and is not in OWNER_REMOVED_SECTIONS"
+            ));
+            continue;
+        };
+        let (row_name, pre_bytes, pre_sha) = *row;
+        if expected_order[i] != row_name {
+            problems.push(format!(
+                "section order drifted at index {i}: expected `{}`, found `{row_name}`",
+                expected_order[i]
             ));
             continue;
         }
         let got = sha256_hex(section.body.as_bytes());
-        let declared = DECLARED_EDITS.iter().find(|row| row.0 == name);
+        let declared = DECLARED_EDITS.iter().find(|row| row.0 == row_name);
         match declared {
             Some(entry) => {
                 let declared_sha = entry.1;
                 if got != declared_sha {
                     problems.push(format!(
-                        "`{name}` hashes to {got}, but {} declares {declared_sha}",
+                        "`{row_name}` hashes to {got}, but {} declares {declared_sha}",
                         entry.2
                     ));
                 }
@@ -406,15 +434,25 @@ fn every_section_matches_its_pre_move_bytes_or_a_declared_edit() {
             None => {
                 if got != pre_sha {
                     problems.push(format!(
-                        "`{name}` changed to {got} with NO declaration (pre-move {pre_sha})"
+                        "`{row_name}` changed to {got} with NO declaration (pre-move {pre_sha})"
                     ));
                 } else if section.body.len() != pre_bytes {
                     problems.push(format!(
-                        "`{name}` is {} B, pre-move was {pre_bytes} B",
+                        "`{row_name}` is {} B, pre-move was {pre_bytes} B",
                         section.body.len()
                     ));
                 }
             }
+        }
+    }
+
+    // A name in the removal list that is still live would silently skip its
+    // guard, so every entry must really be gone.
+    for name in OWNER_REMOVED_SECTIONS {
+        if sections.iter().any(|s| s.name == *name) {
+            problems.push(format!(
+                "`{name}` is listed in OWNER_REMOVED_SECTIONS but is still in the preamble"
+            ));
         }
     }
 
@@ -699,11 +737,11 @@ fn an_unchanged_override_is_cached() {
 // ── The compiled default's own shape ──────────────────────────────────────
 
 #[test]
-fn the_compiled_default_has_37_plain_sections_and_one_gated_tail() {
+fn the_compiled_default_has_28_plain_sections_and_one_gated_tail() {
     assert_eq!(
         preamble_sections().len(),
-        37,
-        "the plain section table must hold the 37 sections the assembly joins"
+        28,
+        "the plain section table must hold the 28 sections the assembly joins"
     );
     assert!(
         !preamble_sections().iter().any(|s| s.name == "parent_agent"),

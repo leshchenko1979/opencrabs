@@ -26,18 +26,12 @@
 //! 2. The four phantom-detection gates inside `tool_uses.is_empty()`
 //!    all check `phantom_eligible`, not the bare `!is_cli_provider`
 //!    that produced the false positive.
-//! 3. The brain_preamble() "FINISHING A TURN" directive lands in the
-//!    system prompt every turn, telling the model what shape the
-//!    final acknowledgement should take. Without this the model
-//!    still narrates after a successful tool call; the safe-guard
-//!    catches the false positive, but the model wastes tokens on
-//!    multi-paragraph wrap-ups before the loop ends.
+//!
+//! The preamble's own "FINISHING A TURN" directive is no longer sentinel'd
+//! here: the owner removed that section in #1251, so a source sentinel would
+//! assert against text that intentionally no longer exists.
 
 const TOOL_LOOP_SRC: &str = include_str!("../brain/agent/service/tool_loop.rs");
-// The directive lives in the preamble FILE since #1246, so the sentinel reads
-// that file: reading `prompt_builder.rs` would now assert against a source
-// that no longer carries the text — a vacuous pass.
-const PREAMBLE_SRC: &str = include_str!("../../prompts/brain.default.md");
 
 #[test]
 fn counter_declared_at_turn_scope_not_iteration_scope() {
@@ -136,40 +130,6 @@ fn phantom_eligible_gate_replaces_naked_is_cli_provider_check() {
         phantom_eligible_uses >= 4,
         "phantom_eligible must appear in the gate binding + the three condition checks; \
          found {phantom_eligible_uses} uses — a missing one leaves a phantom branch unguarded"
-    );
-}
-
-#[test]
-fn brain_preamble_directs_clear_acknowledgement_not_silent_close() {
-    // Original directive wording ("ONE short acknowledgement line and
-    // stop", with bare-word examples like "Done.") was interpreted by
-    // the model as "produce no text at all" — it started emitting
-    // `finish_reason: stop` with empty delta on basically every
-    // side-effect turn. Looked like a silent crash to the user.
-    //
-    // The rewritten directive REQUIRES the acknowledgement and tells
-    // the model that empty completions are the worst possible outcome.
-    // Pin the key phrases that prevent the regression from sneaking
-    // back via a refactor.
-    assert!(
-        PREAMBLE_SRC.contains("FINISHING A TURN"),
-        "brain_preamble() must carry the FINISHING A TURN directive header"
-    );
-    assert!(
-        PREAMBLE_SRC.contains("never disappear silently"),
-        "directive header must forbid empty closes — the bug it was added to prevent"
-    );
-    assert!(
-        PREAMBLE_SRC.contains("never end with empty content"),
-        "directive must explicitly forbid `finish_reason: stop` with no text"
-    );
-    assert!(
-        PREAMBLE_SRC.contains("Empty completions"),
-        "directive must call out empty completions as a failure mode, not a valid close"
-    );
-    assert!(
-        PREAMBLE_SRC.contains("Do NOT run \"verification\" tool calls"),
-        "directive must forbid verification re-runs — the secondary loop pattern"
     );
 }
 

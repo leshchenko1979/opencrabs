@@ -509,7 +509,10 @@ fn test_build_prompt_no_files() {
 
     // Should contain brain preamble even with no brain files
     assert!(prompt.contains("You are OpenCrabs"));
-    assert!(prompt.contains("CRITICAL RULE"));
+    // A second, independent anchor from a DIFFERENT preamble section: the old
+    // one here was `CRITICAL RULE`, which lived in `finish_with_words` and went
+    // with it in #1251.
+    assert!(prompt.contains("TOOL CALL PROTOCOL"));
 }
 
 #[test]
@@ -681,8 +684,7 @@ fn strip_followup_suggestions_removes_the_paragraph() {
     );
     // Neighbouring paragraphs must survive untouched.
     assert!(
-        stripped.contains("CLARIFY BEFORE YOU BUILD")
-            && stripped.contains("WEB / GITHUB / BROWSER ROUTING"),
+        stripped.contains("CLARIFY BEFORE YOU BUILD") && stripped.contains("PROJECT DIRECTIVES"),
         "paragraphs adjacent to the stripped block must survive"
     );
     // The stock preamble itself still carries the paragraph (interactive).

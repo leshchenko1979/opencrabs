@@ -162,8 +162,8 @@ pub(crate) struct Preamble {
     /// The PLAIN sections, in document order. The `capability-gated` tail is
     /// deliberately not here: [`preamble_sections`] must keep returning exactly
     /// the table that assembles into [`brain_preamble`], or the join guard in
-    /// `src/tests/preamble_sections_test.rs` would compare 37 sections against
-    /// an assembly of 37 and fail on a correct file.
+    /// `src/tests/preamble_sections_test.rs` would compare the section count
+    /// against an assembly of a different count and fail on a correct file.
     pub sections: Vec<PreambleSection>,
     /// The plain sections joined with exactly `\n\n`, no trailing newline.
     assembled: String,
