@@ -84,6 +84,13 @@ const OWNER_REMOVED_SECTIONS: &[&str] = &[
     "runtime_commands_config",
     "updates",
     "owner_only_commands",
+    // #1259: the rest of the plan-tool cluster. The track table and the
+    // when-to-use trigger merged INTO `plan_mode_two_tracks`, and the
+    // operation list was dropped because the plan tool's own `operation` enum
+    // description already names all ten operations and their preconditions.
+    "track_selection_table",
+    "when_to_use_plan_tool",
+    "plan_operations",
 ];
 
 /// Sections changed AFTER the shrink, by a later fix. Each carries the hash it
@@ -123,7 +130,21 @@ const POST_FIX_SECTION_SHA256: &[(&str, &str)] = &[
     // while it stays guarded.
     (
         "long_tasks_background",
-        "55c9809e874a22b98edf9e6dcd3c51d9a61486f58c219fb302d89b3f0f177ab8",
+        "6a10b65f944e8a70f3414347bc57b589023d3dcb9cdd8288dd1b2fb0be5aa8ac",
+    ),
+    // #1259: the round-trip mechanics are `run_code`'s own description, so the
+    // preamble keeps only the third-call threshold. Declared in `DECLARED_EDITS`
+    // (preamble_parse_test.rs) with the same hash.
+    (
+        "run_code_third_call",
+        "a7c56bc11f72a9fe8b51b3c662677044d6ecbd55bafd1564c7864effb2f0d8da",
+    ),
+    // #1259: the button mechanics (style, verb-first, `N. <FirstWord>`, label
+    // length) are `suggest_options`' own description; the preamble keeps the
+    // behavioural half. Declared in `DECLARED_EDITS` with the same hash.
+    (
+        "followup_suggestions",
+        "f6383e2493c19fd0969e44b31ee73620f9be28091cfa1e31fe827e02fd14f908",
     ),
 ];
 
@@ -402,6 +423,12 @@ fn the_shrink_actually_changed_what_it_claims_to_have_changed() {
     let live: Vec<&str> = preamble_sections().iter().map(|s| s.name).collect();
 
     for name in SHRUNK_SECTIONS {
+        // A section 9b rewrote and the owner later removed (#1251 / #1256 /
+        // #1259) keeps its row here as the record of what 9b touched, but it is
+        // no longer expected to be live — the removal list asserts its absence.
+        if OWNER_REMOVED_SECTIONS.contains(name) {
+            continue;
+        }
         let (_, pre_hash) = PRE_SHRINK_SECTION_SHA256
             .iter()
             .copied()
