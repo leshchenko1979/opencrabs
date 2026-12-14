@@ -1361,10 +1361,17 @@ impl AgentService {
         #[cfg(not(feature = "telegram"))]
         let telegram_bound = false;
         let channel_bound = super::session_routes::session_is_channel_bound(session_id);
-        let brain = crate::brain::prompt_builder::inject_channel_capabilities(
+        // #1258: the capability blocks live in
+        // `prompts/channel_capabilities.default.md` and a profile may override
+        // them at `<profile_home>/prompts/channel_capabilities.md`. The
+        // workspace path is the profile home the brain files load from, so an
+        // override is honoured here and reloaded on mtime by the loader.
+        let profile_home = self.brain_workspace_path();
+        let brain = crate::brain::prompt_builder::inject_channel_capabilities_for(
             &brain,
             telegram_bound,
             channel_bound,
+            profile_home.as_deref(),
         );
         Some(brain)
     }

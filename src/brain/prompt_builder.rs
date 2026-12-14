@@ -37,6 +37,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::brain::channel_capabilities;
 use crate::brain::preamble::{self, Preamble};
 
 /// Core brain files — always injected (user context).
@@ -532,35 +533,53 @@ pub const TELEGRAM_CHANNEL_CAPABILITIES_MARKER: &str = "--- TELEGRAM CHANNEL CAP
 /// capabilities block of its own yet.
 pub const CHANNEL_FILE_DELIVERY_MARKER: &str = "--- CHANNEL FILE DELIVERY ---";
 
-/// Body of the Telegram capabilities block (everything after the marker
-/// line): renderer facts verified against the Telegram rich renderer, plus
-/// the #1773 file-delivery directive.
-const TELEGRAM_CHANNEL_CAPABILITIES_BODY: &str = "\
-- Mermaid diagrams: native rendering; prefer vertical layouts (tag the fence exactly ```mermaid, no suffix, then open the body with flowchart TD or sequenceDiagram for multi-actor flows).
-- Markdown tables: GFM tables rendered natively as rich Telegram tables (header on own line, blank line before, delimiter row).
-- HTML glyphs / formatting: rich HTML entities, blockquotes (<blockquote>), code, and emoji styling.
-- Image includes: Markdown syntax (![alt](path \"caption\")) - local path or http(s) URL. The quoted title becomes the media caption; the alt text is not shown. Put the reference alone on its own line, or the caption is dropped.
-- Local file links: a markdown link ([label](path)) whose target is an existing local file is delivered as a document. In a rich reply it renders INLINE at the spot you referenced — the harness rewrites your link into an embed that the message's media array answers, so the file appears where you put it. When the rich plane cannot carry it (rich messages off, the send refused, or a document kind held back by configuration), the file is delivered as its OWN attachment instead, and your reference is replaced by a visible marker naming the file (📎 <label>, or the file's own basename when the label is empty). Write ONLY the link, never prefix it with 📎 yourself — the marker is added for you, so a prefix of your own renders it twice. Put the reference alone on its own line. A target that does not resolve stays as plain text in the reply, so a link to a file that is not there still reads as a link.";
-
-/// The #1773 file-delivery directive, shared by both capability blocks: a
-/// channel user has no filesystem access, so "tell the user the path"
-/// delivers nothing they can open. Research/report files ride the channel
-/// itself, before the final text (the ORDERING preamble owns the timing).
-const CHANNEL_FILE_DELIVERY_BODY: &str = "\
-- Report/research files: when a task produces a report or research .md file, post the result in the chat AND attach the file to this channel as part of the reply (files before the final text). Naming the path alone delivers nothing to a channel user.";
-
 /// The Telegram channel capabilities preamble injected into the system brain
 /// of a session bound to the Telegram channel (fork #295, upstream #1773).
+///
+/// Serves the compiled-in default (`prompts/channel_capabilities.default.md`,
+/// #1258). The live injection site uses [`telegram_channel_capabilities_for`]
+/// so a profile override is honoured.
 pub fn telegram_channel_capabilities() -> String {
+    telegram_block(channel_capabilities::compiled_default())
+}
+
+/// [`telegram_channel_capabilities`] with the profile override at
+/// `<profile_home>/prompts/channel_capabilities.md` honoured (#1258), failing
+/// open to the compiled-in default.
+pub fn telegram_channel_capabilities_for(profile_home: &Path) -> String {
+    telegram_block(channel_capabilities::load(profile_home))
+}
+
+/// Marker + Telegram body + the shared file-delivery body, in that order.
+fn telegram_block(capabilities: &channel_capabilities::ChannelCapabilities) -> String {
     format!(
-        "{TELEGRAM_CHANNEL_CAPABILITIES_MARKER}\n{TELEGRAM_CHANNEL_CAPABILITIES_BODY}\n{CHANNEL_FILE_DELIVERY_BODY}"
+        "{TELEGRAM_CHANNEL_CAPABILITIES_MARKER}\n{}\n{}",
+        capabilities.telegram_body(),
+        capabilities.file_delivery_body()
     )
 }
 
 /// The generic channel file-delivery block for channel-bound sessions whose
 /// channel does not (yet) carry renderer capability lines (#1773).
+///
+/// Serves the compiled-in default; [`channel_file_delivery_capabilities_for`]
+/// is the profile-override-aware entry point.
 pub fn channel_file_delivery_capabilities() -> String {
-    format!("{CHANNEL_FILE_DELIVERY_MARKER}\n{CHANNEL_FILE_DELIVERY_BODY}")
+    file_delivery_block(channel_capabilities::compiled_default())
+}
+
+/// [`channel_file_delivery_capabilities`] with the profile override at
+/// `<profile_home>/prompts/channel_capabilities.md` honoured (#1258).
+pub fn channel_file_delivery_capabilities_for(profile_home: &Path) -> String {
+    file_delivery_block(channel_capabilities::load(profile_home))
+}
+
+/// Marker + the shared file-delivery body.
+fn file_delivery_block(capabilities: &channel_capabilities::ChannelCapabilities) -> String {
+    format!(
+        "{CHANNEL_FILE_DELIVERY_MARKER}\n{}",
+        capabilities.file_delivery_body()
+    )
 }
 
 /// True when `brain` already carries the Telegram capabilities block.
@@ -604,6 +623,9 @@ fn insert_before_runtime_info(brain: &str, block: &str, marker: &str) -> String 
 
 /// Inject the Telegram channel capabilities block into a rendered brain
 /// (fork #295, upstream #1773). Idempotent.
+///
+/// Serves the compiled-in default; [`inject_telegram_channel_capabilities_for`]
+/// honours a profile override.
 pub fn inject_telegram_channel_capabilities(brain: &str) -> String {
     insert_before_runtime_info(
         brain,
@@ -612,12 +634,35 @@ pub fn inject_telegram_channel_capabilities(brain: &str) -> String {
     )
 }
 
+/// [`inject_telegram_channel_capabilities`] with the profile override at
+/// `<profile_home>/prompts/channel_capabilities.md` honoured (#1258).
+pub fn inject_telegram_channel_capabilities_for(brain: &str, profile_home: &Path) -> String {
+    insert_before_runtime_info(
+        brain,
+        &telegram_channel_capabilities_for(profile_home),
+        TELEGRAM_CHANNEL_CAPABILITIES_MARKER,
+    )
+}
+
 /// Inject the generic channel file-delivery block into a rendered brain
 /// (#1773). Idempotent.
+///
+/// Serves the compiled-in default; [`inject_channel_file_delivery_for`]
+/// honours a profile override.
 pub fn inject_channel_file_delivery(brain: &str) -> String {
     insert_before_runtime_info(
         brain,
         &channel_file_delivery_capabilities(),
+        CHANNEL_FILE_DELIVERY_MARKER,
+    )
+}
+
+/// [`inject_channel_file_delivery`] with the profile override at
+/// `<profile_home>/prompts/channel_capabilities.md` honoured (#1258).
+pub fn inject_channel_file_delivery_for(brain: &str, profile_home: &Path) -> String {
+    insert_before_runtime_info(
+        brain,
+        &channel_file_delivery_capabilities_for(profile_home),
         CHANNEL_FILE_DELIVERY_MARKER,
     )
 }
@@ -627,6 +672,9 @@ pub fn inject_channel_file_delivery(brain: &str) -> String {
 /// gets the file-delivery block; unbound (TUI, cron) sessions get neither.
 /// `telegram_bound` should come from the Telegram ownership state,
 /// `channel_bound` from the generic channel-ownership probe.
+///
+/// Serves the compiled-in default;
+/// [`inject_channel_capabilities_for`] honours a profile override.
 pub fn inject_channel_capabilities(
     brain: &str,
     telegram_bound: bool,
@@ -636,6 +684,30 @@ pub fn inject_channel_capabilities(
         inject_telegram_channel_capabilities(brain)
     } else if channel_bound {
         inject_channel_file_delivery(brain)
+    } else {
+        brain.to_string()
+    }
+}
+
+/// [`inject_channel_capabilities`] with the profile override at
+/// `<profile_home>/prompts/channel_capabilities.md` honoured (#1258).
+///
+/// `profile_home` is `None` when no brain workspace is wired (a static
+/// `default_system_brain` with no rebuild handle), in which case the
+/// compiled-in default is served.
+pub fn inject_channel_capabilities_for(
+    brain: &str,
+    telegram_bound: bool,
+    channel_bound: bool,
+    profile_home: Option<&Path>,
+) -> String {
+    let Some(profile_home) = profile_home else {
+        return inject_channel_capabilities(brain, telegram_bound, channel_bound);
+    };
+    if telegram_bound {
+        inject_telegram_channel_capabilities_for(brain, profile_home)
+    } else if channel_bound {
+        inject_channel_file_delivery_for(brain, profile_home)
     } else {
         brain.to_string()
     }
