@@ -260,6 +260,33 @@ pub(crate) fn build_progress_cb(
                     s.display_queue.push(DisplayItem::System(line));
                 }
             }
+            // Compaction was REFUSED because the request's true floor is above
+            // the gate (#1255). Deliberately NOT behind `compaction_notice`:
+            // that flag gates the compaction CHROME (the ⏳ start line, the 🧹
+            // breakdown card) because it is noise a user never asked for. This
+            // row is not progress — it is the one line that says why the
+            // window will not come down, and a lane that renders six silent
+            // passes is exactly the report that filed #1255.
+            ProgressEvent::CompactionFloor {
+                floor_pct,
+                largest_term,
+                largest_tokens,
+                gate_pct,
+                // `floor_tokens` is the sum of the three terms, which the
+                // marker row and the tracing line already carry; the card
+                // prints the LARGEST term because that is the actionable one.
+                floor_tokens: _,
+            } => {
+                let line = crate::channels::telegram::flow::compaction_floor_line(
+                    floor_pct,
+                    &largest_term,
+                    largest_tokens,
+                    gate_pct,
+                );
+                if let Ok(mut s) = st.lock() {
+                    s.display_queue.push(DisplayItem::System(line));
+                }
+            }
             // Optional follow-up suggestions (#597): post tap-to-send
             // buttons under the response. Non-blocking — spawned like the
             // other async arms; a tap injects the suggestion as a new turn.

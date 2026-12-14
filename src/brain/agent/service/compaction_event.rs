@@ -45,6 +45,9 @@ pub(crate) enum CompactionTrigger {
     Emergency,
     LoopGuard,
     NonReducing,
+    /// #1255: the request's true floor is above the compaction gate, so no pass
+    /// can bring the window down. The gate fired, the floor refused.
+    FloorAboveGate,
     BackgroundApply,
     Tier0ToolOffload,
     /// Post-turn idle consolidation below the 65% gate (#1016).
@@ -59,6 +62,7 @@ impl CompactionTrigger {
             Self::Emergency => "emergency",
             Self::LoopGuard => "loop_guard",
             Self::NonReducing => "non_reducing",
+            Self::FloorAboveGate => "floor_above_gate",
             Self::BackgroundApply => "background_apply",
             Self::Tier0ToolOffload => "tier0_tool_offload",
             Self::IdlePostTurn => "idle_post_turn",
@@ -207,6 +211,8 @@ pub(crate) enum CompactionOutcomeKind {
     Truncated,
     LoopGuard,
     NonReducingBrake,
+    /// #1255: refused because the true floor is above the gate.
+    FloorAboveGate,
 }
 
 impl From<&CompactionOutcome> for CompactionOutcomeKind {
@@ -217,6 +223,7 @@ impl From<&CompactionOutcome> for CompactionOutcomeKind {
             CompactionOutcome::Truncated => Self::Truncated,
             CompactionOutcome::LoopGuard => Self::LoopGuard,
             CompactionOutcome::NonReducingBrake => Self::NonReducingBrake,
+            CompactionOutcome::FloorAboveGate(_) => Self::FloorAboveGate,
         }
     }
 }
@@ -229,6 +236,7 @@ impl CompactionOutcomeKind {
             Self::Truncated => "truncated",
             Self::LoopGuard => "loop_guard",
             Self::NonReducingBrake => "non_reducing_brake",
+            Self::FloorAboveGate => "floor_above_gate",
         }
     }
 }

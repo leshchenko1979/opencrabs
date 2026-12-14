@@ -893,6 +893,15 @@ async fn cmd_chat_inner(
                 // the TUI has no such surface, so it stays out of the
                 // transcript rather than inventing a second rendering.
                 ProgressEvent::RecallLine { .. } => return,
+                // Compaction refused on the true floor (#1255). The TUI drops
+                // every compaction arm above (`Compacting`, `CompactionSummary`,
+                // `IdleCompactionSummary`) by design — its fill lives in the ctx
+                // footer, not in a card — and the refusal is the same family.
+                // Rendering it here would also mean the CLI depending on the
+                // Telegram wording helper, which is the wrong direction for one
+                // string. The channel surfaces carry it (`progress.rs` /
+                // `resume.rs`), the log carries it everywhere.
+                ProgressEvent::CompactionFloor { .. } => return,
                 ProgressEvent::SuggestedOptions(options) => {
                     progress_sender.send(TuiEvent::SuggestedOptions {
                         session_id,
