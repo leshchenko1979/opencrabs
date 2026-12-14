@@ -267,8 +267,8 @@ const DECLARED_EDITS: &[(&str, &str, &str)] = &[
     ),
     (
         "finish_with_words",
-        "f4b9359f0b761cc23520d442cf1f2232a3d3891504b5a9fbd4fabbbd90453253",
-        "step 9 (#4: scope the code-block ban to tool substitution; #9: a reaction-only channel directive wins)",
+        "8db9d5d0761dae1c945fa34821b3ecf7566a1e99247164b064357c434cf575ab",
+        "step 15 (owner: state WHY the closing text is the delivery, and drop the claim that the user already saw the tool output)",
     ),
     (
         "tool_call_protocol",
@@ -299,6 +299,11 @@ const DECLARED_EDITS: &[(&str, &str, &str)] = &[
         "narrow_trigger_playbooks",
         "5bc78bd4b683ed81da01edbe84da168c37f69a21ca1c0bb50957023c69e13a25",
         "step 12 (remove incident narrative)",
+    ),
+    (
+        "when_to_use_plan_tool",
+        "f154f9c9158fa97b9803e18c2e980839a4ca98fce25a943541d1a1df6d9f5734",
+        "step 15 (owner: the user DOES read the card — name what it trims, not what they cannot see)",
     ),
 ];
 
