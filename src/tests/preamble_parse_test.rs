@@ -236,14 +236,19 @@ const PRE_MOVE_SECTION_SHA256: &[(&str, usize, &str)] = &[
 /// so a stale or speculative row cannot survive.
 const DECLARED_EDITS: &[(&str, &str, &str)] = &[
     (
-        "plan_operations",
-        "41144b5a12a20d19bf3684c62f608aac217c0b6cecd7c207745b588c86c68a34",
-        "step 7 (#2: name all ten operations, drop EXACTLY)",
+        "structured_output_is_a_file",
+        "f9434c6f1905daafc39e19fcdbdff59d18bc9bba622ae11c50a6a61d30c36112",
+        "#1259 (the plan-mode clause is the plan schema's own)",
     ),
     (
-        "structured_output_is_a_file",
-        "b6b8da40e8899d20b8bd19450772116a0984f86aac28baac3983b20178174c80",
-        "step 7 (#10: the capital-C openCrabs path never existed)",
+        "run_code_third_call",
+        "a7c56bc11f72a9fe8b51b3c662677044d6ecbd55bafd1564c7864effb2f0d8da",
+        "#1259 (the round-trip mechanics are run_code's own description)",
+    ),
+    (
+        "followup_suggestions",
+        "f6383e2493c19fd0969e44b31ee73620f9be28091cfa1e31fe827e02fd14f908",
+        "#1259 (the button mechanics are suggest_options' own description)",
     ),
     (
         "brain_file_ownership",
@@ -267,23 +272,13 @@ const DECLARED_EDITS: &[(&str, &str, &str)] = &[
     ),
     (
         "plan_mode_two_tracks",
-        "be2433214fe93053c7e3edb7f6dfe363fb23d512ea15082d292ef07c871c171a",
-        "step 10 (#1: checklist track also waits for Approve; #6: signal not keyword; #8: questions scoped)",
-    ),
-    (
-        "track_selection_table",
-        "13c4dda59d7ec80ac966640f53404f402e228f79b151bdbdaf3af7b284ce3036",
-        "step 10 (#1: checklist track also waits for Approve; #6: signal not keyword; #8: questions scoped)",
+        "cc756848413f75e525ada26e55ea3c2bc36d3d2f7d72cb0f5ed810c12abffec4",
+        "#1259 (the plan cluster merged in: the track table, the shape-not-wording trigger and the card-render fact)",
     ),
     (
         "long_tasks_background",
-        "55c9809e874a22b98edf9e6dcd3c51d9a61486f58c219fb302d89b3f0f177ab8",
-        "#1256 dedupe (single home for the shared background/no-polling rails, incl. sub-agents)",
-    ),
-    (
-        "when_to_use_plan_tool",
-        "f154f9c9158fa97b9803e18c2e980839a4ca98fce25a943541d1a1df6d9f5734",
-        "step 15 (owner: the user DOES read the card — name what it trims, not what they cannot see)",
+        "6a10b65f944e8a70f3414347bc57b589023d3dcb9cdd8288dd1b2fb0be5aa8ac",
+        "#1259 (the detach mechanics are the bash tool's own description)",
     ),
 ];
 
@@ -315,6 +310,13 @@ const OWNER_REMOVED_SECTIONS: &[&str] = &[
     "runtime_commands_config",
     "updates",
     "owner_only_commands",
+    // #1259: the rest of the plan-tool cluster — the track table and the
+    // when-to-use trigger were merged INTO `plan_mode_two_tracks`, and the
+    // operation list was dropped because the plan tool's own `operation` enum
+    // description names all ten operations.
+    "track_selection_table",
+    "when_to_use_plan_tool",
+    "plan_operations",
 ];
 
 /// The capability-gated body after the incident narrative was removed and the
@@ -382,7 +384,7 @@ fn every_section_matches_its_pre_move_bytes_or_a_declared_edit() {
         .filter(|s| !OWNER_REMOVED_SECTIONS.contains(&s.name))
         .collect();
 
-    // 37 frozen rows minus the 14 the owner removed (#1251 + #1256).
+    // 37 frozen rows minus the 17 the owner removed (#1251 + #1256 + #1259).
     assert_eq!(
         live.len(),
         PRE_MOVE_SECTION_SHA256.len() - OWNER_REMOVED_SECTIONS.len(),
@@ -741,11 +743,11 @@ fn an_unchanged_override_is_cached() {
 // ── The compiled default's own shape ──────────────────────────────────────
 
 #[test]
-fn the_compiled_default_has_23_plain_sections_and_one_gated_tail() {
+fn the_compiled_default_has_20_plain_sections_and_one_gated_tail() {
     assert_eq!(
         preamble_sections().len(),
-        23,
-        "the plain section table must hold the 23 sections the assembly joins"
+        20,
+        "the plain section table must hold the 20 sections the assembly joins"
     );
     assert!(
         !preamble_sections().iter().any(|s| s.name == "parent_agent"),

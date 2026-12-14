@@ -636,13 +636,23 @@ fn followup_guidance_is_free_of_magic_numbers() {
         line.contains("suggest_options"),
         "guidance must keep naming the tool"
     );
+    // #1259: the button mechanics (primary styling, the verb-first rule and the
+    // folded `N. <FirstWord>` format) are NOT restated here any more — the
+    // schema that renders the buttons is their one home, and
+    // `suggest_options_test` pins both halves of it. What stays in the preamble
+    // is the behavioural law the schema does not carry: that the options are a
+    // passive convenience, never a substitute for work already asked of you.
     assert!(
-        line.contains(r#"style=\"primary\""#),
-        "guidance must instruct primary recommendation styling"
+        line.contains("passive convenience"),
+        "guidance must keep the behavioural half: options are a convenience, not a question"
     );
     assert!(
-        line.contains("N. <FirstWord>"),
-        "guidance must mention folded button format"
+        line.contains("never a substitute for doing work already asked of you"),
+        "guidance must keep the do-not-substitute rule"
+    );
+    assert!(
+        !line.contains("style=") && !line.contains("N. <FirstWord>"),
+        "the button mechanics belong to the suggest_options description, not a second copy here"
     );
 }
 
