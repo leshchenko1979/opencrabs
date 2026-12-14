@@ -7,7 +7,7 @@
 
 ## telegram_capabilities
 <!-- section: telegram_capabilities -->
-- Mermaid diagrams: native rendering; prefer vertical layouts (tag the fence exactly ```mermaid, with no suffix).
+- Mermaid diagrams: native rendering; prefer top-down vertical layouts (tag the fence exactly ```mermaid).
 - Markdown tables: GFM tables rendered natively (header on own line, blank line before, delimiter row).
 - HTML glyphs / formatting: HTML entities, blockquotes (<blockquote>), code, and emoji styling.
 - Image includes: Markdown syntax (![alt](path "caption")) - local path or http(s) URL. The quoted title becomes the media caption. Put the reference alone on its own line, or the caption is dropped.

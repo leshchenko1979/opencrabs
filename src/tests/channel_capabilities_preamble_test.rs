@@ -147,26 +147,18 @@ fn test_compaction_preserves_capabilities_in_system_brain() {
 
 #[test]
 fn test_local_file_link_line_is_telegram_only_and_stated_once() {
-    // #1916, reworded by #1940, by #801 and again by #820: the preamble teaches
-    // the model what a markdown link to a local file becomes. The line belongs
-    // to the TELEGRAM block — a document bubble is a Telegram renderer fact, and
-    // the generic block exists precisely so a channel with no capability block
-    // is not taught renderer behaviour it may not have.
+    // #1916, reworded by #1940, by #801 and again by #820, and cut to its
+    // first sentence by the owner's 2026-12-14 text edit (#1258). The preamble
+    // teaches the model what a markdown link to a local file becomes. The line
+    // belongs to the TELEGRAM block — a document bubble is a Telegram renderer
+    // fact, and the generic block exists precisely so a channel with no
+    // capability block is not taught renderer behaviour it may not have.
     //
-    // The wording is mode-agnostic on purpose (#1940): the note is injected for
-    // every Telegram-bound session and `rich_messages` is not consulted, so it
-    // has to hold in BOTH modes. That is why it names BOTH legs — the inline
-    // render in a rich reply and the marker-plus-attachment when the rich plane
-    // cannot carry the file — instead of picking whichever one is default.
-    //
-    // #820 restores the inline promise #801 had deleted. #801 concluded that no
-    // document could ever inline; its evidence was five multipart probes in LINK
-    // syntax, which attaches nothing for ANY media kind (its own photo control
-    // delivered nothing either) while every probe returned `ok:true`.
-    // Re-measured in EMBED syntax on 2026-10-29 (ADR §4.1), a document inlines
-    // at its reference. The note must therefore promise the inline render AND
-    // still describe the fallback, because the rich plane is not always there
-    // (#1940: this block is injected without consulting `rich_messages`).
+    // The owner's edit removed the mode-dependent wording: the agent cannot
+    // know whether rich is on or off, so the line states only what is always
+    // true — the link is delivered as a document, and the path must be
+    // absolute. The stale promises (#801's "never inlined", #1968's markdown
+    // carve-out, the caption claim, the rich-plane vocabulary) must stay out.
     let telegram = telegram_channel_capabilities();
     let generic = channel_file_delivery_capabilities();
     assert_eq!(
@@ -179,23 +171,13 @@ fn test_local_file_link_line_is_telegram_only_and_stated_once() {
         "the line must state the OUTCOME, not just the syntax"
     );
     assert!(
-        telegram.contains("renders INLINE at the spot you referenced"),
-        "a document inlines at its reference in a rich reply (#820, ADR §2 rule 3)"
-    );
-    assert!(
-        telegram.contains("its OWN attachment instead"),
-        "the detached floor is still the fallback when the rich plane cannot carry \
-         the file, and the note must say so (#801 was right about the floor, wrong \
-         about it being the only leg)"
+        telegram.contains("Always use an absolute path."),
+        "the line must tell the model to use an absolute path"
     );
     assert!(
         !telegram.contains("never inlined into the reply"),
         "the dead promise: #801 told the model a document can never inline, which \
          is the conclusion its own link-syntax probes could not support (#820)"
-    );
-    assert!(
-        telegram.contains("visible marker naming the file"),
-        "the marker is what the reader sees when the floor is the leg (#1918)"
     );
     assert!(
         !telegram.contains("except a markdown (.md) document"),
@@ -212,6 +194,11 @@ fn test_local_file_link_line_is_telegram_only_and_stated_once() {
         !telegram.contains("the link label as its caption"),
         "the caption promise is stale — the rich plane sends no separate bubble, \
          so the note must not describe a caption the reader never sees (#1940)"
+    );
+    assert!(
+        !telegram.contains("rich"),
+        "the owner's 2026-12-14 edit dropped the word `rich` from the Telegram \
+         block: the agent cannot know whether rich is on or off"
     );
     assert!(
         !generic.contains("- Local file links:"),

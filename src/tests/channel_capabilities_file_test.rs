@@ -8,6 +8,16 @@
 //! pre-move consts (`f0bcbacb6`) and never regenerated from the parser it
 //! guards.
 //!
+//! The `telegram_capabilities` body was then edited on the owner's order
+//! (2026-12-14): the image-includes line dropped its "alt text is not shown"
+//! claim and its rich-plane wording, mermaid lost the diagram-type list,
+//! local-file-links shrank to its first sentence plus the absolute-path rule,
+//! and tables/glyphs stopped saying "rich". That edit is recorded as a
+//! DECLARED EDIT naming the step — the pre-move hashes stay as the historical
+//! record and are never re-frozen, exactly like `preamble_parse_test.rs`. The
+//! `channel_file_delivery` body and the generic block are untouched by it, so
+//! their pre-move pins are still the current expectation.
+//!
 //! The override legs mirror `src/tests/preamble_parse_test.rs`: a valid
 //! override is accepted, an edit is reloaded on the next call via (path,
 //! mtime), an unchanged file is served from the cache, and every malformed
@@ -28,21 +38,40 @@ use crate::brain::prompt_builder::{
     telegram_channel_capabilities_for,
 };
 
-/// Body of `TELEGRAM_CHANNEL_CAPABILITIES_BODY` at `f0bcbacb6`, before the move.
-const TELEGRAM_BODY_BYTES: usize = 1_558;
-const TELEGRAM_BODY_SHA256: &str =
+/// Body of `TELEGRAM_CHANNEL_CAPABILITIES_BODY` at `f0bcbacb6`, before the
+/// move — the historical record, never edited.
+const PRE_MOVE_TELEGRAM_BODY_BYTES: usize = 1_558;
+const PRE_MOVE_TELEGRAM_BODY_SHA256: &str =
     "c553540459a680e9bd2a245b722a5ae729aea3c616109c82d23d0ac5b8a82265";
 
-/// Body of `CHANNEL_FILE_DELIVERY_BODY` at `f0bcbacb6`, before the move.
+/// The declared edit to the `telegram_capabilities` body: the owner's text
+/// edit of 2026-12-14 (image-includes/mermaid/local-file-links/tables/glyphs
+/// reworded; see the module docs). A body matching neither the pre-move hash
+/// nor this declaration fails the guard, and a stale declaration (still equal
+/// to the pre-move value) fails it too.
+const TELEGRAM_BODY_DECLARED_EDIT_SHA256: &str =
+    "e638f5792ebe1f1fb5a1f22d13ffcd03a6b510e8a4d3aea60a5218c28856448a";
+const TELEGRAM_BODY_DECLARED_EDIT_BYTES: usize = 654;
+const TELEGRAM_BODY_DECLARED_EDIT: &str = "owner text edit 2026-12-14";
+
+/// Body of `CHANNEL_FILE_DELIVERY_BODY` at `f0bcbacb6`, before the move —
+/// untouched by the 2026-12-14 edit, so this is still the current bytes.
 const FILE_DELIVERY_BODY_BYTES: usize = 250;
 const FILE_DELIVERY_BODY_SHA256: &str =
     "577cc578d51375281e63d9ed806a8afafcaaee698384446cb2205da07a02fb97";
 
 /// Assembled Telegram block at `f0bcbacb6`:
 /// `--- TELEGRAM CHANNEL CAPABILITIES ---\n<telegram body>\n<file-delivery body>`.
-const TELEGRAM_BLOCK_BYTES: usize = 1_847;
-const TELEGRAM_BLOCK_SHA256: &str =
+/// Historical record; the current expectation is the declared edit below.
+const PRE_MOVE_TELEGRAM_BLOCK_BYTES: usize = 1_847;
+const PRE_MOVE_TELEGRAM_BLOCK_SHA256: &str =
     "bc022747505c437709e42143833cb999fe2569840576cd7c610f975e95e142d7";
+
+/// The assembled Telegram block after the owner's 2026-12-14 text edit: the
+/// same marker + telegram body + file-delivery body assembly over the new body.
+const TELEGRAM_BLOCK_DECLARED_EDIT_BYTES: usize = 943;
+const TELEGRAM_BLOCK_DECLARED_EDIT_SHA256: &str =
+    "d5a25c26e428b97d4572b93158a76c03f67265ed8d3a20b655397cd53bfaa526";
 
 /// Assembled generic block at `f0bcbacb6`:
 /// `--- CHANNEL FILE DELIVERY ---\n<file-delivery body>`.
@@ -96,22 +125,49 @@ OVERRIDE_DELIVERY
 // ── Frozen bytes: the move was byte-identical ───────────────────────────────
 
 #[test]
-fn compiled_default_bodies_match_the_pre_move_consts() {
+fn compiled_default_bodies_match_the_pre_move_consts_or_a_declared_edit() {
     let capabilities = compiled_default();
     let telegram = capabilities.telegram_body();
     let delivery = capabilities.file_delivery_body();
 
-    assert_eq!(telegram.len(), TELEGRAM_BODY_BYTES);
-    assert_eq!(sha256_hex(telegram.as_bytes()), TELEGRAM_BODY_SHA256);
+    // The `channel_file_delivery` body is untouched by the 2026-12-14 edit:
+    // its pre-move pin is still the current expectation.
     assert_eq!(delivery.len(), FILE_DELIVERY_BODY_BYTES);
     assert_eq!(sha256_hex(delivery.as_bytes()), FILE_DELIVERY_BODY_SHA256);
+
+    // The `telegram_capabilities` body matches its declared edit (and must
+    // NOT still equal the pre-move bytes — a stale declaration fails here).
+    let telegram_sha = sha256_hex(telegram.as_bytes());
+    assert_ne!(
+        telegram_sha, PRE_MOVE_TELEGRAM_BODY_SHA256,
+        "the `telegram_capabilities` body still hashes to the pre-move value; \
+         the declaration for {TELEGRAM_BODY_DECLARED_EDIT} is stale"
+    );
+    assert_eq!(
+        telegram_sha, TELEGRAM_BODY_DECLARED_EDIT_SHA256,
+        "the `telegram_capabilities` body matches neither the pre-move hash \
+         ({PRE_MOVE_TELEGRAM_BODY_SHA256}) nor its declaration \
+         ({TELEGRAM_BODY_DECLARED_EDIT_SHA256}, {TELEGRAM_BODY_DECLARED_EDIT})"
+    );
+    assert_eq!(telegram.len(), TELEGRAM_BODY_DECLARED_EDIT_BYTES);
 }
 
 #[test]
-fn assembled_blocks_match_the_pre_move_bytes() {
+fn assembled_blocks_match_the_pre_move_bytes_or_a_declared_edit() {
     let telegram = telegram_channel_capabilities();
-    assert_eq!(telegram.len(), TELEGRAM_BLOCK_BYTES);
-    assert_eq!(sha256_hex(telegram.as_bytes()), TELEGRAM_BLOCK_SHA256);
+    let telegram_sha = sha256_hex(telegram.as_bytes());
+    assert_ne!(
+        telegram_sha, PRE_MOVE_TELEGRAM_BLOCK_SHA256,
+        "the assembled Telegram block still hashes to the pre-move value; \
+         the declaration for {TELEGRAM_BODY_DECLARED_EDIT} is stale"
+    );
+    assert_eq!(
+        telegram_sha, TELEGRAM_BLOCK_DECLARED_EDIT_SHA256,
+        "the assembled Telegram block matches neither the pre-move hash \
+         ({PRE_MOVE_TELEGRAM_BLOCK_SHA256}) nor its declaration \
+         ({TELEGRAM_BLOCK_DECLARED_EDIT_SHA256}, {TELEGRAM_BODY_DECLARED_EDIT})"
+    );
+    assert_eq!(telegram.len(), TELEGRAM_BLOCK_DECLARED_EDIT_BYTES);
     assert_eq!(
         telegram,
         format!(
@@ -122,6 +178,8 @@ fn assembled_blocks_match_the_pre_move_bytes() {
         "the Telegram block must stay marker + telegram body + file-delivery body"
     );
 
+    // The generic block is untouched by the 2026-12-14 edit: its pre-move pin
+    // is still the current expectation.
     let generic = channel_file_delivery_capabilities();
     assert_eq!(generic.len(), GENERIC_BLOCK_BYTES);
     assert_eq!(sha256_hex(generic.as_bytes()), GENERIC_BLOCK_SHA256);
