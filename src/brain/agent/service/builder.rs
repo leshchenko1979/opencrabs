@@ -1341,9 +1341,9 @@ impl AgentService {
         // Inject channel capabilities per session (#1773, port of fork #295).
         // One process serves Telegram, Discord, Slack and cron alike, so the
         // check is per session: Telegram-bound sessions get the renderer
-        // capabilities block, any other channel-bound session gets the
-        // file-delivery block, unbound sessions get neither. Channel awareness
-        // rides the ownership state; no RuntimeInfo.channel field exists.
+        // capabilities block, and every other session gets none. Channel
+        // awareness rides the ownership state; no RuntimeInfo.channel field
+        // exists.
         //
         // #1940: this is the ONLY injection site. `inject_channel_capabilities`
         // dispatches to `inject_telegram_channel_capabilities` when
@@ -1351,6 +1351,11 @@ impl AgentService {
         // above was dead work — and the `telegram_bound` probe it needed was a
         // byte-for-byte duplicate of this one, which any future gate change
         // would have had to keep in sync.
+        //
+        // #1260: the generic file-delivery block is gone, so the
+        // `channel_bound` probe that used to route Discord/Slack/WhatsApp
+        // sessions to it is gone too — a non-Telegram channel-bound session now
+        // gets NO channel-capabilities block.
         #[cfg(feature = "telegram")]
         let telegram_bound = self.channel_manager.as_ref().is_some_and(|mgr| {
             !matches!(
@@ -1360,17 +1365,15 @@ impl AgentService {
         });
         #[cfg(not(feature = "telegram"))]
         let telegram_bound = false;
-        let channel_bound = super::session_routes::session_is_channel_bound(session_id);
-        // #1258: the capability blocks live in
+        // #1258: the capability block lives in
         // `prompts/channel_capabilities.default.md` and a profile may override
-        // them at `<profile_home>/prompts/channel_capabilities.md`. The
+        // it at `<profile_home>/prompts/channel_capabilities.md`. The
         // workspace path is the profile home the brain files load from, so an
         // override is honoured here and reloaded on mtime by the loader.
         let profile_home = self.brain_workspace_path();
         let brain = crate::brain::prompt_builder::inject_channel_capabilities_for(
             &brain,
             telegram_bound,
-            channel_bound,
             profile_home.as_deref(),
         );
         Some(brain)

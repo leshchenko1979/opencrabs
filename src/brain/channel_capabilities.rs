@@ -1,10 +1,10 @@
 //! Profile-scoped channel capabilities text (#1258).
 //!
-//! The two channel capability blocks — the Telegram renderer facts plus the
-//! #1773 file-delivery directive, and the generic file-delivery block — used
-//! to be raw `&str` consts in `prompt_builder.rs`, the same shape the brain
-//! preamble had before #1246: tuning one line meant editing Rust, recompiling
-//! and shipping a binary. This module detaches them into a file:
+//! The Telegram channel capability block — the Telegram renderer facts, plus
+//! the #1773 file-delivery directive until #1260 removed it — used to be a raw
+//! `&str` const in `prompt_builder.rs`, the same shape the brain preamble had
+//! before #1246: tuning one line meant editing Rust, recompiling and shipping
+//! a binary. This module detaches it into a file:
 //!
 //! - the checked-in default, `prompts/channel_capabilities.default.md`, is
 //!   `include_str!`-ed into the binary ([`DEFAULT_CHANNEL_CAPABILITIES_MD`]);
@@ -22,11 +22,11 @@
 //! <!-- /section -->
 //! ```
 //!
-//! Two sections are required: `telegram_capabilities` and
-//! `channel_file_delivery`. Bodies are taken verbatim — exactly the one newline
-//! after the opening marker and the one before the closing marker are stripped
-//! — and assembled by the caller (`prompt_builder`) with the marker lines.
-//! Anything outside a section marker is ignored.
+//! One section is required: `telegram_capabilities`. Bodies are taken verbatim
+//! — exactly the one newline after the opening marker and the one before the
+//! closing marker are stripped — and assembled by the caller (`prompt_builder`)
+//! with the marker line. Anything outside a section marker is ignored, and a
+//! section the parser does not know is simply unused.
 //!
 //! # Fail open, never panic
 //!
@@ -71,11 +71,10 @@ pub(crate) const OVERRIDE_FILE_REL: &str = "prompts/channel_capabilities.md";
 
 /// The Telegram renderer capabilities section (the old
 /// `TELEGRAM_CHANNEL_CAPABILITIES_BODY`).
+///
+/// The only required section since #1260 removed the shared
+/// `channel_file_delivery` section and the generic block that carried it.
 pub(crate) const TELEGRAM_SECTION: &str = "telegram_capabilities";
-
-/// The shared file-delivery directive section (the old
-/// `CHANNEL_FILE_DELIVERY_BODY`).
-pub(crate) const FILE_DELIVERY_SECTION: &str = "channel_file_delivery";
 
 /// Why a channel capabilities text was refused.
 ///
@@ -108,27 +107,21 @@ impl std::fmt::Display for ChannelCapabilitiesError {
 
 impl std::error::Error for ChannelCapabilitiesError {}
 
-/// The two channel capability bodies, in the order the blocks assemble them.
+/// The channel capability body the Telegram block assembles.
 ///
-/// Both are `&'static str` for the same reason `Preamble` leaks its section
-/// bodies: the callers build a `String` block from them on every prompt build,
-/// and the accepted parses are bounded — one per compiled default and one per
+/// `&'static str` for the same reason `Preamble` leaks its section bodies:
+/// the callers build a `String` block from it on every prompt build, and the
+/// accepted parses are bounded — one per compiled default and one per
 /// observed override edit.
 pub(crate) struct ChannelCapabilities {
     telegram: &'static str,
-    file_delivery: &'static str,
 }
 
 impl ChannelCapabilities {
     /// The Telegram renderer capabilities body (everything after the marker
-    /// line, without the shared file-delivery directive).
+    /// line).
     pub(crate) fn telegram_body(&self) -> &'static str {
         self.telegram
-    }
-
-    /// The shared #1773 file-delivery directive body.
-    pub(crate) fn file_delivery_body(&self) -> &'static str {
-        self.file_delivery
     }
 
     fn from_preamble(preamble: &Preamble) -> Result<Self, ChannelCapabilitiesError> {
@@ -142,7 +135,6 @@ impl ChannelCapabilities {
         };
         Ok(Self {
             telegram: find(TELEGRAM_SECTION)?,
-            file_delivery: find(FILE_DELIVERY_SECTION)?,
         })
     }
 }
@@ -151,8 +143,9 @@ impl ChannelCapabilities {
 ///
 /// Refuses everything [`Preamble::parse`] refuses (no sections, duplicate
 /// name, unclosed or stray marker, unknown marker attribute) and additionally
-/// a text that lacks either required section — the assembled blocks need both
-/// bodies, so a partial override would otherwise silently drop half a block.
+/// a text that lacks the required `telegram_capabilities` section — the
+/// assembled block needs that body, so a partial override would otherwise
+/// silently drop it.
 pub(crate) fn parse(text: &str) -> Result<ChannelCapabilities, ChannelCapabilitiesError> {
     let preamble = Preamble::parse(text)?;
     ChannelCapabilities::from_preamble(&preamble)

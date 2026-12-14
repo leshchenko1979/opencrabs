@@ -1,10 +1,10 @@
 //! Channel capabilities detached into a file with a profile override (#1258).
 //!
-//! The two channel capability blocks used to be raw `&str` consts in
+//! The Telegram capability block used to be a raw `&str` const in
 //! `prompt_builder.rs`. The move into `prompts/channel_capabilities.default.md`
 //! (parsed with the same marker format as `prompts/brain.default.md`, #1246)
-//! is only worth anything if the assembled blocks are provably unchanged, so
-//! the sha256 of each body and each assembled block is frozen below from the
+//! is only worth anything if the assembled block is provably unchanged, so the
+//! sha256 of the body and the assembled block is frozen below from the
 //! pre-move consts (`f0bcbacb6`) and never regenerated from the parser it
 //! guards.
 //!
@@ -14,9 +14,14 @@
 //! local-file-links shrank to its first sentence plus the absolute-path rule,
 //! and tables/glyphs stopped saying "rich". That edit is recorded as a
 //! DECLARED EDIT naming the step — the pre-move hashes stay as the historical
-//! record and are never re-frozen, exactly like `preamble_parse_test.rs`. The
-//! `channel_file_delivery` body and the generic block are untouched by it, so
-//! their pre-move pins are still the current expectation.
+//! record and are never re-frozen, exactly like `preamble_parse_test.rs`.
+//!
+//! Then #1260 removed the shared `channel_file_delivery` section and the
+//! generic block that carried it: the file now holds ONE section, the loader
+//! requires only `telegram_capabilities`, and the Telegram block no longer
+//! appends the delivery body. The removed section's pre-move pin stays below as
+//! the historical record and is named in [`REMOVED_SECTIONS`], mirroring
+//! `preamble_parse_test.rs`'s `OWNER_REMOVED_SECTIONS`.
 //!
 //! The override legs mirror `src/tests/preamble_parse_test.rs`: a valid
 //! override is accepted, an edit is reloaded on the next call via (path,
@@ -31,9 +36,8 @@ use std::time::{Duration, SystemTime};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
-use crate::brain::channel_capabilities::{compiled_default, load};
+use crate::brain::channel_capabilities::{DEFAULT_CHANNEL_CAPABILITIES_MD, compiled_default, load};
 use crate::brain::prompt_builder::{
-    channel_file_delivery_capabilities, channel_file_delivery_capabilities_for,
     inject_channel_capabilities_for, telegram_channel_capabilities,
     telegram_channel_capabilities_for,
 };
@@ -54,11 +58,17 @@ const TELEGRAM_BODY_DECLARED_EDIT_SHA256: &str =
 const TELEGRAM_BODY_DECLARED_EDIT_BYTES: usize = 654;
 const TELEGRAM_BODY_DECLARED_EDIT: &str = "owner text edit 2026-12-14";
 
-/// Body of `CHANNEL_FILE_DELIVERY_BODY` at `f0bcbacb6`, before the move —
-/// untouched by the 2026-12-14 edit, so this is still the current bytes.
-const FILE_DELIVERY_BODY_BYTES: usize = 250;
-const FILE_DELIVERY_BODY_SHA256: &str =
+/// Body of `CHANNEL_FILE_DELIVERY_BODY` at `f0bcbacb6` — the historical record
+/// of the section #1260 REMOVED. Kept, never re-frozen, and guarded below to be
+/// genuinely gone from the compiled default.
+const PRE_MOVE_FILE_DELIVERY_BODY_BYTES: usize = 250;
+const PRE_MOVE_FILE_DELIVERY_BODY_SHA256: &str =
     "577cc578d51375281e63d9ed806a8afafcaaee698384446cb2205da07a02fb97";
+
+/// Sections the owner ordered removed: `channel_file_delivery`, and with it
+/// the whole generic block (#1260). The pre-move pin above stays as a record of
+/// what `f0bcbacb6` contained, not a description of today.
+const REMOVED_SECTIONS: &[&str] = &["channel_file_delivery"];
 
 /// Assembled Telegram block at `f0bcbacb6`:
 /// `--- TELEGRAM CHANNEL CAPABILITIES ---\n<telegram body>\n<file-delivery body>`.
@@ -67,17 +77,14 @@ const PRE_MOVE_TELEGRAM_BLOCK_BYTES: usize = 1_847;
 const PRE_MOVE_TELEGRAM_BLOCK_SHA256: &str =
     "bc022747505c437709e42143833cb999fe2569840576cd7c610f975e95e142d7";
 
-/// The assembled Telegram block after the owner's 2026-12-14 text edit: the
-/// same marker + telegram body + file-delivery body assembly over the new body.
-const TELEGRAM_BLOCK_DECLARED_EDIT_BYTES: usize = 943;
+/// The assembled Telegram block after the owner's 2026-12-14 text edit and
+/// #1260's removal of the appended file-delivery body: marker + telegram body,
+/// nothing else.
+const TELEGRAM_BLOCK_DECLARED_EDIT_BYTES: usize = 692;
 const TELEGRAM_BLOCK_DECLARED_EDIT_SHA256: &str =
-    "d5a25c26e428b97d4572b93158a76c03f67265ed8d3a20b655397cd53bfaa526";
-
-/// Assembled generic block at `f0bcbacb6`:
-/// `--- CHANNEL FILE DELIVERY ---\n<file-delivery body>`.
-const GENERIC_BLOCK_BYTES: usize = 280;
-const GENERIC_BLOCK_SHA256: &str =
-    "519368b6ec8d5af4a51eb8790ef56e0ecfa0e443967180728e71a607fabfed10";
+    "7540b702192868d2c60972113751d09564c55df9ea2beff03cf13455af0665b6";
+const TELEGRAM_BLOCK_DECLARED_EDIT: &str =
+    "owner text edit 2026-12-14 + #1260 file-delivery removal";
 
 /// The override cache is process-global and holds ONE entry, so the tests that
 /// write it are serialized against each other here (same reason as
@@ -116,24 +123,14 @@ const VALID_OVERRIDE: &str = "\
 <!-- section: telegram_capabilities -->
 OVERRIDE_TELEGRAM
 <!-- /section -->
-
-<!-- section: channel_file_delivery -->
-OVERRIDE_DELIVERY
-<!-- /section -->
 ";
 
 // ── Frozen bytes: the move was byte-identical ───────────────────────────────
 
 #[test]
-fn compiled_default_bodies_match_the_pre_move_consts_or_a_declared_edit() {
+fn compiled_default_body_matches_the_pre_move_const_or_a_declared_edit() {
     let capabilities = compiled_default();
     let telegram = capabilities.telegram_body();
-    let delivery = capabilities.file_delivery_body();
-
-    // The `channel_file_delivery` body is untouched by the 2026-12-14 edit:
-    // its pre-move pin is still the current expectation.
-    assert_eq!(delivery.len(), FILE_DELIVERY_BODY_BYTES);
-    assert_eq!(sha256_hex(delivery.as_bytes()), FILE_DELIVERY_BODY_SHA256);
 
     // The `telegram_capabilities` body matches its declared edit (and must
     // NOT still equal the pre-move bytes — a stale declaration fails here).
@@ -153,50 +150,81 @@ fn compiled_default_bodies_match_the_pre_move_consts_or_a_declared_edit() {
 }
 
 #[test]
-fn assembled_blocks_match_the_pre_move_bytes_or_a_declared_edit() {
+fn assembled_block_matches_the_pre_move_bytes_or_a_declared_edit() {
     let telegram = telegram_channel_capabilities();
     let telegram_sha = sha256_hex(telegram.as_bytes());
     assert_ne!(
         telegram_sha, PRE_MOVE_TELEGRAM_BLOCK_SHA256,
         "the assembled Telegram block still hashes to the pre-move value; \
-         the declaration for {TELEGRAM_BODY_DECLARED_EDIT} is stale"
+         the declaration for {TELEGRAM_BLOCK_DECLARED_EDIT} is stale"
     );
     assert_eq!(
         telegram_sha, TELEGRAM_BLOCK_DECLARED_EDIT_SHA256,
         "the assembled Telegram block matches neither the pre-move hash \
          ({PRE_MOVE_TELEGRAM_BLOCK_SHA256}) nor its declaration \
-         ({TELEGRAM_BLOCK_DECLARED_EDIT_SHA256}, {TELEGRAM_BODY_DECLARED_EDIT})"
+         ({TELEGRAM_BLOCK_DECLARED_EDIT_SHA256}, {TELEGRAM_BLOCK_DECLARED_EDIT})"
     );
     assert_eq!(telegram.len(), TELEGRAM_BLOCK_DECLARED_EDIT_BYTES);
     assert_eq!(
         telegram,
         format!(
-            "--- TELEGRAM CHANNEL CAPABILITIES ---\n{}\n{}",
-            compiled_default().telegram_body(),
-            compiled_default().file_delivery_body()
+            "--- TELEGRAM CHANNEL CAPABILITIES ---\n{}",
+            compiled_default().telegram_body()
         ),
-        "the Telegram block must stay marker + telegram body + file-delivery body"
+        "the Telegram block must stay marker + telegram body — #1260 removed \
+         the appended file-delivery body"
+    );
+}
+
+// ── #1260: the generic section is gone ──────────────────────────────────────
+
+#[test]
+fn removed_file_delivery_section_is_gone_from_the_compiled_default() {
+    let text = DEFAULT_CHANNEL_CAPABILITIES_MD;
+
+    for name in REMOVED_SECTIONS {
+        assert!(
+            !text.contains(&format!("<!-- section: {name} -->")),
+            "`{name}` is listed in REMOVED_SECTIONS but is still in the compiled default"
+        );
+        assert!(
+            !text.contains(&format!("## {name}")),
+            "`{name}` is listed in REMOVED_SECTIONS but its heading is still in the \
+             compiled default"
+        );
+    }
+
+    // The removed body was 250 B / 577cc578… at `f0bcbacb6`; its first words
+    // must not survive anywhere in the file either, so a partial resurrection
+    // (the line without its markers) fails here too.
+    assert_eq!(PRE_MOVE_FILE_DELIVERY_BODY_BYTES, 250);
+    assert!(PRE_MOVE_FILE_DELIVERY_BODY_SHA256.starts_with("577cc578"));
+    assert!(
+        !text.contains("Report/research files"),
+        "the #1773 directive body was removed with the section (#1260)"
+    );
+    assert!(
+        !text.contains("attach the file to this channel"),
+        "the #1773 directive body was removed with the section (#1260)"
     );
 
-    // The generic block is untouched by the 2026-12-14 edit: its pre-move pin
-    // is still the current expectation.
-    let generic = channel_file_delivery_capabilities();
-    assert_eq!(generic.len(), GENERIC_BLOCK_BYTES);
-    assert_eq!(sha256_hex(generic.as_bytes()), GENERIC_BLOCK_SHA256);
-    assert_eq!(
-        generic,
-        format!(
-            "--- CHANNEL FILE DELIVERY ---\n{}",
-            compiled_default().file_delivery_body()
-        ),
-        "the generic block must stay marker + file-delivery body"
+    // The parsed body carries no nested markers: the file holds one section and
+    // the parser must not have been fed a second one.
+    let capabilities = compiled_default();
+    assert!(
+        !capabilities.telegram_body().contains("<!-- section:"),
+        "the parsed body must not carry a nested section marker"
+    );
+    assert!(
+        !capabilities.telegram_body().contains("<!-- /section -->"),
+        "the parsed body must not carry a nested closing marker"
     );
 }
 
 // ── Override: loaded, reloaded on mtime, cached ─────────────────────────────
 
 #[test]
-fn override_is_loaded_for_both_blocks() {
+fn override_is_loaded() {
     let _guard = OVERRIDE_CACHE_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
@@ -204,27 +232,15 @@ fn override_is_loaded_for_both_blocks() {
 
     assert_eq!(
         telegram_channel_capabilities_for(dir.path()),
-        "--- TELEGRAM CHANNEL CAPABILITIES ---\nOVERRIDE_TELEGRAM\nOVERRIDE_DELIVERY"
-    );
-    assert_eq!(
-        channel_file_delivery_capabilities_for(dir.path()),
-        "--- CHANNEL FILE DELIVERY ---\nOVERRIDE_DELIVERY"
+        "--- TELEGRAM CHANNEL CAPABILITIES ---\nOVERRIDE_TELEGRAM"
     );
 
-    // The zero-arg public functions keep serving the compiled default.
+    // The zero-arg public function keeps serving the compiled default.
     assert_eq!(
         telegram_channel_capabilities(),
         format!(
-            "--- TELEGRAM CHANNEL CAPABILITIES ---\n{}\n{}",
-            compiled_default().telegram_body(),
-            compiled_default().file_delivery_body()
-        )
-    );
-    assert_eq!(
-        channel_file_delivery_capabilities(),
-        format!(
-            "--- CHANNEL FILE DELIVERY ---\n{}",
-            compiled_default().file_delivery_body()
+            "--- TELEGRAM CHANNEL CAPABILITIES ---\n{}",
+            compiled_default().telegram_body()
         )
     );
 }
@@ -243,20 +259,13 @@ fn edited_override_is_reloaded_on_the_next_call() {
 <!-- section: telegram_capabilities -->
 SECOND_TELEGRAM
 <!-- /section -->
-<!-- section: channel_file_delivery -->
-SECOND_DELIVERY
-<!-- /section -->
 ",
         1_000_000_100,
     );
     assert_eq!(
         telegram_channel_capabilities_for(dir.path()),
-        "--- TELEGRAM CHANNEL CAPABILITIES ---\nSECOND_TELEGRAM\nSECOND_DELIVERY",
+        "--- TELEGRAM CHANNEL CAPABILITIES ---\nSECOND_TELEGRAM",
         "the edited override was not reloaded — the cache is keyed on (path, mtime)"
-    );
-    assert_eq!(
-        channel_file_delivery_capabilities_for(dir.path()),
-        "--- CHANNEL FILE DELIVERY ---\nSECOND_DELIVERY"
     );
 }
 
@@ -326,9 +335,6 @@ A
 <!-- section: telegram_capabilities -->
 B
 <!-- /section -->
-<!-- section: channel_file_delivery -->
-C
-<!-- /section -->
 ",
         1_000_000_000,
     );
@@ -340,14 +346,17 @@ C
 }
 
 #[test]
-fn override_missing_a_required_section_falls_open_to_the_compiled_default() {
+fn override_missing_the_required_section_falls_open_to_the_compiled_default() {
     let _guard = OVERRIDE_CACHE_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
+    // #1260: `telegram_capabilities` is the ONLY required section now, so a
+    // file carrying just the (removed) `channel_file_delivery` section must be
+    // refused — it has no Telegram body to assemble a block from.
     let dir = profile_with(
         "\
-<!-- section: telegram_capabilities -->
-ONLY_TELEGRAM
+<!-- section: channel_file_delivery -->
+ONLY_DELIVERY
 <!-- /section -->
 ",
         1_000_000_000,
@@ -355,11 +364,39 @@ ONLY_TELEGRAM
     let loaded = load(dir.path());
     assert!(
         std::ptr::eq(loaded, compiled_default()),
-        "an override without `channel_file_delivery` must serve the compiled default"
+        "an override without `telegram_capabilities` must serve the compiled default"
     );
     assert_eq!(
-        channel_file_delivery_capabilities_for(dir.path()),
-        channel_file_delivery_capabilities()
+        telegram_channel_capabilities_for(dir.path()),
+        telegram_channel_capabilities()
+    );
+}
+
+#[test]
+fn override_carrying_the_removed_section_still_loads() {
+    let _guard = OVERRIDE_CACHE_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    // A profile that still carries the pre-#1260 two-section override must keep
+    // working: the leftover section is simply unused, not a refusal. Pinned so
+    // the removal does not break overrides already on disk.
+    let dir = profile_with(
+        "\
+<!-- section: telegram_capabilities -->
+KEPT_TELEGRAM
+<!-- /section -->
+
+<!-- section: channel_file_delivery -->
+STALE_DELIVERY
+<!-- /section -->
+",
+        1_000_000_000,
+    );
+    assert_eq!(
+        telegram_channel_capabilities_for(dir.path()),
+        "--- TELEGRAM CHANNEL CAPABILITIES ---\nKEPT_TELEGRAM",
+        "an override with a leftover `channel_file_delivery` section must load and \
+         ignore that section"
     );
 }
 
@@ -386,25 +423,20 @@ fn injection_honours_the_profile_override() {
     let dir = profile_with(VALID_OVERRIDE, 1_000_000_000);
     let brain = "You are OpenCrabs.\n\n--- Runtime Info ---\n";
 
-    let telegram = inject_channel_capabilities_for(brain, true, true, Some(dir.path()));
-    assert!(
-        telegram.contains(
-            "--- TELEGRAM CHANNEL CAPABILITIES ---\nOVERRIDE_TELEGRAM\nOVERRIDE_DELIVERY"
-        )
-    );
+    let telegram = inject_channel_capabilities_for(brain, true, Some(dir.path()));
+    assert!(telegram.contains("--- TELEGRAM CHANNEL CAPABILITIES ---\nOVERRIDE_TELEGRAM"));
     assert!(telegram.contains("--- Runtime Info ---"));
 
-    let generic = inject_channel_capabilities_for(brain, false, true, Some(dir.path()));
-    assert!(generic.contains("--- CHANNEL FILE DELIVERY ---\nOVERRIDE_DELIVERY"));
-    assert!(!generic.contains("TELEGRAM CHANNEL CAPABILITIES"));
+    // #1260: a session that is NOT Telegram-bound gets no block at all — the
+    // generic file-delivery block and its `channel_bound` branch are gone.
+    let not_telegram = inject_channel_capabilities_for(brain, false, Some(dir.path()));
+    assert_eq!(not_telegram, brain);
 
     // No profile home wired → compiled default.
-    let unbound = inject_channel_capabilities_for(brain, false, false, Some(dir.path()));
-    assert_eq!(unbound, brain);
-    let no_home = inject_channel_capabilities_for(brain, true, true, None);
+    let no_home = inject_channel_capabilities_for(brain, true, None);
     assert_eq!(no_home, inject_channel_capabilities_for_default(brain));
 }
 
 fn inject_channel_capabilities_for_default(brain: &str) -> String {
-    crate::brain::prompt_builder::inject_channel_capabilities(brain, true, true)
+    crate::brain::prompt_builder::inject_channel_capabilities(brain, true)
 }

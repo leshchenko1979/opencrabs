@@ -528,11 +528,6 @@ pub fn strip_followup_suggestions(brain: &str) -> String {
 /// to test a rendered brain for it.
 pub const TELEGRAM_CHANNEL_CAPABILITIES_MARKER: &str = "--- TELEGRAM CHANNEL CAPABILITIES ---";
 
-/// Marker line identifying the generic channel file-delivery block (#1773),
-/// injected for channel-bound sessions whose channel has no renderer
-/// capabilities block of its own yet.
-pub const CHANNEL_FILE_DELIVERY_MARKER: &str = "--- CHANNEL FILE DELIVERY ---";
-
 /// The Telegram channel capabilities preamble injected into the system brain
 /// of a session bound to the Telegram channel (fork #295, upstream #1773).
 ///
@@ -550,46 +545,18 @@ pub fn telegram_channel_capabilities_for(profile_home: &Path) -> String {
     telegram_block(channel_capabilities::load(profile_home))
 }
 
-/// Marker + Telegram body + the shared file-delivery body, in that order.
+/// Marker + the Telegram body. The shared file-delivery body that used to
+/// follow it was removed by #1260.
 fn telegram_block(capabilities: &channel_capabilities::ChannelCapabilities) -> String {
     format!(
-        "{TELEGRAM_CHANNEL_CAPABILITIES_MARKER}\n{}\n{}",
-        capabilities.telegram_body(),
-        capabilities.file_delivery_body()
-    )
-}
-
-/// The generic channel file-delivery block for channel-bound sessions whose
-/// channel does not (yet) carry renderer capability lines (#1773).
-///
-/// Serves the compiled-in default; [`channel_file_delivery_capabilities_for`]
-/// is the profile-override-aware entry point.
-pub fn channel_file_delivery_capabilities() -> String {
-    file_delivery_block(channel_capabilities::compiled_default())
-}
-
-/// [`channel_file_delivery_capabilities`] with the profile override at
-/// `<profile_home>/prompts/channel_capabilities.md` honoured (#1258).
-pub fn channel_file_delivery_capabilities_for(profile_home: &Path) -> String {
-    file_delivery_block(channel_capabilities::load(profile_home))
-}
-
-/// Marker + the shared file-delivery body.
-fn file_delivery_block(capabilities: &channel_capabilities::ChannelCapabilities) -> String {
-    format!(
-        "{CHANNEL_FILE_DELIVERY_MARKER}\n{}",
-        capabilities.file_delivery_body()
+        "{TELEGRAM_CHANNEL_CAPABILITIES_MARKER}\n{}",
+        capabilities.telegram_body()
     )
 }
 
 /// True when `brain` already carries the Telegram capabilities block.
 pub fn has_telegram_channel_capabilities(brain: &str) -> bool {
     brain.contains(TELEGRAM_CHANNEL_CAPABILITIES_MARKER)
-}
-
-/// True when `brain` already carries the generic file-delivery block.
-pub fn has_channel_file_delivery(brain: &str) -> bool {
-    brain.contains(CHANNEL_FILE_DELIVERY_MARKER)
 }
 
 /// Insert `block` into a rendered brain before the `--- Runtime Info ---`
@@ -644,46 +611,20 @@ pub fn inject_telegram_channel_capabilities_for(brain: &str, profile_home: &Path
     )
 }
 
-/// Inject the generic channel file-delivery block into a rendered brain
-/// (#1773). Idempotent.
-///
-/// Serves the compiled-in default; [`inject_channel_file_delivery_for`]
-/// honours a profile override.
-pub fn inject_channel_file_delivery(brain: &str) -> String {
-    insert_before_runtime_info(
-        brain,
-        &channel_file_delivery_capabilities(),
-        CHANNEL_FILE_DELIVERY_MARKER,
-    )
-}
-
-/// [`inject_channel_file_delivery`] with the profile override at
-/// `<profile_home>/prompts/channel_capabilities.md` honoured (#1258).
-pub fn inject_channel_file_delivery_for(brain: &str, profile_home: &Path) -> String {
-    insert_before_runtime_info(
-        brain,
-        &channel_file_delivery_capabilities_for(profile_home),
-        CHANNEL_FILE_DELIVERY_MARKER,
-    )
-}
-
 /// Per-session channel awareness (#1773): Telegram-bound sessions get the
-/// renderer capabilities block (fork #295); any other channel-bound session
-/// gets the file-delivery block; unbound (TUI, cron) sessions get neither.
-/// `telegram_bound` should come from the Telegram ownership state,
-/// `channel_bound` from the generic channel-ownership probe.
+/// renderer capabilities block (fork #295); unbound (TUI, cron) sessions get
+/// nothing.
+///
+/// `telegram_bound` should come from the Telegram ownership state. The
+/// `channel_bound` probe that used to route every OTHER channel-bound session
+/// to a generic file-delivery block is gone: #1260 removed that block, so a
+/// Discord/Slack/WhatsApp session now gets no capabilities block at all.
 ///
 /// Serves the compiled-in default;
 /// [`inject_channel_capabilities_for`] honours a profile override.
-pub fn inject_channel_capabilities(
-    brain: &str,
-    telegram_bound: bool,
-    channel_bound: bool,
-) -> String {
+pub fn inject_channel_capabilities(brain: &str, telegram_bound: bool) -> String {
     if telegram_bound {
         inject_telegram_channel_capabilities(brain)
-    } else if channel_bound {
-        inject_channel_file_delivery(brain)
     } else {
         brain.to_string()
     }
@@ -698,16 +639,13 @@ pub fn inject_channel_capabilities(
 pub fn inject_channel_capabilities_for(
     brain: &str,
     telegram_bound: bool,
-    channel_bound: bool,
     profile_home: Option<&Path>,
 ) -> String {
     let Some(profile_home) = profile_home else {
-        return inject_channel_capabilities(brain, telegram_bound, channel_bound);
+        return inject_channel_capabilities(brain, telegram_bound);
     };
     if telegram_bound {
         inject_telegram_channel_capabilities_for(brain, profile_home)
-    } else if channel_bound {
-        inject_channel_file_delivery_for(brain, profile_home)
     } else {
         brain.to_string()
     }

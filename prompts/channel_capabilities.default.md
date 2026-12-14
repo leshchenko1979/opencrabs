@@ -13,8 +13,3 @@
 - Image includes: Markdown syntax (![alt](path "caption")) - local path or http(s) URL. The quoted title becomes the media caption. Put the reference alone on its own line, or the caption is dropped.
 - Local file links: a markdown link ([label](path)) whose target is an existing local file is delivered as a document. Always use an absolute path.
 <!-- /section -->
-
-## channel_file_delivery
-<!-- section: channel_file_delivery -->
-- Report/research files: when a task produces a report or research .md file, post the result in the chat AND attach the file to this channel as part of the reply (files before the final text). Naming the path alone delivers nothing to a channel user.
-<!-- /section -->
