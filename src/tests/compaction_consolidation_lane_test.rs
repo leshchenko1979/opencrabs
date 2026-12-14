@@ -438,7 +438,7 @@ async fn a_floor_above_the_gate_refuses_once_and_announces_once() {
         usage_pct > COMPACTION_TARGET_PCT,
         "probe: the fixture must cross the {COMPACTION_TARGET_PCT}% gate, got {usage_pct:.1}%"
     );
-    let static_overhead = service.base_context_tokens_for_session(session_id) as usize;
+    let static_overhead = service.tool_schema_tokens_for_session(session_id) as usize;
     let floor = context.true_floor(AgentContext::DEFAULT_SUMMARY_TOKENS, static_overhead);
     assert!(
         floor.above_gate(COMPACTION_TARGET_PCT),
