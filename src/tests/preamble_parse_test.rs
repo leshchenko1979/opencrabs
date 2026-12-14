@@ -267,8 +267,8 @@ const DECLARED_EDITS: &[(&str, &str, &str)] = &[
     ),
     (
         "finish_with_words",
-        "8db9d5d0761dae1c945fa34821b3ecf7566a1e99247164b064357c434cf575ab",
-        "step 15 (owner: state WHY the closing text is the delivery, and drop the claim that the user already saw the tool output)",
+        "c883ec543da1728a72a3647d8dfbfddcc650bff537d2d1d7c107e0b4e5c389e9",
+        "step 16 (owner: the closing text owes no sha — drop it from the side-effect values)",
     ),
     (
         "tool_call_protocol",
