@@ -64,11 +64,11 @@ const REMOVED_SECTIONS: &[&str] = &[
 /// loop skips it (see [`OWNER_REMOVED_SECTIONS`]).
 const ADDED_SECTIONS: &[&str] = &["narrow_trigger_playbooks"];
 
-/// Sections the owner ordered removed on 2026-12-14 (#1251). They leave the
-/// live preamble, so the count model subtracts them as well, and the pre-shrink
-/// sweep skips their frozen rows — but `PRE_SHRINK_SECTION_SHA256` keeps every
-/// row, because it is a record of what `bfaed18f2` contained, not a
-/// description of today.
+/// Sections the owner ordered removed on 2026-12-14: the first batch (#1251)
+/// and the second batch (#1256). They leave the live preamble, so the count
+/// model subtracts them as well, and the pre-shrink sweep skips their frozen
+/// rows — but `PRE_SHRINK_SECTION_SHA256` keeps every row, because it is a
+/// record of what `bfaed18f2` contained, not a description of today.
 const OWNER_REMOVED_SECTIONS: &[&str] = &[
     "proactive_tools",
     "finish_with_words",
@@ -79,6 +79,11 @@ const OWNER_REMOVED_SECTIONS: &[&str] = &[
     "web_github_browser_routing",
     "deployments",
     "deployments_shared_instance",
+    "editing_config",
+    "tests_never_write_live_config",
+    "runtime_commands_config",
+    "updates",
+    "owner_only_commands",
 ];
 
 /// Sections changed AFTER the shrink, by a later fix. Each carries the hash it
@@ -106,25 +111,19 @@ const POST_FIX_SECTION_SHA256: &[(&str, &str)] = &[
         "brain_file_ownership",
         "c6e64c23586af8847449b11e666e7ab579e37e3981057dadf1dfbcdf5551a09e",
     ),
-    (
-        "tests_never_write_live_config",
-        "cdd4a367a54eaa7a8a761623c275c2a8e8bcc6a17b43a124820992bea87b74c3",
-    ),
-    (
-        "owner_only_commands",
-        "2ac17114406a3c6610b75820af830fbbcdf735b75ab283f0f2b4a6320d08c467",
-    ),
     // step 10 (#1: checklist track also waits for Approve; #6: signal not keyword; #8: questions scoped): declared in `DECLARED_EDITS` (preamble_parse_test.rs) and
     // pinned here so the pre-shrink sweep excludes them while they stay guarded.
     (
         "clarify_before_build",
         "87a78a849f1e22bd10853f2eece366370607cfaa25cb5ab5229cfa959ae4a410",
     ),
-    // step 11 (#3: genericise the cargo examples): declared in `DECLARED_EDITS` (preamble_parse_test.rs) and
-    // pinned here so the pre-shrink sweep excludes them while they stay guarded.
+    // #1256 dedupe: the single home for the shared background/no-polling rails
+    // (incl. sub-agents). Declared in `DECLARED_EDITS` (preamble_parse_test.rs)
+    // with the same hash and pinned here so the pre-shrink sweep excludes it
+    // while it stays guarded.
     (
         "long_tasks_background",
-        "dc5cb38033dd232d30c7ef0d9db06eed833b96343f5b00b60090e0f321adc5e5",
+        "55c9809e874a22b98edf9e6dcd3c51d9a61486f58c219fb302d89b3f0f177ab8",
     ),
 ];
 
@@ -426,6 +425,15 @@ fn the_shrink_actually_changed_what_it_claims_to_have_changed() {
         assert!(
             !live.contains(name),
             "section {name:?} was removed by the shrink but is back in the preamble"
+        );
+    }
+
+    // The owner-removed sections are asserted absent too, not merely skipped by
+    // the count model: a re-added section must fail loudly.
+    for name in OWNER_REMOVED_SECTIONS {
+        assert!(
+            !live.contains(name),
+            "section {name:?} was removed on owner order (#1251 / #1256) but is back in the preamble"
         );
     }
 

@@ -251,19 +251,9 @@ const DECLARED_EDITS: &[(&str, &str, &str)] = &[
         "step 8 (#7: the profile home, not a hardcoded root)",
     ),
     (
-        "owner_only_commands",
-        "2ac17114406a3c6610b75820af830fbbcdf735b75ab283f0f2b4a6320d08c467",
-        "step 8 (#7: the profile home, not a hardcoded root)",
-    ),
-    (
         "project_directives",
         "be8b1b64afa7545df0fa3bf6bccd5531ac6feeefb5c31a6991309d4254dcd3ad",
         "step 8 (#7: the profile home, not a hardcoded root)",
-    ),
-    (
-        "tests_never_write_live_config",
-        "cdd4a367a54eaa7a8a761623c275c2a8e8bcc6a17b43a124820992bea87b74c3",
-        "step 12 (remove incident narrative)",
     ),
     (
         "tool_call_protocol",
@@ -287,8 +277,8 @@ const DECLARED_EDITS: &[(&str, &str, &str)] = &[
     ),
     (
         "long_tasks_background",
-        "dc5cb38033dd232d30c7ef0d9db06eed833b96343f5b00b60090e0f321adc5e5",
-        "step 12 (remove incident narrative)",
+        "55c9809e874a22b98edf9e6dcd3c51d9a61486f58c219fb302d89b3f0f177ab8",
+        "#1256 dedupe (single home for the shared background/no-polling rails, incl. sub-agents)",
     ),
     (
         "when_to_use_plan_tool",
@@ -305,10 +295,11 @@ const DECLARED_EDITS: &[(&str, &str, &str)] = &[
 /// nothing") alive after Phase 2 starts changing things on purpose.
 const PRE_MOVE_ASSEMBLED_BYTES: usize = 30_162;
 
-/// Sections the owner ordered removed on 2026-12-14 (#1251). They leave the
-/// live preamble, so the per-section sweep skips their frozen rows — but the
-/// rows themselves stay, because the pre-move table is a record of what
-/// `c47fdfa0f` contained, not a description of today.
+/// Sections the owner ordered removed on 2026-12-14: the first batch (#1251)
+/// and the second batch (#1256). They leave the live preamble, so the
+/// per-section sweep skips their frozen rows — but the rows themselves stay,
+/// because the pre-move table is a record of what `c47fdfa0f` contained, not a
+/// description of today.
 const OWNER_REMOVED_SECTIONS: &[&str] = &[
     "proactive_tools",
     "finish_with_words",
@@ -319,15 +310,24 @@ const OWNER_REMOVED_SECTIONS: &[&str] = &[
     "web_github_browser_routing",
     "deployments",
     "deployments_shared_instance",
+    "editing_config",
+    "tests_never_write_live_config",
+    "runtime_commands_config",
+    "updates",
+    "owner_only_commands",
 ];
 
-/// The capability-gated body after the incident narrative was removed.
+/// The capability-gated body after the incident narrative was removed and the
+/// #1256 dedupe trimmed it to parent-only material.
 ///
 /// It was 1_686 B / `d67f3e74…` at `c47fdfa0f`; the narrative sweep took nine
-/// bytes out of it ("any more"), so the literal moves with the text.
-const FROZEN_PARENT_AGENT_BYTES: usize = 1_677;
+/// bytes out of it ("any more") → 1_677 B / `1c1bf625…`; then #1256 removed
+/// its restatement of the background/no-polling rails (those now live once, in
+/// the plain `long_tasks_background`), leaving 1_543 B. The literal moves with
+/// the text, in the same commit.
+const FROZEN_PARENT_AGENT_BYTES: usize = 1_543;
 const FROZEN_PARENT_AGENT_SHA256: &str =
-    "1c1bf6255f7d2411b9a89c003993ac7b2d37cb306e0b38d8dc5826cdbd4db9ee";
+    "47867b019752913c207842e31b56ee07dfcd645be9828d3669280b3456aec04e";
 
 /// The accepted-override cache is process-global and holds ONE entry, so the
 /// tests that write it are serialized against each other here. Without this,
@@ -382,7 +382,7 @@ fn every_section_matches_its_pre_move_bytes_or_a_declared_edit() {
         .filter(|s| !OWNER_REMOVED_SECTIONS.contains(&s.name))
         .collect();
 
-    // 37 frozen rows minus the 9 the owner removed (#1251).
+    // 37 frozen rows minus the 14 the owner removed (#1251 + #1256).
     assert_eq!(
         live.len(),
         PRE_MOVE_SECTION_SHA256.len() - OWNER_REMOVED_SECTIONS.len(),
@@ -502,20 +502,24 @@ fn the_pre_move_rows_sum_to_the_pre_move_assembled_size() {
     );
 }
 
+/// The capability-gated tail is pinned by its own literal rather than a
+/// per-section frozen row, so it is deliberately moved with the text: #1256
+/// trimmed it to parent-only material (the shared rails live once, in the plain
+/// `long_tasks_background`) and the pin moved in that same commit.
 #[test]
-fn parent_agent_preamble_is_byte_identical_to_the_pre_move_literal() {
+fn parent_agent_preamble_matches_the_frozen_literal() {
     let tail = parent_agent_preamble();
     assert_eq!(
         tail.len(),
         FROZEN_PARENT_AGENT_BYTES,
-        "the capability-gated section is {} bytes, the pre-move literal was {}",
+        "the capability-gated section is {} bytes, the frozen literal is {}",
         tail.len(),
         FROZEN_PARENT_AGENT_BYTES
     );
     let got = sha256_hex(tail.as_bytes());
     assert_eq!(
         got, FROZEN_PARENT_AGENT_SHA256,
-        "the capability-gated section drifted from the pre-move literal"
+        "the capability-gated section drifted from the frozen literal"
     );
 }
 
@@ -737,11 +741,11 @@ fn an_unchanged_override_is_cached() {
 // ── The compiled default's own shape ──────────────────────────────────────
 
 #[test]
-fn the_compiled_default_has_28_plain_sections_and_one_gated_tail() {
+fn the_compiled_default_has_23_plain_sections_and_one_gated_tail() {
     assert_eq!(
         preamble_sections().len(),
-        28,
-        "the plain section table must hold the 28 sections the assembly joins"
+        23,
+        "the plain section table must hold the 23 sections the assembly joins"
     );
     assert!(
         !preamble_sections().iter().any(|s| s.name == "parent_agent"),
