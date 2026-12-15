@@ -1356,6 +1356,11 @@ impl AgentService {
         const HEAD_CUT_ATTEMPTS: usize = 2;
         let target_tokens = effective_max * 65 / 100;
         let mut summary_result: Option<super::context::AppliedCompaction> = None;
+        // #1261: total tokens the summariser was handed across every cut that
+        // landed. The last `AppliedCompaction` wins the document/marker, but a
+        // multi-cut visit spent each chunk's input, so the receipt's `in`
+        // figure is the sum rather than the final chunk alone.
+        let mut total_input_tokens = 0usize;
         for cut in 1..=MAX_HEAD_CUTS {
             let mut cut_landed = false;
             for attempt in 1..=HEAD_CUT_ATTEMPTS {
@@ -1369,11 +1374,13 @@ impl AgentService {
                     )
                     .await
                 {
-                    Ok((summary, applied_marker)) => {
+                    Ok((summary, applied_marker, chunk_input_tokens)) => {
+                        total_input_tokens += chunk_input_tokens;
                         summary_result = Some(super::context::AppliedCompaction {
                             summary,
                             applied_marker,
                             truncated: false,
+                            input_tokens: total_input_tokens,
                         });
                         cut_landed = true;
                         break;
@@ -1463,15 +1470,18 @@ impl AgentService {
                 context,
                 applied,
                 // #996: the synchronous path summarises the LEADING chunk of
-                // this window, so its input is at most `before_tokens`. The
-                // ledger records the window the compaction was invoked
-                // against as the before-state; the scope stays `FullWindow`
-                // because the marker this path welds is a restart boundary.
+                // this window, NOT the whole window. #1261: the summariser's
+                // input is the chunk `compact_head_chunk` actually sent
+                // (`applied.input_tokens`, summed over cuts); reporting
+                // `before_tokens` here inflated the card's payoff ratio by the
+                // kept tail. The ledger still records the window as the
+                // before-state; the scope stays `FullWindow` because the marker
+                // this path welds is a restart boundary.
                 CompactionScope::FullWindow,
                 before_pct,
                 before_budget_tokens,
                 before_tokens,
-                before_tokens,
+                applied.input_tokens,
                 compact_started.elapsed(),
                 progress_callback,
                 CompactionPath::Sync,
@@ -1524,6 +1534,8 @@ impl AgentService {
         const HEAD_CUT_ATTEMPTS: usize = 2;
         let target_tokens = context.max_tokens * 65 / 100;
         let mut summary_result = None;
+        // #1261: sum the input across cuts, same as `enforce_context_budget`.
+        let mut total_input_tokens = 0usize;
 
         for cut in 1..=MAX_HEAD_CUTS {
             let mut cut_landed = false;
@@ -1538,11 +1550,13 @@ impl AgentService {
                     )
                     .await
                 {
-                    Ok((summary, applied_marker)) => {
+                    Ok((summary, applied_marker, chunk_input_tokens)) => {
+                        total_input_tokens += chunk_input_tokens;
                         summary_result = Some(super::context::AppliedCompaction {
                             summary,
                             applied_marker,
                             truncated: false,
+                            input_tokens: total_input_tokens,
                         });
                         cut_landed = true;
                         break;
@@ -2265,6 +2279,7 @@ impl AgentService {
                     },
                     applied_marker,
                     truncated: document.truncated,
+                    input_tokens: document.input_tokens,
                 };
                 self.note_compaction_success(
                     session_id,
@@ -2395,6 +2410,7 @@ impl AgentService {
             },
             applied_marker,
             truncated: document.truncated,
+            input_tokens: document.input_tokens,
         };
         self.note_compaction_success(
             session_id,
@@ -3072,11 +3088,13 @@ impl AgentService {
                 return Ok(super::context::CompactionDocument {
                     text: String::new(),
                     truncated: true,
+                    input_tokens: document.input_tokens,
                 });
             }
             Ok(super::context::CompactionDocument {
                 text: summary,
                 truncated: false,
+                input_tokens: document.input_tokens,
             })
         };
 
@@ -3317,6 +3335,7 @@ pub(crate) fn running_idle_pending_for_tests(
         super::context::CompactionDocument {
             text: String::new(),
             truncated: false,
+            input_tokens: 0,
         },
         spawn_boundary_rowid,
     );

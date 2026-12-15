@@ -95,6 +95,7 @@ fn idle_document() -> CompactionDocument {
     CompactionDocument {
         text: "## 1. Summary\n\nIdle merge doc.".to_string(),
         truncated: false,
+        input_tokens: 0,
     }
 }
 

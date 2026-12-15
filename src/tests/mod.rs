@@ -266,6 +266,7 @@ pub mod compaction_structured_log_test;
 pub mod compaction_summariser_thinking_test;
 pub mod compaction_summary_budget_test;
 pub mod compaction_superseded_obligation_test;
+pub mod compaction_sync_input_tokens_test;
 pub mod compaction_test;
 pub mod compaction_tool_offload_notice_test;
 pub mod compaction_tool_offload_test;

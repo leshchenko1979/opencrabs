@@ -1484,9 +1484,12 @@ impl AgentService {
             )
             .await?;
 
-        // FullWindow is this path's scope by definition (see the inner fn), and
-        // `before_raw_tokens` is also the summariser's input: the whole window
-        // was handed to it.
+        // FullWindow is this path's scope by definition (see the inner fn), but
+        // its input is NOT the whole window: `compute_compaction_summary` trims
+        // the snapshot to the summariser's input budget and the head-cut path
+        // summarises only a leading chunk. `applied.input_tokens` carries what
+        // the summariser was actually handed (#1261); reporting
+        // `before_raw_tokens` here overstated the card's payoff ratio.
         //
         // Trigger and path come from `run_ctx` rather than being hardcoded:
         // both callers pass `CompactionRunContext::manual()` today, but the
@@ -1502,7 +1505,7 @@ impl AgentService {
             before_pct,
             before_budget_tokens,
             before_raw_tokens,
-            before_raw_tokens,
+            applied.input_tokens,
             started.elapsed(),
             &callback,
             run_ctx.path,
@@ -1636,6 +1639,7 @@ impl AgentService {
                 summary: String::new(),
                 applied_marker,
                 truncated: true,
+                input_tokens: document.input_tokens,
             });
         }
 
@@ -1685,6 +1689,7 @@ impl AgentService {
                     summary: String::new(),
                     applied_marker,
                     truncated: true,
+                    input_tokens: document.input_tokens,
                 });
             }
             (summary, ok) =
@@ -1702,6 +1707,7 @@ impl AgentService {
                 summary: String::new(),
                 applied_marker,
                 truncated: true,
+                input_tokens: document.input_tokens,
             });
         }
 
@@ -1710,6 +1716,7 @@ impl AgentService {
             summary,
             applied_marker,
             truncated: false,
+            input_tokens: document.input_tokens,
         })
     }
 
@@ -1726,8 +1733,10 @@ impl AgentService {
     /// can hold — but now the messages it describes are exactly the messages
     /// that leave, instead of a window the truncation had already rewritten.
     ///
-    /// Returns `(summary, applied_marker)`: the document, and the exact marker
-    /// text welded into the context (what the caller persists, #1928).
+    /// Returns `(summary, applied_marker, input_tokens)`: the document, the
+    /// exact marker text welded into the context (what the caller persists,
+    /// #1928), and the tokens the summariser was actually handed for this
+    /// chunk (#1261 — `document.input_tokens`, NOT the pre-window size).
     /// `AgentError::Internal` means the planner refused (nothing worth
     /// summarising), the document came back CUT (#994), or the document came
     /// back THIN (#1069) — none is retryable, and none may become a marker.
@@ -1738,7 +1747,7 @@ impl AgentService {
         model_name: &str,
         cancel_token: Option<&CancellationToken>,
         notifier: Option<super::compaction_notice::CompactionNotifier>,
-    ) -> Result<(String, String)> {
+    ) -> Result<(String, String, usize)> {
         // Same reason as `compact_context`: a background summariser describing
         // the pre-call conversation is describing a span this cut is about to
         // replace.
@@ -1871,7 +1880,7 @@ impl AgentService {
             context.context_usage_pct(),
             context.token_count,
         );
-        Ok((summary, applied_marker))
+        Ok((summary, applied_marker, document.input_tokens))
     }
 
     /// The documents block for the continuation document (#831).
@@ -3113,6 +3122,7 @@ impl AgentService {
             let doc = CompactionDocument {
                 text,
                 truncated: true,
+                input_tokens: running_tokens,
             };
             super::compaction_event::emit_summariser_attempt_end(
                 session_id,
@@ -3172,6 +3182,7 @@ impl AgentService {
         let doc = CompactionDocument {
             text: summary,
             truncated: false,
+            input_tokens: running_tokens,
         };
         super::compaction_event::emit_summariser_attempt_end(
             session_id,
@@ -3672,6 +3683,13 @@ pub(crate) struct CompactionDocument {
     /// window's marker body — the caller replaces it with the
     /// truncated-summary notice.
     pub(crate) truncated: bool,
+    /// The tokens the summariser was actually handed (#1261): the sum over
+    /// the messages that survived the input trim in
+    /// `compute_compaction_summary` (`running_tokens`), measured at the
+    /// summariser's model. NOT the size of the window the pass was invoked
+    /// against — the card's `scope` row prints this as `in`, so substituting
+    /// the window there overstated the payoff by the ratio of the two.
+    pub(crate) input_tokens: usize,
 }
 
 /// What `compact_context` did to the window (#994).
@@ -3687,6 +3705,11 @@ pub(crate) struct AppliedCompaction {
     /// The document was cut at source (#994): `applied_marker` is the
     /// truncated-summary notice, not a summary.
     pub(crate) truncated: bool,
+    /// Tokens actually sent to the summariser for this pass (#1261), carried
+    /// from `CompactionDocument::input_tokens`. The sync `full` path used to
+    /// report the whole pre-window size here; it summarises only the head
+    /// chunk, so the two differ by the kept tail.
+    pub(crate) input_tokens: usize,
 }
 
 impl AppliedCompaction {
