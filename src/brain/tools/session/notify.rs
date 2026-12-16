@@ -130,18 +130,13 @@ impl Tool for SessionNotifyTool {
     }
 
     fn description(&self) -> &str {
-        "Push a message to another session's queue in this process. The target \
-         drains it at its next tool-loop boundary, or wakes immediately if idle. \
-         Against a mid-turn target it QUEUES for the next tool-loop boundary \
-         instead of refusing, so it never derails the running turn (#373). \
-         When the target no longer \
-         owns its channel (a newer session replaced it on its \
-         chat/topic), the message is REDIRECTED to the occupying session \
-         with provenance framing, and delivery reports the redirect; \
-         interrupt does NOT override that gate. Every delivery carries a \
-         mechanical header [session-notify from=<sender session id>]; to reply, \
-         call session_notify with target_session set to that id. Discover \
-         target ids via session_search list/query."
+        "Push a message to another session's queue in this process. Against a mid-turn target it QUEUES \
+         instead of refusing, so a notify never derails the running turn (#373). When the target no \
+         longer owns its channel (a newer session replaced it on its chat/topic), the message is \
+         REDIRECTED to the occupying session with provenance framing, and delivery reports the redirect; \
+         interrupt does NOT override that gate. Every delivery carries a mechanical header \
+         [session-notify from=<sender session id>]; to reply, call session_notify with target_session set \
+         to that id."
     }
 
     fn input_schema(&self) -> Value {
