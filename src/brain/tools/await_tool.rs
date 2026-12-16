@@ -177,8 +177,8 @@ impl Tool for AwaitTool {
          and carries the output. Omitting wait_secs PARKS the turn instead of blocking it, and PARKING IS \
          DURABLE: the record lives on your session binding, so a daemon restart resumes you and the \
          periodic sweep re-checks you if the completion never arrives. The timeout is NOT settable per \
-         call. A subject that has ALREADY finished returns its result immediately \
-         instead of parking."
+         call. Use `action='clear'` to prevent stale wakes. A subject that has ALREADY finished \
+         returns its result immediately instead of parking."
     }
 
     fn input_schema(&self) -> Value {
