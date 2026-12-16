@@ -1557,14 +1557,9 @@ impl Tool for PlanTool {
     }
 
     fn description(&self) -> &str {
-        "Manage a structured task plan for multi-step work. TWO TRACKS on `init`: checklist \
-         (`mode`=\"checklist\", or inline `tasks` present) goes to Editing first so the user can review \
-         before execution; design (`mode`=\"design\", or no tasks) creates a session plan .md to refine and \
-         WAITS for the user to Approve it — a chat summary is not a plan. Both tracks go Active only on \
-         user Approve. While a plan is Editing, checklist operations are refused and only the session .md \
-         is writable (design track).\n\n\
-         APPROVAL: by default a plan waits in Editing for the USER to Approve (button / /execute) before \
-         `start` works. If the user grants autonomy ('go for it', 'no hand-holding', 'don't wait for \
+        "Manage a structured task plan for multi-step work. While a plan is Editing, checklist \
+         operations are refused.\n\n\
+         APPROVAL: if the user grants autonomy ('go for it', 'no hand-holding', 'don't wait for \
          me'), call `grant_autonomy` then `approve` to self-approve and proceed WITHOUT the user. Even \
          with autonomy you may still leave the plan for the user to Approve when you judge it needs \
          review. `start` and `complete` return the FULL task details (description, acceptance criteria, \
@@ -1582,7 +1577,7 @@ impl Tool for PlanTool {
          by a third party. A task with no criteria can still complete, but the Ralph verification gate \
          logs it as Uncertain: silence is not proof.\n\n\
          DETAILS: `start` is idempotent on an in-progress task and resets a failed task for retry. \
-         Ordering of dependencies is by task order number (1-based). A started task's acceptance criteria \
+         A started task's acceptance criteria \
          become the session goal until it completes. Completing the last task archives the plan. \
          Auto-start of the next task is opt-in via `[agent] plan_auto_start`. \
          `add_tasks`/`add_task`/`start`/`complete` are Active-only; `discard` is USER-ONLY and is refused \
