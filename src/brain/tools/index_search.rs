@@ -47,40 +47,20 @@ impl Tool for IndexSearchTool {
     }
 
     fn description(&self) -> &str {
-        "Search the hybrid index: a code symbol graph plus ranked excerpts over \
-         code, docs, brain files and past sessions. The fast way to answer \"who \
-         calls X\", \"where is X defined\", \"does a rule about this already \
-         exist\", and \"what happened / when / what was decided\". \
-         \
-         `scope` picks the corpus, and picking wrong is the usual reason a search \
-         comes back with nothing useful: \
-         - \"history\" (default) — daily logs. What happened, when, what was \
-           decided in a past session. \
-         - \"rules\" — your brain files (SOUL, USER, AGENTS, TOOLS, CODE, SECURITY, \
-           MEMORY, BOOT, HEARTBEAT). Rules and policy: does a rule about this ALREADY \
-           exist, and which file owns it. Use this before appending a rule. \
-         - \"files\" — the user-configured external index paths (code and docs). \
-           Structural queries (\"who calls X\", \"what does X call\", \"where is X \
-           defined\", \"who implements Y\") route to the code symbol graph and \
-           return call sites with file:line. \
-         - \"all\" — every corpus, for \"have I ever written about this anywhere\". \
-         \
-         The one-release legacy spellings \"memory\" (= history), \"brain\" (= \
-         rules) and \"external\" (= files) are still accepted. \
-         \
-         Searching \"history\" for a rule usually fails: there are far more daily \
-         notes than brain files, and they reuse the same words for unrelated \
-         things, so history outranks policy and you get three confident irrelevant \
-         hits. \
-         \
-         Once a hit tells you WHICH file holds a rule, use `load_brain_file` with a \
-         `query` to read the whole section — this returns snippets, which are enough \
-         to locate a rule but not always to judge it. \
-         \
-         Structural code queries (\"who calls X\", \"impact of X\") return complete, \
-         sorted listings that support n/offset pagination and report their own \
-         truncation; ranked FTS/vector results do NOT paginate (they stay \
-         n-truncated by rank)."
+        "Search the hybrid index: a code symbol graph plus ranked excerpts over code, docs, brain files \
+         and past sessions. The fast way to answer \"who calls X\", \"where is X defined\", \"does a rule \
+         about this already exist\", and \"what happened / when / what was decided\".\n\n\
+         `scope` picks the corpus and the `scope` field defines each value — read it before choosing, \
+         because picking wrong is the usual reason a search comes back with nothing useful. Two habits it \
+         cannot carry: use scope=\"rules\" BEFORE appending a rule, and never search \"history\" for a rule — \
+         daily notes outnumber brain files and reuse the same words for unrelated things, so history \
+         outranks policy and you get three confident irrelevant hits.\n\n\
+         Once a hit tells you WHICH file holds a rule, use `load_brain_file` with a `query` to read the \
+         whole section — this returns snippets, which are enough to locate a rule but not always to judge \
+         it.\n\n\
+         Structural code queries (\"who calls X\", \"impact of X\") return complete, sorted listings that \
+         support n/offset pagination and report their own truncation; ranked FTS/vector results do NOT \
+         paginate (they stay n-truncated by rank)."
     }
 
     fn input_schema(&self) -> Value {
