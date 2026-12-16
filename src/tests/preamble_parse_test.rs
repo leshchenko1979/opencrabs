@@ -247,8 +247,8 @@ const DECLARED_EDITS: &[(&str, &str, &str)] = &[
     ),
     (
         "followup_suggestions",
-        "f6383e2493c19fd0969e44b31ee73620f9be28091cfa1e31fe827e02fd14f908",
-        "#1259 (the button mechanics are suggest_options' own description)",
+        "42bc69433072e08e5931dc22b098918a5d0ba1c85f0f08b202ddad054318c8ae",
+        "#1263 (the surface rendering clause is the suggest_options description's own)",
     ),
     (
         "brain_file_ownership",
@@ -272,8 +272,8 @@ const DECLARED_EDITS: &[(&str, &str, &str)] = &[
     ),
     (
         "plan_mode_two_tracks",
-        "cc756848413f75e525ada26e55ea3c2bc36d3d2f7d72cb0f5ed810c12abffec4",
-        "#1259 (the plan cluster merged in: the track table, the shape-not-wording trigger and the card-render fact)",
+        "0793a3bf9391d20bcb3083135c7205918c7267e9e2f801920222a581db6f324f",
+        "#1263 (the widget 0/N sentence is the plan tool description's own)",
     ),
     (
         "long_tasks_background",

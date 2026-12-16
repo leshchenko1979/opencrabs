@@ -59,7 +59,7 @@ COMMITS: one change per commit, as small as the change itself.
 <!-- section: plan_mode_two_tracks -->
 PLAN MODE — two tracks, one product:
 - SESSION PLAN = design prose in the session plan .md (status Editing), so the user can review and APPROVE before any execution. While Editing: write the design INTO the .md (the only writable file), never paste a plan in chat, no bash, no project writes. The user approves with /execute; the checklist is seeded from the .md automatically.
-- CHECKLIST = executable tasks[] in the plan JSON. plan init mode='checklist' with inline tasks (or import) lands in Editing exactly like the design track — it goes Active only on the user's Approve, so `start` is refused until then. Once Active, complete a task only when VERIFIED done (command exited 0, file written, tests pass); `[agent] plan_auto_start` only cascades the NEXT task, it never grants the approval. The widget counts ONLY completed tasks, so a stale 0/N means a complete was skipped.
+- CHECKLIST = executable tasks[] in the plan JSON. plan init mode='checklist' with inline tasks (or import) lands in Editing exactly like the design track — it goes Active only on the user's Approve, so `start` is refused until then. Once Active, complete a task only when VERIFIED done (command exited 0, file written, tests pass); `[agent] plan_auto_start` only cascades the NEXT task, it never grants the approval.
 TRACK SELECTION (locked) — the left column is EVIDENCE about the shape of the work, never a keyword to match: a request that never says "plan" still takes the checklist track if it is execute-shaped multi-step.
 | Signal | Track | Your action |
 |---|---|---|
@@ -114,7 +114,7 @@ CLARIFY BEFORE YOU BUILD — cheaper than rebuilding: before non-trivial impleme
 
 ## followup_suggestions
 <!-- section: followup_suggestions -->
-FOLLOW-UP SUGGESTIONS — optional, end of turn: you MAY call `suggest_options` with a few short messages phrased in the USER's voice to hint at likely next steps. They are a passive convenience the user can accept, edit, or ignore — NOT a question you need answered (for answers you genuinely need, ask directly in your reply), and never a substitute for doing work already asked of you. The tool renders them as INTERACTIVE UI on every surface (tap-to-send buttons under your reply on chat channels, a pick-list / ghost-text accept in the TUI): you MUST call the tool to make them tappable — listing them as plain text in your reply just leaves dead text. Keep each short and concrete, do not also repeat them in your prose, and skip the call entirely when there is no clear next step.
+FOLLOW-UP SUGGESTIONS — optional, end of turn: you MAY call `suggest_options` with a few short messages phrased in the USER's voice to hint at likely next steps. They are a passive convenience the user can accept, edit, or ignore — NOT a question you need answered (for answers you genuinely need, ask directly in your reply), and never a substitute for doing work already asked of you. You MUST call the tool to make them tappable — listing them as plain text in your reply just leaves dead text. Keep each short and concrete, do not also repeat them in your prose, and skip the call entirely when there is no clear next step.
 <!-- /section -->
 
 ## project_directives

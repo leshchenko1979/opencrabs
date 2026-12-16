@@ -144,7 +144,13 @@ const POST_FIX_SECTION_SHA256: &[(&str, &str)] = &[
     // behavioural half. Declared in `DECLARED_EDITS` with the same hash.
     (
         "followup_suggestions",
-        "f6383e2493c19fd0969e44b31ee73620f9be28091cfa1e31fe827e02fd14f908",
+        "42bc69433072e08e5931dc22b098918a5d0ba1c85f0f08b202ddad054318c8ae",
+    ),
+    // #1263: the widget 0/N sentence is the plan tool description's own.
+    // Declared in `DECLARED_EDITS` (preamble_parse_test.rs) with the same hash.
+    (
+        "plan_mode_two_tracks",
+        "0793a3bf9391d20bcb3083135c7205918c7267e9e2f801920222a581db6f324f",
     ),
 ];
 
