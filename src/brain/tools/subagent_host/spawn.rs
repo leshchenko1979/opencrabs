@@ -52,33 +52,26 @@ impl Tool for SpawnAgentTool {
     }
 
     fn description(&self) -> &str {
-        "Spawn a subagent (sub-agent / child agent) for work that would otherwise burn this \
-         session's context: long-running or multi-source research, bulk file processing, or \
-         code development across several files. It gets its own session, runs in the \
-         background, and is resumable by id. Do NOT spawn for a single command, one file \
-         read, or a one-line edit — delegating costs more than doing. Independent items can \
-         run in parallel. Returns an agent_id. Reading it back: the completion \
-         wake is the normal path — you are woken with its result. Mid-run, the child reports \
-         via report_progress and you read it with status <id>; steer a running child \
-         with tell <id>, and continue one that ended its turn with the same tell <id> — it \
-         starts the child again with your text. status with a wait_secs is the EXCEPTION, for \
-         a genuine precondition, never to wait for work you will be woken for. A child that \
-         goes QUIET is watched too: when it has recorded no activity for ten minutes — no \
-         tool call, no report_progress line — the daemon tells you in your own context, \
-         unprompted, and says whether its run task is still executing — you will be told, so \
-         do not poll it and do not spawn a replacement for work that is still running. \
-         There is also a hard cap on how many children this session may have ALIVE at once \
-         (`[agent] max_live_subagents`, default 8): a spawn past it is refused with the \
-         current count, so cancel one you no longer need before spawning more. Finished \
-         children (completed / failed / cancelled) hold no slot. \
-         \n\nProvider and model resolution (highest priority first): \
-         (1) the optional `provider` / `model` parameters on THIS call, \
-         (2) the user's config.toml `[agent]` keys `subagent_provider` / `subagent_model`, \
-         (3) the parent session's provider with that provider's default model. \
-         Use the per-call params when a single skill orchestrates multiple steps that each \
-         want a different model (for example: plan with one model, code with another, review \
-         with a third). Use the config keys when every sub-agent in the session should share \
-         the same routing. Use no override to let the child inherit the parent."
+        "Spawn a subagent (sub-agent / child agent) for work that would otherwise burn this session's \
+         context: long-running or multi-source research, bulk file processing, or code development across \
+         several files. It gets its own session, runs in the background, and is resumable by id. Do NOT \
+         spawn for a single command, one file read, or a one-line edit — delegating costs more than \
+         doing. Independent items can run in parallel. Returns an agent_id. Reading it back: the \
+         completion wake is the normal path — you are woken with its result. Mid-run, the child reports \
+         via report_progress and you read it with status <id>; steer a running child with tell <id>, and \
+         continue one that ended its turn with the same tell <id> — it starts the child again with your \
+         text. status with a wait_secs is the EXCEPTION, for a genuine precondition, never to wait for \
+         work you will be woken for. A child that goes QUIET is watched too: when it has recorded no \
+         activity for ten minutes — no tool call, no report_progress line — the daemon tells you in your \
+         own context, unprompted, and says whether its run task is still executing — you will be told, so \
+         do not poll it and do not spawn a replacement for work that is still running. There is also a \
+         hard cap on how many children this session may have ALIVE at once (`[agent] max_live_subagents`, \
+         default 8): a spawn past it is refused with the current count, so cancel one you no longer need \
+         before spawning more. Finished children (completed / failed / cancelled) hold no slot. \n\n\
+         Provider/model: per-call `provider` / `model` beat the config.toml `[agent]` keys \
+         `subagent_provider` / `subagent_model`, which beat inheriting the parent's provider and its \
+         default model. Use the config keys when every sub-agent should share one routing; pass no \
+         override to inherit the parent."
     }
 
     fn input_schema(&self) -> Value {
