@@ -247,8 +247,8 @@ const DECLARED_EDITS: &[(&str, &str, &str)] = &[
     ),
     (
         "followup_suggestions",
-        "42bc69433072e08e5931dc22b098918a5d0ba1c85f0f08b202ddad054318c8ae",
-        "#1263 (the surface rendering clause is the suggest_options description's own)",
+        "dad4d6db759ee1ae5ffbc95cc4e4d9a5b81d1b281ec24bff4c3ec3909111f8ec",
+        "#1265 (the tappable/dead-text mechanics are the suggest_options description's own)",
     ),
     (
         "brain_file_ownership",

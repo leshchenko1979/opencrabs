@@ -139,12 +139,12 @@ const POST_FIX_SECTION_SHA256: &[(&str, &str)] = &[
         "run_code_third_call",
         "a7c56bc11f72a9fe8b51b3c662677044d6ecbd55bafd1564c7864effb2f0d8da",
     ),
-    // #1259: the button mechanics (style, verb-first, `N. <FirstWord>`, label
-    // length) are `suggest_options`' own description; the preamble keeps the
-    // behavioural half. Declared in `DECLARED_EDITS` with the same hash.
+    // #1265: the button-mechanics sentence ("call the tool to make them tappable…")
+    // is `suggest_options`' own description; the preamble keeps the behavioural
+    // half. Declared in `DECLARED_EDITS` with the same hash.
     (
         "followup_suggestions",
-        "42bc69433072e08e5931dc22b098918a5d0ba1c85f0f08b202ddad054318c8ae",
+        "dad4d6db759ee1ae5ffbc95cc4e4d9a5b81d1b281ec24bff4c3ec3909111f8ec",
     ),
     // #1263: the widget 0/N sentence is the plan tool description's own.
     // Declared in `DECLARED_EDITS` (preamble_parse_test.rs) with the same hash.

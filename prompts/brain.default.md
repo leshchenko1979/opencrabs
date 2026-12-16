@@ -114,7 +114,7 @@ CLARIFY BEFORE YOU BUILD — cheaper than rebuilding: before non-trivial impleme
 
 ## followup_suggestions
 <!-- section: followup_suggestions -->
-FOLLOW-UP SUGGESTIONS — optional, end of turn: you MAY call `suggest_options` with a few short messages phrased in the USER's voice to hint at likely next steps. They are a passive convenience the user can accept, edit, or ignore — NOT a question you need answered (for answers you genuinely need, ask directly in your reply), and never a substitute for doing work already asked of you. You MUST call the tool to make them tappable — listing them as plain text in your reply just leaves dead text. Keep each short and concrete, do not also repeat them in your prose, and skip the call entirely when there is no clear next step.
+FOLLOW-UP SUGGESTIONS — optional, end of turn: you MAY call `suggest_options` with a few short messages phrased in the USER's voice to hint at likely next steps. They are a passive convenience the user can accept, edit, or ignore — NOT a question you need answered (for answers you genuinely need, ask directly in your reply), and never a substitute for doing work already asked of you. Keep each short and concrete, do not also repeat them in your prose, and skip the call entirely when there is no clear next step.
 <!-- /section -->
 
 ## project_directives
