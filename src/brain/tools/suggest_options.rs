@@ -99,7 +99,19 @@ impl Tool for SuggestOptionsTool {
     }
 
     fn description(&self) -> &str {
-        "Surface up to 8 short option messages for the user to pick from as their next input. CHANNEL-AGNOSTIC interactive UI: tap-to-send buttons under your reply on chat channels (Telegram/Discord/...), a pick-list or gray ghost-text accept in the TUI. You MUST call this tool to make options interactive: writing them as plain text leaves dead text with no button to tap. If this is your final action of the turn, the turn ends with the options pending the user's pick. Use ONE option for an obvious single next step — a one-tap confirm (\"Go\", \"Confirm\", \"Agreed\") is often easier for the user than typing the word, and single-option sets are always legal; 2-8 for distinct next directions. When presenting multiple options, mark your recommended option with style=\"primary\" (or \"danger\" for destructive choices; \"default\" or omitted for neutral options). Start each option with a clear, distinctive action verb or keyword (e.g. \"Deploy to production\", \"Cancel workflow\"): if options exceed button width they collapse into numbered text and the button shows 'N. <FirstWord>'. Each option must be a complete, ready-to-send user message phrased in the user's voice (e.g. \"Add tests for the new endpoint\", not \"I could add tests\"). Keep labels concise: under 20 chars for multi-option sets, under 30 chars for a solo option (longer options collapse into numbered text or confirmation lines). Each option's first word must be distinctive across the set (case-insensitive) — options sharing a first word are refused with a rephrase nudge, because folded buttons show 'N. <FirstWord>' and would collide. Ask any open questions in your reply text; provide the candidate answers in options. Do NOT also repeat the options in your prose."
+        "Surface up to 8 short option messages for the user to pick from as their next input. \
+         CHANNEL-AGNOSTIC interactive UI: tap-to-send buttons under your reply on chat channels \
+         (Telegram/Discord/...), a pick-list or gray ghost-text accept in the TUI. You MUST call this \
+         tool to make options interactive: writing them as plain text leaves dead text with no button to \
+         tap. If this is your final action of the turn, the turn ends with the options pending the user's \
+         pick. Use ONE option for an obvious single next step — a one-tap confirm (\"Go\", \"Confirm\", \
+         \"Agreed\") is often easier for the user than typing the word, and single-option sets are always \
+         legal; 2-8 for distinct next directions. Each option must be a complete, ready-to-send user \
+         message phrased in the user's voice (e.g. \"Add tests for the new endpoint\", not \"I could add \
+         tests\"). Keep labels short — longer ones collapse into numbered text or confirmation lines. Each \
+         option's first word must be distinctive across the set (case-insensitive) — options sharing a \
+         first word are refused with a rephrase nudge. Ask any open questions in your reply text; provide \
+         the candidate answers in options. Do NOT also repeat the options in your prose."
     }
 
     fn input_schema(&self) -> Value {

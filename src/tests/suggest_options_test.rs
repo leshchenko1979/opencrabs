@@ -225,13 +225,23 @@ fn description_cap_tracks_max_options_const() {
         !d.contains("1-4"),
         "stale pre-merge cap range must not return to the description"
     );
+    // #1263: the button mechanics (the `style="primary"` recommendation rule
+    // and the verb-first rule) are the `style` / `label` / `options` field
+    // descriptions' own home, pinned by
+    // `input_schema_describes_styles_and_first_word_buttons` below. What stays
+    // in the description is the behavioural half the schema cannot carry: a
+    // first-word collision is REFUSED, not silently folded.
     assert!(
-        d.contains("style=\"primary\""),
-        "description must mention primary recommendation style guidance"
+        !d.contains("style=\"primary\""),
+        "the primary-style guidance belongs to the `style` field, not a second copy here (#1263)"
     );
     assert!(
-        d.contains("distinctive action verb or keyword"),
-        "description must instruct starting with an action verb"
+        !d.contains("distinctive action verb or keyword"),
+        "the verb-first rule belongs to the `label`/`options` fields, not a second copy here (#1263)"
+    );
+    assert!(
+        d.contains("rephrase nudge"),
+        "description must keep the first-word collision refusal"
     );
 }
 
