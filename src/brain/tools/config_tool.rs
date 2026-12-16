@@ -16,14 +16,11 @@ impl Tool for ConfigTool {
     }
 
     fn description(&self) -> &str {
-        "Read or write OpenCrabs configuration (config.toml) and user commands (commands.toml). \
-         Use this to change settings like approval policy, view current config, \
-         add/remove user slash commands, change working directory, or trigger a config reload. \
-         write_config is validated against the compiled config schema: a section that exists in \
-         config.toml (like [memory]) is accepted, while a path the schema would silently drop \
-         on load is hard-denied. write_config's value may be a JSON array or object, so \
-         array-of-table settings (memory.extra_paths) are writable here instead of by hand-editing \
-         config.toml."
+        "Read or write OpenCrabs configuration (config.toml) and user commands (commands.toml). Use this \
+         to change settings like approval policy, view current config, add/remove user slash commands, \
+         change working directory, or trigger a config reload. write_config validates against the \
+         compiled config schema — a path the schema would silently drop on load is hard-denied rather \
+         than written."
     }
 
     fn input_schema(&self) -> Value {
