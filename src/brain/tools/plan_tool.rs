@@ -1559,48 +1559,42 @@ impl Tool for PlanTool {
     fn description(&self) -> &str {
         "Manage a structured task plan for multi-step work. TWO TRACKS on `init`: checklist \
          (`mode`=\"checklist\", or inline `tasks` present) goes to Editing first so the user can review \
-         before execution; design (`mode`=\"design\", or no tasks) creates a session plan .md to refine \
-         and WAITS for the user to Approve it — a chat summary is not a plan. Both tracks go Active \
-         only on user Approve. While a plan is Editing, checklist operations are refused and only the \
-         session .md is writable (design track).\n\n\
-         APPROVAL: by default a plan waits in Editing for the USER to Approve (button / /execute) \
-         before `start` works. If the user grants autonomy ('go for it', 'no hand-holding', 'don't \
-         wait for me'), call `grant_autonomy` then `approve` to self-approve and proceed WITHOUT the \
-         user; `approve` is refused unless autonomy was granted, and `revoke_autonomy` turns \
-         self-approval back off. Even with autonomy you may still leave the plan for the user to \
-         Approve when you judge it needs review. `start` and `complete` return the FULL task details \
-         (description, acceptance criteria, dependencies), so the plan doubles as durable memory \
-         across context compactions — call `start` with no args to re-surface the in-progress task's \
-         details after a compaction.\n\n\
-         WHEN TO USE: call `plan` BEFORE starting any task with 3+ distinct steps, dependencies \
-         between steps, that touches multiple files, or that spans multiple commits — the trigger is \
-         the shape of the work, not the user's wording; also when the user asks for a plan/roadmap; \
-         when a request describes >2 deliverables; or when the user will step away while you work. \
-         Skip planning for trivial single-tool answers.\n\n\
-         MARK PROGRESS AS YOU GO: after each task's work is VERIFIED done (command exited 0, file \
-         written, tests/clippy pass), immediately call `complete` for it before moving on. The TUI \
-         progress widget counts only completed tasks, so a stale 0/N while work is done means a \
+         before execution; design (`mode`=\"design\", or no tasks) creates a session plan .md to refine and \
+         WAITS for the user to Approve it — a chat summary is not a plan. Both tracks go Active only on \
+         user Approve. While a plan is Editing, checklist operations are refused and only the session .md \
+         is writable (design track).\n\n\
+         APPROVAL: by default a plan waits in Editing for the USER to Approve (button / /execute) before \
+         `start` works. If the user grants autonomy ('go for it', 'no hand-holding', 'don't wait for \
+         me'), call `grant_autonomy` then `approve` to self-approve and proceed WITHOUT the user. Even \
+         with autonomy you may still leave the plan for the user to Approve when you judge it needs \
+         review. `start` and `complete` return the FULL task details (description, acceptance criteria, \
+         dependencies), so the plan doubles as durable memory across context compactions — call `start` \
+         with no args to re-surface the in-progress task's details after a compaction.\n\n\
+         WHEN TO USE: call `plan` BEFORE starting any task with 3+ distinct steps, dependencies between \
+         steps, that touches multiple files, or that spans multiple commits — the trigger is the shape of \
+         the work, not the user's wording; also when the user asks for a plan/roadmap; when a request \
+         describes >2 deliverables; or when the user will step away while you work. Skip planning for \
+         trivial single-tool answers.\n\n\
+         PROGRESS: the TUI widget counts ONLY completed tasks, so a stale 0/N while work is done means a \
          `complete` was skipped, not that progress is tracked some other way.\n\n\
-         ACCEPTANCE CRITERIA: criteria are the contract a completion is judged against. Each \
-         criterion must name a runnable command and the outcome it must produce, e.g. 'cargo test \
-         --all-features --lib backfill_sweep reports 4 passed, 0 failed'. Prose outcomes ('works \
-         correctly', 'edge cases handled') cannot be re-checked by a third party. 1-3 checkable \
-         criteria per task. A task with no criteria can still complete, but the Ralph verification \
-         gate logs it as Uncertain: silence is not proof.\n\n\
+         ACCEPTANCE CRITERIA: criteria are the contract a completion is judged against — 1-3 checkable \
+         criteria per task; prose outcomes ('works correctly', 'edge cases handled') cannot be re-checked \
+         by a third party. A task with no criteria can still complete, but the Ralph verification gate \
+         logs it as Uncertain: silence is not proof.\n\n\
          DETAILS: `start` is idempotent on an in-progress task and resets a failed task for retry. \
-         `complete` takes action=\"success\" (default), \"fail\", or \"skip\". Ordering of dependencies is \
-         by task order number (1-based). A started task's acceptance criteria become the session goal \
-         until it completes. Completing the last task archives the plan. Auto-start of the next task \
-         is opt-in via `[agent] plan_auto_start`. `add_tasks`/`add_task`/`start`/`complete` are \
-         Active-only; `discard` is USER-ONLY and is refused unless the session granted autonomy.\n\n\
-         IMPORT: `init` with `file_path` still waits for an explicit user Approve — the tool \
-         auto-approve policy does NOT satisfy the plan approval gate unless `[agent] \
-         plan_require_approval = false` (#20). Reference plans: `src/docs/reference/plans/` \
-         (embedded) → `~/.opencrabs/profiles/<profile>/plans/`; see `coding-plans/rust-fast.json` and \
+         Ordering of dependencies is by task order number (1-based). A started task's acceptance criteria \
+         become the session goal until it completes. Completing the last task archives the plan. \
+         Auto-start of the next task is opt-in via `[agent] plan_auto_start`. \
+         `add_tasks`/`add_task`/`start`/`complete` are Active-only; `discard` is USER-ONLY and is refused \
+         unless the session granted autonomy.\n\n\
+         IMPORT: `init` with `file_path` still waits for an explicit user Approve — the tool auto-approve \
+         policy does NOT satisfy the plan approval gate unless `[agent] plan_require_approval = false` \
+         (#20). Reference plans: `src/docs/reference/plans/` (embedded) → \
+         `~/.opencrabs/profiles/<profile>/plans/`; see `coding-plans/rust-fast.json` and \
          `plan-json-spec.md`.\n\n\
-         RE-TESTING AFTER BUG FIX: plans are forward-only — a completed task stays completed. If a \
-         later task introduces a bug an earlier test would catch, `add_tasks` a new test task rather \
-         than re-opening the completed one."
+         RE-TESTING AFTER BUG FIX: plans are forward-only — a completed task stays completed. If a later \
+         task introduces a bug an earlier test would catch, `add_tasks` a new test task rather than \
+         re-opening the completed one."
     }
 
     fn input_schema(&self) -> Value {
