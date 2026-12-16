@@ -174,43 +174,27 @@ impl Tool for WriteOpenCrabsFileTool {
     }
 
     fn description(&self) -> &str {
-        "Write or edit any file within the OpenCrabs home directory. \
-         Use this for brain files (MEMORY.md, USER.md, AGENTS.md, SOUL.md, etc.), \
-         config files (commands.toml), memory logs, and any other app files. \
-         The standard edit_file/write_file tools refuse the eight protected brain files by name \
-         (SOUL/USER/AGENTS/TOOLS/CODE/SECURITY/MEMORY/BOOT.md); on any other existing file under \
-         the home they write and leave a .bak pre-image (16 MiB cap; above it the result says none \
-         was taken), but they enforce none of this tool's append-only contract — use this instead. \
-         \
-         **Path rules:** \
-         - Pass a relative path from your home directory (e.g. \"MEMORY.md\", \"memory/note.md\", \"rsi/improvements.md\"). \
-         - No leading slash, no '..' in paths. \
-         - Do NOT include any directory prefix that duplicates your home path. \
-         \
-         Supports three operations: \
-         \"overwrite\" replaces entire file content, \
-         \"append\" adds text to the end, \
-         \"replace\" does a find-and-replace within the file. \
-         \
-         Protected brain files are append-only by default. To shrink/clean up a brain file \
-         (remove outdated content), set cleanup_intent=true — this requires explicit user \
-         approval and is NOT available in autonomous RSI operations. \
-         \
-         **Check before you append a rule or lesson.** Search first, then decide: \
-         `index_search` with `scope=\"rules\"` — it ranks across every brain file, so it \
-         finds the rule wherever it lives, and costs a fraction of reading one. If it \
-         hits, read the full section with `load_brain_file` + `query` before deciding \
-         whether to sharpen it. Do NOT search the default \"memory\" scope for this: \
-         daily notes outnumber brain files and will bury the rule. Do NOT reach for \
-         `grep` either — it resolves against the working directory and cannot see your \
-         home directory at all. Per-turn recall does NOT cover this: it surfaces a slice of \
-         MEMORY.md chosen for the USER's message, not for the rule you are about to \
-         write, so finding nothing similar in context is not evidence there is nothing. \
-         Three outcomes: nothing similar exists, append it; a similar rule exists, \
-         REPLACE that line in place so it is sharpened rather than repeated; it is \
-         already covered, write nothing. Restating a rule in different words does not \
-         reinforce it, it splits it — the next reader finds two half-rules and cannot \
-         tell which is current."
+        "Write or edit any file within the OpenCrabs home directory. Use this for brain files (MEMORY.md, \
+         USER.md, AGENTS.md, SOUL.md, etc.), config files (commands.toml), memory logs, and any other app \
+         files. The standard edit_file/write_file tools refuse the eight protected brain files by name \
+         (SOUL/USER/AGENTS/TOOLS/CODE/SECURITY/MEMORY/BOOT.md); on any other existing file under the home \
+         they write and leave a .bak pre-image (16 MiB cap; above it the result says none was taken), but \
+         they enforce none of this tool's append-only contract — use this instead.\n\n\
+         Protected brain files are append-only by default. To shrink/clean up a brain file (remove \
+         outdated content), set cleanup_intent=true — this requires explicit user approval and is NOT \
+         available in autonomous RSI operations.\n\n\
+         **Check before you append a rule or lesson.** Search first, then decide: `index_search` with \
+         `scope=\"rules\"` — it ranks across every brain file, so it finds the rule wherever it lives, and \
+         costs a fraction of reading one. If it hits, read the full section with `load_brain_file` + \
+         `query` before deciding whether to sharpen it. Do NOT search the default \"memory\" scope for \
+         this: daily notes outnumber brain files and will bury the rule. Do NOT reach for `grep` either — \
+         it resolves against the working directory and cannot see your home directory at all. Per-turn \
+         recall does NOT cover this: it surfaces a slice of MEMORY.md chosen for the USER's message, not \
+         for the rule you are about to write, so finding nothing similar in context is not evidence there \
+         is nothing. Three outcomes: nothing similar exists, append it; a similar rule exists, REPLACE \
+         that line in place so it is sharpened rather than repeated; it is already covered, write \
+         nothing. Restating a rule in different words does not reinforce it, it splits it — the next \
+         reader finds two half-rules and cannot tell which is current."
     }
 
     fn input_schema(&self) -> Value {
