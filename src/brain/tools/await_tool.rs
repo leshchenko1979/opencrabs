@@ -168,27 +168,18 @@ impl Tool for AwaitTool {
     }
 
     fn description(&self) -> &str {
-        "Wait for something, on any of three substrates — one verb, no mode to pick. \
-         subject='run' (default) waits on a detached shell run: give 'wait_secs' to block \
-         inside this turn ('pattern' as a regex returns the moment a complete output line \
-         matches), or omit it to PARK the turn and be woken when the run finishes. \
-         subject='child' parks on a sub-agent and wakes on its completion — \
-         for a non-blocking read or a short bounded wait on a child, use 'status' instead, \
-         which owns child blocking. subject='recheck_on_timeout' parks on something NO \
-         TOOL OF YOURS OBSERVES: a peer lane, the owner's approval, a CI run, anything \
-         with no completion signal you can subscribe to. Read its name literally — \
-         NOTHING OBSERVES IT, so no completion will ever reach you. You are woken ONCE, \
-         after roughly an hour of staleness, purely so you can re-check it YOURSELF. \
-         The wake carries NO NEWS: it does not mean the thing happened, and it does not \
-         mean it failed. If the dependency has a real finish signal, wrap it in a \
-         detached run (e.g. 'gh run watch <id> --exit-status') and await subject='run' \
-         instead — that wakes the moment it finishes and carries the output. \
-         The timeout is NOT settable per call. \
-         PARKING IS DURABLE: the record lives on your session binding, so a daemon restart \
-         resumes you and the periodic sweep re-checks you if the completion never arrives. \
-         Call action='clear' once the completion lands (or you abandon the wait) so a stale \
-         record does not wake you later. A subject that has ALREADY finished returns its \
-         result immediately instead of parking."
+        "Wait for something, on any of three substrates — subject='run' (default), 'child', or \
+         'recheck_on_timeout' — one verb, no mode to pick; the `subject` field describes what each value \
+         means. What the schema cannot carry is the wake contract: a `recheck_on_timeout` wake brings NO \
+         NEWS — it does not mean the thing happened and it does not mean it failed, and NOTHING OBSERVES \
+         IT — so if the dependency has a real finish signal, wrap it in a detached run (e.g. 'gh run \
+         watch <id> --exit-status') and await subject='run' instead, which wakes the moment it finishes \
+         and carries the output. Omitting wait_secs PARKS the turn instead of blocking it, and PARKING IS \
+         DURABLE: the record lives on your session binding, so a daemon restart resumes you and the \
+         periodic sweep re-checks you if the completion never arrives. The timeout is NOT settable per \
+         call. Call action='clear' once the completion lands (or you abandon the wait) so a stale record \
+         does not wake you later. A subject that has ALREADY finished returns its result immediately \
+         instead of parking."
     }
 
     fn input_schema(&self) -> Value {
