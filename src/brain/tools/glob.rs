@@ -155,8 +155,7 @@ impl Tool for GlobTool {
 
     fn description(&self) -> &str {
         "Find files matching a glob pattern. Supports wildcards: * (any chars), ** (recursive \
-         directories), ? (single char), [abc] (char class), and {a,b} alternation. Hidden (dot) \
-         files and directories are excluded unless `include_hidden` is true; when entries are \
+         directories), ? (single char), [abc] (char class), and {a,b} alternation. When entries are \
          skipped, the result says how many."
     }
 
@@ -179,7 +178,7 @@ impl Tool for GlobTool {
                 },
                 "include_hidden": {
                     "type": "boolean",
-                    "description": "Include hidden files (starting with .)",
+                    "description": "Include hidden files (dot-files and dot-directories, both pruned when false)",
                     "default": false
                 },
                 "respect_gitignore": {

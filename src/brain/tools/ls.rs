@@ -135,8 +135,7 @@ impl Tool for LsTool {
     fn description(&self) -> &str {
         "List contents of a directory. Shows files and subdirectories with optional details. \
          Recursive listings are bounded (max_depth, entry cap, timeout) and prune build/vendor \
-         trees such as target and node_modules. Hidden (dot) entries and directories are excluded \
-         unless `include_hidden` is true."
+         trees such as target and node_modules."
     }
 
     fn input_schema(&self) -> Value {
