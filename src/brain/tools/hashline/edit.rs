@@ -36,9 +36,8 @@ impl Tool for HashlineEditTool {
 
     fn description(&self) -> &str {
         "Edit a file using hash-anchored line references. Each line is identified by a 4-char \
-         content hash (from read_file with hashline=true). Reference lines by hash alone (e.g. \
-         'VKQM' or '#VKQM'); legacy 'LINE#HASH' format is accepted but the line number is ignored. \
-         Stale hashes are rejected before any changes are applied. Supports batch edits (multiple \
+         content hash (from read_file with hashline=true). Stale hashes are rejected before any changes \
+         are applied. Supports batch edits (multiple \
          operations in one call)."
     }
 

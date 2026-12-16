@@ -29,8 +29,7 @@ impl Tool for CancelTool {
          The agent keeps its id, its status and its ledger — cancelling work is \
          not deleting the agent — so `tell` can continue it later with a new \
          message. An agent that already completed, failed or was cancelled is \
-         left untouched and the result says so. Only the caller's OWN children \
-         can be cancelled; an id belonging to another session is refused. Use \
+         left untouched and the result says so. Only the caller's OWN children can be cancelled. Use \
          this when a sub-agent's work is no longer needed."
     }
 

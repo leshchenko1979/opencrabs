@@ -177,8 +177,7 @@ impl Tool for AwaitTool {
          and carries the output. Omitting wait_secs PARKS the turn instead of blocking it, and PARKING IS \
          DURABLE: the record lives on your session binding, so a daemon restart resumes you and the \
          periodic sweep re-checks you if the completion never arrives. The timeout is NOT settable per \
-         call. Call action='clear' once the completion lands (or you abandon the wait) so a stale record \
-         does not wake you later. A subject that has ALREADY finished returns its result immediately \
+         call. A subject that has ALREADY finished returns its result immediately \
          instead of parking."
     }
 
