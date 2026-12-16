@@ -50,9 +50,11 @@ impl Tool for IndexSearchTool {
         "Search the hybrid index: a code symbol graph plus ranked excerpts over code, docs, brain files \
          and past sessions. The fast way to answer \"who calls X\", \"where is X defined\", \"does a rule \
          about this already exist\", and \"what happened / when / what was decided\".\n\n\
-         `scope` picks the corpus and the `scope` field defines each value — read it before choosing, \
-         because picking wrong is the usual reason a search comes back with nothing useful. Two habits it \
-         cannot carry: use scope=\"rules\" BEFORE appending a rule, and never search \"history\" for a rule — \
+         `scope` picks the corpus — \"history\" (default), \"rules\", \"files\" or \"all\" — and the `scope` \
+         field defines each value; the one-release legacy spellings (\"memory\", \"brain\", \"external\") \
+         still work. Read it before choosing, because picking wrong is the usual reason a search comes \
+         back with nothing useful. Two habits it cannot carry: use scope=\"rules\" BEFORE appending a rule, \
+         and never search \"history\" for a rule — \
          daily notes outnumber brain files and reuse the same words for unrelated things, so history \
          outranks policy and you get three confident irrelevant hits.\n\n\
          Once a hit tells you WHICH file holds a rule, use `load_brain_file` with a `query` to read the \
