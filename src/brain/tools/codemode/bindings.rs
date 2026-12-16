@@ -423,16 +423,20 @@ pub fn preamble(context: &ToolExecutionContext) -> String {
 /// signature list therefore cannot live in the description.
 ///
 /// What the description CAN say honestly is every tier at once: the eight
-/// always-bound signatures in full, then the agent/task verbs and the writers
+/// always-bound signatures, then the agent/task verbs and the writers
 /// named as conditional. That is the truth on every surface — a parent holds
 /// them and a child does not — and it never promises a function that will raise
-/// `NameError`. The verbs are named without parameters because seven of the
-/// eight are CORE tools whose schemas already ship in the same request, so the
-/// model can read their parameters there; `session_notify` is the exception
-/// (extended, and absent from headless surfaces entirely), which is exactly why
-/// it is listed as conditional rather than as a signature. The writers are
-/// named the same way for the same reason: `write_file`, `edit_file` and
-/// `hashline_edit` are all CORE, so their schemas ride the same request.
+/// `NameError`. The always-bound signatures are name + keyword params ONLY:
+/// all eight are CORE tools whose own schemas — description included — ship in
+/// the same request, so re-printing their prose here duplicated 4,382 chars
+/// (~1,217 tokens) per request for nothing (#1262). The verbs are named without
+/// parameters because seven of the eight are CORE tools whose schemas already
+/// ship in the same request, so the model can read their parameters there;
+/// `session_notify` is the exception (extended, and absent from headless
+/// surfaces entirely), which is exactly why it is listed as conditional rather
+/// than as a signature. The writers are named the same way for the same reason:
+/// `write_file`, `edit_file` and `hashline_edit` are all CORE, so their schemas
+/// ride the same request.
 #[must_use]
 pub fn description_preamble() -> String {
     let mut out =
@@ -469,7 +473,15 @@ pub fn description_preamble() -> String {
     out
 }
 
-/// One advertised signature, generated from the tool's own schema.
+/// One advertised signature, generated from the tool's own schema: the name and
+/// its keyword parameters, and NOT the tool's prose description.
+///
+/// The description is deliberately omitted. Every always-bound tool is CORE, so
+/// its full schema — description included — ships in the same request as
+/// `run_code`; repeating the prose here re-billed 4,382 chars (~1,217 tokens) of
+/// duplicated text per request (#1262) and bought the model nothing it could
+/// not read in the tool's own definition. `description_preamble` already made
+/// exactly this argument for the registry-bound verbs and the writers.
 fn signature_line(bound: &BoundTool) -> String {
     let schema = bound.tool.input_schema();
     let required: Vec<&str> = schema
@@ -493,12 +505,7 @@ fn signature_line(bound: &BoundTool) -> String {
                 .collect()
         })
         .unwrap_or_default();
-    format!(
-        "  {}({}) -> str\n    {}\n",
-        bound.name,
-        params.join(", "),
-        bound.tool.description()
-    )
+    format!("  {}({}) -> str\n", bound.name, params.join(", "))
 }
 
 /// Converts a suspension's keyword arguments into a tool input object.
