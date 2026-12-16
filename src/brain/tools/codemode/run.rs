@@ -54,8 +54,7 @@ pub const MAX_CODEMODE_TIMEOUT_SECS: u64 = 300;
 /// WHEN (a dependent chain) and the boundaries (what the sandbox cannot do
 /// itself).
 const RUN_CODE_LEAD: &str = "\
-Run ONE Python program that calls our tools as ordinary functions, so a chain of \
-dependent calls (grep -> read -> grep) costs one round-trip instead of many. Each call starts \
+Run ONE Python program that calls our tools as ordinary functions. Each call starts \
 from a CLEAN interpreter — variables, imports and open files from an earlier call do NOT exist, \
 so rebuild state or pass it in as a literal. Use it when the ARGUMENTS of later calls depend on \
 earlier RESULTS: loop over search hits, filter with conditionals, gather what survives. The \
