@@ -29,6 +29,11 @@ use crate::brain::provider::{
 /// how many times the summariser is asked, not how long one attempt is given.
 const ATTEMPT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(300);
 
+/// #1269: the DOCUMENT budget the re-ask is aimed at — deliberately smaller
+/// than the reasoning-inclusive request allowance the first attempt carried,
+/// so a test can tell the two apart by the `max_tokens` it sees.
+const DOC_BUDGET: u32 = 3_000;
+
 /// Answers `empties` documents with no text, then produces one. `usize::MAX`
 /// models a provider that never produces a document at all.
 struct EmptyFirstMock {
@@ -166,6 +171,7 @@ async fn empty_document_is_retried_on_fallback() {
         request("primary-model"),
         &CancellationToken::new(),
         ATTEMPT_DEADLINE,
+        DOC_BUDGET,
         None,
         None,
     )
@@ -174,8 +180,8 @@ async fn empty_document_is_retried_on_fallback() {
 
     assert_eq!(
         primary_calls.load(Ordering::SeqCst),
-        1,
-        "primary is tried once"
+        2,
+        "#1269: the primary is asked once and re-asked once at the document budget"
     );
     assert_eq!(
         fallback_calls.load(Ordering::SeqCst),
@@ -204,6 +210,7 @@ async fn non_empty_document_is_not_retried() {
         request("primary-model"),
         &CancellationToken::new(),
         ATTEMPT_DEADLINE,
+        DOC_BUDGET,
         None,
         None,
     )
@@ -233,6 +240,7 @@ async fn persistently_empty_document_stops_after_one_retry() {
         request("primary-model"),
         &CancellationToken::new(),
         ATTEMPT_DEADLINE,
+        DOC_BUDGET,
         None,
         None,
     )
@@ -241,8 +249,8 @@ async fn persistently_empty_document_stops_after_one_retry() {
 
     assert_eq!(
         calls.load(Ordering::SeqCst),
-        1,
-        "no fallback chain — primary only"
+        2,
+        "#1269: no fallback chain — primary attempt plus one document-budget re-ask"
     );
     assert!(
         text_of(&response).is_empty(),
@@ -335,12 +343,23 @@ fn the_retry_predicate_classifies_every_answer() {
     }
 }
 
+/// What one mock request carried, for the tests that read the retry's aim.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Ask {
+    model: String,
+    max_tokens: Option<u32>,
+}
+
 /// One scripted summariser answer: the text written and the stop reason the
 /// provider reports for it.
 struct ScriptedMock {
     name: String,
     script: Vec<(&'static str, Option<StopReason>)>,
     calls: Arc<AtomicUsize>,
+    asks: Arc<std::sync::Mutex<Vec<Ask>>>,
+    /// The model id the stream's `MessageStart` names as served, when the mock
+    /// models a gateway that routes to a backend other than the requested id.
+    served_model: Option<&'static str>,
 }
 
 impl ScriptedMock {
@@ -353,11 +372,29 @@ impl ScriptedMock {
             name: name.to_string(),
             script,
             calls: Arc::new(AtomicUsize::new(0)),
+            asks: Arc::new(std::sync::Mutex::new(Vec::new())),
+            served_model: None,
         }
+    }
+
+    fn with_served_model(mut self, served: &'static str) -> Self {
+        self.served_model = Some(served);
+        self
     }
 
     fn call_counter(&self) -> Arc<AtomicUsize> {
         self.calls.clone()
+    }
+
+    fn asks(&self) -> Arc<std::sync::Mutex<Vec<Ask>>> {
+        self.asks.clone()
+    }
+
+    fn record(&self, request: &LLMRequest) {
+        self.asks.lock().expect("asks lock poisoned").push(Ask {
+            model: request.model.clone(),
+            max_tokens: request.max_tokens,
+        });
     }
 
     /// The answer for THIS call. The last entry repeats, so a provider that
@@ -379,10 +416,11 @@ impl Provider for ScriptedMock {
         request: LLMRequest,
     ) -> crate::brain::provider::error::Result<LLMResponse> {
         let (text, stop_reason) = self.next_answer();
+        self.record(&request);
         Ok(LLMResponse {
             id: format!("{}-response", self.name),
-            model: request.model,
-            resolved_model: None,
+            model: request.model.clone(),
+            resolved_model: self.served_model.map(str::to_string),
             content: vec![ContentBlock::Text {
                 text: text.to_string(),
             }],
@@ -401,10 +439,19 @@ impl Provider for ScriptedMock {
         request: LLMRequest,
     ) -> crate::brain::provider::error::Result<ProviderStream> {
         let (text, stop_reason) = self.next_answer();
+        self.record(&request);
         let mut events = vec![Ok(StreamEvent::MessageStart {
             message: StreamMessage {
                 id: format!("{}-response", self.name),
-                model: request.model,
+                // #1269: the stream's `MessageStart` is where the served model
+                // comes from, so the mock reports it the same way a real
+                // gateway does. `match` rather than `unwrap_or`: the option
+                // holds a `&'static str` and `unwrap_or` would demand the
+                // borrowed request model be `'static` too.
+                model: match self.served_model {
+                    Some(served) => served.to_string(),
+                    None => request.model.clone(),
+                },
                 role: Role::Assistant,
                 usage: TokenUsage::default(),
             },
@@ -475,13 +522,18 @@ async fn cut_document_with_partial_text_is_retried_once() {
         request("primary-model"),
         &CancellationToken::new(),
         ATTEMPT_DEADLINE,
+        DOC_BUDGET,
         None,
         None,
     )
     .await
     .expect("#994/#1007: a cut document walks the fallback chain");
 
-    assert_eq!(primary_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        primary_calls.load(Ordering::SeqCst),
+        2,
+        "#1269: a cut primary is re-asked once before the chain is walked"
+    );
     assert_eq!(fallback_calls.load(Ordering::SeqCst), 1);
     assert_eq!(
         text_of(&response),
@@ -511,6 +563,7 @@ async fn cut_document_after_retry_is_classified_cut() {
         request("primary-model"),
         &CancellationToken::new(),
         ATTEMPT_DEADLINE,
+        DOC_BUDGET,
         None,
         None,
     )
@@ -519,8 +572,8 @@ async fn cut_document_after_retry_is_classified_cut() {
 
     assert_eq!(
         calls.load(Ordering::SeqCst),
-        1,
-        "no fallback chain — primary only"
+        2,
+        "#1269: no fallback chain — the primary is asked once and re-asked once"
     );
     assert!(
         AgentService::completion_is_cut(&response),
@@ -554,6 +607,7 @@ async fn a_stopped_document_with_text_is_not_retried() {
         request("primary-model"),
         &CancellationToken::new(),
         ATTEMPT_DEADLINE,
+        DOC_BUDGET,
         None,
         None,
     )
@@ -566,4 +620,294 @@ async fn a_stopped_document_with_text_is_not_retried() {
         "a whole document must never cost a second request"
     );
     assert_eq!(text_of(&response), "## 1. Summary\nThe lane shipped.");
+}
+// ---------------------------------------------------------------------------
+// #1269: the retry re-asks the model that ANSWERED, once, at the DOCUMENT
+// budget — before the fallback chain is touched. The chain used to be the
+// first move, so the provider measured as able to serve this session was
+// never asked again, and every fallback inherited the allowance that had just
+// cut.
+// ---------------------------------------------------------------------------
+
+/// A cut primary is re-asked ONCE, at the DOCUMENT budget rather than the
+/// reasoning-inclusive request allowance, with the model the stream reported
+/// as SERVED — and no fallback is touched while that re-ask can answer.
+#[tokio::test]
+async fn cut_primary_is_reasked_once_at_the_document_budget_with_the_served_model() {
+    let primary_mock = ScriptedMock::new(
+        "cr-reask-primary",
+        vec![
+            ("## 1. Summary\nThe lane was", Some(StopReason::MaxTokens)),
+            (
+                "## 1. Summary\nThe lane shipped.",
+                Some(StopReason::EndTurn),
+            ),
+        ],
+    )
+    .with_served_model("inferhub/ocg/deepseek-v4.1-flash");
+    let primary_asks = primary_mock.asks();
+    let primary: Arc<dyn Provider> = Arc::new(primary_mock);
+    let fallback_mock = ScriptedMock::new(
+        "cr-reask-fallback",
+        vec![(
+            "## 1. Summary\nThe fallback wrote.",
+            Some(StopReason::EndTurn),
+        )],
+    );
+    let fallback_calls = fallback_mock.call_counter();
+    let chain: Vec<Arc<dyn Provider>> = vec![Arc::new(fallback_mock)];
+
+    let response = AgentService::complete_compaction_request_with_retry(
+        &primary,
+        &chain,
+        request("auto"),
+        &CancellationToken::new(),
+        ATTEMPT_DEADLINE,
+        DOC_BUDGET,
+        None,
+        None,
+    )
+    .await
+    .expect("#1269: the re-ask must surface a usable document");
+
+    let asks = primary_asks.lock().expect("asks lock poisoned").clone();
+    assert_eq!(
+        asks.len(),
+        2,
+        "the primary that cut must be asked exactly twice: #1269 asks again before the chain"
+    );
+    assert_eq!(
+        asks[0].model, "auto",
+        "the first ask carries the requested model"
+    );
+    assert_eq!(
+        asks[1].model, "inferhub/ocg/deepseek-v4.1-flash",
+        "the re-ask must aim the off-spelling at the model the stream says SERVED (#1269)"
+    );
+    assert_eq!(
+        asks[1].max_tokens,
+        Some(DOC_BUDGET),
+        "the re-ask must carry the DOCUMENT budget, not the reasoning-inclusive allowance (#1269)"
+    );
+    assert_eq!(
+        fallback_calls.load(Ordering::SeqCst),
+        0,
+        "no fallback may be touched while the re-ask can still answer (#1269)"
+    );
+    assert_eq!(text_of(&response), "## 1. Summary\nThe lane shipped.");
+}
+
+/// A primary that is still empty after the re-ask hands the walk to the
+/// fallback chain as before — the re-ask costs exactly one extra request.
+#[tokio::test]
+async fn a_still_empty_primary_after_the_reask_walks_the_chain() {
+    let primary_mock = ScriptedMock::new("cr-reask-empty", vec![("", Some(StopReason::MaxTokens))]);
+    let primary_calls = primary_mock.call_counter();
+    let primary: Arc<dyn Provider> = Arc::new(primary_mock);
+    let fallback_mock = ScriptedMock::new(
+        "cr-reask-empty-fallback",
+        vec![(
+            "## 1. Summary\nFallback document.",
+            Some(StopReason::EndTurn),
+        )],
+    );
+    let fallback_calls = fallback_mock.call_counter();
+    let chain: Vec<Arc<dyn Provider>> = vec![Arc::new(fallback_mock)];
+
+    let response = AgentService::complete_compaction_request_with_retry(
+        &primary,
+        &chain,
+        request("primary-model"),
+        &CancellationToken::new(),
+        ATTEMPT_DEADLINE,
+        DOC_BUDGET,
+        None,
+        None,
+    )
+    .await
+    .expect("the chain must still produce a document");
+
+    assert_eq!(
+        primary_calls.load(Ordering::SeqCst),
+        2,
+        "attempt + one re-ask"
+    );
+    assert_eq!(fallback_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(text_of(&response), "## 1. Summary\nFallback document.");
+}
+
+/// #1269 defect 3: a billing refusal that names an affordable size is an
+/// instruction. The SAME fallback is asked again at that size instead of the
+/// chain abandoning a provider that just said it can answer.
+#[tokio::test]
+async fn a_402_naming_an_affordable_size_is_retried_at_that_size() {
+    struct BillingMock {
+        name: String,
+        calls: Arc<AtomicUsize>,
+        asks: Arc<std::sync::Mutex<Vec<Ask>>>,
+    }
+
+    #[async_trait]
+    impl Provider for BillingMock {
+        async fn complete(
+            &self,
+            request: LLMRequest,
+        ) -> crate::brain::provider::error::Result<LLMResponse> {
+            self.asks.lock().expect("asks lock poisoned").push(Ask {
+                model: request.model.clone(),
+                max_tokens: request.max_tokens,
+            });
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            if call == 0 {
+                return Err(crate::brain::provider::ProviderError::ApiError {
+                    status: 402,
+                    message: "you requested up to 5500 tokens, but can only afford 979".to_string(),
+                    error_type: None,
+                });
+            }
+            Ok(LLMResponse {
+                id: format!("{}-response", self.name),
+                model: request.model.clone(),
+                resolved_model: None,
+                content: vec![ContentBlock::Text {
+                    text: "## 1. Summary\nAffordable document.".to_string(),
+                }],
+                stop_reason: Some(StopReason::EndTurn),
+                usage: TokenUsage::default(),
+                streaming_active_secs: None,
+                tool_text_leak: false,
+            })
+        }
+
+        async fn stream(
+            &self,
+            request: LLMRequest,
+        ) -> crate::brain::provider::error::Result<ProviderStream> {
+            let done = self.complete(request).await?;
+            let events = vec![
+                Ok(StreamEvent::MessageStart {
+                    message: StreamMessage {
+                        id: done.id.clone(),
+                        model: done.model.clone(),
+                        role: Role::Assistant,
+                        usage: TokenUsage::default(),
+                    },
+                }),
+                Ok(StreamEvent::ContentBlockDelta {
+                    index: 0,
+                    delta: ContentDelta::TextDelta {
+                        text: "## 1. Summary\nAffordable document.".to_string(),
+                    },
+                }),
+                Ok(StreamEvent::MessageDelta {
+                    delta: crate::brain::provider::MessageDelta {
+                        stop_reason: Some(StopReason::EndTurn),
+                        stop_sequence: None,
+                    },
+                    usage: TokenUsage::default(),
+                }),
+                Ok(StreamEvent::MessageStop),
+            ];
+            Ok(Box::pin(futures::stream::iter(events)))
+        }
+
+        fn name(&self) -> &str {
+            &self.name
+        }
+
+        fn default_model(&self) -> &str {
+            "billing-mock-model"
+        }
+
+        fn supported_models(&self) -> Vec<String> {
+            Vec::new()
+        }
+
+        fn context_window(&self, _model: &str) -> Option<u32> {
+            Some(200_000)
+        }
+
+        fn calculate_cost(&self, _model: &str, _in: u32, _out: u32) -> f64 {
+            0.0
+        }
+    }
+
+    let primary_mock = ScriptedMock::new(
+        "cr-billing-primary",
+        vec![("", Some(StopReason::MaxTokens))],
+    );
+    let primary: Arc<dyn Provider> = Arc::new(primary_mock);
+    let billing = Arc::new(BillingMock {
+        name: "cr-billing-fallback".to_string(),
+        calls: Arc::new(AtomicUsize::new(0)),
+        asks: Arc::new(std::sync::Mutex::new(Vec::new())),
+    });
+    let asks = billing.asks.clone();
+    let calls = billing.calls.clone();
+    let chain: Vec<Arc<dyn Provider>> = vec![billing];
+
+    let response = AgentService::complete_compaction_request_with_retry(
+        &primary,
+        &chain,
+        request("primary-model"),
+        &CancellationToken::new(),
+        ATTEMPT_DEADLINE,
+        DOC_BUDGET,
+        None,
+        None,
+    )
+    .await
+    .expect("#1269: the 402's affordable size must be used, not abandoned");
+
+    let asks = asks.lock().expect("asks lock poisoned").clone();
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "the fallback is asked once, refused with a size, then asked once at that size"
+    );
+    assert_eq!(
+        asks[1].max_tokens,
+        Some(979),
+        "the second ask must carry the affordable size the 402 named (#1269)"
+    );
+    assert_eq!(
+        asks[1].model, asks[0].model,
+        "the re-ask goes to the SAME fallback with the same model (#1269)"
+    );
+    assert_eq!(text_of(&response), "## 1. Summary\nAffordable document.");
+}
+
+/// The affordable-size parse: only the quota/billing class steers a request,
+/// and only when the body actually names a size.
+#[test]
+fn the_affordable_size_parse_reads_only_a_billing_refusal() {
+    use crate::brain::provider::ProviderError;
+    use crate::brain::provider::error::{affordable_output_tokens, parse_affordable_output_tokens};
+
+    let named = "you requested up to 5500 tokens, but can only afford 979";
+    assert_eq!(parse_affordable_output_tokens(named), Some(979));
+    assert_eq!(parse_affordable_output_tokens("can afford 0 tokens"), None);
+    assert_eq!(parse_affordable_output_tokens("no size here"), None);
+
+    let billing = ProviderError::ApiError {
+        status: 402,
+        message: named.to_string(),
+        error_type: None,
+    };
+    assert_eq!(
+        affordable_output_tokens(&billing),
+        Some(979),
+        "a 402 that names a size is an instruction (#1269)"
+    );
+
+    let generic = ProviderError::ApiError {
+        status: 400,
+        message: "bad parameter: can afford 979".to_string(),
+        error_type: Some("invalid_request_error".to_string()),
+    };
+    assert_eq!(
+        affordable_output_tokens(&generic),
+        None,
+        "a payload complaint is not a budget statement, whatever digits it carries"
+    );
 }

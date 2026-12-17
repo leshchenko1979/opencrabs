@@ -570,6 +570,64 @@ pub(crate) fn is_temporary_unavailable_signal(message: &str, error_type: Option<
     TRANSIENT_HINTS.iter().any(|h| m.contains(h))
 }
 
+/// Output size a billing/quota refusal says it can still afford, when its
+/// message names one (#1269).
+///
+/// The measured shape: a credit-limited gateway answers HTTP 402 with
+/// `you requested up to 5500 tokens, but can only afford 979`. That is an
+/// instruction, not a dead end — the SAME provider will answer at 979 — but
+/// the number only exists in the prose, so it has to be read out of the body.
+///
+/// Gated on the error belonging to the quota/billing class at all: a payload
+/// complaint that happens to contain the word is not a budget statement, and
+/// re-sending it smaller would spend a request to be refused again.
+pub fn affordable_output_tokens(err: &ProviderError) -> Option<u32> {
+    if !err.is_quota_exhausted() {
+        return None;
+    }
+    let message = match err {
+        ProviderError::ApiError { message, .. } => message.as_str(),
+        ProviderError::RateLimitExceeded(m) | ProviderError::StreamError(m) => m.as_str(),
+        _ => return None,
+    };
+    parse_affordable_output_tokens(message)
+}
+
+/// The number in `… can only afford 979` (see [`affordable_output_tokens`]).
+///
+/// Split out and pure so the parse is testable without building a provider: a
+/// number read out of an error body steers a real request, and a parser that
+/// silently matched the wrong digits would aim that request at a nonsense size.
+pub fn parse_affordable_output_tokens(message: &str) -> Option<u32> {
+    let lower = message.to_ascii_lowercase();
+    let mut from = 0usize;
+    while let Some(pos) = lower[from..].find("afford") {
+        let after = from + pos + "afford".len();
+        // The size follows the verb (`afford 979` / `afford 979 tokens`).
+        // Char-boundary-safe: `find` returns a boundary and `chars().take`
+        // counts characters, not bytes.
+        let window: String = lower.get(after..)?.chars().take(48).collect();
+        let mut digits = String::new();
+        for c in window.chars() {
+            if c.is_ascii_digit() {
+                digits.push(c);
+            } else if !digits.is_empty() {
+                break;
+            }
+        }
+        if let Ok(n) = digits.parse::<u32>()
+            && n > 0
+        {
+            return Some(n);
+        }
+        from = after;
+        if from >= lower.len() {
+            break;
+        }
+    }
+    None
+}
+
 /// True when an error body is an HTML page rather than a JSON API error.
 /// A 4xx that returns HTML came from a CDN / load balancer / reverse proxy
 /// (an infrastructure error page), not the API itself — these are

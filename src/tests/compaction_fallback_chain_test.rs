@@ -691,8 +691,10 @@ fn fall_through_policy_covers_transient_and_auth_but_not_internal() {
     );
 }
 
-/// Primary returns empty-at-MaxTokens (successful HTTP); the retry wrapper
-/// must walk the chain (#1007), not re-ask the primary.
+/// Primary returns empty-at-MaxTokens (successful HTTP) on both the attempt
+/// and the document-budget re-ask (#1269); the retry wrapper must then walk
+/// the chain (#1007). Before #1269 the primary was asked once and the chain
+/// was walked straight away.
 #[tokio::test]
 async fn empty_at_maxtokens_walks_fallback_chain() {
     struct EmptyOkMock {
@@ -765,13 +767,18 @@ async fn empty_at_maxtokens_walks_fallback_chain() {
         request("primary-model"),
         &CancellationToken::new(),
         ATTEMPT_DEADLINE,
+        crate::brain::agent::service::request_budget::COMPACTION_SUMMARY_MAX_TOKENS,
         None,
         None,
     )
     .await
     .expect("#1007: empty primary must fall through to a healthy fallback");
 
-    assert_eq!(primary_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        primary_calls.load(Ordering::SeqCst),
+        2,
+        "#1269: the primary is re-asked once at the document budget before the chain"
+    );
     assert_eq!(healthy_calls.load(Ordering::SeqCst), 1);
     assert_eq!(response.id, "cfc-empty-fallback-response");
 }

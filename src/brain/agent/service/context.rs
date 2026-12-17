@@ -2287,12 +2287,19 @@ impl AgentService {
     /// no-summary instead of a short note. The notifier rides both attempts —
     /// `CompactionStep::Failed` is emitted on the error path alone, so a
     /// successful retry cannot double-report.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn complete_compaction_request_with_retry(
         primary: &Arc<dyn Provider>,
         fallbacks: &[Arc<dyn Provider>],
         request: LLMRequest,
         cancel: &CancellationToken,
         attempt_deadline: std::time::Duration,
+        // #1269: the DOCUMENT budget for this scope/input, i.e. what the
+        // re-ask is allowed once the reasoning headroom is no longer lent to
+        // it. The first request carried document + reasoning headroom; the
+        // re-ask carries the document alone, because reasoning is what spent
+        // the allowance on the attempt that cut.
+        document_budget_tokens: u32,
         notifier: Option<&super::compaction_notice::CompactionNotifier>,
         mut models_tried: Option<&mut Vec<String>>,
     ) -> Result<crate::brain::provider::LLMResponse> {
@@ -2326,8 +2333,8 @@ impl AgentService {
 
         tracing::warn!(
             "compute_compaction_summary: the summariser returned {} \
-             (stop_reason={:?}, output_tokens={}, reasoning_tokens={}) — walking fallback chain \
-             for a usable document (#778/#994/#1007)",
+             (stop_reason={:?}, output_tokens={}, reasoning_tokens={}) — re-asking the primary \
+             once at the document budget (#778/#994/#1269)",
             if Self::completion_is_cut(&response) {
                 "a CUT document"
             } else {
@@ -2340,6 +2347,118 @@ impl AgentService {
 
         let primary_name = primary.name().to_string();
         let mut last_retryable = response;
+
+        // #1269: the model that CUT is the first thing to re-ask, and this
+        // walk never did — it went straight to the fallback chain, so the one
+        // provider measured as able to serve this session was not asked
+        // again, and every fallback inherited the allowance that had just
+        // failed. Two corrections make the second ask worth its cost:
+        //
+        // 1. the allowance drops from the reasoning-inclusive request
+        //    allowance to the DOCUMENT budget the prompt itself states, so a
+        //    model that spent its allowance thinking is not handed the same
+        //    amount to spend thinking again;
+        // 2. the model id becomes the one the gateway reported as SERVED
+        //    (`resolved_model`) when it reported one. The off-spelling in
+        //    `reasoning_disable::wire_for_disabled` is keyed on the model id,
+        //    so a request carrying "auto" matched no family and fell through
+        //    to the generic pair gateways ignore — which is how a request that
+        //    asked for reasoning off came back with 4 000-6 600 reasoning
+        //    tokens and no document.
+        let mut retry_request = request
+            .clone()
+            .with_max_tokens(document_budget_tokens.max(1));
+        if let Some(served) = last_retryable
+            .resolved_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+        {
+            // The same invariant `compute_compaction_summary` enforces before
+            // the first request: never send this provider a model id it does
+            // not publish. An empty `supported_models()` means "unknown, take
+            // the caller's word", which is the gateway case this aims at.
+            let supported = primary.supported_models();
+            if supported.is_empty() || supported.iter().any(|m| m == served) {
+                retry_request.model = served.to_string();
+            } else {
+                tracing::info!(
+                    "Compaction: served model '{}' is not in the supported list of '{}' — \
+                     keeping '{}' for the re-ask (#1269)",
+                    served,
+                    primary_name,
+                    retry_request.model,
+                );
+            }
+        }
+        tracing::info!(
+            "Compaction: re-asking primary '{}' once at the document budget \
+             (model '{}', max_tokens {}) (#1269)",
+            primary_name,
+            retry_request.model,
+            retry_request.max_tokens.unwrap_or_default(),
+        );
+        push_tried(primary, &retry_request.model);
+
+        let retry = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                tracing::info!("Compaction cancelled before the primary re-ask (#1269)");
+                return Err(AgentError::Cancelled);
+            }
+            r = Self::compaction_attempt(primary, retry_request, attempt_deadline) => r,
+        };
+
+        match retry {
+            Ok(resp) if !Self::summariser_answer_is_retryable(&resp) => {
+                tracing::info!(
+                    "Compaction: primary '{}' produced a usable summariser document on the \
+                     re-ask (#1269)",
+                    primary_name
+                );
+                if !tried.is_empty() {
+                    tracing::info!(
+                        target: "compaction_event",
+                        summariser_models_tried = %tried.join(", "),
+                        "compaction summariser models tried"
+                    );
+                }
+                return Ok(resp);
+            }
+            Ok(resp) => {
+                if let Some(n) = notifier {
+                    n.step(CompactionStep::AttemptFailed {
+                        provider: primary_name.clone(),
+                        reason: "empty or cut summariser document on the re-ask".to_string(),
+                    });
+                }
+                last_retryable = resp;
+            }
+            Err(e) if provider_error::should_try_next_provider(&e) => {
+                if let Some(n) = notifier {
+                    n.step(CompactionStep::AttemptFailed {
+                        provider: primary_name.clone(),
+                        reason: provider_error::short_error_reason(&e),
+                    });
+                }
+            }
+            Err(e) => {
+                if let Some(n) = notifier {
+                    n.step(CompactionStep::Failed {
+                        detail: format!(
+                            "'{primary_name}': {}",
+                            provider_error::short_error_reason(&e)
+                        ),
+                    });
+                }
+                return Err(AgentError::Provider(e));
+            }
+        }
+
+        tracing::warn!(
+            "compute_compaction_summary: the primary is still without a usable document \
+             after the re-ask — walking the fallback chain (#778/#994/#1007)"
+        );
 
         for fallback in fallbacks {
             if fallback.name() == primary_name {
@@ -2396,9 +2515,74 @@ impl AgentService {
                 Err(e) if provider_error::should_try_next_provider(&e) => {
                     if let Some(n) = notifier {
                         n.step(CompactionStep::AttemptFailed {
-                            provider: fb_name,
+                            provider: fb_name.clone(),
                             reason: provider_error::short_error_reason(&e),
                         });
+                    }
+                    // #1269: a billing refusal that names an affordable size
+                    // is an instruction, not a dead end — the SAME provider
+                    // will answer at the size it named. Re-asking it there
+                    // buys a document now instead of a truncated-summary
+                    // marker later, for one request. The size comes out of
+                    // the error body; a refusal that names none falls through
+                    // to the next provider exactly as before.
+                    let Some(affordable) = provider_error::affordable_output_tokens(&e) else {
+                        continue;
+                    };
+                    let affordable_request =
+                        substitute_request(fallback.as_ref(), &request).with_max_tokens(affordable);
+                    tracing::info!(
+                        "Compaction: fallback '{}' refused the allowance and named {} — \
+                         re-asking it at that size (#1269)",
+                        fb_name,
+                        affordable
+                    );
+                    let sized = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            tracing::info!("Compaction cancelled before the affordable-size re-ask");
+                            return Err(AgentError::Cancelled);
+                        }
+                        r = Self::compaction_attempt(fallback, affordable_request, attempt_deadline) => r,
+                    };
+                    match sized {
+                        Ok(resp) if !Self::summariser_answer_is_retryable(&resp) => {
+                            tracing::info!(
+                                "Compaction: fallback '{}' produced a usable summariser \
+                                 document at {} tokens (#1269)",
+                                fb_name,
+                                affordable
+                            );
+                            if !tried.is_empty() {
+                                tracing::info!(
+                                    target: "compaction_event",
+                                    summariser_models_tried = %tried.join(", "),
+                                    "compaction summariser models tried"
+                                );
+                            }
+                            return Ok(resp);
+                        }
+                        Ok(resp) => last_retryable = resp,
+                        Err(e) if provider_error::should_try_next_provider(&e) => {
+                            if let Some(n) = notifier {
+                                n.step(CompactionStep::AttemptFailed {
+                                    provider: fb_name,
+                                    reason: provider_error::short_error_reason(&e),
+                                });
+                            }
+                        }
+                        Err(e) => {
+                            if let Some(n) = notifier {
+                                n.step(CompactionStep::Failed {
+                                    detail: format!(
+                                        "'{}': {}",
+                                        fb_name,
+                                        provider_error::short_error_reason(&e)
+                                    ),
+                                });
+                            }
+                            return Err(AgentError::Provider(e));
+                        }
                     }
                 }
                 Err(e) => {
@@ -3069,6 +3253,11 @@ impl AgentService {
             request,
             &cancel,
             attempt_deadline,
+            // #1269: the re-ask is aimed at the DOCUMENT budget, not the
+            // reasoning-inclusive request allowance the first attempt carried.
+            // Passing the same allowance again is what let a reasoning model
+            // spend the re-ask exactly as it spent the first ask.
+            document_budget,
             notifier.as_ref(),
             Some(&mut summariser_models_tried),
         )
