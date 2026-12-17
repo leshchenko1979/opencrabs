@@ -1756,7 +1756,17 @@ impl AgentService {
             superseded.abort();
         }
 
-        let provider = self.provider_for_session(session_id);
+        // #1269: this is a summariser path like the manual and background
+        // ones, so it resolves the pin the same way. Without it a session
+        // running `auto` sent the request to the gateway's router, which picks
+        // the model AFTER the request is built — so the per-family
+        // off-spelling in `reasoning_disable::wire_for_disabled` was chosen
+        // for "auto", matched no family, and fell through to the generic pair
+        // gateways ignore (measured: `provider="llm-gateway" model="auto"` on
+        // every sync attempt on a profile that HAS the pin set).
+        let (provider, summariser_model) = self
+            .compaction_summariser_for_session(session_id, model_name)
+            .await;
         let cancel = cancel_token.cloned().unwrap_or_default();
 
         // #138 part 2: the inventory stamp lists the UNION (active ∪ seen).
@@ -1793,7 +1803,7 @@ impl AgentService {
             &context.messages,
             remove_tokens,
             max_input,
-            model_name,
+            &summariser_model,
         );
         if count == 0 {
             return Err(AgentError::Internal(format!(
@@ -1805,6 +1815,19 @@ impl AgentService {
             )));
         }
 
+        // #1269: the request's allowance is derived from the chunk's OWN
+        // input, the way the background spawn derives it from the span it
+        // summarises — not the flat document-budget-plus-headroom constant.
+        // The chunk is what the request pays for, and a chunk smaller than
+        // the full budget must not borrow the full budget's allowance.
+        let chunk_input_tokens =
+            super::compaction::head_chunk_tokens(&context.messages, count, &summariser_model);
+        let scope = CompactionScope::FullWindow;
+        let max_output_tokens = super::request_budget::compaction_summary_request_allowance_for(
+            scope,
+            chunk_input_tokens,
+        );
+
         // The snapshot is the chunk and ONLY the chunk. The budget fields stay
         // the real window's: `remaining_budget` in the prompt describes what
         // the request has left, not what the chunk happens to weigh.
@@ -1813,13 +1836,13 @@ impl AgentService {
             provider,
             self.fallback_chain_snapshot(),
             session_id,
-            CompactionScope::FullWindow,
+            scope,
             snapshot,
             context.token_count,
             context.max_tokens,
             context.context_usage_pct(),
-            model_name.to_string(),
-            super::request_budget::compaction_summary_request_allowance(),
+            summariser_model,
+            max_output_tokens,
             self.get_working_directory_for_session(session_id),
             self.auto_approve_tools,
             cancel,

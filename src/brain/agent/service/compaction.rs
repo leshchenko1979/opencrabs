@@ -721,6 +721,40 @@ pub(crate) fn plan_head_chunk(
     max_input_tokens: usize,
     model: &str,
 ) -> usize {
+    let count = plan_head_chunk_count(messages, remove_tokens, max_input_tokens, model);
+    if count == 0 || messages.len().saturating_sub(count) < MIN_TAIL_MESSAGES {
+        return 0;
+    }
+    let chunk_tokens = head_chunk_tokens(messages, count, model);
+    if chunk_tokens < COMPACTION_MIN_INPUT_TOKENS {
+        return 0;
+    }
+    count
+}
+
+/// Tokens the head chunk of `count` messages weighs at `model` (#1063, #1269).
+///
+/// One arithmetic home for both sides: `plan_head_chunk` sizes the chunk with
+/// it, and `compact_head_chunk` derives the request's allowance from it. Two
+/// copies of this sum are how a planner and a request come to disagree about
+/// the same span.
+pub(crate) fn head_chunk_tokens(
+    messages: &[crate::brain::provider::Message],
+    count: usize,
+    model: &str,
+) -> usize {
+    messages[..count.min(messages.len())]
+        .iter()
+        .map(|m| AgentContext::estimate_tokens_static_for(m, model))
+        .sum()
+}
+
+fn plan_head_chunk_count(
+    messages: &[crate::brain::provider::Message],
+    remove_tokens: usize,
+    max_input_tokens: usize,
+    model: &str,
+) -> usize {
     let mut count = 0;
     let mut acc = 0usize;
     for m in messages {
@@ -739,16 +773,6 @@ pub(crate) fn plan_head_chunk(
         && AgentContext::is_orphaned_tool_result_msg(&messages[count])
     {
         count -= 1;
-    }
-    if count == 0 || messages.len().saturating_sub(count) < MIN_TAIL_MESSAGES {
-        return 0;
-    }
-    let chunk_tokens: usize = messages[..count]
-        .iter()
-        .map(|m| AgentContext::estimate_tokens_static_for(m, model))
-        .sum();
-    if chunk_tokens < COMPACTION_MIN_INPUT_TOKENS {
-        return 0;
     }
     count
 }

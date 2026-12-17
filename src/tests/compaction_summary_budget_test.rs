@@ -1179,3 +1179,42 @@ fn a_cut_document_surfaces_the_truncation_warn_and_keeps_its_fence() {
         "the head-protected fence must survive both the cut and the trim:\n{out}"
     );
 }
+/// #1269 defect 4: the head-cut summariser resolves the compaction pin.
+///
+/// `compact_head_chunk` read `provider_for_session` and issued the request
+/// with the caller's session model, so a session running `auto` sent the
+/// summariser through the gateway's router: the model is chosen AFTER the
+/// request is built, the per-family off-spelling in
+/// `reasoning_disable::wire_for_disabled` was resolved for `"auto"`, matched
+/// no family, and every sync attempt went out on a profile that HAS the pin
+/// set as `provider="llm-gateway" model="auto"`. The manual and background
+/// paths already call `compaction_summariser_for_session`.
+#[test]
+fn the_head_cut_resolves_the_summariser_pin_and_a_scoped_allowance() {
+    let src = include_str!("../brain/agent/service/context.rs");
+    let start = src
+        .find("pub(super) async fn compact_head_chunk(")
+        .expect("compact_head_chunk must exist (#996)");
+    let rest = &src[start..];
+    let end = rest
+        .find("\n    }\n")
+        .expect("compact_head_chunk must have a body");
+    let body = &rest[..end];
+
+    assert!(
+        body.contains("compaction_summariser_for_session("),
+        "the head-cut path must resolve the compaction summariser pin (#1269)"
+    );
+    assert!(
+        !body.contains("provider_for_session("),
+        "the head-cut path must not take the session provider unpinned (#1269)"
+    );
+    assert!(
+        body.contains("compaction_summary_request_allowance_for("),
+        "the head-cut request allowance must be derived from the chunk's own input (#1269)"
+    );
+    assert!(
+        !body.contains("compaction_summary_request_allowance()"),
+        "the flat document-budget-plus-headroom constant is the wrong number for a chunk (#1269)"
+    );
+}
