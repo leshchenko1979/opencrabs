@@ -2,6 +2,11 @@
 //! (ours arrived as "Unknown client", because reqwest sends none by default)
 //! and a stable `X-Opencode-Session`, warning that requests without it may be
 //! rejected. The same anonymity applied to every other gateway we talk to.
+//!
+//! InferHub and our own gateway resolve a conversation by an `X-Session-Id`
+//! header first; without it they fall back to a hash of the system prompt and
+//! first message, which collapses distinct conversations onto one
+//! provider-side slot (#1268).
 
 use crate::brain::provider::identity::{Vendor, headers_for, user_agent};
 use uuid::Uuid;
@@ -11,6 +16,8 @@ const ZAI: &str = "https://api.z.ai/api/coding/paas/v4";
 const MODELSCOPE: &str = "https://api-inference.modelscope.ai/v1";
 const KIMI: &str = "https://api.kimi.com/coding/v1";
 const DEEPSEEK: &str = "https://api.deepseek.com";
+const INFERHUB: &str = "https://api.inferhub.dev/v1";
+const GATEWAY: &str = "https://llm.l1979.ru/v1";
 
 fn get<'a>(h: &'a [(String, String)], name: &str) -> Option<&'a str> {
     h.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
@@ -25,6 +32,8 @@ fn each_gateway_resolves_from_its_host() {
     assert_eq!(Vendor::from_base_url(MODELSCOPE), Some(Vendor::ModelScope));
     assert_eq!(Vendor::from_base_url(KIMI), Some(Vendor::Kimi));
     assert_eq!(Vendor::from_base_url(DEEPSEEK), Some(Vendor::DeepSeek));
+    assert_eq!(Vendor::from_base_url(INFERHUB), Some(Vendor::InferHub));
+    assert_eq!(Vendor::from_base_url(GATEWAY), Some(Vendor::Gateway));
 }
 
 /// The documented ModelScope endpoint is `.cn`; this deployment is configured
@@ -80,6 +89,8 @@ fn look_alike_hosts_never_match() {
         "https://deepseek.com.evil.example/v1",
         "https://openrouter.ai/api/v1",
         "http://localhost:8888/v1",
+        "https://api.inferhub.dev.evil.example/v1",
+        "https://notl1979.ru/v1",
     ] {
         assert_eq!(Vendor::from_base_url(url), None, "should not match: {url}");
     }
@@ -102,7 +113,7 @@ fn a_deepseek_model_on_another_host_gets_no_deepseek_identity() {
 #[test]
 fn every_identified_gateway_gets_a_user_agent() {
     assert!(user_agent().starts_with("OpenCrabs/"));
-    for url in [ZEN, ZAI, MODELSCOPE, KIMI, DEEPSEEK] {
+    for url in [ZEN, ZAI, MODELSCOPE, KIMI, DEEPSEEK, INFERHUB, GATEWAY] {
         assert_eq!(
             get(&headers_for(url, Some(Uuid::new_v4())), "User-Agent"),
             Some(user_agent().as_str()),
@@ -178,13 +189,72 @@ fn a_sessionless_call_still_sends_a_stable_well_formed_id() {
     );
 }
 
+/// InferHub and our own gateway resolve a conversation by `X-Session-Id`
+/// first; without the header they fall back to a hash of the system prompt
+/// and first message, which collapses distinct conversations onto one
+/// provider-side slot (#1268).
+#[test]
+fn inferhub_and_the_gateway_carry_x_session_id() {
+    for url in [INFERHUB, GATEWAY] {
+        let session = Uuid::new_v4();
+        let h = headers_for(url, Some(session));
+        assert_eq!(
+            get(&h, "X-Session-Id"),
+            Some(session.to_string().as_str()),
+            "{url} must receive the conversation's session id"
+        );
+        assert!(
+            get(&h, "X-Opencode-Session").is_none(),
+            "{url} is not OpenCode and must not get its header"
+        );
+    }
+}
+
+/// A sessionless call still sends a well-formed `X-Session-Id`, not an empty
+/// value, and stays in one bucket across the process.
+#[test]
+fn a_sessionless_inferhub_call_still_sends_a_well_formed_session_id() {
+    for url in [INFERHUB, GATEWAY] {
+        let first = headers_for(url, None);
+        let id = get(&first, "X-Session-Id").expect("X-Session-Id must always be present");
+        assert!(!id.is_empty(), "X-Session-Id must not be empty for {url}");
+        assert!(
+            Uuid::parse_str(id).is_ok(),
+            "fallback id must be well formed for {url}: {id}"
+        );
+        assert_eq!(
+            id,
+            get(&headers_for(url, None), "X-Session-Id").unwrap(),
+            "the per-process fallback must be stable for {url}"
+        );
+    }
+}
+
+/// Negative control: an unrelated host gets no `X-Session-Id` — and no
+/// identity headers at all, since identity is per-vendor and not a default.
+#[test]
+fn an_unrelated_host_gets_no_x_session_id() {
+    for url in [
+        "https://api.openai.com/v1",
+        "https://openrouter.ai/api/v1",
+        "https://inference.hetzner.com/api/v1",
+    ] {
+        let h = headers_for(url, Some(Uuid::new_v4()));
+        assert!(
+            get(&h, "X-Session-Id").is_none(),
+            "{url} must not get X-Session-Id"
+        );
+        assert!(h.is_empty(), "unexpected headers for {url}: {h:?}");
+    }
+}
+
 // ── wire safety ──────────────────────────────────────────────────────
 
 /// A malformed name or value is dropped at the header builder, which would
 /// silently ship a request without the identity the gateway requires.
 #[test]
 fn every_emitted_header_is_valid_on_the_wire() {
-    for url in [ZEN, ZAI, MODELSCOPE, KIMI, DEEPSEEK] {
+    for url in [ZEN, ZAI, MODELSCOPE, KIMI, DEEPSEEK, INFERHUB, GATEWAY] {
         for (k, v) in headers_for(url, Some(Uuid::new_v4())) {
             assert!(
                 k.parse::<reqwest::header::HeaderName>().is_ok(),

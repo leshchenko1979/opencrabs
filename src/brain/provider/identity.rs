@@ -12,6 +12,12 @@
 //! Kimi/Moonshot (#1333) and DeepSeek (#1334), which users reach through a
 //! custom endpoint since it has no first-class provider.
 //!
+//! InferHub (`inferhub.dev`) and our own gateway (`l1979.ru`) resolve a
+//! conversation by request header first, then body/metadata, then a hash of
+//! the system prompt and first user message — that last fallback collapses
+//! distinct conversations onto one provider-side session slot, so both hosts
+//! get `X-Session-Id` (#1268).
+//!
 //! ## Why this is per-vendor and not a default on the client
 //!
 //! A gateway fingerprints the header set it receives. [`super::qwen`]
@@ -26,6 +32,9 @@ use uuid::Uuid;
 
 /// OpenCode Zen's per-conversation header.
 const OPENCODE_SESSION_HEADER: &str = "X-Opencode-Session";
+
+/// The session header InferHub and our gateway resolve a conversation by.
+const SESSION_ID_HEADER: &str = "X-Session-Id";
 
 /// The `User-Agent` OpenCrabs identifies itself with, e.g. `OpenCrabs/0.3.83`.
 /// The version comes from the crate so a release never has to remember to bump
@@ -51,6 +60,10 @@ pub enum Vendor {
     Kimi,
     /// #1334.
     DeepSeek,
+    /// InferHub resolves a conversation by `X-Session-Id` (#1268).
+    InferHub,
+    /// Our own gateway, same session contract as InferHub (#1268).
+    Gateway,
 }
 
 /// The host of `base_url`, lowercased, with any scheme, userinfo, port and
@@ -104,6 +117,15 @@ impl Vendor {
         if is_host(&host, "deepseek.com") {
             return Some(Self::DeepSeek);
         }
+        // Both are our own endpoints (InferHub, and the gateway in front of
+        // it), not upstream providers: each resolves the conversation from
+        // `X-Session-Id` (#1268).
+        if is_host(&host, "inferhub.dev") {
+            return Some(Self::InferHub);
+        }
+        if is_host(&host, "l1979.ru") {
+            return Some(Self::Gateway);
+        }
         None
     }
 }
@@ -153,6 +175,17 @@ pub fn headers_for(base_url: &str, session: Option<Uuid>) -> Vec<(String, String
         // the right default for a surface whose logs and errors are read in
         // English; there is no locale setting to derive it from.
         Vendor::Zai => headers.push(("Accept-Language".to_string(), "en-US,en".to_string())),
+        // InferHub and our gateway resolve a conversation by `X-Session-Id`
+        // first; without it they fall back to a hash of the system prompt and
+        // first message, which collapses distinct conversations onto one
+        // provider-side slot (#1268). Same per-process fallback as OpenCode:
+        // a stable well-formed id when the call predates any conversation.
+        Vendor::InferHub | Vendor::Gateway => {
+            let session = session
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| process_session_id().to_string());
+            headers.push((SESSION_ID_HEADER.to_string(), session));
+        }
         // These three document only Authorization and Content-Type. The
         // User-Agent above is the whole contract.
         Vendor::ModelScope | Vendor::Kimi | Vendor::DeepSeek => {}
