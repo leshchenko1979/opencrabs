@@ -132,6 +132,14 @@ env:
   RUST_BACKTRACE: 1
   CARGO_INCREMENTAL: 0
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  # THE FORGE RELEASE IS DELIBERATELY UNPINNED (owner order 2026-12-17:
+  # "Better unpin forge"). install.sh's `latest` is what runs, and both
+  # correctness guards are structural instead of a hardcoded tag:
+  #   * `forge doctor` is the install-time gate — a plugin that does not match
+  #     the active rustc exits 1 HERE, so a bad release cannot slip in quietly.
+  #   * the store-cache key embeds the INSTALLED version, read from
+  #     `forge --version` at runtime (step id `forge`), so a new release starts
+  #     a new cache lineage and never restores units from another forge build.
   # THE PIN, MADE AUTHORITATIVE. Every job installs an explicit version via
   # `dtolnay/rust-toolchain@master` + `toolchain:`, and that action ends with
   # `rustup default <ver>` — which the tree's `rust-toolchain.toml`
@@ -282,16 +290,23 @@ jobs:
           shared-key: ci-target
 
       - name: Install Forge (codegen backend)
-        # `forge doctor` is the install-time gate: it exits 1 when the plugin
-        # does not match the active rustc, so a mismatched install dies HERE
-        # instead of silently compiling everything with LLVM.
+        id: forge
+        # UNPINNED on purpose — install.sh's `latest`. `forge doctor` is the
+        # install-time gate: it exits 1 when the plugin does not match the
+        # active rustc, so a mismatched release dies HERE instead of silently
+        # compiling everything with LLVM. The installed version is exported for
+        # the store-cache key so a new release starts a new lineage.
         run: |
           set -o pipefail
-          curl -fsSL https://raw.githubusercontent.com/0xtlt/forge/main/install.sh | sh
+          curl -fsSL https://raw.githubusercontent.com/0xtlt/forge/main/install.sh | sh -s --
           echo "$HOME/.forge/bin" >> "$GITHUB_PATH"
           export PATH="$HOME/.forge/bin:$PATH"
           forge --version
           forge doctor
+          ver="$(forge --version | awk '{print $2}')"
+          test -n "$ver"
+          echo "v=$ver" >> "$GITHUB_OUTPUT"
+          echo "forge version under test: $ver"
 
           # CMake poison purge (2026-12-09, factory#342). rust-cache restores
           # target/, and *-sys crates that build C code through CMake persist
@@ -309,6 +324,42 @@ jobs:
           # crate (~40 s); everything else in target/ stays warm.
           find target -type d -name CMakeFiles -prune -exec rm -rf {} + 2>/dev/null || true
           find target -type f -name CMakeCache.txt -delete 2>/dev/null || true
+      # ---- Forge STORE cache (owner order 2026-12-17) -------------------
+      # `Swatinem/rust-cache` above caches `target/`; it CANNOT cache forge's
+      # content-addressed store, which is where a Forge build's real win lives
+      # (forge docs/ci.md: a store hit "skips rustc entirely" and clones the
+      # outputs into target/). Both are cached, separately and for different
+      # reasons: target/ keeps a plain-cargo path warm, the store stops Forge
+      # recompiling units it has already compiled.
+      #
+      # Restore runs on EVERY run; SAVE runs only from trusted runs. Split on
+      # purpose (docs/ci.md § Restore everywhere, save from main only): a single
+      # `actions/cache` step saves from the run that used it, so a later run
+      # would restore a store that untrusted code wrote. BLAKE3 detects
+      # corruption, not forgery.
+      #
+      # KEY: one immutable key per saving run (run_id + run_attempt) — a saved
+      # key is never overwritten, so without the run id the store would freeze
+      # at its first save. The `restore-keys` prefixes are what hit on a normal
+      # run: closest older store, missing only units whose inputs changed.
+      #   installed forge version  another release's store holds units we
+      #                   never reuse (read from `forge --version`, not a pin)
+      #   runner.os/arch  compiled outputs are platform-specific
+      #   rust-toolchain.toml  the plugin matches an exact rustc
+      #   Cargo.lock  dependency changes invalidate what matters
+      # FAIL-OPEN: continue-on-error, because a cache outage must never redden
+      # a gate. A miss costs compile time, not correctness.
+      - name: Restore the Forge store
+        id: forge-store
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.forge/store
+          key: forge-store-${{ steps.forge.outputs.v }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            forge-store-${{ steps.forge.outputs.v }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
+            forge-store-${{ steps.forge.outputs.v }}-${{ runner.os }}-${{ runner.arch }}-
+
 
       - name: "Control: prove the Forge backend actually engages"
         # THE POSITIVE CONTROL, and it is load-bearing. A green `forge build`
@@ -421,6 +472,19 @@ jobs:
           # mold + Forge's DEFAULT whole-program LTO is the ONE known-broken
           # cell (duplicate strong symbols). LTO off, mold stays the linker.
           FORGE_LTO: "0"
+          # LOUD, NOT SILENT (owner order 2026-12-17). Without this, a crate
+          # forge cannot compile is handed to LLVM with a one-line
+          # `forge: warning:` and the build still exits 0 — a green run that
+          # measured LLVM while claiming Forge. With it, every such case except
+          # build scripts and proc-macros becomes a `forge: error:` and the
+          # build FAILS (exit 101) instead of recording a false green.
+          # MEASURED BEFORE ENABLING: consecutive green carrier builds report
+          # `FORGE_FALLBACKS: 0` (run 50132810933 and its predecessors), so the
+          # flag costs zero reds on the current tree. Keep the warning COUNT
+          # below regardless: build scripts and proc-macros under
+          # --no-host-macros still use LLVM by design and stay warnings even
+          # with the flag on, so the count is the honest per-build accounting.
+          FORGE_NO_LLVM_FALLBACK: "1"
           # Must match Forge's prebuilt plugin (1.100.1); see the file header.
           RUSTUP_TOOLCHAIN: "1.100.1"
           # Compile-time identity (#865) — NOT set here. A step-level `env:`
@@ -481,6 +545,9 @@ jobs:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
           FORGE_LTO: "0"
+          # Same loud-fallback contract as the build step: a test binary
+          # compiled by LLVM is not a Forge verdict either.
+          FORGE_NO_LLVM_FALLBACK: "1"
           RUSTUP_TOOLCHAIN: "1.100.1"
           FEATURES: ${{ inputs.features }}
         run: |
@@ -517,6 +584,10 @@ jobs:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
           FORGE_LTO: "0"
+          # Doc tests count for --no-llvm-fallback too (docs/cli.md): a doctest
+          # whose rustdocflags select another backend fails loudly rather than
+          # measuring LLVM.
+          FORGE_NO_LLVM_FALLBACK: "1"
           RUSTUP_TOOLCHAIN: "1.100.1"
           FEATURES: ${{ inputs.features }}
         run: |
@@ -606,6 +677,24 @@ jobs:
             target/ci/opencrabs
             build-flags.txt
           if-no-files-found: error
+      # SAVE half of the Forge store cache. Same trust policy as `Cache cargo`
+      # above (main + PR is this repo's existing convention; a feature-branch
+      # push writes nothing). `forge store gc --max-size 2G` trims BEFORE the
+      # save so the uploaded entry is bounded — otherwise a long lineage grows
+      # past the repo's shared 10 GB ceiling and evicts the cargo entries.
+      - name: Trim the Forge store
+        continue-on-error: true
+        if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'pull_request' }}
+        run: ~/.forge/bin/forge store gc --max-size 2G
+
+      - name: Save the Forge store
+        continue-on-error: true
+        if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'pull_request' }}
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.forge/store
+          key: ${{ steps.forge-store.outputs.cache-primary-key }}
+
 
   # --------------------------------------------------------------- PR gates --
   # The gate body, moved here from gate.yml. `mode: gate` runs this
@@ -1538,16 +1627,23 @@ jobs:
           echo "ptrace_scope=$(cat /proc/sys/kernel/yama/ptrace_scope 2>/dev/null || echo unknown)"
 
       - name: Install Forge (codegen backend)
-        # `forge doctor` is the install-time gate: it exits 1 when the plugin
-        # does not match the active rustc, so a mismatched install dies HERE
-        # instead of silently compiling everything with LLVM.
+        id: forge
+        # UNPINNED on purpose — install.sh's `latest`. `forge doctor` is the
+        # install-time gate: it exits 1 when the plugin does not match the
+        # active rustc, so a mismatched release dies HERE instead of silently
+        # compiling everything with LLVM. The installed version is exported for
+        # the store-cache key so a new release starts a new lineage.
         run: |
           set -o pipefail
-          curl -fsSL https://raw.githubusercontent.com/0xtlt/forge/main/install.sh | sh
+          curl -fsSL https://raw.githubusercontent.com/0xtlt/forge/main/install.sh | sh -s --
           echo "$HOME/.forge/bin" >> "$GITHUB_PATH"
           export PATH="$HOME/.forge/bin:$PATH"
           forge --version
           forge doctor
+          ver="$(forge --version | awk '{print $2}')"
+          test -n "$ver"
+          echo "v=$ver" >> "$GITHUB_OUTPUT"
+          echo "forge version under test: $ver"
 
           # CMake poison purge (2026-12-09, factory#342) — same as the carrier
           # job's step: restore brings back CMake CONFIGURE state whose
@@ -1689,6 +1785,9 @@ jobs:
           # Forge: LTO off (mold + default LTO is the one broken cell) and the
           # toolchain the prebuilt plugin links against.
           FORGE_LTO: "0"
+          # THE VERDICT ITSELF must be Forge's — a test binary compiled by LLVM
+          # makes this leg a green that measured the fallback.
+          FORGE_NO_LLVM_FALLBACK: "1"
           RUSTUP_TOOLCHAIN: "1.100.1"
           STALLWATCH_SECS: "480"
           STALLWATCH_PROGRESS_SECS: "780"
@@ -2103,6 +2202,7 @@ jobs:
           CARGO_PROFILE_CI_STRIP: "false"
           CARGO_BUILD_JOBS: "3"
           FORGE_LTO: "0"
+          FORGE_NO_LLVM_FALLBACK: "1"
           RUSTUP_TOOLCHAIN: "1.100.1"
         run: |
           set -o pipefail
