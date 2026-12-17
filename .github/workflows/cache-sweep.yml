@@ -1,4 +1,4 @@
-name: Cache sweep
+name: Cache sweep (stale branches)
 
 # WHY THIS EXISTS (2026-12-09, factory#341).
 #

@@ -1,4 +1,4 @@
-name: PR-lane gates
+name: Gate (PR commit)
 
 # Thin caller of ci-lane-impl.yml with `mode: gate`. The gate body — cargo
 # flags, steps, caps — lives there; do not fork it here, or the flags every

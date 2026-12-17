@@ -1,4 +1,4 @@
-name: Quick Linux Build
+name: Ship binary (Linux amd64)
 
 # The carrier: builds the shippable Linux amd64 binary. The feature set is the
 # `default:` below — the single source of truth for what we ship, not any doc.

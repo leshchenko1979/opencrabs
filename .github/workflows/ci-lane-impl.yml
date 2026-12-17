@@ -1,4 +1,4 @@
-name: CI lane impl
+name: CI lane (shared build+gate body)
 
 # The SINGLE `workflow_call` body behind both carrier lanes. Called by
 # quick-build-linux.yml (`mode: build`) and pr-checks.yml (`mode: gate`).
@@ -1379,7 +1379,7 @@ jobs:
   # whole gate 2026-11-21; this job must not reintroduce it.
   pr-gates-nextest:
     if: ${{ inputs.mode == 'gate' && !inputs.fix && !inputs.lockregen && !inputs.lockupdate && !inputs.fast }}
-    name: PR-lane nextest (blocking verdict)
+    name: Rust tests (blocking verdict)
     runs-on: ubuntu-latest
     # 60, NOT 45 (2026-11-20). The two step ceilings alone are 40 (nextest) +
     # 15 (doctests) = 55, before ~2 min of setup and the envelope probes. A 45
