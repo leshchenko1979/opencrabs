@@ -45,7 +45,7 @@ name: CI lane impl
 #
 # TOOLCHAIN DECISION (implementation step 4): the Rust install step is resolved
 # ONCE here for both families, in the `dtolnay/rust-toolchain@master` form with
-# an explicit `toolchain: 1.100.0` — NOT `@stable`, and not a bare
+# an explicit `toolchain: 1.100.1` — NOT `@stable`, and not a bare
 # `rust-toolchain.toml` read. Why: `@stable` always resolves the latest stable
 # and would IGNORE a future version pin added to the tree, so a pin could never
 # take effect; the `@master` + explicit `toolchain:` form is what pr-checks.yml
@@ -57,13 +57,19 @@ name: CI lane impl
 # `components:` line is kept as a known wart (the download is small beside the
 # build) rather than changed in the same commit that re-sizes the cache keys.
 #
-# PINNED 2026-11-20 (owner order): `stable` -> `1.100.0` at all three install
-# sites. The local sanctioned `rustfmt` is pinned to Rust 1.100.0 / commit
-# `0ef1bc3860` (owner order 2026-11-19), and `editor.md §Box law` states that
-# local and CI formatting "agree byte-for-byte" — which held only while
-# `stable` happened to resolve to 1.100.0. A floating `stable` silently
-# falsifies that the day a new release lands, turning a local `oc-fmt --check`
-# clean into a false clean against the gate. Advancing this pin means bumping
+# PINNED: 1.100.1 EVERYWHERE (re-pinned 2026-12-17; the prior pin, held since
+# 2026-11-20, was the previous patch release). Two reasons, and they are why
+# ONE pin now covers every job:
+# (a) Forge's prebuilt plugin links against one exact rustc build, and a
+# mismatch does NOT fail: it prints `forge: warning:` and silently compiles
+# with LLVM, so a green run would measure LLVM while claiming Forge. (b)
+# `lint` runs rustfmt, whose output is release-specific and must match the
+# box's `/opt/rustfmt-1.100.1` byte-for-byte — the two releases emit
+# IDENTICAL output on this tree (measured over all 2015 .rs files), so the
+# lint job needs NO override of its own and carries none. The tree's
+# `rust-toolchain.toml` says `channel = "stable"` and would override a bare
+# `rustup default`, which is why the pin rides `RUSTUP_TOOLCHAIN` (see `env:`
+# below) rather than the install step alone. Advancing this pin means bumping
 # BOTH this file and the `/opt/rustfmt-*` install in the same change.
 # COST, stated because it is real: the pin moves the `Swatinem/rust-cache` key,
 # so the first run after it is a COLD build — the exact condition behind the
@@ -187,26 +193,32 @@ env:
   RUST_BACKTRACE: 1
   CARGO_INCREMENTAL: 0
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-  # THE PIN, MADE AUTHORITATIVE (2026-11-20). Every job below installs 1.100.0
-  # via `dtolnay/rust-toolchain@master` + `toolchain: 1.100.0`, and that action
-  # finishes with `rustup default 1.100.0` -- which the tree's
+  # THE PIN, MADE AUTHORITATIVE. Every job below installs 1.100.1
+  # via `dtolnay/rust-toolchain@master` + `toolchain: 1.100.1`, and that action
+  # finishes with `rustup default 1.100.1` -- which the tree's
   # `rust-toolchain.toml` (`channel = "stable"`) then OVERRIDES. CI's own log
   # says it verbatim (run 44779316077):
   #   "info: note that the toolchain 'stable-x86_64-unknown-linux-gnu' is
   #    currently in use (overridden by
   #    '/home/runner/work/opencrabs/opencrabs/rust-toolchain.toml')"
-  # So 1.100.0 was installed and then ignored, and every gate compiled on
-  # whatever `stable` the runner image happened to ship -- precisely the drift
-  # the pin exists to stop, including rustfmt divergence from the box's pinned
-  # /opt/rustfmt-1.100.0 (byte-identical formatting is only guaranteed when
-  # both sides run the same release).
+  # So an install alone is ignored, and every gate would compile on whatever
+  # `stable` the runner image happened to ship -- precisely the drift the pin
+  # exists to stop, including rustfmt divergence from the box's pinned
+  # /opt/rustfmt-1.100.1 (byte-identical formatting is only guaranteed when
+  # both sides run the same release), and a Forge/rustc mismatch that prints
+  # `forge: warning:` and silently drops to LLVM.
   # rustup precedence is: +arg > RUSTUP_TOOLCHAIN > directory override >
   # rust-toolchain.toml > default. `RUSTUP_TOOLCHAIN` is therefore the ONLY
   # lever above the tree's own file, and it pins the fmt, clippy, build and
   # nextest jobs at once instead of patching four action invocations.
-  # Do NOT "fix" this by editing rust-toolchain.toml to 1.100.0: that file is
+  # Do NOT "fix" this by editing rust-toolchain.toml to 1.100.1: that file is
   # upstream's and the sync force-pushes over it.
-  RUSTUP_TOOLCHAIN: "1.100.0"
+  #
+  # 1.100.1 AT EVERY SITE (re-pinned 2026-12-17). ONE pin, no per-job override:
+  # the previous release and 1.100.1 emit byte-identical rustfmt output on this
+  # tree (measured over all 2015 .rs files), so the box pins
+  # /opt/rustfmt-1.100.1 and nothing a job could silently diverge from remains.
+  RUSTUP_TOOLCHAIN: "1.100.1"
 
 jobs:
   # ------------------------------------------------------------------ gates --
@@ -288,7 +300,7 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.100.0
+          toolchain: 1.100.1
           components: rustfmt, clippy
 
       - name: Cache cargo
@@ -430,10 +442,10 @@ jobs:
 
       # Toolchain resolved in ONE place — see the TOOLCHAIN DECISION note in the
       # file header. This is the form pr-checks.yml already used, unchanged.
-      - name: Install Rust (pinned 1.100.0, see TOOLCHAIN DECISION)
+      - name: Install Rust (pinned 1.100.1, see TOOLCHAIN DECISION)
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.100.0
+          toolchain: 1.100.1
           components: rustfmt, clippy
 
       - uses: swatinem/rust-cache@v2
@@ -938,10 +950,10 @@ jobs:
           echo "FEATURES=$SET" >> "$GITHUB_ENV"
           echo "feature set (quick-build-linux.yml @ $CARRIER_REF): $SET"
 
-      - name: Install Rust (pinned 1.100.0, see TOOLCHAIN DECISION)
+      - name: Install Rust (pinned 1.100.1, see TOOLCHAIN DECISION)
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.100.0
+          toolchain: 1.100.1
           # No `components:` here, unlike the linux-amd64 and lint jobs: this job
           # runs neither rustfmt nor clippy, so installing them is pure setup
           # cost. nextest and doctests need only the compiler.
