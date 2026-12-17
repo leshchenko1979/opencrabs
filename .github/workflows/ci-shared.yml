@@ -303,7 +303,7 @@ jobs:
           export PATH="$HOME/.forge/bin:$PATH"
           forge --version
           forge doctor
-          ver="$(forge --version | awk '{print $2}')"
+          ver="$(forge --version | head -1 | awk '{print $2}')"
           test -n "$ver"
           echo "v=$ver" >> "$GITHUB_OUTPUT"
           echo "forge version under test: $ver"
@@ -1640,7 +1640,7 @@ jobs:
           export PATH="$HOME/.forge/bin:$PATH"
           forge --version
           forge doctor
-          ver="$(forge --version | awk '{print $2}')"
+          ver="$(forge --version | head -1 | awk '{print $2}')"
           test -n "$ver"
           echo "v=$ver" >> "$GITHUB_OUTPUT"
           echo "forge version under test: $ver"
