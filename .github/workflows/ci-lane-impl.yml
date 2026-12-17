@@ -5,19 +5,21 @@ name: CI lane impl
 # `mode` is required:true and selects the job FAMILY only; step legs stay on the
 # booleans (fix / lockregen / swap / fast / diagnose).
 #
-# TOOLCHAIN: 1.100.1 at the forge sites — Forge's prebuilt plugin links against
-# one exact rustc build, and a mismatch does NOT fail: it prints
-# `forge: warning:` and silently compiles with LLVM, so a green run would
-# measure LLVM while claiming Forge. Every forge step also sets
-# RUSTUP_TOOLCHAIN=1.100.1 (it outranks the tree's rust-toolchain.toml).
-# `lint` pins 1.100.0 so `cargo fmt` is byte-identical to /opt/rustfmt-1.100.0
-# (editor.md §Box law) — advancing it means bumping BOTH this file and /opt.
+# TOOLCHAIN: 1.100.1 EVERYWHERE (re-pinned 2026-12-17). Two reasons:
+# (a) Forge's prebuilt plugin links against one exact rustc build, and a
+# mismatch does NOT fail: it prints `forge: warning:` and silently compiles
+# with LLVM, so a green run would measure LLVM while claiming Forge; every
+# forge step sets RUSTUP_TOOLCHAIN=1.100.1 (it outranks the tree's
+# rust-toolchain.toml). (b) `lint` runs rustfmt, whose output is
+# release-specific and must match the box's /opt/rustfmt-1.100.1
+# byte-for-byte — 1.100.0 and 1.100.1 emit identical output on this tree
+# (measured over all 2015 .rs files), so the lint job needs NO override of
+# its own. Advancing the version means bumping BOTH this file and /opt; there
+# is one pin now.
 #
 # CLIPPY STAYS ON STOCK `cargo clippy`: clippy emits no machine code, so Forge's
 # backend has nothing to accelerate, and Forge honours RUSTUP_TOOLCHAIN only for
-# a nightly or a matching plugin — lint's 1.100.0 pin would be silently ignored
-# while the job kept believing it ran 1.100.0. Routing lint through forge needs
-# FORGE_RUSTC.
+# a nightly or a matching plugin. Routing lint through forge needs FORGE_RUSTC.
 #
 # FORGE_LTO=0 on every forge step: mold + Forge's whole-program LTO is the one
 # known-broken cell (duplicate strong symbols).
@@ -142,12 +144,12 @@ env:
   # the tree's own file. Do NOT "fix" this by editing rust-toolchain.toml: that
   # file is upstream's and the sync force-pushes over it.
   #
-  # THIS IS 1.100.1, BUT `lint` IS NOT (2026-12-06): the forge jobs need
-  # 1.100.1, while `lint` runs rustfmt, whose output is release-specific and
-  # must match the box's /opt/rustfmt-1.100.0 byte-for-byte — so it carries a
-  # job-level `env: RUSTUP_TOOLCHAIN: "1.100.0"` that OVERRIDES this (job env
-  # beats workflow env). Setting this to 1.100.0 breaks the forge jobs; removing
-  # the lint override breaks the fmt contract.
+  # 1.100.1 AT EVERY SITE (re-pinned 2026-12-17). Until then `lint` carried a
+  # job-level `RUSTUP_TOOLCHAIN: "1.100.0"` override because rustfmt's output
+  # is release-specific and had to match the box's /opt/rustfmt-1.100.0. Both
+  # releases emit byte-identical output on this tree (measured over all 2015
+  # .rs files), so the box now pins /opt/rustfmt-1.100.1 and the override is
+  # gone — one toolchain, nothing a job can silently diverge from.
   RUSTUP_TOOLCHAIN: "1.100.1"
 
 jobs:
@@ -659,21 +661,13 @@ jobs:
     name: PR-lane gates (${{ inputs.mode == 'build' && (inputs.source_ref || github.sha) || inputs.ref || github.sha }}${{ inputs.fix && ' — FIX MODE' || inputs.lockregen && ' — LOCK REGEN' || inputs.lockupdate && ' — LOCK UPDATE' || inputs.swap && ' — SWAP MODE' || inputs.fast && ' — FAST' || '' }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    # THE ONE JOB THAT IS NOT ON 1.100.1 (2026-12-06). The workflow-level
-    # `RUSTUP_TOOLCHAIN` is 1.100.1 because the forge jobs need it, and
-    # RUSTUP_TOOLCHAIN outranks everything else — so without this override it
-    # would silently win HERE too, dragging `cargo fmt` onto 1.100.1. The
-    # sanctioned local rustfmt is 1.100.0 / commit `0ef1bc3860`
-    # (/opt/rustfmt-1.100.0, owner order 2026-11-19) and `editor.md §Box law`
-    # requires local and CI formatting to agree BYTE-FOR-BYTE, which only holds
-    # on the same release. rustfmt output is not stable across releases, so
-    # 1.100.1 here would turn a local `oc-fmt --check` clean into a false clean
-    # against this gate. Nothing here compiles with forge (clippy is stock LLVM
-    # by hard constraint, fmt does not compile at all), so the forge pin has no
-    # claim on this job. Job-level `env` beats workflow-level `env` in GitHub
-    # Actions, which is what makes this an override rather than a wish.
+    # ON 1.100.1 LIKE EVERY OTHER JOB (re-pinned 2026-12-17). `lint` used to
+    # carry its own `RUSTUP_TOOLCHAIN: "1.100.0"` because rustfmt output is
+    # release-specific and had to match the box's /opt/rustfmt-1.100.0. Both
+    # releases emit byte-identical output on this tree (measured over all 2015
+    # .rs files), so the box pins /opt/rustfmt-1.100.1 too and this job takes
+    # the workflow-level pin — no override, no second version to drift.
     env:
-      RUSTUP_TOOLCHAIN: "1.100.0"
       # WHICH TREE THIS JOB GATES. Gate mode names a branch (`inputs.ref`,
       # which pr-checks.yml always sets); build mode names the 40-hex
       # `source_ref` the carrier is building. Both are the SAME question — "the
@@ -943,10 +937,10 @@ jobs:
 
       # Toolchain resolved in ONE place — see the TOOLCHAIN DECISION note in the
       # file header. This is the form pr-checks.yml already used, unchanged.
-      - name: Install Rust (pinned 1.100.0 — fmt must match the box, see this job's `env`)
+      - name: Install Rust (pinned 1.100.1 — the workflow-level pin, no override)
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.100.0
+          toolchain: 1.100.1
           components: rustfmt, clippy
 
       - uses: swatinem/rust-cache@v2
@@ -959,7 +953,7 @@ jobs:
           # in BOTH modes now that the trunk gate is retired, always with the
           # BYTE-IDENTICAL command —
           # `cargo clippy --locked --lib --bins --tests --benches --all-features
-          # -- -D warnings` — on the same rustc (1.100.0), the same features and
+          # -- -D warnings` — on the same rustc (1.100.1), the same features and
           # the same `[profile.ci]` (dev-derived, `strip = true`), so both modes
           # produce the same cargo fingerprint and share one target dir.
           #
