@@ -303,7 +303,9 @@ jobs:
           export PATH="$HOME/.forge/bin:$PATH"
           forge --version
           forge doctor
-          ver="$(forge --version | head -1 | awk '{print $2}')"
+          # awk (not head) on purpose: head closes the pipe and forge dies of SIGPIPE,
+          # which `set -o pipefail` above turns into exit 141. awk reads to EOF.
+          ver="$(forge --version | awk 'NR==1{print $2}')"
           test -n "$ver"
           echo "v=$ver" >> "$GITHUB_OUTPUT"
           echo "forge version under test: $ver"
@@ -1640,7 +1642,9 @@ jobs:
           export PATH="$HOME/.forge/bin:$PATH"
           forge --version
           forge doctor
-          ver="$(forge --version | head -1 | awk '{print $2}')"
+          # awk (not head) on purpose: head closes the pipe and forge dies of SIGPIPE,
+          # which `set -o pipefail` above turns into exit 141. awk reads to EOF.
+          ver="$(forge --version | awk 'NR==1{print $2}')"
           test -n "$ver"
           echo "v=$ver" >> "$GITHUB_OUTPUT"
           echo "forge version under test: $ver"
