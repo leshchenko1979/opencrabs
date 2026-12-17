@@ -84,6 +84,15 @@ pub(crate) async fn collect_stream_with_timeout(
                 if final_usage.output_tokens > 0 {
                     usage.output_tokens = final_usage.output_tokens;
                 }
+                // #1269: the reasoning count is the other half of the same
+                // answer — a cut document's warning printed `reasoning 0` on
+                // streams whose `MessageDelta` reported 4 058 / 6 630. Dropping
+                // it here made the field structurally unreachable for the
+                // summariser: the retry and the #1933 warning both read a
+                // struct that never held a number.
+                if final_usage.reasoning_tokens > 0 {
+                    usage.reasoning_tokens = final_usage.reasoning_tokens;
+                }
             }
             StreamEvent::MessageStop => break,
             StreamEvent::Error { error } => return Err(ProviderError::StreamError(error)),
@@ -92,8 +101,18 @@ pub(crate) async fn collect_stream_with_timeout(
 
     Ok(LLMResponse {
         id,
-        model,
-        resolved_model: None,
+        model: model.clone(),
+        // #1269: the stream's `MessageStart` names the model the gateway
+        // actually served. Nothing downstream could tell which model answered
+        // without it — the retry has to aim its off-spelling at the ANSWERING
+        // model, not at the requested one (a gateway route returns the backend
+        // id while the request carried a combo name). Blank means "not
+        // reported", never `Some("")`.
+        resolved_model: if model.trim().is_empty() {
+            None
+        } else {
+            Some(model)
+        },
         content: vec![ContentBlock::Text { text }],
         stop_reason,
         usage,

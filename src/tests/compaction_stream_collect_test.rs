@@ -308,3 +308,74 @@ async fn a_cli_provider_keeps_the_non_streaming_request() {
     assert_eq!(complete_calls.load(Ordering::SeqCst), 1);
     assert_eq!(stream_calls.load(Ordering::SeqCst), 0);
 }
+
+// ── #1269 ──────────────────────────────────────────────────────────────────
+// The summariser's own numbers live on `MessageDelta.usage` and the stream's
+// served model is on `MessageStart`. Both were dropped on the way into the
+// `LLMResponse` the retry and the #1933 warning read: `reasoning_tokens` stayed
+// 0 (the warning printed `reasoning 0` on streams that reported 4 058 / 6 630)
+// and `resolved_model` was hard-coded `None`, so no downstream code could tell
+// which model had actually answered — which is what the retry has to aim at.
+
+#[tokio::test]
+async fn message_delta_reasoning_tokens_survive_into_the_response() {
+    let response = collect_stream(stream_of(vec![
+        Ok(start("r", "deepseek-v4.1-flash", 6100)),
+        Ok(text(0, "partial doc")),
+        Ok(StreamEvent::MessageDelta {
+            delta: MessageDelta {
+                stop_reason: Some(StopReason::MaxTokens),
+                stop_sequence: None,
+            },
+            usage: TokenUsage {
+                input_tokens: 6100,
+                output_tokens: 5_500,
+                reasoning_tokens: 4_058,
+                ..Default::default()
+            },
+        }),
+        Ok(StreamEvent::MessageStop),
+    ]))
+    .await
+    .expect("collects");
+
+    assert_eq!(
+        response.usage.reasoning_tokens, 4_058,
+        "#1269: the reasoning count the stream reported must reach the response"
+    );
+    assert_eq!(response.usage.output_tokens, 5_500);
+    assert_eq!(response.stop_reason, Some(StopReason::MaxTokens));
+}
+
+#[tokio::test]
+async fn the_streams_served_model_becomes_resolved_model() {
+    let response = collect_stream(stream_of(vec![
+        Ok(start("r", "claude-sonnet-4-5", 0)),
+        Ok(text(0, "doc")),
+        Ok(StreamEvent::MessageStop),
+    ]))
+    .await
+    .expect("collects");
+
+    assert_eq!(
+        response.resolved_model.as_deref(),
+        Some("claude-sonnet-4-5"),
+        "#1269: the model the stream says served it must survive; the retry aims at it"
+    );
+}
+
+#[tokio::test]
+async fn a_blank_served_model_is_none_not_empty_string() {
+    let response = collect_stream(stream_of(vec![
+        Ok(start("r", "", 0)),
+        Ok(text(0, "doc")),
+        Ok(StreamEvent::MessageStop),
+    ]))
+    .await
+    .expect("collects");
+
+    assert_eq!(
+        response.resolved_model, None,
+        "a blank served id is not a value — it must not shadow the requested model"
+    );
+}
