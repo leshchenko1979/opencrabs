@@ -1423,31 +1423,39 @@ jobs:
             echo "feature set (explicit input): $EXPLICIT"
             exit 0
           fi
-          # Try the primary ref, then `main`. Two refs because the two
-          # events name the shipped-set source differently and neither can be assumed: a
-          # failed read must FAIL, never silently resolve an empty set.
+          # Try the primary ref, then `main`; and at EACH ref the NEW filename
+          # first, then the OLD one. Two names because the cutover is in flight:
+          # a renamed tree is pushed and gated while `main` still carries the
+          # pre-rename name, so a name-only lookup on `main` can never resolve
+          # and the gate deadlocks (measured: push run 50125150733, "cannot
+          # read ship-linux.yml from 'main' or 'main'"). Both copies declare
+          # the SAME shipped set; if they ever differ, the NEW name at the
+          # PRIMARY ref pollutes nothing because it is tried first. Delete the
+          # old-name arm once the rename is on main.
           for CARRIER_REF in "$PRIMARY_REF" "$FALLBACK_REF"; do
             [ -n "$CARRIER_REF" ] || continue
             git fetch --no-tags --depth=1 origin \
               "+refs/heads/$CARRIER_REF:refs/remotes/carrier/$CARRIER_REF" 2>/dev/null \
               || continue
-            RAW=$(git show "refs/remotes/carrier/$CARRIER_REF:.github/workflows/ship-linux.yml" 2>/dev/null) \
-              || continue
-            SET=$(printf '%s\n' "$RAW" | awk '
+            for WF_FILE in ship-linux.yml quick-build-linux.yml; do
+              RAW=$(git show "refs/remotes/carrier/$CARRIER_REF:.github/workflows/$WF_FILE" 2>/dev/null) \
+                || continue
+              SET=$(printf '%s\n' "$RAW" | awk '
               { match($0, /^ */); ind = RLENGTH }
               inblk == 0 && $0 ~ /^[[:space:]]*features:[[:space:]]*$/ { inblk = 1; base = ind; next }
               inblk && ind <= base && $0 !~ /^[[:space:]]*$/ { exit }
               inblk && $0 ~ /^[[:space:]]*default:/ { sub(/^[[:space:]]*default:[[:space:]]*/, ""); gsub(/^["\047]|["\047]$/, ""); print; exit }
             ')
-            case "$SET" in
-              "") echo "::error::ship-linux.yml @ $CARRIER_REF carries no parseable features default"; exit 1 ;;
-              *[!A-Za-z0-9,_-]*) echo "::error::unexpected feature set '$SET' parsed from ship-linux.yml @ $CARRIER_REF"; exit 1 ;;
-            esac
-            echo "FEATURES=$SET" >> "$GITHUB_ENV"
-            echo "feature set (ship-linux.yml @ $CARRIER_REF): $SET"
-            exit 0
+              case "$SET" in
+                "") echo "::error::$WF_FILE @ $CARRIER_REF carries no parseable features default"; exit 1 ;;
+                *[!A-Za-z0-9,_-]*) echo "::error::unexpected feature set '$SET' parsed from $WF_FILE @ $CARRIER_REF"; exit 1 ;;
+              esac
+              echo "FEATURES=$SET" >> "$GITHUB_ENV"
+              echo "feature set ($WF_FILE @ $CARRIER_REF): $SET"
+              exit 0
+            done
           done
-          echo "::error::cannot read ship-linux.yml from '$PRIMARY_REF' or '$FALLBACK_REF' — refusing to gate against an undeclared feature set"
+          echo "::error::cannot read ship-linux.yml (or legacy quick-build-linux.yml) from '$PRIMARY_REF' or '$FALLBACK_REF' — refusing to gate against an undeclared feature set"
           exit 1
 
       - name: Install Rust (pinned 1.100.1, see TOOLCHAIN DECISION)
