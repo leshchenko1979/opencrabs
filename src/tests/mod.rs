@@ -873,8 +873,6 @@ pub mod rename_session_test;
 pub mod request_budget_test;
 pub mod respond_to_group_persist_test;
 #[cfg(feature = "rtk")]
-pub mod rtk_autodownload_test;
-#[cfg(feature = "rtk")]
 pub mod rtk_rewrite_test;
 #[cfg(feature = "rtk")]
 pub mod rtk_tracker_test;

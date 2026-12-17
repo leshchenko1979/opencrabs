@@ -1,9 +1,9 @@
 //! Integrity verification for downloaded release assets (OC-03).
 //!
-//! Every release publishes a `SHA256SUMS` asset (`.github/workflows/release.yml`
-//! runs `sha256sum *.tar.gz *.zip > SHA256SUMS`). The updater must verify the
-//! downloaded archive against it before swapping the running binary, or a
-//! compromised release, a stolen release token, or a hijacked
+//! Every published release carries a `SHA256SUMS` asset (the fork publisher in
+//! `tools/lib/oc-deploy-lib.sh` writes it over the tarballs). The updater must
+//! verify the downloaded archive against it before swapping the running binary,
+//! or a compromised release, a stolen release token, or a hijacked
 //! `browser_download_url` becomes code execution on the next auto-update. The
 //! only prior check was a `--version` health probe, which a hostile binary
 //! passes trivially.

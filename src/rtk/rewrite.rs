@@ -13,9 +13,9 @@ use tokio::sync::OnceCell;
 
 use crate::utils::archive::{extract_member_tar_gz, extract_member_zip};
 
-/// RTK release pinned for auto-download. Keep in sync with the version bundled
-/// by `.github/workflows/release.yml` so a source build auto-installs the same
-/// RTK that prebuilt releases ship.
+/// RTK release pinned for auto-download. This is the only pin: no release
+/// workflow bundles RTK any more (`.github/workflows/release.yml` was deleted
+/// 2026-12-17), so a source build auto-installs exactly this RTK.
 pub(crate) const RTK_VERSION: &str = "0.40.0";
 
 /// User-facing guidance shown by `/rtk` only when the auto-download itself
@@ -216,8 +216,8 @@ async fn find_rtk_binary() -> Option<String> {
         .clone()
 }
 
-/// GitHub release asset name for RTK on the current platform, mirroring the
-/// mapping in `.github/workflows/release.yml`. `None` on an unsupported target.
+/// GitHub release asset name for RTK on the current platform. `None` on an
+/// unsupported target.
 pub(crate) fn rtk_asset_name() -> Option<&'static str> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("linux", "x86_64") => Some("rtk-x86_64-unknown-linux-musl.tar.gz"),

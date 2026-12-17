@@ -1,6 +1,6 @@
-name: PR-lane gates
+name: Gate (commit)
 
-# Thin caller of ci-lane-impl.yml with `mode: gate`. The gate body — cargo
+# Thin caller of ci-shared.yml with `mode: gate`. The gate body — cargo
 # flags, steps, caps — lives there; do not fork it here, or the flags every
 # dispatch must carry identically drift immediately.
 #
@@ -16,13 +16,13 @@ name: PR-lane gates
 # so `no_cancel` still protects an immutable-sha re-run.
 #
 # On a push the gated ref is `github.sha`, which puts the 40-hex into the
-# callee's job name (`PR-lane gates (<sha>)`) — the token oc-ship's LEG1
+# callee's job name (`Gate (<sha>)`) — the token oc-ship's LEG1
 # identity scan matches exactly.
 
 on:
   push:
     # Feature branches only. main is covered by the carrier
-    # (quick-build-linux.yml, whose linux-amd64 job runs the blocking tests and
+    # (ship-linux.yml, whose linux-amd64 job runs the blocking tests and
     # whose lint sibling proves clippy+fmt) and by --from-main, which reads no
     # gate (see the header).
     branches-ignore:
@@ -54,7 +54,7 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: "Branch or full sha to gate (the PR-head branch, e.g. leshchenko1979/<slug>)"
+        description: "Branch or full sha to gate (e.g. leshchenko1979/<slug>)"
         required: false
         default: main
         type: string
@@ -94,12 +94,12 @@ on:
         default: false
         type: boolean
       diagnose:
-        description: "true = print the runner's real resource envelope (cpu/ram/disk/cgroup) TWICE in pr-gates-nextest: immediately before the test leg and again after it. Both reads are required — memory.peak taken before compilation is the peak of whatever ran earlier in that cgroup, so a pre-only probe cannot show what the compile-and-test leg actually reached. Diagnostic only, never fails the run."
+        description: "true = print the runner's real resource envelope (cpu/ram/disk/cgroup) TWICE in rust-tests: immediately before the test leg and again after it. Both reads are required — memory.peak taken before compilation is the peak of whatever ran earlier in that cgroup, so a pre-only probe cannot show what the compile-and-test leg actually reached. Diagnostic only, never fails the run."
         required: false
         default: false
         type: boolean
       # RETIRED 2026-11-20 (the legacy `cargo test` leg they configured is
-      # deleted; `pr-gates-nextest` is the verdict). READ BY NOTHING and relayed
+      # deleted; `rust-tests` is the verdict). READ BY NOTHING and relayed
       # to nothing — the callee's declarations of both were deleted 2026-11-22.
       # They stay declared HERE because this is the surface a dispatch names: a
       # removed workflow_dispatch input is a hard 422 for every caller that
@@ -129,7 +129,7 @@ on:
 #
 # A second workflow was rejected: it would duplicate the whole gate body and
 # fork the cargo flags every dispatch of this lane must carry identically. No
-# external document pins them — ci-lane-impl.yml is the authority, and the
+# external document pins them — ci-shared.yml is the authority, and the
 # `ci/*` carrier namespace is owned by the HQ lane.
 concurrency:
   # TWO ARMS, because the two events need OPPOSITE supersede semantics.
@@ -148,19 +148,19 @@ permissions:
   contents: read
 
 jobs:
-  # Thin caller — the gate body lives in ci-lane-impl.yml. `name:` is pinned to
+  # Thin caller — the gate body lives in ci-shared.yml. `name:` is pinned to
   # the short token `gate` (NOT an expression): under workflow_call every job
   # renders "<caller> / <called>", and `run_built_sha` takes the FIRST
   # .jobs[].name that decodes to a 40-hex sha — a caller name carrying a run sha
   # would shadow the real job name. See the file header for the full reasoning.
   gate:
     name: gate
-    uses: ./.github/workflows/ci-lane-impl.yml
+    uses: ./.github/workflows/ci-shared.yml
     with:
       mode: gate
       # On a push there is no dispatch input, so the gated ref is `github.sha`
       # — the pushed commit, which IS the tested sha. This is what puts the
-      # 40-hex into the callee's job name (`PR-lane gates (<sha>)`), the token
+      # 40-hex into the callee's job name (`Gate (<sha>)`), the token
       # oc-ship's LEG1 identity scan matches exactly.
       ref: ${{ inputs.ref || github.sha }}
       # COERCED, and every line of this is load-bearing (measured 2026-12-01).
@@ -183,4 +183,4 @@ jobs:
       # such inputs and nothing read them. They stay declared on THIS file only,
       # as the dispatch-surface no-op described in the header.
       # `features` is deliberately NOT passed: the gate resolves the shipped set
-      # from quick-build-linux.yml, its single source of truth.
+      # from ship-linux.yml, its single source of truth.

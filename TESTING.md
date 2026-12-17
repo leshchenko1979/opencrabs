@@ -598,7 +598,6 @@ Born from two real incidents (#646, #1178): hard-coded fixture constants broke o
 | Tests — RSI Sync | 20 | `src/tests/rsi_sync_test.rs` |
 | Tests — RSI Sync Tracked | 9 | `src/tests/rsi_sync_tracked_test.rs` |
 | Tests — RSI | 91 | `src/tests/rsi_test.rs` |
-| Tests — Rtk Autodownload | 4 | `src/tests/rtk_autodownload_test.rs` |
 | Tests — Rtk Rewrite | 15 | `src/tests/rtk_rewrite_test.rs` |
 | Tests — Rtk Sysadmin Supported | 6 | `src/tests/rtk_sysadmin_supported_test.rs` |
 | Tests — Rtk Tracker | 5 | `src/tests/rtk_tracker_test.rs` |

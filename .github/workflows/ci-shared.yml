@@ -1,7 +1,7 @@
-name: CI lane impl
+name: CI shared body (build + gate)
 
-# The SINGLE `workflow_call` body behind both carrier lanes. Called by
-# quick-build-linux.yml (`mode: build`) and pr-checks.yml (`mode: gate`).
+# The SINGLE `workflow_call` body behind both fork lanes. Called by
+# ship-linux.yml (`mode: build`) and gate.yml (`mode: gate`).
 # `mode` is required:true and selects the job FAMILY only; step legs stay on the
 # booleans (fix / lockregen / swap / fast / diagnose).
 #
@@ -34,13 +34,13 @@ name: CI lane impl
 # the first decodable 40-hex match.
 #
 # workflow_dispatch requires the file to be on the default branch — every
-# dispatch of a shell must carry `--ref ci/quick-build-linux`.
+# dispatch of a shell must carry `--ref main`.
 
 on:
   workflow_call:
     inputs:
       mode:
-        description: "Job family: 'build' = ORDER gates then Linux amd64 build (quick-build-linux.yml); 'gate' = PR-lane gates (pr-checks.yml)"
+        description: "Job family: 'build' = Order gates then Linux amd64 build (ship-linux.yml); 'gate' = Gate (gate.yml)"
         required: true
         type: string
       ref:
@@ -94,7 +94,7 @@ on:
         default: false
         type: boolean
       # NO `test_threads` / `hangdump` HERE (deleted 2026-11-22): 0 references
-      # in this file. They stay declared on the pr-checks.yml shell, the surface
+      # in this file. They stay declared on the gate.yml shell, the surface
       # a dispatch names — see that file's header for the counts.
       source_repository:
         description: "Repository to check out (owner/name)"
@@ -107,10 +107,10 @@ on:
         default: main
         type: string
       features:
-        description: "Cargo feature set passed to --features (comma-separated). EMPTY = resolve the shipped set from quick-build-linux.yml, its single source of truth."
+        description: "Cargo feature set passed to --features (comma-separated). EMPTY = resolve the shipped set from ship-linux.yml, its single source of truth."
         required: false
         # DELIBERATELY EMPTY (2026-11-22): the default used to be a second copy
-        # of quick-build-linux.yml's set, and two copies drift. The gate
+        # of ship-linux.yml's set, and two copies drift. The gate
         # resolves it from that file at run time instead. Change it THERE.
         default: ""
         type: string
@@ -167,7 +167,7 @@ jobs:
   # predicate stays satisfied.
   order-gates:
     if: ${{ inputs.mode == 'build' }}
-    name: ORDER gates (${{ inputs.source_ref }})
+    name: Order gates (${{ inputs.source_ref }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -271,7 +271,7 @@ jobs:
           # ONE WRITER FOR THIS KEY: `linux-amd64`, whose `save-if` below
           # admits `refs/heads/main` and pull_request. The other two cache users
           # hold their OWN lineages and cannot evict it — `lint` saves under
-          # `trunk-lint`, and `pr-gates-nextest` declares no `shared-key` at all,
+          # `trunk-lint`, and `rust-tests` declares no `shared-key` at all,
           # so its key carries its job id. That separation matters on a 10 GB
           # shared repo (ceiling reached 2026-12-06, 12 of 13 entries on dead
           # branches).
@@ -347,7 +347,7 @@ jobs:
           ./target/debug/forge-probe
           echo "::notice::control passed — Forge compiled the probe with no LLVM fallback"
 
-      - name: "Guard: feature set is non-empty (single source: quick-build-linux.yml)"
+      - name: "Guard: feature set is non-empty (single source: ship-linux.yml)"
         # The callee's `features` default is empty on purpose (no second copy of
         # the shipped set); this family receives the value from the shell's own
         # dispatch default, so an empty one means someone dispatched
@@ -358,7 +358,7 @@ jobs:
           FEATURES: ${{ inputs.features }}
         run: |
           [ -n "$FEATURES" ] \
-            || { echo "FEATURE SET EMPTY: pass -f features=<set>, or omit it to take the default declared in .github/workflows/quick-build-linux.yml (the single source of truth)"; exit 1; }
+            || { echo "FEATURE SET EMPTY: pass -f features=<set>, or omit it to take the default declared in .github/workflows/ship-linux.yml (the single source of truth)"; exit 1; }
 
       - name: "Resolve binary identity (fork_version)"
         # #865 / task 15. The built binary must report the SAME string its
@@ -608,9 +608,9 @@ jobs:
           if-no-files-found: error
 
   # --------------------------------------------------------------- PR gates --
-  # The PR-lane gate body, moved here from pr-checks.yml. `mode: gate` runs this
+  # The gate body, moved here from gate.yml. `mode: gate` runs this
   # job FAMILY — `lint` (clippy, fmt-fix, the lock modes) plus
-  # `pr-gates-nextest` (the blocking test verdict, further gated off in
+  # `rust-tests` (the blocking test verdict, further gated off in
   # fix/lockregen/lockupdate/fast); the build family is gated off by `if:`.
   # SHIPPED-FEATURE SPLIT (HQ 2026-11-19; owner order "gate and split").
   # This leg used to pass --all-features, so it compiled and tested whatsapp,
@@ -635,7 +635,7 @@ jobs:
   # src/tests/mod.rs, so this leg can compile at all.
   # Revert = re-add an all-features job; do not restore --all-features HERE.
   # JOB ID `lint` (2026-11-22, was `pr-gates`, which collided with the
-  # `pr-gates-nextest` prefix). The DISPLAY name below is untouched and MUST
+  # `rust-tests` prefix). The DISPLAY name below is untouched and MUST
   # stay so: it embeds the gated ref and the mode suffix, and tools parse it.
   lint:
     # RUNS IN BOTH MODES (2026-12-07). This job used to be gate-only, and the
@@ -651,14 +651,14 @@ jobs:
     # (measured ~468 s warm on a PR). Removing a job that runs in parallel is
     # only ever a saving; adding one is free.
     #
-    # The DISPLAY NAME is left byte-identical, including the `PR-lane gates`
+    # The DISPLAY NAME is left byte-identical, including the `Gate`
     # prefix, even in build mode where no PR is involved. That is deliberate:
     # oc-gate / oc-ship / oc-fanout all decode the sha with `oc_job_sha()`,
     # which is name-AGNOSTIC (first 40-hex token), so nothing parses the
     # prefix — but the day something does, a name that varies by mode is the
     # trap. A cosmetic misnomer is cheaper than a parser surprise.
     if: ${{ inputs.mode == 'gate' || inputs.mode == 'build' }}
-    name: PR-lane gates (${{ inputs.mode == 'build' && (inputs.source_ref || github.sha) || inputs.ref || github.sha }}${{ inputs.fix && ' — FIX MODE' || inputs.lockregen && ' — LOCK REGEN' || inputs.lockupdate && ' — LOCK UPDATE' || inputs.swap && ' — SWAP MODE' || inputs.fast && ' — FAST' || '' }})
+    name: Gate (${{ inputs.mode == 'build' && (inputs.source_ref || github.sha) || inputs.ref || github.sha }}${{ inputs.fix && ' — FIX MODE' || inputs.lockregen && ' — LOCK REGEN' || inputs.lockupdate && ' — LOCK UPDATE' || inputs.swap && ' — SWAP MODE' || inputs.fast && ' — FAST' || '' }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
     # ON 1.100.1 LIKE EVERY OTHER JOB (re-pinned 2026-12-17). `lint` used to
@@ -669,7 +669,7 @@ jobs:
     # the workflow-level pin — no override, no second version to drift.
     env:
       # WHICH TREE THIS JOB GATES. Gate mode names a branch (`inputs.ref`,
-      # which pr-checks.yml always sets); build mode names the 40-hex
+      # which gate.yml always sets); build mode names the 40-hex
       # `source_ref` the carrier is building. Both are the SAME question — "the
       # tree this run is about" — so they are coalesced once here instead of
       # `inputs.ref` being read at call sites that are all wrong in build mode.
@@ -723,7 +723,7 @@ jobs:
 
       - name: Gate 4 mirror — Session-Id trailer on the gated ref (swap mode)
         if: ${{ inputs.swap && !inputs.fix && !inputs.lockregen && !inputs.lockupdate }}
-        # Mirrors quick-build-linux.yml ORDER gate 4 EXACTLY (same regex), so
+        # Mirrors ship-linux.yml ORDER gate 4 EXACTLY (same regex), so
         # a swap-mode RED here equals the build-leg refusal — caught minutes
         # earlier, before a wasted build dispatch.
         run: |
@@ -936,7 +936,7 @@ jobs:
           GATE5_PY
 
       # Toolchain resolved in ONE place — see the TOOLCHAIN DECISION note in the
-      # file header. This is the form pr-checks.yml already used, unchanged.
+      # file header. This is the form gate.yml already used, unchanged.
       - name: Install Rust (pinned 1.100.1 — the workflow-level pin, no override)
         uses: dtolnay/rust-toolchain@master
         with:
@@ -1030,7 +1030,7 @@ jobs:
           #!/usr/bin/env python3
           """Compile-phase stall watchdog for the LINT leg (fmt + clippy).
 
-          WHY THIS JOB HAS A SMALLER DETECTOR THAN pr-gates-nextest. That job runs tests,
+          WHY THIS JOB HAS A SMALLER DETECTOR THAN rust-tests. That job runs tests,
           so it carries three predicates. THIS job only COMPILES: `cargo clippy --lib
           --bins --tests --benches --all-features` builds the whole tree and never
           executes a test binary, so predicate B ("no test completing") has no signal to
@@ -1377,9 +1377,9 @@ jobs:
   # Deliberately NO sccache: RUSTC_WRAPPER=sccache on a test leg is the
   # 2026-09-17 SIGTERM storm (3/3 killed vs 0/5-0/6 without). Removed from the
   # whole gate 2026-11-21; this job must not reintroduce it.
-  pr-gates-nextest:
+  rust-tests:
     if: ${{ inputs.mode == 'gate' && !inputs.fix && !inputs.lockregen && !inputs.lockupdate && !inputs.fast }}
-    name: PR-lane nextest (blocking verdict)
+    name: Rust tests (blocking verdict)
     runs-on: ubuntu-latest
     # 60, NOT 45 (2026-11-20). The two step ceilings alone are 40 (nextest) +
     # 15 (doctests) = 55, before ~2 min of setup and the envelope probes. A 45
@@ -1398,26 +1398,24 @@ jobs:
         with:
           ref: ${{ inputs.ref }}
 
-      - name: "Resolve shipped feature set (single source: quick-build-linux.yml)"
+      - name: "Resolve shipped feature set (single source: ship-linux.yml)"
         # THE VERDICT TESTS WHAT WE SHIP, FROM THE ONE PLACE THAT SAYS WHAT THAT
-        # IS (2026-11-22). An EMPTY `features` resolves from quick-build-linux.yml's
+        # IS (2026-11-22). An EMPTY `features` resolves from ship-linux.yml's
         # dispatch default, read from THIS workflow's ref — never the gated
         # checkout, so a gated tree cannot change what it is gated against.
         # Unparseable or absent => hard failure; a silent fallback is how the
         # two copies drifted in the first place.
         #
-        # PUSH ARM (2026-12-01). `github.ref_name` is only the carrier on a
-        # DISPATCH — `--ref ci/quick-build-linux` is mandatory there, so the
-        # dispatch arm keeps reading ref_name and a custom `--carrier` still
+        # PUSH ARM. `github.ref_name` is only the dispatched ref on a DISPATCH
+        # arm, so that arm keeps reading ref_name and a custom `--carrier` still
         # works. A PUSH runs this file from the pushed branch's own tree, and a
-        # branch cut from main does NOT carry quick-build-linux.yml (it stays on
-        # the carrier), so ref_name would resolve to a ref with no such file and
-        # hard-fail every push gate. It would also let the tree UNDER TEST
+        # feature branch cut from main carries the same ship-linux.yml main
+        # does; reading it from ref_name would also let the tree UNDER TEST
         # declare what it is tested against — the exact inversion this step
-        # exists to prevent. So the push arm reads the CARRIER, first.
+        # exists to prevent. So the push arm reads `main`, first.
         env:
-          PRIMARY_REF: ${{ github.event_name == 'push' && 'ci/quick-build-linux' || github.ref_name }}
-          FALLBACK_REF: ci/quick-build-linux
+          PRIMARY_REF: ${{ github.event_name == 'push' && 'main' || github.ref_name }}
+          FALLBACK_REF: main
           EXPLICIT: ${{ inputs.features }}
         run: |
           if [ -n "$EXPLICIT" ]; then
@@ -1425,15 +1423,15 @@ jobs:
             echo "feature set (explicit input): $EXPLICIT"
             exit 0
           fi
-          # Try the primary ref, then the carrier. Two refs because the two
-          # events name the carrier differently and neither can be assumed: a
+          # Try the primary ref, then `main`. Two refs because the two
+          # events name the shipped-set source differently and neither can be assumed: a
           # failed read must FAIL, never silently resolve an empty set.
           for CARRIER_REF in "$PRIMARY_REF" "$FALLBACK_REF"; do
             [ -n "$CARRIER_REF" ] || continue
             git fetch --no-tags --depth=1 origin \
               "+refs/heads/$CARRIER_REF:refs/remotes/carrier/$CARRIER_REF" 2>/dev/null \
               || continue
-            RAW=$(git show "refs/remotes/carrier/$CARRIER_REF:.github/workflows/quick-build-linux.yml" 2>/dev/null) \
+            RAW=$(git show "refs/remotes/carrier/$CARRIER_REF:.github/workflows/ship-linux.yml" 2>/dev/null) \
               || continue
             SET=$(printf '%s\n' "$RAW" | awk '
               { match($0, /^ */); ind = RLENGTH }
@@ -1442,14 +1440,14 @@ jobs:
               inblk && $0 ~ /^[[:space:]]*default:/ { sub(/^[[:space:]]*default:[[:space:]]*/, ""); gsub(/^["\047]|["\047]$/, ""); print; exit }
             ')
             case "$SET" in
-              "") echo "::error::quick-build-linux.yml @ $CARRIER_REF carries no parseable features default"; exit 1 ;;
-              *[!A-Za-z0-9,_-]*) echo "::error::unexpected feature set '$SET' parsed from quick-build-linux.yml @ $CARRIER_REF"; exit 1 ;;
+              "") echo "::error::ship-linux.yml @ $CARRIER_REF carries no parseable features default"; exit 1 ;;
+              *[!A-Za-z0-9,_-]*) echo "::error::unexpected feature set '$SET' parsed from ship-linux.yml @ $CARRIER_REF"; exit 1 ;;
             esac
             echo "FEATURES=$SET" >> "$GITHUB_ENV"
-            echo "feature set (quick-build-linux.yml @ $CARRIER_REF): $SET"
+            echo "feature set (ship-linux.yml @ $CARRIER_REF): $SET"
             exit 0
           done
-          echo "::error::cannot read quick-build-linux.yml from '$PRIMARY_REF' or '$FALLBACK_REF' — refusing to gate against an undeclared feature set"
+          echo "::error::cannot read ship-linux.yml from '$PRIMARY_REF' or '$FALLBACK_REF' — refusing to gate against an undeclared feature set"
           exit 1
 
       - name: Install Rust (pinned 1.100.1, see TOOLCHAIN DECISION)
@@ -1707,7 +1705,7 @@ jobs:
             advancing. Two harness shapes are recognised: libtest
             (`test <name> ... ok|FAILED|ignored`, doc-tests included) and nextest
             (`        PASS [   0.003s] <name>`). RE-HOMED 2026-11-20 from the deleted
-            `cargo test` leg into `pr-gates-nextest`, which is why both shapes are matched.
+            `cargo test` leg into `rust-tests`, which is why both shapes are matched.
             ARMS ONLY AFTER THE FIRST COMPLETION: compile legitimately produces zero result
             lines for 20+ minutes, so a naive "no progress in N" would kill every cold run.
 

@@ -1,9 +1,9 @@
-name: Quick Linux Build
+name: Ship binary (Linux amd64)
 
 # The carrier: builds the shippable Linux amd64 binary. The feature set is the
 # `default:` below — the single source of truth for what we ship, not any doc.
 #
-# Thin caller of ci-lane-impl.yml with `mode: build`. Fires on push to `main`.
+# Thin caller of ci-shared.yml with `mode: build`. Fires on push to `main`.
 # `fork_version` is DERIVED on the runner from committed state (see `Resolve
 # binary identity`), never from a host-side counter — the old baseline.json
 # only existed on the ops host, so the build was unreproducible from the repo.
@@ -15,12 +15,12 @@ name: Quick Linux Build
 
 on:
   push:
-    # THE LANDING. Only main: a feature-branch push is the PR gate's job
-    # (pr-checks.yml), and building every branch head would burn a 35-minute
+    # THE LANDING. Only main: a feature-branch push is the gate's job
+    # (gate.yml), and building every branch head would burn a 35-minute
     # compile per push for an artifact nothing swaps.
     branches:
       - main
-    # DOCS-ONLY SKIP, mirroring pr-checks.yml's set AND shipchain_docs_only()
+    # DOCS-ONLY SKIP, mirroring gate.yml's set AND shipchain_docs_only()
     # (oc-ship:982-1007). That predicate gates unless EVERY changed path is
     # markdown AND none of them is `include_str!`/`include_bytes!`-compiled — a
     # compiled .md changes binary output, so touching one MUST build.
@@ -66,19 +66,19 @@ concurrency:
   #
   # BUT NEVER CANCEL A DISPATCH. An immutable 40-hex re-dispatch is a DUPLICATE,
   # not a supersede, and cancelling it SIGTERMs a live 35-minute compile for a
-  # verdict the chain is actively waiting on (same class as pr-checks' receipt
+  # verdict the chain is actively waiting on (same class as the gate's receipt
   # run 35279942039). `github.event_name` is the discriminator: a push may be
   # cancelled by a later push, a dispatch never is.
-  group: quick-build-linux-${{ github.event_name == 'push' && 'push' || github.run_id }}
+  group: ship-linux-${{ github.event_name == 'push' && 'push' || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'push' }}
 
 jobs:
-  # Thin caller — the ORDER gates and the build body live in ci-lane-impl.yml.
-  # `name:` is pinned to the short token `ship` (NOT an expression) for the
-  # first-decodable-match reason documented in pr-checks.yml.
+  # Thin caller — the ORDER gates and the build body live in ci-shared.yml.
+  # `name:` is pinned to the short token `build` (NOT an expression) for the
+  # first-decodable-match reason documented in gate.yml.
   ship:
-    name: ship
-    uses: ./.github/workflows/ci-lane-impl.yml
+    name: build
+    uses: ./.github/workflows/ci-shared.yml
     with:
       mode: build
       # PUSH ARM: no `-f source_repository`, so fall back to the repo the

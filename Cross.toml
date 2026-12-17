@@ -1,9 +1,9 @@
 # Cross-compilation images for LOCAL dev builds only.
 #
-# CI does not read this file: release.yml runs `cargo build --target ...`
-# directly on native GitHub runners and installs libasound2-dev with apt
-# (release.yml:79, :142). Cross.toml is read only by the `cross` binary, which
-# we use locally because macOS cannot link Linux binaries natively.
+# CI does not read this file: ci-shared.yml runs `forge build --profile ci`
+# natively on GitHub runners and installs libasound2-dev with apt. Cross.toml
+# is read only by the `cross` binary, which we use locally because macOS cannot
+# link Linux binaries natively.
 #
 # alsa-sys (via rodio, for local-stt/local-tts) needs libasound2-dev, and
 # openssl-sys needs libssl-dev. The stock cross images carry neither; the

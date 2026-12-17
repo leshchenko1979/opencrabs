@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Build unreleased dev binaries for community testing.
 #
-# CI is untouched: release.yml builds natively per platform on GitHub runners
-# and never invokes `cross`. This exists so a dev drop can be produced without
-# spending Actions minutes.
+# CI is untouched: ci-shared.yml's linux-amd64 job builds natively on GitHub
+# runners and never invokes `cross`. This exists so a dev drop can be produced
+# without spending Actions minutes.
 #
 # Builds 4 of the 5 release targets. Windows (x86_64-pc-windows-msvc) is NOT
 # buildable here: the MSVC linker does not exist on macOS. Ship the four and
@@ -58,7 +58,8 @@ for row in $TARGETS; do
   fi
 
   echo "==> $target via $builder"
-  # --locked matches CI (release.yml:158): without it a lockfile drift would
+  # --locked matches CI (ci-shared.yml runs every cargo command --locked):
+  # without it a lockfile drift would
   # build different dependency versions than a real release.
   if $builder build --locked --release --target "$target" --all-features; then
     bin="${CARGO_TARGET_DIR:-target}/$target/release/opencrabs"

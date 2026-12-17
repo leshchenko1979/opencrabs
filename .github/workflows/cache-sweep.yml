@@ -1,4 +1,4 @@
-name: Cache sweep
+name: Cache sweep (stale branches)
 
 # WHY THIS EXISTS (2026-12-09, factory#341).
 #
@@ -7,7 +7,7 @@ name: Cache sweep
 # DEFAULT branch — never a sibling's: "Workflow runs cannot restore caches
 # created for child branches or sibling branches" (dependency-caching
 # reference). So no `shared-key` arrangement can share a compiled tree between
-# two feature branches, and `pr-gates-nextest` (gate-mode only, never runs on a
+# two feature branches, and `rust-tests` (gate-mode only, never runs on a
 # push to main) cannot seed the default scope for others to inherit either.
 #
 # The consequence is that every branch that runs a cache-saving job mints its
