@@ -614,6 +614,15 @@ async fn resolve_call(
         }
     };
 
+    // A wrong keyword name is refused HERE, before the tool runs. Serde would
+    // otherwise drop the key silently and the tool would report the missing
+    // REQUIRED field instead — a true statement about the wrong thing, and one
+    // that costs the program a round-trip to guess the real name.
+    if let Err(message) = bindings::check_kwarg_names(&bound, &input) {
+        stats.bad_arguments += 1;
+        return ResumeValue::Error(typing_error(message));
+    }
+
     // Both gates — the binding's narrowing and the tool's OWN approval policy
     // against the RUNTIME arguments — live in `execute_bound`, so there is one
     // implementation of "is this call allowed" rather than two that could drift.
