@@ -1,0 +1,184 @@
+name: Monty worker (build)
+
+# WHY THIS EXISTS (#1279).
+#
+# The `monty` worker is NOT linked into the daemon. `monty-pool` spawns it as a
+# subprocess over framed stdio, and the daemon resolves it at runtime
+# (`OPENCRABS_MONTY_BIN`, else `monty` on PATH) — see worker.rs and the
+# "No `monty-runtime` dependency on purpose" note in Cargo.toml. The workspace
+# pins only the CLIENT half (`monty-pool`, `monty-proto`, `monty-types`); the
+# INTERPRETER is a separately versioned binary (currently /usr/local/bin/monty
+# on the ops host), so a crate bump does not move it and nothing in CI builds
+# it. This workflow is that build: one dispatched run produces the worker plus
+# the sha256 an operator verifies before swapping the live binary.
+#
+# THE VERSION IS AN INPUT AND DEFAULTS TO THE CARGO PIN. The worker and the
+# pool speak the framed protobuf protocol from `monty-proto`; a worker built
+# from a different monty release than the pinned crates is a mismatch the
+# daemon can only discover at runtime. Keep `monty_version`'s default equal to
+# the `=1.8.0-beta.4` pins in Cargo.toml — bump both in the same commit.
+#
+# DISPATCH ONLY (no push, no schedule): this compiles a full Rust dependency
+# tree for a binary that is swapped by hand, and a push trigger would rebuild
+# it on every commit for an artifact nothing consumes.
+#
+# DELIBERATELY ITS OWN WORKFLOW. It is not a `ci-shared.yml` mode and it does
+# not touch `ship-linux.yml`: those gate and ship the DAEMON, whose step caps,
+# cache lineage and timeout wall are load-bearing for the landing chain. A
+# second concern bolted onto them would change the wall-clock budget of every
+# landing for a build the landing does not use.
+
+on:
+  workflow_dispatch:
+    inputs:
+      monty_version:
+        description: "monty crate version to build, exact (e.g. 1.8.0-beta.4) — keep equal to the Cargo.toml pins"
+        required: false
+        default: "1.8.0-beta.4"
+        type: string
+
+# ONE GROUP PER DISPATCH (`github.run_id`), cancel-in-progress FALSE. A
+# dispatch is a deliberate, expensive build and an in-flight one must finish:
+# a fixed group name would let each new dispatch cancel the previous one's
+# 30-minute compile (the 2026-08-30 gate kill-group, four runs mutually
+# cancelled). Nothing here supersedes anything else, so nothing cancels.
+concurrency:
+  group: monty-worker-${{ github.run_id }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  # The SAME toolchain pin the gate compiles the daemon with (ci-shared.yml's
+  # workflow-level `RUSTUP_TOOLCHAIN`). monty 1.8 declares `rust-version = 1.98`
+  # and edition 2024, so it needs a toolchain at or above that floor, and 1.100.1
+  # is the one this repo already gates on — taking it from the same pin means
+  # the worker and the client cannot silently diverge. RUSTUP_TOOLCHAIN (not
+  # just the action's `toolchain:` input) because it is the only lever ABOVE a
+  # tree's rust-toolchain.toml in rustup's precedence order, which is what this
+  # repo's gate had to learn the hard way.
+  RUSTUP_TOOLCHAIN: "1.100.1"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  worker:
+    name: monty worker (${{ inputs.monty_version }})
+    # PINNED, never `ubuntu-latest` — same reasoning as the carrier's
+    # `runs-on` in ci-shared.yml: this artifact RUNS on the ops host (Ubuntu
+    # 24.04, glibc 2.39), so it must be BUILT against a glibc that host can
+    # satisfy. `ubuntu-latest` rolls forward without notice (2026-11-05: the
+    # artifact demanded GLIBC_2.43 and the host's loader refused it). 22.04
+    # carries glibc 2.35, strictly older than the host's 2.39 — the binary's
+    # own floor. Bump this only when the host itself moves.
+    runs-on: ubuntu-22.04
+    # 90 >= the 75-minute step cap below. The job wall is the BACKSTOP above
+    # the sum, never the primary guard: a wall under the sum kills the job
+    # mid-compile and archives an empty log, which reads as a plain RED with
+    # nothing to diagnose (ci-shared.yml Gate 5 TIMEOUT INVARIANT enforces the
+    # same invariant across every workflow in this directory). Same 90 the
+    # carrier's build job carries.
+    timeout-minutes: 90
+    steps:
+      # The SAME toolchain the gate compiles the daemon with (ci-shared.yml's
+      # workflow-level pin). monty 1.8 declares `rust-version = 1.98` and
+      # edition 2024, so it needs a toolchain at or above that floor; 1.100.1
+      # is the one this repo already gates on, and taking it from ONE place
+      # means the worker and the client cannot silently diverge.
+      - name: Install Rust (pinned 1.100.1)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+
+      - name: Build the worker
+        env:
+          MONTY_VERSION: ${{ inputs.monty_version }}
+        # A COLD build of the full dependency tree: 427 packages, including the
+        # `monty-type-checking` ruff/salsa stack, with NO cache step (nothing
+        # here is reused between dispatches — this workflow runs a few times a
+        # year). Sized to the compile, not to a typical CI step; 75 leaves room
+        # for a cold registry fetch as well as the compile itself.
+        timeout-minutes: 75
+        run: |
+          set -euo pipefail
+
+          # The input reaches a shell command line, so reject anything that is
+          # not a plain semver string before it gets there.
+          case "$MONTY_VERSION" in
+            ''|*[!0-9A-Za-z.+-]*)
+              echo "::error::monty_version '$MONTY_VERSION' is not a plain semver version"
+              exit 1
+              ;;
+          esac
+          echo "building monty-runtime =$MONTY_VERSION"
+
+          # `=` pins EXACTLY: a leading-caret requirement would resolve to the
+          # newest matching release, which for a prerelease line is not the
+          # version the daemon's `monty-proto` pin was compiled against.
+          #
+          # `--locked` uses the Cargo.lock shipped inside the published .crate,
+          # so the build resolves what the monty project itself released
+          # instead of whatever is newest on crates.io today.
+          #
+          # `--root /tmp/mw` keeps it out of the workspace and off PATH: the
+          # artifact is the file in /tmp/mw/bin, not anything the job installs
+          # into the image.
+          cargo install monty-runtime --version "=$MONTY_VERSION" --locked --root /tmp/mw
+
+      - name: Smoke the artifact (loader check + version)
+        env:
+          MONTY_VERSION: ${{ inputs.monty_version }}
+        run: |
+          set -euo pipefail
+
+          # A bare `--version`, not `--help`: the dynamic loader must actually
+          # map and relocate the binary for it to print anything, and the
+          # reported version must be the one asked for. This is the same check
+          # the carrier runs on its own artifact before uploading it.
+          OUT=$(/tmp/mw/bin/monty --version)
+          echo "$OUT"
+          case "$OUT" in
+            *"$MONTY_VERSION"*) ;;
+            *)
+              echo "::error::built worker reports '$OUT', expected $MONTY_VERSION"
+              exit 1
+              ;;
+          esac
+
+      - name: Stage the artifact + sha256
+        env:
+          MONTY_VERSION: ${{ inputs.monty_version }}
+        run: |
+          set -euo pipefail
+
+          # `actions/upload-artifact@v4` uploads from the workspace, so the
+          # binary is COPIED in here rather than pointed at from /tmp.
+          mkdir -p dist
+          cp /tmp/mw/bin/monty dist/monty
+          chmod 0755 dist/monty
+          (cd dist && sha256sum monty > monty.sha256)
+
+          # Provenance in one file: which version, built by which rustc, on
+          # which image. The sha256 is repeated here so a single downloaded
+          # file is enough to verify a swap.
+          {
+            echo "monty_version=$MONTY_VERSION"
+            echo "rustc=$(rustc -vV | sed -n 's/^release: //p')"
+            echo "runner_image=ubuntu-22.04"
+            echo "commit=${GITHUB_SHA}"
+            cat dist/monty.sha256
+          } > dist/monty-build-info.txt
+
+          cat dist/monty.sha256
+
+      - name: Upload the worker
+        uses: actions/upload-artifact@v4
+        with:
+          # The version is IN THE NAME so two dispatches of different versions
+          # can both be downloaded without one overwriting the other's choice.
+          name: monty-worker-${{ inputs.monty_version }}
+          path: |
+            dist/monty
+            dist/monty.sha256
+            dist/monty-build-info.txt
+          if-no-files-found: error
