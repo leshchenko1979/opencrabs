@@ -12,10 +12,9 @@
 //! (#1933). This test is the drift guard: it fails if either side re-acquires a
 //! literal, which is the one edit that silently restores the 4.44x disagreement.
 
+use crate::brain::agent::context::CompactionScope;
 use crate::brain::agent::service::AgentService;
-use crate::brain::agent::service::context::{
-    CompactionScope, parse_context_manifest, resolve_context_manifest,
-};
+use crate::brain::agent::service::context::{parse_context_manifest, resolve_context_manifest};
 use crate::brain::agent::service::request_budget::{
     COMPACTION_SUMMARY_MAX_TOKENS, COMPACTION_SUMMARY_MIN_TOKENS,
     COMPACTION_SUMMARY_REASONING_HEADROOM_TOKENS, COMPACTION_SUMMARY_RETRY_FINISHING_MARGIN_TOKENS,
