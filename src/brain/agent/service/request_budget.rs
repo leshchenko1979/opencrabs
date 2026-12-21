@@ -39,7 +39,78 @@ pub(crate) fn bounded_output_tokens(configured_max: u32, context_window: u32) ->
 /// 40 000 tokens while the reserve was a hard-coded 9 000 (4.44x), and 208 of
 /// 210 live markers exceeded this budget (mean 27.8 KB, max 69.2 KB).
 /// See opencrabs/opencrabs#1930.
-pub(crate) const COMPACTION_SUMMARY_MAX_TOKENS: u32 = 3_000;
+///
+/// #1275: this is the DEFAULT, not the only input. `[agent]
+/// compaction_summary_max_tokens` overrides it through
+/// [`resolved_compaction_summary_max_tokens`], and every function below takes
+/// the configured value as an `Option<u32>` so the arithmetic stays pure (no
+/// global) and the effective budget is a parameter rather than a hidden
+/// constant.
+///
+/// The default moved 3 000 → 6 000 on the 2026-12-21 measurement: over the 24
+/// summariser attempt-end rows on the ops profile that day the highest
+/// HEALTHY success read 2 989 `summary_tokens` and the three cuts read
+/// 3 071 / 3 088 / 3 095 — every cut landed just ABOVE the old 3 000 wall and
+/// 22 of 24 fitted under it. A document whose natural length is ~3 100 tokens
+/// could never finish at a 3 000 budget, however many times it was re-asked.
+pub(crate) const COMPACTION_SUMMARY_MAX_TOKENS: u32 = 6_000;
+
+/// Lowest `[agent] compaction_summary_max_tokens` that is honoured.
+///
+/// A value below this is a misconfiguration, not a preference: it would trim
+/// every document to nothing, and it sits below the 1 000-token input floor
+/// under which a summariser span is refused outright as not worth summarising
+/// (#996). A misconfiguration has to degrade to the shipped default, never to
+/// the destructive end of the range.
+pub(crate) const COMPACTION_SUMMARY_MIN_TOKENS: u32 = 1_000;
+
+/// Resolve the configured document budget to the one actually used.
+///
+/// `None` (unset) and an out-of-range value both fall back to
+/// [`COMPACTION_SUMMARY_MAX_TOKENS`]; the out-of-range case warns, so the
+/// operator meets it in the log rather than in a truncated document.
+pub(crate) fn resolved_compaction_summary_max_tokens(configured: Option<u32>) -> u32 {
+    match configured {
+        Some(v) if v >= COMPACTION_SUMMARY_MIN_TOKENS => v,
+        Some(v) => {
+            tracing::warn!(
+                configured = v,
+                fallback = COMPACTION_SUMMARY_MAX_TOKENS,
+                "#1275: [agent] compaction_summary_max_tokens is below the {} token floor; \
+                 using the shipped default",
+                COMPACTION_SUMMARY_MIN_TOKENS
+            );
+            COMPACTION_SUMMARY_MAX_TOKENS
+        }
+        None => COMPACTION_SUMMARY_MAX_TOKENS,
+    }
+}
+
+/// Margin the same-model re-ask adds ON TOP of the document budget (#1275).
+///
+/// The #1269 re-ask asked again at EXACTLY the document budget, so a document
+/// whose natural length was above the budget was GUARANTEED to cut again:
+/// measured 2026-12-21, the three ops-profile cuts landed at 3 071 / 3 088 /
+/// 3 095 `summary_tokens` against a 3 000 budget, and the retry re-asked at
+/// `max_tokens 3000` — the same wall. A re-ask at the same size buys one more
+/// cut, not a document.
+///
+/// One thousand tokens: an order of magnitude above the largest measured
+/// overshoot (95), so a document that merely overruns the stated budget can
+/// finish, and deliberately BELOW [`COMPACTION_SUMMARY_REASONING_HEADROOM_TOKENS`]
+/// so the re-ask never asks for more than the first attempt was allowed.
+pub(crate) const COMPACTION_SUMMARY_RETRY_FINISHING_MARGIN_TOKENS: u32 = 1_000;
+
+/// The output allowance for a same-model re-ask of the summariser (#1275).
+///
+/// The document budget PLUS [`COMPACTION_SUMMARY_RETRY_FINISHING_MARGIN_TOKENS`].
+/// A re-ask sized at `document_budget_tokens` exactly is the measured defect
+/// this replaces: it cannot finish a document that is even one token over.
+/// Callers must go through here rather than pass the budget straight to
+/// `with_max_tokens`.
+pub(crate) fn compaction_summary_retry_allowance(document_budget_tokens: u32) -> u32 {
+    document_budget_tokens.max(1) + COMPACTION_SUMMARY_RETRY_FINISHING_MARGIN_TOKENS
+}
 
 /// Reasoning tokens the summariser may burn INSIDE its output allowance.
 ///
@@ -55,13 +126,13 @@ pub(crate) const COMPACTION_SUMMARY_REASONING_HEADROOM_TOKENS: u32 = 2_500;
 /// Headroom the summariser *prompt* needs on top of its output allowance (~1k tokens).
 const COMPACTION_PROMPT_HEADROOM_TOKENS: usize = 1_000;
 
-/// The continuation DOCUMENT budget, in tokens.
+/// The continuation DOCUMENT budget, in tokens, for a configured value.
 ///
 /// Single source for the size the document should be and the value the trim
 /// guard enforces. NOT the request's output allowance — see
 /// `compaction_summary_request_allowance()`.
-pub(crate) fn compaction_summary_output_tokens() -> u32 {
-    COMPACTION_SUMMARY_MAX_TOKENS
+pub(crate) fn compaction_summary_output_tokens(configured: Option<u32>) -> u32 {
+    resolved_compaction_summary_max_tokens(configured)
 }
 
 /// Tokens the post-compaction window reserves for keeping the most recent
@@ -100,8 +171,9 @@ pub(crate) fn compaction_verbatim_tail_tokens(max_tokens: usize) -> usize {
 ///
 /// Single source for BOTH call sites (background `compaction.rs`, manual
 /// `/compact` in `context.rs`) so they cannot drift apart again.
-pub(crate) fn compaction_summary_request_allowance() -> u32 {
-    COMPACTION_SUMMARY_MAX_TOKENS + COMPACTION_SUMMARY_REASONING_HEADROOM_TOKENS
+pub(crate) fn compaction_summary_request_allowance(configured: Option<u32>) -> u32 {
+    resolved_compaction_summary_max_tokens(configured)
+        + COMPACTION_SUMMARY_REASONING_HEADROOM_TOKENS
 }
 
 /// Share of the summariser *input* a delta continuation document may occupy (#1014).
@@ -109,14 +181,18 @@ pub(crate) const DELTA_DOCUMENT_INPUT_FRACTION: f64 = 0.25;
 
 /// Document budget for one compaction scope and input size (#1014).
 ///
-/// Delta passes cap at 25% of the input (never above [`COMPACTION_SUMMARY_MAX_TOKENS`]).
-/// Full-window and consolidation keep the fixed cap.
+/// Delta passes cap at 25% of the input (never above the resolved
+/// [`COMPACTION_SUMMARY_MAX_TOKENS`]); full-window and consolidation keep the
+/// fixed cap. `configured` is `[agent] compaction_summary_max_tokens`, so the
+/// cap every arm clamps to is the operator's, not a compile-time constant
+/// (#1275).
 pub(crate) fn compaction_document_budget_tokens(
     scope: crate::brain::agent::context::CompactionScope,
     input_tokens: usize,
+    configured: Option<u32>,
 ) -> u32 {
     use crate::brain::agent::context::CompactionScope;
-    let cap = COMPACTION_SUMMARY_MAX_TOKENS;
+    let cap = resolved_compaction_summary_max_tokens(configured);
     match scope {
         CompactionScope::DeltaSinceMarker => {
             let relative = (input_tokens as f64 * DELTA_DOCUMENT_INPUT_FRACTION).round() as u32;
@@ -127,11 +203,16 @@ pub(crate) fn compaction_document_budget_tokens(
 }
 
 /// Request output allowance matching [`compaction_document_budget_tokens`].
+///
+/// Derived from the SAME resolved budget as the document itself (#1275): a
+/// delta pass asking for 25% of a small input reserves that much plus the
+/// reasoning headroom, not the flat cap plus headroom.
 pub(crate) fn compaction_summary_request_allowance_for(
     scope: crate::brain::agent::context::CompactionScope,
     input_tokens: usize,
+    configured: Option<u32>,
 ) -> u32 {
-    compaction_document_budget_tokens(scope, input_tokens)
+    compaction_document_budget_tokens(scope, input_tokens, configured)
         + COMPACTION_SUMMARY_REASONING_HEADROOM_TOKENS
 }
 
@@ -142,8 +223,12 @@ pub(crate) fn compaction_summary_request_allowance_for(
 /// messages sent to the summariser. Deriving it from the same arithmetic is the
 /// whole point: a reserve smaller than the allowance means the summariser is
 /// handed more input than the window can hold.
-pub(crate) fn compaction_summary_input_reserve() -> usize {
-    compaction_summary_request_allowance() as usize + COMPACTION_PROMPT_HEADROOM_TOKENS
+///
+/// Sized against the RESOLVED CAP rather than a scope-derived budget: it is
+/// computed before the input is trimmed, so it has to be the worst case any
+/// scope can ask for. No scope exceeds the cap.
+pub(crate) fn compaction_summary_input_reserve(configured: Option<u32>) -> usize {
+    compaction_summary_request_allowance(configured) as usize + COMPACTION_PROMPT_HEADROOM_TOKENS
 }
 
 /// Fill level at which Tier-1 compaction fires, as a percentage of the window.

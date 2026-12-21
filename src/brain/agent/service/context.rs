@@ -1598,6 +1598,14 @@ impl AgentService {
             documents_omitted,
         );
 
+        // #1275: the continuation-document budget, resolved once from
+        // `[agent] compaction_summary_max_tokens`. This pass is FullWindow, so
+        // the document budget is the cap itself and the request allowance is
+        // the cap plus the reasoning headroom — both from the one setting.
+        let summary_budget = self.compaction_summary_max_tokens;
+        let document_budget =
+            super::request_budget::compaction_summary_output_tokens(summary_budget);
+
         let mut document = Self::compute_compaction_summary(
             provider.clone(),
             self.fallback_chain_snapshot(),
@@ -1611,7 +1619,8 @@ impl AgentService {
             context.max_tokens,
             context.context_usage_pct(),
             summariser_model,
-            super::request_budget::compaction_summary_request_allowance(),
+            super::request_budget::compaction_summary_request_allowance(summary_budget),
+            summary_budget,
             self.get_working_directory_for_session(session_id),
             self.auto_approve_tools,
             cancel.clone(),
@@ -1653,8 +1662,12 @@ impl AgentService {
             },
             tail_messages: Some(tail_messages),
         };
-        let (mut summary, mut ok) =
-            Self::gate_finalized_continuation_document(document.text, &decorate_opts).await;
+        let (mut summary, mut ok) = Self::gate_finalized_continuation_document(
+            document.text,
+            &decorate_opts,
+            document_budget,
+        )
+        .await;
 
         if !ok {
             tracing::warn!(
@@ -1671,7 +1684,8 @@ impl AgentService {
                 context.max_tokens,
                 context.context_usage_pct(),
                 model_name.to_string(),
-                super::request_budget::compaction_summary_request_allowance(),
+                super::request_budget::compaction_summary_request_allowance(summary_budget),
+                summary_budget,
                 self.get_working_directory_for_session(session_id),
                 self.auto_approve_tools,
                 cancel,
@@ -1692,8 +1706,12 @@ impl AgentService {
                     input_tokens: document.input_tokens,
                 });
             }
-            (summary, ok) =
-                Self::gate_finalized_continuation_document(document.text, &decorate_opts).await;
+            (summary, ok) = Self::gate_finalized_continuation_document(
+                document.text,
+                &decorate_opts,
+                document_budget,
+            )
+            .await;
         }
 
         if !ok {
@@ -1791,13 +1809,22 @@ impl AgentService {
         let remove_tokens = context
             .effective_token_count()
             .saturating_sub(context.max_tokens * 50 / 100);
+        // #1275: the configured continuation-document budget, resolved once for
+        // this whole head cut — the input reserve, the chunk's request
+        // allowance, the prompt's `{summary_budget_tokens}` and the trim guard
+        // all derive from this ONE value.
+        let summary_budget = self.compaction_summary_max_tokens;
+        // The head cut is full-window by scope (`CompactionScope::FullWindow`
+        // below), so the document budget is the resolved cap itself.
+        let document_budget =
+            super::request_budget::compaction_summary_output_tokens(summary_budget);
         // The summariser's own ceiling, from the same reserve
         // `compute_compaction_summary` subtracts: sizing the chunk with one
         // arithmetic and the request with another is how the input trim used
         // to fire inside a span the caller believed was already small enough.
-        let max_input = context
-            .max_tokens
-            .saturating_sub(super::request_budget::compaction_summary_input_reserve());
+        let max_input = context.max_tokens.saturating_sub(
+            super::request_budget::compaction_summary_input_reserve(summary_budget),
+        );
 
         let count = super::compaction::plan_head_chunk(
             &context.messages,
@@ -1826,6 +1853,7 @@ impl AgentService {
         let max_output_tokens = super::request_budget::compaction_summary_request_allowance_for(
             scope,
             chunk_input_tokens,
+            summary_budget,
         );
 
         // The snapshot is the chunk and ONLY the chunk. The budget fields stay
@@ -1843,6 +1871,7 @@ impl AgentService {
             context.context_usage_pct(),
             summariser_model,
             max_output_tokens,
+            summary_budget,
             self.get_working_directory_for_session(session_id),
             self.auto_approve_tools,
             cancel,
@@ -1882,8 +1911,12 @@ impl AgentService {
         // for the reason the CUT branch above already gives: another attempt
         // sends the same request to the same summariser, and the caller's
         // safety net truncates with an explicit marker instead.
-        let (summary, ok) =
-            Self::gate_finalized_continuation_document(document.text, &decorate_opts).await;
+        let (summary, ok) = Self::gate_finalized_continuation_document(
+            document.text,
+            &decorate_opts,
+            document_budget,
+        )
+        .await;
         if !ok {
             return Err(AgentError::Internal(
                 "head chunk summariser returned a thin continuation document — refusing the cut \
@@ -2041,20 +2074,25 @@ impl AgentService {
     pub(crate) async fn finalize_continuation_document(
         summary: String,
         opts: &CompactionDecorateOpts<'_>,
+        // #1275: the continuation-DOCUMENT budget, resolved from
+        // `[agent] compaction_summary_max_tokens` (or its default). Passed in
+        // rather than read from a constant, so the trim guard, the prompt's
+        // `{summary_budget_tokens}` and the retry allowance all bound to the
+        // one configured number.
+        document_budget_tokens: u32,
     ) -> String {
         let decorated = Self::decorate_compaction_summary(summary, opts).await;
-        Self::enforce_summary_budget(
-            decorated,
-            super::request_budget::compaction_summary_output_tokens() as usize,
-        )
+        Self::enforce_summary_budget(decorated, document_budget_tokens as usize)
     }
 
     /// Decorate and trim, then fail closed when §0 or the manifest is missing (#1018).
     pub(crate) async fn gate_finalized_continuation_document(
         summary: String,
         opts: &CompactionDecorateOpts<'_>,
+        document_budget_tokens: u32,
     ) -> (String, bool) {
-        let text = Self::finalize_continuation_document(summary, opts).await;
+        let text =
+            Self::finalize_continuation_document(summary, opts, document_budget_tokens).await;
         let ok = continuation_document_complete(&text);
         if !ok {
             Self::warn_on_summary_invariants(&text);
@@ -2320,8 +2358,10 @@ impl AgentService {
         // #1269: the DOCUMENT budget for this scope/input, i.e. what the
         // re-ask is allowed once the reasoning headroom is no longer lent to
         // it. The first request carried document + reasoning headroom; the
-        // re-ask carries the document alone, because reasoning is what spent
-        // the allowance on the attempt that cut.
+        // re-ask carries the document budget plus a finishing margin (#1275),
+        // because reasoning is what spent the allowance on the attempt that
+        // cut and a re-ask at the budget exactly cannot finish an over-budget
+        // document.
         document_budget_tokens: u32,
         notifier: Option<&super::compaction_notice::CompactionNotifier>,
         mut models_tried: Option<&mut Vec<String>>,
@@ -2357,7 +2397,7 @@ impl AgentService {
         tracing::warn!(
             "compute_compaction_summary: the summariser returned {} \
              (stop_reason={:?}, output_tokens={}, reasoning_tokens={}) — re-asking the primary \
-             once at the document budget (#778/#994/#1269)",
+             once at the document budget plus a finishing margin (#778/#994/#1269/#1275)",
             if Self::completion_is_cut(&response) {
                 "a CUT document"
             } else {
@@ -2390,7 +2430,15 @@ impl AgentService {
         //    tokens and no document.
         let mut retry_request = request
             .clone()
-            .with_max_tokens(document_budget_tokens.max(1));
+            // #1275: the re-ask is allowed the document budget PLUS a finishing
+            // margin, never the budget exactly. Measured 2026-12-21, the three
+            // ops-profile cuts landed at 3 071 / 3 088 / 3 095 tokens against a
+            // 3 000 budget and the re-ask was sized at `max_tokens 3000` — the
+            // same wall — so it cut again. A document that merely overruns the
+            // stated budget must be able to FINISH on the re-ask.
+            .with_max_tokens(super::request_budget::compaction_summary_retry_allowance(
+                document_budget_tokens,
+            ));
         if let Some(served) = last_retryable
             .resolved_model
             .as_deref()
@@ -2415,11 +2463,12 @@ impl AgentService {
             }
         }
         tracing::info!(
-            "Compaction: re-asking primary '{}' once at the document budget \
-             (model '{}', max_tokens {}) (#1269)",
+            "Compaction: re-asking primary '{}' once at the document budget plus a finishing \
+             margin (model '{}', max_tokens {}, budget {}) (#1269/#1275)",
             primary_name,
             retry_request.model,
             retry_request.max_tokens.unwrap_or_default(),
+            document_budget_tokens,
         );
         push_tried(primary, &retry_request.model);
 
@@ -3094,6 +3143,11 @@ impl AgentService {
         snapshot_usage_pct: f64,
         model_name: String,
         max_output_tokens: u32,
+        // #1275: `[agent] compaction_summary_max_tokens`, unresolved. Every
+        // document-size decision inside (the prompt's `{summary_budget_tokens}`,
+        // the trim budget, the retry allowance, the input reserve) derives from
+        // this ONE value, so they cannot disagree about the cap.
+        configured_summary_budget: Option<u32>,
         working_directory: PathBuf,
         auto_approve_tools: bool,
         cancel: CancellationToken,
@@ -3152,10 +3206,11 @@ impl AgentService {
             .unwrap_or(snapshot_messages.len());
 
         // Reserve room for the summariser's OUTPUT budget + prompt headroom.
-        // Both derive from the SAME constant as the request's
-        // `max_output_tokens` (#1930): a reserve that disagrees with the
+        // Both derive from the SAME resolved budget as the request's
+        // `max_output_tokens` (#1930/#1275): a reserve that disagrees with the
         // allowance hands the summariser more input than the window can hold.
-        let output_reserve = super::request_budget::compaction_summary_input_reserve();
+        let output_reserve =
+            super::request_budget::compaction_summary_input_reserve(configured_summary_budget);
         let max_input_budget = snapshot_max_tokens.saturating_sub(output_reserve);
         let all_msgs = &snapshot_messages[start..];
         let mut running_tokens = 0usize;
@@ -3214,8 +3269,11 @@ impl AgentService {
         // `format!` cannot take a runtime string, so `body()` renders the
         // template against `BODY_PLACEHOLDERS`, which validation pins.
         let prompts = CompactionPrompts::load(&crate::config::profile::resolve_profile_home());
-        let document_budget =
-            super::request_budget::compaction_document_budget_tokens(scope, snapshot_token_count);
+        let document_budget = super::request_budget::compaction_document_budget_tokens(
+            scope,
+            snapshot_token_count,
+            configured_summary_budget,
+        );
         let base_prompt = prompts.body(&BodyValues {
             snapshot_usage_pct,
             snapshot_token_count,

@@ -139,19 +139,20 @@ fn consolidation_merges_every_frozen_segment() {
 
 #[test]
 fn delta_document_budget_is_quarter_of_input_capped_at_max() {
-    let budget = compaction_document_budget_tokens(CompactionScope::DeltaSinceMarker, 8_000);
+    let budget = compaction_document_budget_tokens(CompactionScope::DeltaSinceMarker, 8_000, None);
     assert_eq!(
         budget,
         (8_000_f64 * DELTA_DOCUMENT_INPUT_FRACTION).round() as u32,
         "8k input → 2k document budget"
     );
-    let huge = compaction_document_budget_tokens(CompactionScope::DeltaSinceMarker, 50_000);
+    let huge = compaction_document_budget_tokens(CompactionScope::DeltaSinceMarker, 50_000, None);
     assert_eq!(huge, COMPACTION_SUMMARY_MAX_TOKENS);
 }
 
 #[test]
 fn consolidation_keeps_full_document_cap() {
-    let budget = compaction_document_budget_tokens(CompactionScope::SegmentConsolidation, 8_000);
+    let budget =
+        compaction_document_budget_tokens(CompactionScope::SegmentConsolidation, 8_000, None);
     assert_eq!(budget, COMPACTION_SUMMARY_MAX_TOKENS);
 }
 

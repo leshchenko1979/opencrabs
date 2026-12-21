@@ -13,11 +13,16 @@
 //! literal, which is the one edit that silently restores the 4.44x disagreement.
 
 use crate::brain::agent::service::AgentService;
-use crate::brain::agent::service::context::{parse_context_manifest, resolve_context_manifest};
+use crate::brain::agent::service::context::{
+    CompactionScope, parse_context_manifest, resolve_context_manifest,
+};
 use crate::brain::agent::service::request_budget::{
-    COMPACTION_SUMMARY_MAX_TOKENS, COMPACTION_SUMMARY_REASONING_HEADROOM_TOKENS,
-    compaction_summary_input_reserve, compaction_summary_output_tokens,
-    compaction_summary_request_allowance,
+    COMPACTION_SUMMARY_MAX_TOKENS, COMPACTION_SUMMARY_MIN_TOKENS,
+    COMPACTION_SUMMARY_REASONING_HEADROOM_TOKENS, COMPACTION_SUMMARY_RETRY_FINISHING_MARGIN_TOKENS,
+    compaction_document_budget_tokens, compaction_summary_input_reserve,
+    compaction_summary_output_tokens, compaction_summary_request_allowance,
+    compaction_summary_request_allowance_for, compaction_summary_retry_allowance,
+    resolved_compaction_summary_max_tokens,
 };
 use tracing_subscriber::Layer;
 use tracing_subscriber::layer::SubscriberExt;
@@ -27,8 +32,8 @@ use tracing_subscriber::layer::SubscriberExt;
 /// This is the incident inverted: 9 000 reserved against 40 000 allowed.
 #[test]
 fn the_input_reserve_covers_the_output_allowance() {
-    let reserve = compaction_summary_input_reserve();
-    let allowance = compaction_summary_request_allowance() as usize;
+    let reserve = compaction_summary_input_reserve(None);
+    let allowance = compaction_summary_request_allowance(None) as usize;
     assert!(
         reserve > allowance,
         "input reserve ({reserve}) must exceed the summariser's output allowance \
@@ -38,10 +43,10 @@ fn the_input_reserve_covers_the_output_allowance() {
     // #1933: the request allowance must be LARGER than the document budget, or
     // the reasoning is billed inside the document and truncates it.
     assert!(
-        allowance > compaction_summary_output_tokens() as usize,
+        allowance > compaction_summary_output_tokens(None) as usize,
         "the request allowance ({allowance}) must exceed the document budget \
          ({}): equal values are exactly what cut the document at source (#1933)",
-        compaction_summary_output_tokens()
+        compaction_summary_output_tokens(None)
     );
 }
 
@@ -49,17 +54,17 @@ fn the_input_reserve_covers_the_output_allowance() {
 #[test]
 fn the_reserve_is_derived_from_the_one_constant() {
     assert_eq!(
-        compaction_summary_output_tokens(),
+        compaction_summary_output_tokens(None),
         COMPACTION_SUMMARY_MAX_TOKENS,
         "the DOCUMENT budget must BE the shared constant"
     );
     assert_eq!(
-        compaction_summary_request_allowance(),
+        compaction_summary_request_allowance(None),
         COMPACTION_SUMMARY_MAX_TOKENS + COMPACTION_SUMMARY_REASONING_HEADROOM_TOKENS,
         "the request allowance must be the document budget plus the reasoning headroom (#1933)"
     );
-    let headroom =
-        compaction_summary_input_reserve() - compaction_summary_request_allowance() as usize;
+    let headroom = compaction_summary_input_reserve(None)
+        - compaction_summary_request_allowance(None) as usize;
     assert_eq!(
         headroom, 1_000,
         "the reserve must be the request allowance plus the prompt headroom"
@@ -73,7 +78,7 @@ fn both_call_sites_derive_from_the_constant() {
     let compaction_src = include_str!("../brain/agent/service/compaction.rs");
 
     assert!(
-        context_src.contains("compaction_summary_input_reserve()"),
+        context_src.contains("compaction_summary_input_reserve("),
         "context.rs must size the input budget from the shared reserve helper"
     );
     assert!(
@@ -81,7 +86,7 @@ fn both_call_sites_derive_from_the_constant() {
         "context.rs must not carry a hard-coded output reserve literal (#1930)"
     );
     assert!(
-        context_src.contains("compaction_summary_request_allowance()"),
+        context_src.contains("compaction_summary_request_allowance("),
         "the manual /compact call site must pass the shared REQUEST allowance (#1933)"
     );
     assert!(
@@ -96,7 +101,7 @@ fn both_call_sites_derive_from_the_constant() {
     // The trim guard still enforces the DOCUMENT budget, not the request
     // allowance: a generous allowance is safe only because the guard trims.
     assert!(
-        context_src.contains("compaction_summary_output_tokens()"),
+        context_src.contains("compaction_summary_output_tokens("),
         "the trim guard must keep trimming to the DOCUMENT budget (#1933)"
     );
 }
@@ -611,7 +616,8 @@ fn harness_decoration_survives_a_trim_that_ends_on_a_trimmable_section() {
 #[tokio::test]
 async fn finalize_bounds_the_decorated_document() {
     let budget =
-        crate::brain::agent::service::request_budget::compaction_summary_output_tokens() as usize;
+        crate::brain::agent::service::request_budget::compaction_summary_output_tokens(None)
+            as usize;
 
     // Enough decoration to matter: each document contributes a path line.
     // Enough decoration to matter: each document contributes a path line. The
@@ -678,7 +684,7 @@ async fn finalize_bounds_the_decorated_document() {
             harness: Default::default(),
             tail_messages: None,
         };
-        AgentService::finalize_continuation_document(summary, &opts).await
+        AgentService::finalize_continuation_document(summary, &opts, budget as u32).await
     };
     let final_tokens = crate::brain::tokenizer::count_tokens(&out);
 
@@ -1214,7 +1220,224 @@ fn the_head_cut_resolves_the_summariser_pin_and_a_scoped_allowance() {
         "the head-cut request allowance must be derived from the chunk's own input (#1269)"
     );
     assert!(
-        !body.contains("compaction_summary_request_allowance()"),
-        "the flat document-budget-plus-headroom constant is the wrong number for a chunk (#1269)"
+        !body.contains("compaction_summary_request_allowance("),
+        "the flat document-budget-plus-headroom allowance is the wrong number for a chunk (#1269)"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// #1275 — the document budget is CONFIG (`[agent] compaction_summary_max_tokens`),
+// not a compile-time constant.
+//
+// Measured 2026-12-21 (ops profile, 24 summariser attempt-end rows): the highest
+// HEALTHY success read 2 989 `summary_tokens` and the three cuts read 3 071 /
+// 3 088 / 3 095 — every cut landed just ABOVE the old 3 000-token wall, and the
+// #1269 re-ask asked again at `max_tokens 3000`, i.e. at the same wall, so it cut
+// again. A document whose natural length is ~3 100 tokens could never finish at
+// 3 000, however many times it was re-asked.
+// ---------------------------------------------------------------------------
+
+/// A configured budget above the floor is honoured by EVERY derived number.
+///
+/// The point of the change is not "a bigger constant": it is that one setting
+/// feeds the document budget, the request allowance, the prompt's
+/// `{summary_budget_tokens}`, the trim guard, the retry allowance and the input
+/// reserve. A value that moves some of them and not others is the 4.44x
+/// disagreement of #1930 in a new coat.
+#[test]
+fn a_configured_budget_moves_every_derived_number() {
+    let configured = Some(9_000u32);
+
+    assert_eq!(
+        resolved_compaction_summary_max_tokens(configured),
+        9_000,
+        "a value at or above the floor is used verbatim (#1275)"
+    );
+    assert_eq!(
+        compaction_summary_output_tokens(configured),
+        9_000,
+        "the trim guard's DOCUMENT budget must be the configured value (#1275)"
+    );
+    assert_eq!(
+        compaction_summary_request_allowance(configured),
+        9_000 + COMPACTION_SUMMARY_REASONING_HEADROOM_TOKENS,
+        "the request allowance must be the configured budget plus the reasoning \
+         headroom (#1933 / #1275)"
+    );
+    assert_eq!(
+        compaction_summary_input_reserve(configured),
+        9_000 + COMPACTION_SUMMARY_REASONING_HEADROOM_TOKENS as usize + 1_000,
+        "the input reserve must derive from the configured allowance, so the \
+         reserve still COVERS the allowance (#1930 / #1275)"
+    );
+    assert_eq!(
+        compaction_document_budget_tokens(CompactionScope::FullWindow, 100_000, configured),
+        9_000,
+        "a full-window pass is capped at the configured budget (#1275)"
+    );
+    assert_eq!(
+        compaction_summary_request_allowance_for(CompactionScope::FullWindow, 100_000, configured),
+        9_000 + COMPACTION_SUMMARY_REASONING_HEADROOM_TOKENS,
+        "the scoped allowance must derive from the configured budget (#1275)"
+    );
+    // A delta scope clamps to the SAME cap: 25% of 20 000 is 5 000, which the
+    // configured 9 000 allows where the old 3 000 constant would have clamped it.
+    assert_eq!(
+        compaction_document_budget_tokens(CompactionScope::DeltaSinceMarker, 20_000, configured),
+        5_000,
+        "a delta pass under the configured cap keeps its 25% share (#1014 / #1275)"
+    );
+    // And one ABOVE the cap clamps to the configured value, not to 3 000.
+    assert_eq!(
+        compaction_document_budget_tokens(CompactionScope::DeltaSinceMarker, 80_000, configured),
+        9_000,
+        "a delta pass over the cap clamps to the CONFIGURED budget (#1275)"
+    );
+}
+
+/// The shipped default is the measured one: 6 000, above every observed cut.
+#[test]
+fn the_shipped_default_budget_clears_the_measured_cuts() {
+    assert_eq!(
+        COMPACTION_SUMMARY_MAX_TOKENS, 6_000,
+        "the default moved 3 000 -> 6 000 on the 2026-12-21 measurement (#1275)"
+    );
+    for cut in [3_071u32, 3_088, 3_095] {
+        assert!(
+            COMPACTION_SUMMARY_MAX_TOKENS > cut,
+            "a document that naturally ends at {cut} tokens — the observed cuts of \
+             2026-12-21 — must FIT the default budget, or it cuts forever (#1275)"
+        );
+    }
+    // The default is also what a None (key absent) resolves to, so an install
+    // that never writes the key gets the measured value, not a stale constant.
+    assert_eq!(
+        resolved_compaction_summary_max_tokens(None),
+        COMPACTION_SUMMARY_MAX_TOKENS
+    );
+}
+
+/// A below-floor value is a misconfiguration: it degrades to the default AND
+/// says so, so the operator meets it in the log, not in a truncated document.
+#[test]
+fn a_below_floor_budget_falls_back_to_the_default_and_warns() {
+    let capture = EventCapture::default();
+    let subscriber = tracing_subscriber::registry().with(capture.clone());
+
+    let resolved = tracing::subscriber::with_default(subscriber, || {
+        resolved_compaction_summary_max_tokens(Some(COMPACTION_SUMMARY_MIN_TOKENS - 1))
+    });
+
+    assert_eq!(
+        resolved, COMPACTION_SUMMARY_MAX_TOKENS,
+        "a below-floor budget must degrade to the shipped default, never to the \
+         destructive end of the range (#1275)"
+    );
+    let warns = capture.warns();
+    assert!(
+        warns.iter().any(|m| m.contains("#1275")),
+        "the fallback must WARN, naming the issue and the floor (#1275); captured: {warns:?}"
+    );
+}
+
+/// The same-model re-ask carries the document budget PLUS a finishing margin.
+///
+/// This is defect 2 of the issue: the #1269 re-ask was sized at exactly the
+/// document budget, so a document one token over the budget could never finish
+/// on the retry — measured 2026-12-21 the re-ask went out at `max_tokens 3000`
+/// and cut at 3 071 tokens.
+#[test]
+fn the_retry_allowance_adds_the_finishing_margin_to_the_budget() {
+    let budget = COMPACTION_SUMMARY_MAX_TOKENS;
+    let retry = compaction_summary_retry_allowance(budget);
+
+    assert_eq!(
+        retry,
+        budget + COMPACTION_SUMMARY_RETRY_FINISHING_MARGIN_TOKENS,
+        "the re-ask must be the document budget plus the finishing margin (#1275)"
+    );
+    assert!(
+        retry > budget,
+        "a re-ask at the budget exactly is the measured defect this replaces: it \
+         cannot finish a document that overruns the budget (#1269 / #1275)"
+    );
+    // Strictly below the FIRST attempt's allowance: the retry asks the same
+    // provider for LESS than the allowance that already produced a cut, so it
+    // can never be a strictly harder ask than the attempt it retries.
+    assert!(
+        retry < compaction_summary_request_allowance(None),
+        "the re-ask ({retry}) must stay below the first attempt's allowance ({}): \
+         a re-ask larger than the request that cut is the wrong direction (#1275)",
+        compaction_summary_request_allowance(None)
+    );
+    // The margin is deliberately an order of magnitude above the largest
+    // measured overshoot (95 tokens) and below the reasoning headroom.
+    assert!(
+        COMPACTION_SUMMARY_RETRY_FINISHING_MARGIN_TOKENS
+            < COMPACTION_SUMMARY_REASONING_HEADROOM_TOKENS,
+        "the finishing margin must stay BELOW the reasoning headroom, or the re-ask \
+         would exceed the first attempt's allowance (#1275)"
+    );
+    // A configured budget moves the retry with it — it is a function of the
+    // budget, never of the constant.
+    assert_eq!(
+        compaction_summary_retry_allowance(9_000),
+        9_000 + COMPACTION_SUMMARY_RETRY_FINISHING_MARGIN_TOKENS,
+        "the re-ask must derive from the CONFIGURED budget (#1275)"
+    );
+}
+
+/// Both compaction paths carry the configured setting into the document-size
+/// decisions, and neither sizes a document from the compile-time constant.
+#[test]
+fn both_paths_read_the_configured_budget_off_the_service() {
+    let context_src = include_str!("../brain/agent/service/context.rs");
+    let compaction_src = include_str!("../brain/agent/service/compaction.rs");
+
+    for (name, src) in [
+        ("context.rs", context_src),
+        ("compaction.rs", compaction_src),
+    ] {
+        assert!(
+            src.contains("self.compaction_summary_max_tokens"),
+            "{name} must read the configured document budget off the service (#1275)"
+        );
+        assert!(
+            !src.contains("COMPACTION_SUMMARY_MAX_TOKENS"),
+            "{name} must not size a document from the compile-time constant: an \
+             install that configures the budget would have this path disagree with \
+             the others (#1275)"
+        );
+    }
+    // The retry goes through the finishing-margin helper, never through a bare
+    // `with_max_tokens(document_budget)`.
+    assert!(
+        context_src.contains("compaction_summary_retry_allowance("),
+        "the same-model re-ask must be sized by the retry helper (#1275)"
+    );
+    assert!(
+        context_src.contains("configured_summary_budget"),
+        "compute_compaction_summary must take the configured budget, so the prompt's \
+         {{summary_budget_tokens}} and the trim guard read the same number (#1275)"
+    );
+}
+
+/// The prompt's `{summary_budget_tokens}` is the configured number, not 3 000.
+#[test]
+fn the_rendered_directive_states_a_configured_budget() {
+    let directive = AgentService::compaction_budget_directive(6_000);
+    assert!(
+        directive.contains("6000") || directive.contains("6 000") || directive.contains("6,000"),
+        "the directive must state the configured budget it enforces (#1275); got: {directive}"
+    );
+    let small = AgentService::compaction_budget_directive(1_500);
+    assert!(
+        small.contains("1500") || small.contains("1 500") || small.contains("1,500"),
+        "the directive must follow the configured value, not a constant (#1275); got: {small}"
+    );
+    assert!(
+        !directive.contains("3000") && !directive.contains("3 000") && !directive.contains("3,000"),
+        "the rendered directive must not still state the retired 3 000 default (#1275); \
+         got: {directive}"
     );
 }

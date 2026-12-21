@@ -2386,6 +2386,23 @@ pub struct AgentConfig {
     #[serde(default)]
     pub compaction_summariser_model: Option<String>,
 
+    /// Continuation-document token budget for compaction (#1275).
+    ///
+    /// The size the document *should* be, and the value the post-generation
+    /// trim guard enforces. Unset = the shipped default (6 000). It was a
+    /// compile-time constant with no config path, which is the symptom this
+    /// issue is about: measured 2026-12-21, every summariser cut that day
+    /// landed 71-95 tokens ABOVE the then-3 000 wall, so a document whose
+    /// natural length is ~3 100 tokens could never finish at any number of
+    /// re-asks. Raising the budget is now a config edit, not a rebuild.
+    ///
+    /// Values below 1 000 are refused and fall back to the default with a
+    /// WARN — a budget that small trims the document to nothing, and a
+    /// misconfiguration must degrade to the shipped default rather than to the
+    /// destructive end of the range.
+    #[serde(default)]
+    pub compaction_summary_max_tokens: Option<u32>,
+
     /// Render the `⏳ Compacting` / `✅ Compacted` progress pair in chat.
     /// Default `false` (= the hint only, no pair).
     ///
@@ -2893,6 +2910,7 @@ impl Default for AgentConfig {
             default_model: None,
             silent_compaction: false,
             compaction_summariser_model: None,
+            compaction_summary_max_tokens: None,
             compaction_notice: false,
             background_compaction: default_background_compaction(),
             skill_glob_gate: default_skill_glob_gate(),

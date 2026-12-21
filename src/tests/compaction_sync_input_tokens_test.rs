@@ -206,7 +206,7 @@ async fn sync_full_pass_reports_the_head_chunk_input_not_the_window() {
         // derived, not hard-coded.
         let max_input = context
             .max_tokens
-            .saturating_sub(compaction_summary_input_reserve());
+            .saturating_sub(compaction_summary_input_reserve(None));
         let remove_tokens = context
             .effective_token_count()
             .saturating_sub(context.max_tokens * 50 / 100);
@@ -305,7 +305,7 @@ async fn multi_cut_visit_sums_every_chunk_input() {
 
         let max_input = context
             .max_tokens
-            .saturating_sub(compaction_summary_input_reserve());
+            .saturating_sub(compaction_summary_input_reserve(None));
         let remove_tokens = context
             .effective_token_count()
             .saturating_sub(context.max_tokens * 50 / 100);

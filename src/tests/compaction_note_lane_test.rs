@@ -59,7 +59,12 @@ async fn the_gate_rejects_a_thin_document_after_finalize() {
     let sid = Uuid::new_v4();
     let thin = "## 1. Chronological Analysis\nTiny note with no §0 and no manifest.".to_string();
     let opts = decorate_opts(sid, CompactionHarnessAttach::default(), None);
-    let (_text, ok) = AgentService::gate_finalized_continuation_document(thin, &opts).await;
+    let (_text, ok) = AgentService::gate_finalized_continuation_document(
+        thin,
+        &opts,
+        COMPACTION_SUMMARY_MAX_TOKENS,
+    )
+    .await;
     assert!(!ok, "a thin document must not pass the gate (#1018)");
 }
 

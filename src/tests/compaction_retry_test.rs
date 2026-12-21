@@ -20,6 +20,7 @@ use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 
 use crate::brain::agent::service::AgentService;
+use crate::brain::agent::service::request_budget::compaction_summary_retry_allowance;
 use crate::brain::provider::{
     ContentBlock, ContentDelta, LLMRequest, LLMResponse, Message, Provider, ProviderStream, Role,
     StopReason, StreamEvent, StreamMessage, TokenUsage,
@@ -686,8 +687,9 @@ async fn cut_primary_is_reasked_once_at_the_document_budget_with_the_served_mode
     );
     assert_eq!(
         asks[1].max_tokens,
-        Some(DOC_BUDGET),
-        "the re-ask must carry the DOCUMENT budget, not the reasoning-inclusive allowance (#1269)"
+        Some(compaction_summary_retry_allowance(DOC_BUDGET)),
+        "the re-ask must carry the DOCUMENT budget PLUS the finishing margin, not the \
+         reasoning-inclusive allowance and not the budget exactly (#1269/#1275)"
     );
     assert_eq!(
         fallback_calls.load(Ordering::SeqCst),

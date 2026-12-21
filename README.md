@@ -2744,6 +2744,9 @@ context_limit = 200000           # usable context window in tokens. Enforced at 
 max_tokens = 65536               # cap on output tokens per API call
 silent_compaction = false        # false (default) keeps the agent's post-compaction narration; true switches
                                  # to a silent-continuation prompt so a compaction passes without comment
+# compaction_summary_max_tokens = 6000  # continuation-document token budget (#1275). The size the summary
+                                 # should be and the value the trim guard enforces. Unset = 6000; below 1000
+                                 # is refused and falls back to the default. Raise it if documents cut off.
 compaction_notice = false        # false (default) renders only the bare "⏳ Compacting context…" header hint, with no
                                  # percentages or durations; true restores the numbered ⏳/✅ pair in the flow body.
                                  # Independent of silent_compaction: this one is channel chrome, that one is the

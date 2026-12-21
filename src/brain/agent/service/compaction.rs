@@ -2977,8 +2977,22 @@ impl AgentService {
         let session_model = model_name.to_string();
         let fallbacks = self.fallback_chain_snapshot();
         let max_tokens = context.max_tokens;
-        let max_output =
-            super::request_budget::compaction_summary_request_allowance_for(scope, token_count);
+        // #1275: the configured continuation-document budget, copied out on
+        // `&self` like its neighbours — the spawned task owns the value and
+        // never borrows the service. Every document-size decision in the task
+        // (request allowance, prompt `{summary_budget_tokens}`, trim guard)
+        // derives from this ONE setting.
+        let summary_budget = self.compaction_summary_max_tokens;
+        let document_budget = super::request_budget::compaction_document_budget_tokens(
+            scope,
+            token_count,
+            summary_budget,
+        );
+        let max_output = super::request_budget::compaction_summary_request_allowance_for(
+            scope,
+            token_count,
+            summary_budget,
+        );
         let working_dir = self.get_working_directory_for_session(session_id);
         let auto_approve = self.auto_approve_tools;
         let subagents = self.subagent_manager.clone();
@@ -3038,6 +3052,7 @@ impl AgentService {
                 usage_pct,
                 summariser_model.clone(),
                 max_output,
+                summary_budget,
                 working_dir.clone(),
                 auto_approve,
                 cancel.clone(),
@@ -3070,8 +3085,12 @@ impl AgentService {
                 },
                 tail_messages: Some(tail_for_decorate.as_slice()),
             };
-            let (mut summary, mut ok) =
-                Self::gate_finalized_continuation_document(document.text, &decorate_opts).await;
+            let (mut summary, mut ok) = Self::gate_finalized_continuation_document(
+                document.text,
+                &decorate_opts,
+                document_budget,
+            )
+            .await;
             if !ok {
                 tracing::warn!(
                     "Background compaction: thin continuation document — retrying summariser \
@@ -3088,6 +3107,7 @@ impl AgentService {
                     usage_pct,
                     summariser_model,
                     max_output,
+                    summary_budget,
                     working_dir,
                     auto_approve,
                     cancel,
@@ -3101,8 +3121,12 @@ impl AgentService {
                 if document.truncated {
                     return Ok(document);
                 }
-                (summary, ok) =
-                    Self::gate_finalized_continuation_document(document.text, &decorate_opts).await;
+                (summary, ok) = Self::gate_finalized_continuation_document(
+                    document.text,
+                    &decorate_opts,
+                    document_budget,
+                )
+                .await;
             }
             if !ok {
                 tracing::warn!(

@@ -570,6 +570,15 @@ pub struct AgentService {
     /// Optional `provider/model` pin for the compaction summariser (#1007).
     pub(super) compaction_summariser_model: Option<String>,
 
+    /// Continuation-document token budget for compaction (#1275), mirrored from
+    /// `[agent] compaction_summary_max_tokens`. `None` = the shipped default
+    /// (`COMPACTION_SUMMARY_MAX_TOKENS`), resolved at each use by
+    /// `resolved_compaction_summary_max_tokens`.
+    ///
+    /// Copied at construction like its neighbours: the setting is read when the
+    /// service is built, so it is a per-service value rather than a global.
+    pub(super) compaction_summary_max_tokens: Option<u32>,
+
     /// When true, ship only CORE tool schemas + `tool_search` per request and
     /// let the agent activate extended tools on demand. Mirrors `[agent]
     /// lazy_tools`. Default false — see `AgentConfig::lazy_tools`.
@@ -952,6 +961,7 @@ impl AgentService {
             child_session: false,
             silent_compaction: config.agent.silent_compaction,
             compaction_summariser_model: config.agent.compaction_summariser_model.clone(),
+            compaction_summary_max_tokens: config.agent.compaction_summary_max_tokens,
             background_compaction: config.agent.background_compaction,
             pending_compactions: std::sync::Mutex::new(HashMap::new()),
             self_weak: std::sync::Mutex::new(None),
