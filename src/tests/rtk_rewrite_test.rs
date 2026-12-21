@@ -245,6 +245,10 @@ async fn rtk_wrong_version_candidate_is_skipped_and_search_continues() {
     let pinned = pinned_rtk_output();
     let stale = stale_beside.clone();
     let probe = move |path: PathBuf| -> BoxFuture<'static, Option<String>> {
+        // Cloned per call: a closure that hands a captured value to an inner
+        // `async move` would otherwise be `FnOnce`, and a probe is called once
+        // per candidate.
+        let stale = stale.clone();
         let pinned = pinned.clone();
         Box::pin(async move {
             if path == stale {
