@@ -1768,8 +1768,16 @@ pub(crate) async fn handle_message(
     // Text-only messages in groups were already logged above during respond_to filtering;
     // this catches voice, photo, and document messages that bypassed the early return paths.
     if !is_dm {
+        // #1271: store the transcript WHOLE, matching the text arms. The old
+        // `truncate_str(&text, 500)` cut at 500 BYTES with no marker, so a
+        // Russian transcript lost ~half its characters, emoji a quarter, and
+        // the clipped row was indistinguishable from a short utterance when
+        // `channel_search` / `recent()` read it back. `channel_messages.content`
+        // is a local TEXT column — there is no platform cap to honour here, and
+        // the 500 came in with `8ac4e3090` as a precaution on a new write path,
+        // never a decision. Text messages are stored whole; so is voice now.
         let log_content = if is_voice {
-            format!("[voice] {}", truncate_str(&text, 500))
+            format!("[voice] {text}")
         } else if msg.photo().is_some() {
             format!("[photo] {}", msg.caption().unwrap_or(""))
         } else if msg.video().is_some() {
