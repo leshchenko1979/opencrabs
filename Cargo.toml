@@ -25,10 +25,12 @@ subagent-core = { path = "crates/subagent-core" }
 # over framed stdio; the interpreter itself never links into this binary, so a
 # sandbox crash (stack overflow, allocator abort) kills a child, not the daemon.
 #
-# Exact pins, and NOT the git tag: 1.7.0 is the crates.io publish of tag v1.7.0
-# (every monty crate's .cargo_vcs_info.json names commit
-# 46a2daa8a6273216bd3969d23576bfcfa998b460, the tagged commit), while a git pin
-# is stripped at `cargo publish` — see the WhatsApp note below.
+# Exact pins, and NOT the git tag: 1.8.0-beta.4 is the crates.io publish of the
+# v1.8.0-beta.4 prerelease (every monty crate's .cargo_vcs_info.json names
+# commit 6a0eef842d317ed6c954008de7e7106ae74bb170), while a git pin is stripped
+# at `cargo publish` — see the WhatsApp note below. A prerelease is pinned
+# EXACTLY for that reason: there is no semver range that keeps 1.7.0 out of the
+# resolver while admitting 1.8.0-beta.4.
 #
 # No `monty-runtime` dependency on purpose: it is [[bin]]-only (Cargo warns it is
 # "missing a lib target") and exists solely to build the `monty` worker, which
@@ -36,9 +38,9 @@ subagent-core = { path = "crates/subagent-core" }
 # Optional: compiled only under `--features codemode`, so a build that does not
 # want the sandbox carries none of the monty tree. The release workflows pass
 # `--all-features`, so shipped binaries always include it.
-monty-pool = { version = "=1.7.0", optional = true }
-monty-types = { version = "=1.7.0", features = ["tzdb"], optional = true }
-monty-proto = { version = "=1.7.0", optional = true }
+monty-pool = { version = "=1.8.0-beta.4", optional = true }
+monty-types = { version = "=1.8.0-beta.4", features = ["tzdb"], optional = true }
+monty-proto = { version = "=1.8.0-beta.4", optional = true }
 # Async Runtime
 tokio = { version = "1.43", features = ["full"] }
 tokio-util = { version = "0.7", features = ["codec"] }
