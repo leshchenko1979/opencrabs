@@ -33,7 +33,8 @@ use crate::brain::tools::codemode::bindings::{
     execute_bound, find, kwargs_to_input, preamble,
 };
 use crate::brain::tools::codemode::run::{
-    DEFAULT_CODEMODE_TIMEOUT_SECS, MAX_CODEMODE_TIMEOUT_SECS, RunCodeTool, clamp_timeout_secs,
+    DEFAULT_CODEMODE_TIMEOUT_SECS, MAX_CODEMODE_TIMEOUT_SECS, RunCodeTool,
+    SANDBOX_BOUNDARIES_SENTENCE, clamp_timeout_secs, describe_pool_error, truncate_failure_output,
 };
 use crate::brain::tools::codemode::worker::{MONTY_BIN_ENV, WorkerSearch, resolve_monty_worker};
 use crate::brain::tools::registry::ToolRegistry;
@@ -41,7 +42,8 @@ use crate::brain::tools::r#trait::{Tool, ToolExecutionContext};
 use crate::cli::tool_setup::register_core_agent_tools;
 use crate::config::Config;
 use crate::db::Database;
-use monty_types::{CallArgs, MontyObject};
+use monty_pool::PoolError;
+use monty_types::{CallArgs, ExcType, MontyException, MontyObject};
 use serde_json::json;
 use std::sync::Arc;
 
@@ -1393,5 +1395,234 @@ fn the_configured_timeout_reaches_the_tool() {
         clamp_timeout_secs(config.agent.codemode_timeout_secs),
         DEFAULT_CODEMODE_TIMEOUT_SECS,
         "an unmodified config must produce the default budget"
+    );
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 9. The boundary failure text (#1276): name the exclusion, name the means
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// The sentence the model is handed when it asks the sandbox for a capability
+/// the sandbox does not have.
+///
+/// Three things are pinned because each one is load-bearing:
+/// - **one sentence** — it rides on EVERY boundary failure and is billed every
+///   time; a paragraph would be a permanent tax on the context;
+/// - **the exclusions, named** — "no shell, no network, no filesystem" is what
+///   tells the model its mental model was wrong, not merely that it erred;
+/// - **the means, named** — a bound function for each (`bash`, `grep`, `sqlite`,
+///   `http_request`), because "not available" without "use this instead" is the
+///   message #1276 measured: accurate and unusable.
+#[test]
+fn the_boundary_sentence_names_both_the_exclusion_and_the_means() {
+    let sentence = SANDBOX_BOUNDARIES_SENTENCE;
+    assert_eq!(
+        sentence.matches('.').count(),
+        1,
+        "the hint is ONE sentence: it rides on every boundary failure, so a paragraph would be \
+         a permanent tax on the context: {sentence}"
+    );
+    assert!(
+        sentence.ends_with('.'),
+        "the sentence must be a complete sentence: {sentence}"
+    );
+    for exclusion in ["no shell", "no network", "no filesystem"] {
+        assert!(
+            sentence.contains(exclusion),
+            "the exclusion `{exclusion}` must be named — that is what corrects the model's \
+             mental model: {sentence}"
+        );
+    }
+    for means in ["bash", "grep", "sqlite", "http_request"] {
+        assert!(
+            sentence.contains(means),
+            "the bound function `{means}` must be named — 'not available' without 'use this \
+             instead' is the unusable message #1276 measured: {sentence}"
+        );
+    }
+}
+
+/// A refused `import` gets the sentence, appended AFTER the verbatim traceback.
+///
+/// The order is the point: the traceback is what the model needs to find the
+/// offending line, the sentence is what it needs to stop writing that line. A
+/// hint that REPLACED the traceback would hide which of twelve lines imported
+/// `subprocess`.
+#[test]
+fn a_refused_import_gets_the_boundary_sentence_after_its_traceback() {
+    let exc = MontyException::new(
+        ExcType::ModuleNotFoundError,
+        Some("No module named 'subprocess'".to_string()),
+    );
+    let verbatim = exc.to_string();
+    let text = describe_pool_error(&PoolError::Runtime(exc));
+
+    assert!(
+        text.starts_with(&verbatim),
+        "the traceback must arrive VERBATIM and FIRST: {text}"
+    );
+    assert!(
+        text.ends_with(SANDBOX_BOUNDARIES_SENTENCE),
+        "the sentence is appended, not substituted: {text}"
+    );
+    assert!(
+        text.contains("No module named 'subprocess'"),
+        "the cause the sandbox reported must still be in there: {text}"
+    );
+}
+
+/// The measured dominant NameError — `bash(...)` called as if it were a Python
+/// function — gets the same sentence.
+#[test]
+fn a_bare_excluded_name_gets_the_boundary_sentence() {
+    let exc = MontyException::new(
+        ExcType::NameError,
+        Some("name 'bash' is not defined".to_string()),
+    );
+    let verbatim = exc.to_string();
+    let text = describe_pool_error(&PoolError::Runtime(exc));
+
+    assert!(
+        text.starts_with(&verbatim),
+        "the traceback stays verbatim: {text}"
+    );
+    assert!(
+        text.contains("name 'bash' is not defined"),
+        "the sandbox's own words must survive: {text}"
+    );
+    assert!(
+        text.ends_with(SANDBOX_BOUNDARIES_SENTENCE),
+        "a bare `bash` is the sandbox boundary, not a typo, and must say so: {text}"
+    );
+}
+
+/// An ordinary sandbox exception is left EXACTLY as the sandbox rendered it.
+///
+/// The negative control. Without it, a change that appended the sentence to
+/// every `PoolError::Runtime` would pass both tests above while telling a model
+/// whose program raised `ZeroDivisionError` that the sandbox has no shell — a
+/// false diagnosis attached to every real bug.
+#[test]
+fn an_ordinary_sandbox_error_is_left_verbatim() {
+    let exc = MontyException::new(
+        ExcType::ZeroDivisionError,
+        Some("division by zero".to_string()),
+    );
+    let verbatim = exc.to_string();
+    let text = describe_pool_error(&PoolError::Runtime(exc));
+
+    assert_eq!(
+        text, verbatim,
+        "an ordinary program bug must reach the model exactly as the sandbox \
+         rendered it, undressed"
+    );
+}
+
+/// A module the subset has not implemented is NOT the boundary, and gets no
+/// sentence.
+///
+/// The allowlist is the whole reason the hint can be trusted: `monty` lacks
+/// modules it may well gain, and telling a program that imported one of those
+/// to "call a bound host function instead" would send it away from a correct
+/// program. Only the modules the sandbox will NEVER have get the hint.
+#[test]
+fn an_unlisted_module_gets_no_boundary_sentence() {
+    let exc = MontyException::new(
+        ExcType::ModuleNotFoundError,
+        Some("No module named 'fractions'".to_string()),
+    );
+    let verbatim = exc.to_string();
+    let text = describe_pool_error(&PoolError::Runtime(exc));
+
+    assert_eq!(
+        text, verbatim,
+        "an unimplemented module is a fact about the subset, not a boundary the model must \
+         route around: {text}"
+    );
+}
+
+/// The hint is gated on the exception TYPE as well as the text.
+///
+/// A `ValueError` whose message happens to quote `os.system` is the program
+/// talking about the shell, not asking for it; appending the sentence there
+/// would be a non-sequitur. The type gate is what keeps the text match from
+/// firing on prose.
+#[test]
+fn a_non_boundary_exception_type_gets_no_sentence_even_when_the_text_matches() {
+    let exc = MontyException::new(
+        ExcType::ValueError,
+        Some("string contains os.system, which is not allowed here".to_string()),
+    );
+    let verbatim = exc.to_string();
+    let text = describe_pool_error(&PoolError::Runtime(exc));
+
+    assert_eq!(
+        text, verbatim,
+        "a ValueError is a bug in the program, whatever its message quotes: {text}"
+    );
+}
+
+/// The sentence survives the output cap.
+///
+/// `describe_pool_error` appends the sentence at the END of the traceback while
+/// `truncate_tool_output` keeps the FIRST 8000 characters, so a traceback long
+/// enough to hit the cap would drop exactly the part that says what to do
+/// instead — the hint would evaporate on the program that needed it most.
+#[test]
+fn the_boundary_sentence_survives_the_output_cap() {
+    let long = format!(
+        "{}ModuleNotFoundError: No module named 'subprocess'\n\n{SANDBOX_BOUNDARIES_SENTENCE}",
+        "x".repeat(20_000)
+    );
+    let rendered = truncate_failure_output(&long);
+
+    assert!(
+        rendered.ends_with(SANDBOX_BOUNDARIES_SENTENCE),
+        "the cap must not cut the sentence off the end of the failure text"
+    );
+    assert_eq!(
+        rendered.matches(SANDBOX_BOUNDARIES_SENTENCE).count(),
+        1,
+        "the sentence appears exactly once: the re-attach must not duplicate one the cap left \
+         in place"
+    );
+}
+
+/// A failure short enough to fit the cap passes through the truncator
+/// unchanged — the re-attach is inert when the sentence already survived.
+#[test]
+fn a_short_failure_keeps_its_sentence_exactly_once() {
+    let exc = MontyException::new(
+        ExcType::ModuleNotFoundError,
+        Some("No module named 'os'".to_string()),
+    );
+    let rendered = describe_pool_error(&PoolError::Runtime(exc));
+
+    assert_eq!(
+        truncate_failure_output(&rendered),
+        rendered,
+        "an unharmed render must come back byte-identical, not re-hinted"
+    );
+}
+
+/// The truncator does not INVENT the sentence — it only re-attaches one the
+/// render already carried.
+///
+/// The negative control for the re-attach: a long failure that was never
+/// diagnosed as the boundary must stay without a hint, or the truncator would
+/// become a second, ungated place that accuses the sandbox of a fault the
+/// program made.
+#[test]
+fn an_unhinted_long_failure_gets_no_sentence_from_the_truncator() {
+    let long = format!("ValueError: {}\n", "x".repeat(20_000));
+    let rendered = truncate_failure_output(&long);
+
+    assert!(
+        !rendered.contains(SANDBOX_BOUNDARIES_SENTENCE),
+        "only a failure that already carries the sentence may have it restored"
+    );
+    assert!(
+        rendered.chars().count() < long.chars().count(),
+        "the output is still capped: the hint must not lift the cap"
     );
 }

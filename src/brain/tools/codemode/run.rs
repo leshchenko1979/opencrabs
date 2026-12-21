@@ -82,6 +82,56 @@ const MAX_BOUND_CALLS: usize = 100;
 /// allocator; it caps the SANDBOX, not the daemon.
 const SANDBOX_MEMORY_BYTES: usize = 256 * 1024 * 1024;
 
+/// The one sentence that turns "that name does not exist here" into the next
+/// move.
+///
+/// Both shapes it answers — a refused `import` and a bare excluded name such as
+/// `bash` — arrive as a `PoolError::Runtime` and are rendered by
+/// [`describe_pool_error`], so the sentence has ONE render site. It is a `const`
+/// so the unit tests can pin the exact text rather than a paraphrase of it.
+///
+/// It is written to read correctly after EITHER cause. "An import is not
+/// available here" would be the wrong diagnosis under `name 'bash' is not
+/// defined`, which is the LARGER class (182 of 310 NameErrors) — the model did
+/// not import anything, it called a function it assumed existed. Naming the
+/// boundary once, then the means, covers both without guessing which happened.
+pub(crate) const SANDBOX_BOUNDARIES_SENTENCE: &str = "The sandbox is a closed Python subset — no shell, \
+no network, no filesystem — and every capability it has is a bound host function; call `bash`, \
+`grep`, `sqlite`, `http_request` directly instead of importing.";
+
+/// The modules the model reaches for that this sandbox refuses to import.
+///
+/// An allowlist of the measured shapes rather than any `ModuleNotFoundError`: a
+/// program that imports a module the subset merely has not implemented yet gets
+/// the traceback alone, which is the honest answer — the sentence below would
+/// tell it to stop importing when importing is exactly what it should keep
+/// doing. `glob` and `sqlite3` are here even though BOUND FUNCTIONS of those
+/// names exist, because the `import` is what the program wrote and the `import`
+/// is what failed.
+const REFUSED_IMPORT_MODULES: &[&str] = &[
+    "subprocess",
+    "os",
+    "socket",
+    "shutil",
+    "shlex",
+    "glob",
+    "urllib",
+    "sqlite3",
+];
+
+/// The traceback markers of "the program asked for the shell it does not have".
+///
+/// `name 'bash' is not defined` is the measured dominant shape (182 of 310
+/// NameErrors); the rest cover the same request written the other two ways — a
+/// module name used bare, or an attribute on a module that never imported.
+const EXCLUDED_SHELL_MARKERS: &[&str] = &[
+    "name 'bash' is not defined",
+    "name 'subprocess' is not defined",
+    "name 'shlex' is not defined",
+    "os.system",
+    "subprocess.",
+];
+
 /// How long a checkout may wait for a free worker.
 const CHECKOUT_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -385,7 +435,7 @@ impl Tool for RunCodeTool {
                     text.push_str("\n\n-- output before the error --\n");
                     text.push_str(&printed);
                 }
-                (false, String::new(), Some(truncate_tool_output(&text)))
+                (false, String::new(), Some(truncate_failure_output(&text)))
             }
             Ended::TimedOut => {
                 // A worker-side TimeoutError lands as `Failed`; this arm is the
@@ -616,6 +666,68 @@ fn is_subset_cliff(error: &monty_pool::PoolError) -> bool {
     )
 }
 
+/// Whether a rendered sandbox exception is the sandbox BOUNDARY rather than a
+/// bug in the program.
+///
+/// Two shapes, both measured in the issue: a refused `import`
+/// (`ModuleNotFoundError`, 361 + 63 + 21 calls) and a bare excluded name such as
+/// `bash` (`NameError`, 182 of 310). Both mean "you asked the sandbox for a
+/// capability it does not have", and both need the same one-sentence answer.
+///
+/// The exception TYPE gates the match, so an unrelated failure whose message
+/// happens to quote `os.system` gets no hint; the TEXT then has to name one of
+/// the refused modules or shell markers, so an ordinary `ModuleNotFoundError`
+/// for a module the subset has not implemented yet is left alone — telling that
+/// program to stop importing would be wrong advice.
+fn boundary_failure(exc: &MontyException, text: &str) -> bool {
+    matches!(
+        exc.exc_type(),
+        ExcType::ModuleNotFoundError | ExcType::ImportError | ExcType::NameError
+    ) && mentions_excluded_capability(text)
+}
+
+/// Appends the boundary sentence to a rendered failure, at most once.
+///
+/// Idempotent on purpose: [`describe_pool_error`] renders the sentence and then
+/// [`truncate_failure_output`] re-attaches it if the cap cut it off, so the text
+/// passes through two hands that both want it present.
+fn with_boundary_hint(text: &str) -> String {
+    if text.contains(SANDBOX_BOUNDARIES_SENTENCE) {
+        text.to_string()
+    } else {
+        format!("{text}\n\n{SANDBOX_BOUNDARIES_SENTENCE}")
+    }
+}
+
+/// Whether `text` names a module or shell the sandbox refuses to provide.
+fn mentions_excluded_capability(text: &str) -> bool {
+    REFUSED_IMPORT_MODULES
+        .iter()
+        .any(|module| text.contains(&format!("No module named '{module}'")))
+        || EXCLUDED_SHELL_MARKERS
+            .iter()
+            .any(|marker| text.contains(marker))
+}
+
+/// Truncates a failed run's rendered text, re-attaching the boundary sentence
+/// when the cap cut it off.
+///
+/// The sentence rides at the END of a [`describe_pool_error`] render while
+/// [`truncate_tool_output`] keeps the FIRST `MAX_TOOL_OUTPUT_CHARS`, so a
+/// traceback long enough to hit the cap would drop exactly the part that says
+/// what to do instead — the silent loss this issue exists to remove. Making it
+/// a property here, rather than a hope about traceback length, is what keeps the
+/// fix from evaporating on the one program that needed it most.
+pub(crate) fn truncate_failure_output(text: &str) -> String {
+    let hinted = text.contains(SANDBOX_BOUNDARIES_SENTENCE);
+    let mut rendered = truncate_tool_output(text);
+    if hinted && !rendered.contains(SANDBOX_BOUNDARIES_SENTENCE) {
+        rendered.push_str("\n\n");
+        rendered.push_str(SANDBOX_BOUNDARIES_SENTENCE);
+    }
+    rendered
+}
+
 /// Renders a `PoolError` for the model.
 ///
 /// `PoolError::Runtime` is the ORDINARY case: the program raised an uncaught
@@ -623,11 +735,21 @@ fn is_subset_cliff(error: &monty_pool::PoolError) -> bool {
 /// it verbatim to fix the program — calling it a "sandbox error" would send it
 /// looking for an infrastructure problem that does not exist. Every other
 /// variant really is infrastructure, and says so.
-fn describe_pool_error(error: &monty_pool::PoolError) -> String {
+pub(crate) fn describe_pool_error(error: &monty_pool::PoolError) -> String {
     match error {
         // `MontyException`'s `Display` is the CPython-format traceback, which is
         // exactly what the model needs to fix the program — do not reformat it.
-        monty_pool::PoolError::Runtime(exc) => exc.to_string(),
+        // The traceback stays verbatim; one sentence is APPENDED when the
+        // failure is the sandbox boundary rather than a bug, so the model reads
+        // what happened and then what to do instead.
+        monty_pool::PoolError::Runtime(exc) => {
+            let text = exc.to_string();
+            if boundary_failure(exc, &text) {
+                with_boundary_hint(&text)
+            } else {
+                text
+            }
+        }
         monty_pool::PoolError::Typing(message) => {
             format!("run_code was rejected by the sandbox's type checker:\n{message}")
         }
