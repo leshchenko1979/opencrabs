@@ -354,7 +354,13 @@ async fn rtk_walk_probes_exe_then_bin_then_path_in_order() {
     };
     let probe: &RtkVersionProbe = &probe;
 
-    let found = resolve_rtk_candidate("rtk", Some(&exe_dir), &[path_dir.clone()], probe).await;
+    let found = resolve_rtk_candidate(
+        "rtk",
+        Some(&exe_dir),
+        std::slice::from_ref(&path_dir),
+        probe,
+    )
+    .await;
     assert!(found.is_none(), "no candidate matches, so nothing resolves");
     let order = seen.lock().expect("mutex").clone();
     assert_eq!(
