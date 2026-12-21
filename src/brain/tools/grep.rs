@@ -337,18 +337,25 @@ impl Tool for GrepTool {
 
         // Backstop: the inner loop checks the same deadline, so this only fires
         // if a single filesystem call blocks past it (a stuck network mount).
-        let report = match tokio::time::timeout(WALK_TIMEOUT + Duration::from_secs(5), scan).await {
-            Ok(report) => report,
-            Err(_) => {
-                return Ok(ToolResult::error(format!(
-                    "grep timed out after {}s scanning '{}'. The tree is too large or a \
+        let mut report =
+            match tokio::time::timeout(WALK_TIMEOUT + Duration::from_secs(5), scan).await {
+                Ok(Ok(report)) => report,
+                Ok(Err(join)) => {
+                    return Ok(ToolResult::error(format!(
+                        "grep scan task failed: {}",
+                        join
+                    )));
+                }
+                Err(_) => {
+                    return Ok(ToolResult::error(format!(
+                        "grep timed out after {}s scanning '{}'. The tree is too large or a \
                      filesystem call is stuck — narrow `path` or pass a more specific \
                      `file_pattern`.",
-                    WALK_TIMEOUT.as_secs(),
-                    search_path.display()
-                )));
-            }
-        };
+                        WALK_TIMEOUT.as_secs(),
+                        search_path.display()
+                    )));
+                }
+            };
 
         Ok(ToolResult::success(render(&input, &mut report)))
     }
