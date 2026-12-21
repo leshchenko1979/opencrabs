@@ -1370,13 +1370,17 @@ fn the_retry_allowance_adds_the_finishing_margin_to_the_budget() {
         compaction_summary_request_allowance(None)
     );
     // The margin is deliberately an order of magnitude above the largest
-    // measured overshoot (95 tokens) and below the reasoning headroom.
-    assert!(
-        COMPACTION_SUMMARY_RETRY_FINISHING_MARGIN_TOKENS
-            < COMPACTION_SUMMARY_REASONING_HEADROOM_TOKENS,
-        "the finishing margin must stay BELOW the reasoning headroom, or the re-ask \
-         would exceed the first attempt's allowance (#1275)"
-    );
+    // measured overshoot (95 tokens) and below the reasoning headroom. Pinned
+    // at COMPILE time: two constants, so a runtime assert is a constant-value
+    // assertion clippy rejects under `-D warnings` (#1275).
+    const {
+        assert!(
+            COMPACTION_SUMMARY_RETRY_FINISHING_MARGIN_TOKENS
+                < COMPACTION_SUMMARY_REASONING_HEADROOM_TOKENS,
+            "the finishing margin must stay BELOW the reasoning headroom, or the re-ask \
+             would exceed the first attempt's allowance (#1275)"
+        );
+    }
     // A configured budget moves the retry with it — it is a function of the
     // budget, never of the constant.
     assert_eq!(
