@@ -176,8 +176,8 @@ impl Tool for GrepTool {
         "Search for patterns in file contents. Supports literal string or regex search, one line per \
          hit (`path:line:text`), and optional context lines. Hidden (dot) files and directories are \
          skipped unless `include_hidden` is true; `.git`, `target`, `node_modules` and similar \
-         build/vendor trees are always skipped. Results are sorted by path then line. A pattern \
-         whose only metacharacter is `|` is retried as regex when the literal pass finds nothing."
+         build/vendor trees are always skipped. Results are sorted by path then line. `a|b` is \
+         retried as regex on a literal miss."
     }
 
     fn input_schema(&self) -> Value {
@@ -194,7 +194,7 @@ impl Tool for GrepTool {
                 },
                 "regex": {
                     "type": "boolean",
-                    "description": "Treat pattern as regex instead of literal string (default: a plain `a|b` alternation is retried as regex only when the literal pass finds nothing)",
+                    "description": "Treat pattern as regex instead of literal string",
                     "default": false
                 },
                 "case_insensitive": {
@@ -649,7 +649,7 @@ fn render(input: &GrepInput, report: &mut Report) -> String {
     // a real zero — and, with `include_hidden` off, that is one flag away.
     if report.regex_retry {
         out.push_str(
-            "\n(no literal match; the pattern was retried as regex — pass `regex: true` to do that directly)",
+            "\n(no literal match; retried as regex — pass `regex: true` to do that directly)",
         );
     }
     if report.hidden_skipped > 0 {
