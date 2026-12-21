@@ -531,6 +531,74 @@ pub fn kwargs_to_input(args: &monty_types::CallArgs) -> Result<Value, String> {
     Ok(Value::Object(map))
 }
 
+/// Refuses a keyword argument the bound tool's own schema does not declare.
+///
+/// Serde is what drops an unknown key on the floor: every tool's `RunCodeInput`
+/// (and its siblings) deserializes from the JSON this module builds without
+/// `deny_unknown_fields`, so `grep(file_pattern="x")` silently loses
+/// `file_pattern` and the call fails a moment later as `missing field
+/// `pattern`` — a true statement about the wrong thing. The agent then spends a
+/// round-trip guessing the field's real name. Naming the offending key and the
+/// accepted ones here, BEFORE the tool runs, is what turns that round-trip into
+/// a one-line fix.
+///
+/// The accepted keys come from the tool's OWN `input_schema()` at runtime, never
+/// a list here: a hardcoded copy would drift from the tool it describes, and the
+/// drift would be invisible until a model passed a real field and was told it
+/// does not exist. A tool whose schema carries no `properties` object is passed
+/// through — the check can only refuse what it can positively enumerate.
+///
+/// # Errors
+/// A `String` naming the unknown key and the accepted ones; the drive loop turns
+/// it into a Python `TypeError` inside the sandbox, exactly like a positional
+/// call, so the program can catch it and retry.
+pub fn check_kwarg_names(bound: &BoundTool, input: &Value) -> Result<(), String> {
+    let schema = bound.tool.input_schema();
+    let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
+        return Ok(());
+    };
+    let Some(map) = input.as_object() else {
+        return Ok(());
+    };
+
+    let mut unknown: Vec<&str> = map
+        .keys()
+        .map(String::as_str)
+        .filter(|key| !properties.contains_key(*key))
+        .filter(|key| !is_read_but_undocumented(bound.name, key))
+        .collect();
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    unknown.sort_unstable();
+
+    let mut accepted: Vec<&str> = properties.keys().map(String::as_str).collect();
+    accepted.sort_unstable();
+
+    let named = unknown
+        .iter()
+        .map(|key| format!("`{key}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(format!(
+        "unknown keyword {named} for {}; accepted keys: {}",
+        bound.name,
+        accepted.join(", ")
+    ))
+}
+
+/// The one documented exception to "a key the schema omits does not exist":
+/// `spawn_agent` still READS the deprecated `agent_type`, which it resolves to a
+/// grant and reports loudly (#1173), while its schema advertises only
+/// `read_only`.
+///
+/// Refusing the alias here would break a call path that works today, and the
+/// tool's own deprecation notice already tells the caller what to pass instead —
+/// so the check steps aside for that one key rather than second-guessing it.
+fn is_read_but_undocumented(tool: &str, key: &str) -> bool {
+    tool == "spawn_agent" && key == "agent_type"
+}
+
 /// Converts one sandbox value into JSON for the tool's `execute`.
 ///
 /// The mapping is the obvious one: `None`→null, bool, int, float, str,

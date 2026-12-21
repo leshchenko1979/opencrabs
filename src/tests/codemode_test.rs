@@ -29,8 +29,8 @@
 //! 8. **The tool is absent when the flag is off** — not registered at all.
 
 use crate::brain::tools::codemode::bindings::{
-    ALWAYS_BOUND_TOOL_NAMES, BOUND_TOOL_NAMES, REGISTRY_BOUND_TOOL_NAMES, Restriction, bound_tools,
-    execute_bound, find, kwargs_to_input, preamble,
+    ALWAYS_BOUND_TOOL_NAMES, BOUND_TOOL_NAMES, BoundTool, REGISTRY_BOUND_TOOL_NAMES, Restriction,
+    bound_tools, check_kwarg_names, execute_bound, find, kwargs_to_input, preamble,
 };
 use crate::brain::tools::codemode::run::{
     DEFAULT_CODEMODE_TIMEOUT_SECS, MAX_CODEMODE_TIMEOUT_SECS, RunCodeTool,
@@ -38,10 +38,11 @@ use crate::brain::tools::codemode::run::{
 };
 use crate::brain::tools::codemode::worker::{MONTY_BIN_ENV, WorkerSearch, resolve_monty_worker};
 use crate::brain::tools::registry::ToolRegistry;
-use crate::brain::tools::r#trait::{Tool, ToolExecutionContext};
+use crate::brain::tools::r#trait::{Tool, ToolExecutionContext, ToolResult};
 use crate::cli::tool_setup::register_core_agent_tools;
 use crate::config::Config;
 use crate::db::Database;
+use async_trait::async_trait;
 use monty_pool::PoolError;
 use monty_types::{CallArgs, ExcType, MontyException, MontyObject};
 use serde_json::json;
@@ -1399,7 +1400,7 @@ fn the_configured_timeout_reaches_the_tool() {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// 9. The boundary failure text (#1276): name the exclusion, name the means
+// 9. The boundary failure text (#1276): name the exclusion, name the keyword
 // ═══════════════════════════════════════════════════════════════════════════
 
 /// The sentence the model is handed when it asks the sandbox for a capability
@@ -1624,5 +1625,208 @@ fn an_unhinted_long_failure_gets_no_sentence_from_the_truncator() {
     assert!(
         rendered.chars().count() < long.chars().count(),
         "the output is still capped: the hint must not lift the cap"
+    );
+}
+
+/// An unknown keyword is refused BEFORE the tool runs, naming the key the
+/// program wrote and the keys the tool accepts.
+///
+/// This is the #1276 mechanism: `grep(query="x")` reaches serde, serde drops the
+/// unknown key silently (no `deny_unknown_fields`), and the tool then reports
+/// the missing REQUIRED field instead — `missing field \`pattern\`` — which is
+/// true about the wrong thing, and costs the model a round-trip to guess the
+/// real name.
+#[test]
+fn an_unknown_keyword_is_refused_by_name_with_the_accepted_keys() {
+    let bound = find("grep", &unapproved_context()).expect("grep is always bound");
+    let input = json!({"pattern": "needle", "query": "haystack"});
+
+    let message = check_kwarg_names(&bound, &input)
+        .expect_err("`query` is not a grep parameter and must be refused, not dropped");
+    assert!(
+        message.contains("`query`"),
+        "the offending key must be named: {message}"
+    );
+    assert!(
+        message.contains("grep"),
+        "the tool must be named: {message}"
+    );
+    assert!(
+        message.contains("accepted keys:"),
+        "the message must say what IS accepted: {message}"
+    );
+    assert!(
+        message.contains("pattern"),
+        "the accepted keys must be the tool's real ones: {message}"
+    );
+    assert!(
+        !message.contains("properties"),
+        "no schema dump — the fix is one line, not a JSON Schema: {message}"
+    );
+}
+
+/// The accepted keys come from the tool's OWN schema, not from a list beside it.
+///
+/// A hardcoded list is the classic drift: it agrees with the schema on the day
+/// it is written and lies afterwards, and the lie is invisible until a model
+/// passes a real field and is told it does not exist. Driving the assertion off
+/// `input_schema()` makes the two impossible to separate.
+#[test]
+fn the_accepted_keys_are_read_from_the_tools_own_schema() {
+    let bound = find("grep", &unapproved_context()).expect("grep is always bound");
+    let schema_keys: Vec<String> = bound
+        .tool
+        .input_schema()
+        .get("properties")
+        .and_then(serde_json::Value::as_object)
+        .expect("grep declares properties")
+        .keys()
+        .cloned()
+        .collect();
+
+    let message = check_kwarg_names(&bound, &json!({"query": "x"}))
+        .expect_err("`query` is not a grep parameter");
+    for key in &schema_keys {
+        assert!(
+            message.contains(key.as_str()),
+            "`{key}` is declared by grep's own schema, so the refusal must list it: {message}"
+        );
+    }
+}
+
+/// A call using only declared keys is not refused — the check must not cost a
+/// working program anything.
+#[test]
+fn a_call_that_only_uses_declared_keywords_passes() {
+    let bound = find("grep", &unapproved_context()).expect("grep is always bound");
+    let input = json!({"pattern": "needle", "path": "src", "regex": true});
+
+    assert_eq!(
+        check_kwarg_names(&bound, &input),
+        Ok(()),
+        "every key here is in grep's schema, so the call must reach the tool untouched"
+    );
+}
+
+/// `spawn_agent`'s deprecated `agent_type` alias is NOT refused.
+///
+/// `spawn.rs` still reads it (#1173) and maps it to its historical grant,
+/// loudly and with a deprecation note, though the schema no longer advertises
+/// it. Refusing it here would take a working call path and break it inside the
+/// sandbox, with a message telling the caller to pass `prompt` — which it did.
+#[tokio::test]
+async fn the_deprecated_agent_type_alias_is_not_refused_for_spawn_agent() {
+    let (registry, _manager) = parent_registry().await;
+    let bound = find("spawn_agent", &parent_context(&registry))
+        .expect("a parent session's registry holds spawn_agent");
+    let input = json!({"prompt": "do the thing", "agent_type": "general"});
+
+    assert_eq!(
+        check_kwarg_names(&bound, &input),
+        Ok(()),
+        "the alias is read by the tool itself, so the keyword check must not veto it"
+    );
+}
+
+/// A tool whose schema declares no `properties` object is passed through.
+///
+/// The check can only refuse what it can positively enumerate. A tool that
+/// advertises no schema takes arbitrary keys, so refusing them would break a
+/// call that works outside the sandbox — the one failure mode this check must
+/// never introduce.
+#[test]
+fn a_schema_without_properties_is_passed_through() {
+    let bound = BoundTool {
+        name: "no_schema_tool",
+        tool: Arc::new(SchemaLessTool),
+        restriction: Restriction::None,
+    };
+
+    assert_eq!(
+        check_kwarg_names(&bound, &json!({"anything": "at all"})),
+        Ok(()),
+        "no enumerable schema means no check — never a blanket refusal"
+    );
+}
+
+/// A tool that advertises no parameter schema, for
+/// [`a_schema_without_properties_is_passed_through`].
+struct SchemaLessTool;
+
+#[async_trait]
+impl Tool for SchemaLessTool {
+    fn name(&self) -> &str {
+        "no_schema_tool"
+    }
+
+    fn description(&self) -> &str {
+        "A tool whose input schema declares no properties object."
+    }
+
+    fn input_schema(&self) -> serde_json::Value {
+        json!({"type": "object"})
+    }
+
+    fn capabilities(&self) -> Vec<crate::brain::tools::r#trait::ToolCapability> {
+        vec![]
+    }
+
+    async fn execute(
+        &self,
+        _input: serde_json::Value,
+        _context: &ToolExecutionContext,
+    ) -> crate::brain::tools::error::Result<ToolResult> {
+        Ok(ToolResult::success("ok".to_string()))
+    }
+}
+
+/// Every keyword the tool itself declares is accepted — for a real tool, driven
+/// off its own schema.
+///
+/// The guard that keeps the check safe in the other direction: it must never
+/// refuse a call the tool can actually serve. Read from `input_schema()`, so a
+/// field added to a tool cannot make this test quietly disagree with it.
+#[test]
+fn every_keyword_the_tool_declares_is_accepted() {
+    let bound = find("read_file", &unapproved_context()).expect("read_file is always bound");
+    let properties: Vec<String> = bound
+        .tool
+        .input_schema()
+        .get("properties")
+        .and_then(serde_json::Value::as_object)
+        .expect("read_file declares properties")
+        .keys()
+        .cloned()
+        .collect();
+    assert!(!properties.is_empty(), "read_file declares parameters");
+
+    let input = serde_json::Value::Object(
+        properties
+            .iter()
+            .map(|key| (key.clone(), json!("x")))
+            .collect(),
+    );
+    assert_eq!(
+        check_kwarg_names(&bound, &input),
+        Ok(()),
+        "a call using only the tool's own declared keys must pass untouched"
+    );
+}
+
+/// The `agent_type` exemption is ONE key, not a whole-tool bypass.
+///
+/// Without this, an implementation that special-cased `spawn_agent` outright
+/// would still pass the alias test while silently stopping the check on the one
+/// tool whose schema is the largest.
+#[tokio::test]
+async fn spawn_agent_still_refuses_a_real_unknown_key() {
+    let (registry, _manager) = parent_registry().await;
+    let bound = find("spawn_agent", &parent_context(&registry))
+        .expect("a parent session's registry holds spawn_agent");
+    let message = check_kwarg_names(&bound, &json!({"prompt": "x", "agent_typo": "general"}))
+        .expect_err("`agent_typo` is unknown to both the schema and the tool");
+    assert!(
+        message.contains("`agent_typo`"),
+        "the real typo must still be named: {message}"
     );
 }
