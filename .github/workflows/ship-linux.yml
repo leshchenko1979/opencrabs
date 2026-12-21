@@ -61,16 +61,23 @@ on:
         default: ''
 
 concurrency:
-  # A landing supersedes an in-flight build of an EARLIER sha: the newer tree is
-  # the one that ships, and letting the old build finish only delays it.
+  # THE RUNNING BUILD IS SACRED. A build that has started finishes: it is
+  # already 20+ minutes of the box's compile wall, and killing it to start a
+  # later tree from zero buys nothing, it only throws away the work.
   #
-  # BUT NEVER CANCEL A DISPATCH. An immutable 40-hex re-dispatch is a DUPLICATE,
+  # What a new push DOES supersede is the build QUEUED BEHIND it. Both pushes
+  # share one group, so the queued entry is `pending` and GitHub replaces it:
+  # `cancel-in-progress: false` never cancels the RUNNING job, while a newer
+  # pending run in the same group supersedes the older pending one. Net effect:
+  # at most one running + one queued, and the queue always holds the NEWER tree.
+  #
+  # AND NEVER CANCEL A DISPATCH. An immutable 40-hex re-dispatch is a DUPLICATE,
   # not a supersede, and cancelling it SIGTERMs a live 35-minute compile for a
   # verdict the chain is actively waiting on (same class as the gate's receipt
-  # run 35279942039). `github.event_name` is the discriminator: a push may be
-  # cancelled by a later push, a dispatch never is.
+  # run 35279942039). `github.event_name` keeps a dispatch in its OWN group, so
+  # it can never displace a push and no push can displace it.
   group: ship-linux-${{ github.event_name == 'push' && 'push' || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'push' }}
+  cancel-in-progress: false
 
 jobs:
   # Thin caller — the ORDER gates and the build body live in ci-shared.yml.
