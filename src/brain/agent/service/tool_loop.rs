@@ -5110,8 +5110,11 @@ impl AgentService {
 
                     let mut cancel_content = String::new();
 
-                    // Reasoning
-                    if let Some(ref reasoning) = reasoning_text
+                    // Reasoning — only for providers whose encoder echoes it
+                    // back (`preserve_thinking`); for everyone else the block
+                    // is stripped on reload and is dead weight in the DB (#1264).
+                    if preserve_thinking
+                        && let Some(ref reasoning) = reasoning_text
                         && !reasoning.trim().is_empty()
                     {
                         cancel_content.push_str(&format!(
@@ -5152,7 +5155,8 @@ impl AgentService {
                     // attached to its iteration's text (same chronological-layout
                     // contract as the regular per-iteration persist below).
                     let mut cancel_content = String::new();
-                    if let Some(ref reasoning) = reasoning_text
+                    if preserve_thinking
+                        && let Some(ref reasoning) = reasoning_text
                         && !reasoning.trim().is_empty()
                     {
                         cancel_content.push_str(&format!(
@@ -5600,7 +5604,11 @@ impl AgentService {
                 // The block lands after the streamed segments (chronologically
                 // it belongs to this turn either way; only the position within
                 // the row changed when live persistence arrived).
-                if let Some(ref reasoning) = reasoning_text
+                // `preserve_thinking` models whose encoder echoes it back keep
+                // the stored block; for everyone else it is stripped on reload
+                // and is dead weight in the DB (#1264).
+                if preserve_thinking
+                    && let Some(ref reasoning) = reasoning_text
                     && !reasoning.trim().is_empty()
                 {
                     let reasoning_block =
@@ -5676,7 +5684,8 @@ impl AgentService {
                     && !super::phantom::is_structured_report(&iteration_text);
 
                 let mut iter_content = String::new();
-                if let Some(ref reasoning) = reasoning_text
+                if preserve_thinking
+                    && let Some(ref reasoning) = reasoning_text
                     && !reasoning.trim().is_empty()
                 {
                     iter_content.push_str(&format!(
@@ -6542,8 +6551,18 @@ impl AgentService {
                         if pre_nudge_len.is_none() {
                             pre_nudge_len = Some(context.messages.len());
                         }
-                        if let Some(stub) =
-                            super::helpers::assistant_reasoning_stub(reasoning_text.as_deref())
+                        // #1264: the stub is a Thinking-only message. Only a
+                        // provider that keeps thinking through the turn ever
+                        // reads it back; for everyone else (DeepSeek, GLM,
+                        // MiniMax, …) the drop-on-receipt strip at the normal
+                        // assistant path never runs here, so the block would sit
+                        // in the LIVE `context.messages` and inflate
+                        // `token_count` for the rest of the turn while being
+                        // dropped by the encoder anyway. Skip the stub; the
+                        // nudge itself is unchanged.
+                        if keep_thinking_through_turn
+                            && let Some(stub) =
+                                super::helpers::assistant_reasoning_stub(reasoning_text.as_deref())
                         {
                             context.add_message(stub);
                         }
