@@ -3,6 +3,10 @@
 //! anyone reading the tool schema) knows how to control the child
 //! agent's provider and model.
 //!
+//! #1274 removed the per-call `provider` / `model` properties from both
+//! schemas: routing is operator config only. The negative assertions at the
+//! bottom pin their absence, and the config-key mentions remain the control.
+//!
 //! Context (issue #152, 2026-06-02): a user reported that
 //! `spawn_agent` had "no way to specify which model a sub-agent
 //! should use — it always inherits the parent session's model." The
@@ -58,11 +62,10 @@ fn tell_description_mentions_subagent_provider_config() {
 }
 
 #[test]
-fn spawn_agent_schema_exposes_per_call_provider_and_model() {
-    // Issue #152 follow-up: per-call override. The schema must
-    // expose `provider` and `model` as optional input params so an
-    // LLM driving a skill can route each spawn to a different model
-    // without editing config between calls.
+fn spawn_agent_schema_exposes_no_per_call_provider_or_model() {
+    // #1274: the per-call routing fields are gone. Routing is operator config
+    // only (`[agent] subagent_provider` / `subagent_model`), so a model must
+    // not be able to pick a route mid-turn from the tool schema.
     let tool = SpawnAgentTool::new(
         std::sync::Arc::new(crate::brain::tools::subagent::SubAgentManager::new()),
         std::sync::Arc::new(crate::brain::tools::ToolRegistry::new()),
@@ -73,36 +76,19 @@ fn spawn_agent_schema_exposes_per_call_provider_and_model() {
         .and_then(|v| v.as_object())
         .expect("schema must have properties");
     assert!(
-        props.contains_key("provider"),
-        "spawn_agent must expose an optional `provider` param for per-call \
-         routing (issue #152). Without it, skills can't orchestrate steps \
-         that each use a different provider."
+        !props.contains_key("provider"),
+        "spawn_agent must NOT expose a per-call `provider` property (#1274)"
     );
     assert!(
-        props.contains_key("model"),
-        "spawn_agent must expose an optional `model` param for per-call \
-         routing (issue #152). Without it, skills can't say \"this step uses \
-         GLM, that step uses Deepseek\" inside one run."
-    );
-    // Neither is required — they're overrides on top of config defaults.
-    let required = schema
-        .get("required")
-        .and_then(|v| v.as_array())
-        .expect("schema must have required");
-    let required_keys: Vec<&str> = required.iter().filter_map(|v| v.as_str()).collect();
-    assert!(
-        !required_keys.contains(&"provider"),
-        "`provider` must be optional — config and parent inheritance \
-         remain valid fallbacks"
-    );
-    assert!(
-        !required_keys.contains(&"model"),
-        "`model` must be optional"
+        !props.contains_key("model"),
+        "spawn_agent must NOT expose a per-call `model` property (#1274)"
     );
 }
 
 #[test]
-fn tell_schema_exposes_per_call_provider_and_model() {
+fn tell_schema_exposes_no_per_call_provider_or_model() {
+    // #1274: same rule for `tell` — a restarted child follows the same
+    // config-only routing as a fresh spawn.
     use crate::brain::tools::subagent::TellTool;
     let tool = TellTool::new(
         std::sync::Arc::new(crate::brain::tools::subagent::SubAgentManager::new()),
@@ -114,10 +100,18 @@ fn tell_schema_exposes_per_call_provider_and_model() {
         .and_then(|v| v.as_object())
         .expect("schema must have properties");
     assert!(
-        props.contains_key("provider") && props.contains_key("model"),
-        "tell must expose `provider` and `model` overrides — \
-         continuing a finished child might want to escalate to a stronger \
-         model than the original spawn (issue #152)"
+        !props.contains_key("provider"),
+        "tell must NOT expose a per-call `provider` property (#1274)"
+    );
+    assert!(
+        !props.contains_key("model"),
+        "tell must NOT expose a per-call `model` property (#1274)"
+    );
+    // The config keys stay documented in the description as the control.
+    let desc = tool.description();
+    assert!(
+        desc.contains("subagent_provider") && desc.contains("subagent_model"),
+        "tell description must still name the config keys: {desc}"
     );
 }
 

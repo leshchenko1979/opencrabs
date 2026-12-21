@@ -118,17 +118,7 @@ pub(crate) async fn revive_subagent_row(
     // resolves — so the outcome is read from the flag, not from whether the
     // call returned. Treating a refusal as success is how a dead child would
     // be reported as revived.
-    let outcome = match resume_child(
-        manager,
-        parent_registry,
-        &agent_id,
-        &prompt,
-        None,
-        None,
-        &context,
-    )
-    .await
-    {
+    let outcome = match resume_child(manager, parent_registry, &agent_id, &prompt, &context).await {
         Ok(result) if result.success => return Ok(()),
         Ok(result) => result
             .error

@@ -17,22 +17,13 @@ use super::{brain, build_child_registry_gated};
 use crate::brain::agent::service::work_status::AgentGrant;
 use crate::brain::tools::error::{Result, ToolError};
 use crate::brain::tools::subagent::manager::{SubAgentManager, SubAgentState};
-use crate::brain::tools::subagent::provider_pair::{self, ProviderSource};
+use crate::brain::tools::subagent::provider_pair;
 use crate::brain::tools::subagent::resume::{ResumeRun, resolve_child_dir, start_resume};
 use crate::brain::tools::subagent::runner::ChildRunner;
 use crate::brain::tools::r#trait::{ToolExecutionContext, ToolResult};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-
-/// Normalise an optional per-call override: trim, and treat an empty string as
-/// absent. The retired tool parsed these out of its JSON input; now they are
-/// plain parameters, and this is the whole of that parsing.
-fn norm(s: Option<&str>) -> Option<String> {
-    s.map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-}
 
 /// Start the child `agent_id` again with `prompt` as its new prompt.
 ///
@@ -45,8 +36,6 @@ pub(crate) async fn resume_child(
     parent_registry: &Arc<crate::brain::tools::ToolRegistry>,
     agent_id: &str,
     prompt: &str,
-    provider: Option<&str>,
-    model: Option<&str>,
     context: &ToolExecutionContext,
 ) -> Result<ToolResult> {
     // #852: an agent that outlived the process is absent from the map but
@@ -128,16 +117,12 @@ pub(crate) async fn resume_child(
         )));
     }
 
-    // Per-call provider / model overrides (issue #152). Same precedence as
-    // spawn_agent: per-call > config > parent.
-    let call_provider = norm(provider);
-    let call_model = norm(model);
-
-    // Build a new AgentService for the resumed run
+    // Build a new AgentService for the resumed run. Routing is operator config
+    // only (#1274) — there is no per-call provider/model input to read.
     let config = crate::config::Config::load()
         .map_err(|e| ToolError::Execution(format!("Config load failed: {}", e)))?;
-    // Per-call > config, normalised the same way spawn resolves it (#1316).
-    let child = provider_pair::child_pair(&config, call_provider.as_deref(), call_model.as_deref());
+    // Normalised the same way spawn resolves it (#1316).
+    let child = provider_pair::child_pair(&config);
     let subagent_model = child.model.clone();
     let effective_provider_name = child.provider.clone();
 
@@ -208,27 +193,15 @@ pub(crate) async fn resume_child(
 
     let child_service = {
         let provider = if let Some(ref provider_name) = effective_provider_name {
-            match crate::brain::provider::create_provider_by_name(&config, provider_name).await {
-                Ok(p) => {
-                    let source = match child.source {
-                        ProviderSource::PerCall => "per-call",
-                        ProviderSource::Config => "config",
-                    };
-                    tracing::info!("Resumed sub-agent using {source} provider '{provider_name}'");
-                    p
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        "Sub-agent provider '{}' failed: {e}, falling back to parent",
-                        provider_name
-                    );
-                    crate::brain::provider::create_provider(&config)
-                        .await
-                        .map_err(|e| {
-                            ToolError::Execution(format!("Failed to create provider: {}", e))
-                        })?
-                }
-            }
+            let p = crate::brain::provider::create_provider_by_name(&config, provider_name)
+                .await
+                .map_err(|e| {
+                    ToolError::Execution(format!(
+                        "Sub-agent provider '{provider_name}' could not be created: {e}"
+                    ))
+                })?;
+            tracing::info!("Resumed sub-agent using config provider '{provider_name}'");
+            p
         } else {
             crate::brain::provider::create_provider(&config)
                 .await

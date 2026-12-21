@@ -53,9 +53,9 @@ impl Tool for TellTool {
          cannot be started again — so continue a finished child promptly rather \
          than leaving it idle for weeks. If a child you expected is gone, the \
          refusal says so; re-spawn rather than retrying.\n\n         Model routing for a restarted child follows the same rule as \
-         `spawn_agent`: the per-call `provider` / `model` arguments win, then \
-         the user's config.toml `[agent]` keys `subagent_provider` / \
-         `subagent_model`, then the parent session's provider."
+         `spawn_agent`: the config.toml `[agent]` keys `subagent_provider` / \
+         `subagent_model`, or the parent session's provider when neither is \
+         set. There are no per-call provider/model arguments."
     }
 
     fn input_schema(&self) -> Value {
@@ -69,14 +69,6 @@ impl Tool for TellTool {
                 "text": {
                     "type": "string",
                     "description": "The message. For a finished child this is the prompt it is resumed with."
-                },
-                "provider": {
-                    "type": "string",
-                    "description": "Optional provider override, used only when the child is finished and gets started again."
-                },
-                "model": {
-                    "type": "string",
-                    "description": "Optional model override, used only when the child is finished and gets started again."
                 }
             },
             "required": ["agent_id", "text"]
@@ -102,9 +94,6 @@ impl Tool for TellTool {
             .and_then(|v| v.as_str())
             .ok_or_else(|| ToolError::InvalidInput("'text' is required".into()))?;
 
-        let provider = input.get("provider").and_then(|v| v.as_str());
-        let model = input.get("model").and_then(|v| v.as_str());
-
         // Resolve generously: exact id, unique id prefix, or unique label, all
         // scoped to the caller's own children (#191).
         let agent_id = match resolve_agent_id(&self.manager, raw_agent_id, context.session_id) {
@@ -128,8 +117,6 @@ impl Tool for TellTool {
                 &self.parent_registry,
                 &agent_id,
                 text,
-                provider,
-                model,
                 context,
             )
             .await;

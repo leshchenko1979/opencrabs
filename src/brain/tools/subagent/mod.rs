@@ -66,7 +66,7 @@ pub(crate) mod worktree;
 
 pub use agent_type::{ALWAYS_EXCLUDED, map_deprecated_agent_type};
 pub use manager::{DrainOutcome, ResolvedAgent, SubAgent, SubAgentManager, SubAgentState};
-pub use provider_pair::{ChildPair, ProviderSource, child_pair};
+pub use provider_pair::{ChildPair, child_pair};
 pub use reconcile::reconcile_orphaned_agents;
 pub use resume::{ResumeRun, start_resume};
 pub use runner::{ChildRunner, ChildTurn, ChildTurnOutcome};

@@ -3785,11 +3785,10 @@ OpenCrabs supports spawning specialized sub-agents that run autonomously in isol
 
 Sub-agents never have access to recursive tools (`spawn_agent`, `tell`, `cancel`, `status`) or dangerous system tools (`evolve`).
 
-**Subagent Provider and Model** — two ways to control which provider and model a sub-agent uses, in order of precedence:
+**Subagent Provider and Model** — routing is operator config only; `spawn_agent` and `tell` take no per-call `provider` / `model` parameters:
 
-1. **Per-call parameters on `spawn_agent` and `tell`** — pass `provider` and `model` to route a single sub-agent to a specific model. Highest precedence. Use this when a skill orchestrates multiple steps that each want a different model (for example: plan with one model, code with another, review with a third).
-2. **Config defaults** — set `subagent_provider` and `subagent_model` under `[agent]` in `config.toml` to route every spawned sub-agent the same way when no per-call override is passed.
-3. **Parent inheritance** — when neither a per-call override nor a config default is set, the child inherits the parent session's provider and runs on that provider's default model.
+1. **Config defaults** — set `subagent_provider` and `subagent_model` under `[agent]` in `config.toml` to route every spawned sub-agent the same way.
+2. **Parent inheritance** — when neither config key is set, the child inherits the parent session's provider and runs on that provider's default model.
 
 ```toml
 [agent]
@@ -3797,15 +3796,7 @@ subagent_provider = "<your-provider-name>"   # global default
 subagent_model    = "<model-id-on-that-provider>"
 ```
 
-```jsonc
-// Skill-driven workflow that uses different models per step
-spawn_agent({ prompt: "Plan the refactor",      provider: "zai",      model: "glm-5" })
-spawn_agent({ prompt: "Implement the plan",     provider: "deepseek", model: "deepseek-coder" })
-spawn_agent({ prompt: "Review the diff",        provider: "zai",      model: "glm-5" })
-spawn_agent({ prompt: "Fix the review issues",  provider: "minimax",  model: "MiniMax-M3" })
-```
-
-A typo in the `provider` field falls back to the parent's provider with a warning rather than failing the spawn, so a stale skill file can't break a session.
+If `subagent_provider` names a provider that cannot be built (missing key, absent section, typo), the spawn fails with an error naming that provider instead of silently falling back to the parent's.
 
 ### System CLI Tools
 

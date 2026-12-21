@@ -17,7 +17,7 @@ use crate::brain::tools::error::{Result, ToolError};
 use crate::brain::tools::subagent::live_cap_refusal;
 use crate::brain::tools::subagent::manager::SubAgentManager;
 use crate::brain::tools::subagent::map_deprecated_agent_type;
-use crate::brain::tools::subagent::provider_pair::{self, ProviderSource};
+use crate::brain::tools::subagent::provider_pair;
 use crate::brain::tools::subagent::runner::ChildRunner;
 use crate::brain::tools::subagent::spawn::{ChildLaunch, launch_child, live_cap};
 use crate::brain::tools::subagent::worktree;
@@ -68,10 +68,9 @@ impl Tool for SpawnAgentTool {
          hard cap on how many children this session may have ALIVE at once (`[agent] max_live_subagents`, \
          default 8): a spawn past it is refused with the current count, so cancel one you no longer need \
          before spawning more. Finished children (completed / failed / cancelled) hold no slot. \n\n\
-         Provider/model: per-call `provider` / `model` beat the config.toml `[agent]` keys \
-         `subagent_provider` / `subagent_model`, which beat inheriting the parent's provider and its \
-         default model. Use the config keys when every sub-agent should share one routing; pass no \
-         override to inherit the parent."
+         Provider/model: the child runs on the config.toml `[agent]` keys \
+         `subagent_provider` / `subagent_model`; when neither is set it inherits the parent's \
+         provider and that provider's default model."
     }
 
     fn input_schema(&self) -> Value {
@@ -97,14 +96,6 @@ impl Tool for SpawnAgentTool {
                 "include_brain": {
                     "type": "boolean",
                     "description": "Whether to pre-inject workspace brain files (SOUL.md, USER.md, AGENTS.md) into the child agent (#145). Default false (lean execution — sub-agents query workspace files on demand via load_brain_file). Set true when delegating full co-worker tasks that need immediate ambient access to all workspace rules and personality."
-                },
-                "provider": {
-                    "type": "string",
-                    "description": "Optional provider override for THIS spawn (e.g., 'zhipu', 'openrouter', 'custom:my-provider'). Highest precedence — overrides config.agent.subagent_provider and parent inheritance. Use to route this single sub-agent differently from the global subagent config."
-                },
-                "model": {
-                    "type": "string",
-                    "description": "Optional model override for THIS spawn (model id as the chosen provider accepts it, e.g., 'glm-5', 'deepseek-coder'). Highest precedence — overrides config.agent.subagent_model. Pair with `provider` when the model lives on a provider other than the parent session's."
                 },
                 "plan_session": {
                     "type": "string",
@@ -442,33 +433,14 @@ impl Tool for SpawnAgentTool {
         let rx_for_callback = input_rx.clone();
         let cb_session_id = child_session_id;
 
-        // Per-call provider / model overrides, read from the tool
-        // call's input. Precedence (issue #152): per-call > config >
-        // parent inheritance. Empty strings are treated as unset so an
-        // optional schema field passed as "" doesn't accidentally
-        // resolve to an invalid provider name.
-        let call_provider = input
-            .get("provider")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let call_model = input
-            .get("model")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-
-        // Load config and extract model override before entering block scope
+        // Routing is operator config only (#1274): the tool exposes no
+        // per-call provider/model fields. The configured pair is normalised so
+        // "custom:<name>" or "<provider>/<model>" resolves to the provider it
+        // names (#1316). When the model is None the child uses its provider's
+        // default.
         let config = crate::config::Config::load()
             .map_err(|e| ToolError::Execution(format!("Config load failed: {}", e)))?;
-        // Precedence: per-call > config > parent default, for provider and
-        // model alike; the winning value is normalised so "custom:<name>"
-        // or "<provider>/<model>" resolves to the provider it names (#1316).
-        // When the model is None the child uses its provider's default.
-        let child =
-            provider_pair::child_pair(&config, call_provider.as_deref(), call_model.as_deref());
+        let child = provider_pair::child_pair(&config);
         let model_override = child.model.clone();
         let effective_provider_name = child.provider.clone();
 
@@ -506,34 +478,20 @@ impl Tool for SpawnAgentTool {
 
         // Build a minimal AgentService for the child
         let child_service = {
-            // Use the resolved per-call/config provider if any,
-            // otherwise inherit parent's. The fallback-on-failure
-            // path keeps a typo in the override from breaking the
-            // spawn entirely — same shape as the prior config-only
-            // resolution.
+            // Use the configured subagent provider if one is set, otherwise
+            // inherit the config default. A configured provider that cannot be
+            // built is a FAILED SPAWN naming it — never a silent substitution
+            // with the parent's provider (#1274).
             let provider = if let Some(ref provider_name) = effective_provider_name {
-                match crate::brain::provider::create_provider_by_name(&config, provider_name).await
-                {
-                    Ok(p) => {
-                        let source = match child.source {
-                            ProviderSource::PerCall => "per-call",
-                            ProviderSource::Config => "config",
-                        };
-                        tracing::info!("Sub-agent using {source} provider '{provider_name}'");
-                        p
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            "Sub-agent provider '{}' failed: {e}, falling back to parent",
-                            provider_name
-                        );
-                        crate::brain::provider::create_provider(&config)
-                            .await
-                            .map_err(|e| {
-                                ToolError::Execution(format!("Failed to create provider: {}", e))
-                            })?
-                    }
-                }
+                let p = crate::brain::provider::create_provider_by_name(&config, provider_name)
+                    .await
+                    .map_err(|e| {
+                        ToolError::Execution(format!(
+                            "Sub-agent provider '{provider_name}' could not be created: {e}"
+                        ))
+                    })?;
+                tracing::info!("Sub-agent using config provider '{provider_name}'");
+                p
             } else {
                 crate::brain::provider::create_provider(&config)
                     .await
