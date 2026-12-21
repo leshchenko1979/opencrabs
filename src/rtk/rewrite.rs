@@ -20,7 +20,7 @@ use crate::utils::bin_resolve::{
 /// RTK release pinned for auto-download. This is the only pin: no release
 /// workflow bundles RTK any more (`.github/workflows/release.yml` was deleted
 /// 2026-12-17), so a source build auto-installs exactly this RTK.
-pub(crate) const RTK_VERSION: &str = "0.40.0";
+pub(crate) const RTK_VERSION: &str = "1.4.0";
 
 /// User-facing guidance shown by `/rtk` only when the auto-download itself
 /// failed (no network, GitHub unreachable, unsupported platform). The happy
