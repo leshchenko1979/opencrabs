@@ -2,6 +2,7 @@
 
 pub mod approval;
 pub mod archive;
+pub(crate) mod bin_resolve;
 pub mod command_label;
 pub(crate) mod config_reload_reason;
 pub mod config_watcher;

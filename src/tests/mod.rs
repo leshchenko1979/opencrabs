@@ -98,6 +98,7 @@ pub mod bash_ssh_detection_test;
 pub mod bash_toml_blocklist_test;
 pub mod bg_push_echo_test;
 pub mod bg_resume_test;
+pub mod bin_resolve_test;
 pub mod boot_report_test;
 pub mod bot_owner_placeholder_seed_test;
 pub mod brain_agent_context_test;
@@ -224,6 +225,8 @@ pub mod cli_test;
 pub mod clipboard_image_paste_test;
 #[cfg(feature = "codemode")]
 pub mod codemode_test;
+#[cfg(feature = "codemode")]
+pub mod codemode_worker_test;
 pub mod codex_cli_test;
 pub mod collapse_build_output_test;
 pub mod collapse_home_test;

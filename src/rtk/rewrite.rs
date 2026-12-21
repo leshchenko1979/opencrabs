@@ -6,12 +6,16 @@
 //!
 //! This module maintains the list of supported commands and handles the rewriting.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use futures::future::BoxFuture;
 use tokio::sync::OnceCell;
 
 use crate::utils::archive::{extract_member_tar_gz, extract_member_zip};
+use crate::utils::bin_resolve::{
+    CandidateSlot, candidate_paths, is_executable_file, probe_version_stdout_async, version_matches,
+};
 
 /// RTK release pinned for auto-download. This is the only pin: no release
 /// workflow bundles RTK any more (`.github/workflows/release.yml` was deleted
@@ -147,13 +151,83 @@ fn ensure_dir_in_path(dir: &std::path::Path) {
     }
 }
 
+/// Where a pinned-version RTK binary was found in the shared candidate walk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RtkCandidate {
+    /// Which slot produced it (`exe_dir/rtk`, `exe_dir/bin/rtk`, or a PATH dir).
+    pub(crate) slot: CandidateSlot,
+    /// The full path that was probed.
+    pub(crate) path: PathBuf,
+}
+
+/// The injected `--version` probe for the RTK resolver: given a candidate path,
+/// its `--version` stdout, or `None` when the probe could not run.
+///
+/// Boxed and async because the rtk resolver runs on tokio and must never block
+/// a worker thread on a process spawn (#125). Tests substitute a closure, so
+/// no real `rtk` binary is needed anywhere in the suite.
+pub(crate) type RtkVersionProbe =
+    dyn Fn(PathBuf) -> BoxFuture<'static, Option<String>> + Send + Sync;
+
+/// Walks the shared candidate order (`exe_dir`, `exe_dir/bin`, then each `PATH`
+/// dir) and returns the first executable candidate whose `--version` reports
+/// [`RTK_VERSION`].
+///
+/// There is no override slot and no hard error here: rtk fails OPEN, so a
+/// candidate with a missing or wrong version is simply a miss and the walk
+/// continues. `None` means every slot missed — which is what makes
+/// `download_and_install_rtk` reachable when a stale binary sits on `PATH`
+/// (issue #1281). Calling code keeps the bare `"rtk"` return and the
+/// `ensure_dir_in_path` step; only the diagnosis changed.
+pub(crate) async fn resolve_rtk_candidate(
+    bin: &str,
+    exe_dir: Option<&Path>,
+    path_dirs: &[PathBuf],
+    probe: &RtkVersionProbe,
+) -> Option<RtkCandidate> {
+    for candidate in candidate_paths(bin, exe_dir, path_dirs) {
+        if !is_executable_file(&candidate.path) {
+            continue;
+        }
+        match probe(candidate.path.clone()).await {
+            Some(output) if version_matches(&output, RTK_VERSION) => {
+                tracing::info!(
+                    path = %candidate.path.display(),
+                    slot = ?candidate.slot,
+                    "RTK binary found and version-verified"
+                );
+                return Some(RtkCandidate {
+                    slot: candidate.slot,
+                    path: candidate.path,
+                });
+            }
+            Some(output) => tracing::warn!(
+                path = %candidate.path.display(),
+                reported = %output.trim(),
+                pinned = RTK_VERSION,
+                "RTK candidate reports a different version; skipping it"
+            ),
+            None => tracing::warn!(
+                path = %candidate.path.display(),
+                "RTK candidate's `--version` could not be read; skipping it"
+            ),
+        }
+    }
+    None
+}
+
 /// Find the RTK binary path (async, cached).
 ///
 /// Checks in order:
 /// 1. Bundled binary in the same directory as the OpenCrabs executable
 /// 2. Bundled binary in `bin/` subdirectory relative to the executable
-/// 3. System PATH via `which rtk` (spawned as a non-blocking tokio child)
+/// 3. System PATH
 /// 4. Auto-download the pinned RTK release for this platform (first-use install)
+///
+/// Every candidate must be an executable file whose `--version` reports
+/// [`RTK_VERSION`] (issue #1281): a stale binary is a miss, so slot 4 is
+/// reached when what is installed is the wrong version, not only when nothing
+/// is installed.
 ///
 /// Result is cached after the first call. Concurrent callers await the same
 /// initialization — no thundering herd, no blocking.
@@ -161,55 +235,40 @@ async fn find_rtk_binary() -> Option<String> {
     RTK_BINARY
         .get_or_init(|| async {
             let bin = rtk_bin_filename();
+            let exe_path = std::env::current_exe().ok();
+            let exe_dir = exe_path.as_deref().and_then(Path::parent);
+            let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
+                .map(|path| std::env::split_paths(&path).collect())
+                .unwrap_or_default();
 
-            // Check for bundled binary in the same directory as the executable
-            if let Ok(exe_path) = std::env::current_exe()
-                && let Some(exe_dir) = exe_path.parent()
-            {
-                // Check ./rtk (same directory)
-                let bundled_path = exe_dir.join(bin);
-                if bundled_path.exists() && bundled_path.is_file() {
-                    tracing::info!("RTK binary found bundled at: {:?}", bundled_path);
-                    ensure_dir_in_path(exe_dir);
-                    return Some("rtk".to_string());
-                }
+            let probe_fn = |path: PathBuf| -> BoxFuture<'static, Option<String>> {
+                Box::pin(async move { probe_version_stdout_async(&path).await })
+            };
+            let probe: &RtkVersionProbe = &probe_fn;
 
-                // Check ./bin/rtk (bin subdirectory)
-                let bin_path = exe_dir.join("bin").join(bin);
-                if bin_path.exists() && bin_path.is_file() {
-                    tracing::info!("RTK binary found bundled at: {:?}", bin_path);
-                    ensure_dir_in_path(&exe_dir.join("bin"));
-                    return Some("rtk".to_string());
+            if let Some(found) = resolve_rtk_candidate(bin, exe_dir, &path_dirs, probe).await {
+                tracing::info!(
+                    path = %found.path.display(),
+                    slot = ?found.slot,
+                    "RTK binary resolved at the pinned version; putting its directory on PATH"
+                );
+                if let Some(parent) = found.path.parent() {
+                    ensure_dir_in_path(parent);
                 }
-            }
-
-            // Fall back to PATH lookup — async so we never block the runtime.
-            let which_bin = if cfg!(windows) { "where" } else { "which" };
-            match tokio::process::Command::new(which_bin)
-                .arg("rtk")
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::null())
-                .output()
-                .await
-            {
-                Ok(output) if output.status.success() => {
-                    let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                    tracing::info!("RTK binary found in PATH: {}", path);
-                    // Store the bare name; tokio::process::Command resolves via PATH at exec time.
-                    return Some("rtk".to_string());
-                }
-                Ok(_) => {
-                    tracing::info!("RTK binary not found bundled or in PATH; auto-downloading");
-                }
-                Err(_) => {
-                    tracing::info!("RTK PATH lookup failed; auto-downloading the bundled release");
-                }
+                // Store the bare name; tokio::process::Command resolves via PATH at exec time.
+                return Some("rtk".to_string());
             }
 
             // Last resort: download the pinned RTK release for this platform and
             // install it next to the executable (or in ~/.local/bin). This is
-            // the "auto-download on first use" path for source builds and any
-            // install where RTK was never bundled.
+            // the "auto-download on first use" path for source builds, any
+            // install where RTK was never bundled, and — since #1281 — a host
+            // whose installed rtk is a different version than RTK_VERSION.
+            tracing::info!(
+                pinned = RTK_VERSION,
+                "RTK binary not found at the pinned version beside the daemon or on PATH; \
+                 auto-downloading the pinned release"
+            );
             download_and_install_rtk().await
         })
         .await
