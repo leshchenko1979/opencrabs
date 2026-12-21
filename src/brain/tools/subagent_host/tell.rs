@@ -54,8 +54,8 @@ impl Tool for TellTool {
          than leaving it idle for weeks. If a child you expected is gone, the \
          refusal says so; re-spawn rather than retrying.\n\n         Model routing for a restarted child follows the same rule as \
          `spawn_agent`: the config.toml `[agent]` keys `subagent_provider` / \
-         `subagent_model`, or the parent session's provider when neither is \
-         set. There are no per-call provider/model arguments."
+         `subagent_model`, else `[agent] default_provider`. There are no per-call \
+         provider/model arguments."
     }
 
     fn input_schema(&self) -> Value {

@@ -13,7 +13,8 @@ use crate::brain::provider_spec::{ProviderKey, normalize_in};
 use crate::config::Config;
 
 /// The resolved pair: `provider` is `None` when the config named none, in
-/// which case the child inherits the parent's.
+/// which case both call sites fall back to `create_provider(&config)` —
+/// `[agent] default_provider`, not the parent session's live pair.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChildPair {
     pub provider: Option<String>,

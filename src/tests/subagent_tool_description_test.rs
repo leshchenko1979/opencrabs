@@ -116,6 +116,39 @@ fn tell_schema_exposes_no_per_call_provider_or_model() {
 }
 
 #[test]
+fn descriptions_never_claim_parent_provider_inheritance() {
+    // #1274: the no-override path calls `create_provider(&config)`, which reads
+    // `[agent] default_provider` — it never consults the parent session's live
+    // pair. Both descriptions used to say "inherits the parent's provider",
+    // which is false: a `/models` switch or a sticky provider fallback in the
+    // parent does not reach a child. Pin the corrected wording.
+    use crate::brain::tools::subagent::TellTool;
+    let spawn = SpawnAgentTool::new(
+        std::sync::Arc::new(crate::brain::tools::subagent::SubAgentManager::new()),
+        std::sync::Arc::new(crate::brain::tools::ToolRegistry::new()),
+    );
+    let tell = TellTool::new(
+        std::sync::Arc::new(crate::brain::tools::subagent::SubAgentManager::new()),
+        std::sync::Arc::new(crate::brain::tools::ToolRegistry::new()),
+    );
+    for (name, desc) in [
+        ("spawn_agent", spawn.description()),
+        ("tell", tell.description()),
+    ] {
+        assert!(
+            !desc.contains("inherits the parent") && !desc.contains("parent session's provider"),
+            "{name} must not claim parent-provider inheritance (#1274): the unset-key path \
+             resolves `[agent] default_provider`. \nCurrent description: {desc}"
+        );
+        assert!(
+            desc.contains("default_provider"),
+            "{name} must name `default_provider` as the fallback so the reader learns which \
+             provider actually applies. \nCurrent description: {desc}"
+        );
+    }
+}
+
+#[test]
 fn spawn_agent_schema_exposes_include_brain_param() {
     let tool = SpawnAgentTool::new(
         std::sync::Arc::new(crate::brain::tools::subagent::SubAgentManager::new()),

@@ -68,9 +68,10 @@ impl Tool for SpawnAgentTool {
          hard cap on how many children this session may have ALIVE at once (`[agent] max_live_subagents`, \
          default 8): a spawn past it is refused with the current count, so cancel one you no longer need \
          before spawning more. Finished children (completed / failed / cancelled) hold no slot. \n\n\
-         Provider/model: the child runs on the config.toml `[agent]` keys \
-         `subagent_provider` / `subagent_model`; when neither is set it inherits the parent's \
-         provider and that provider's default model."
+         Provider/model: there are NO per-call provider/model arguments. The child runs on the \
+         config.toml `[agent]` keys `subagent_provider` / `subagent_model`; when a key is unset \
+         the child falls back to `[agent] default_provider` and that provider's default model — \
+         the configured default, not this session's currently selected pair."
     }
 
     fn input_schema(&self) -> Value {
@@ -479,9 +480,9 @@ impl Tool for SpawnAgentTool {
         // Build a minimal AgentService for the child
         let child_service = {
             // Use the configured subagent provider if one is set, otherwise
-            // inherit the config default. A configured provider that cannot be
-            // built is a FAILED SPAWN naming it — never a silent substitution
-            // with the parent's provider (#1274).
+            // fall back to `[agent] default_provider`. A configured provider
+            // that cannot be built is a FAILED SPAWN naming it — never a
+            // silent substitution with another provider (#1274).
             let provider = if let Some(ref provider_name) = effective_provider_name {
                 let p = crate::brain::provider::create_provider_by_name(&config, provider_name)
                     .await

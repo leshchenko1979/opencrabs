@@ -3788,7 +3788,7 @@ Sub-agents never have access to recursive tools (`spawn_agent`, `tell`, `cancel`
 **Subagent Provider and Model** — routing is operator config only; `spawn_agent` and `tell` take no per-call `provider` / `model` parameters:
 
 1. **Config defaults** — set `subagent_provider` and `subagent_model` under `[agent]` in `config.toml` to route every spawned sub-agent the same way.
-2. **Parent inheritance** — when neither config key is set, the child inherits the parent session's provider and runs on that provider's default model.
+2. **Configured default** — when a config key is unset, the child falls back to `[agent] default_provider` and that provider's default model. This is the CONFIGURED default, not the parent session's currently selected pair: a `/models` switch or a sticky provider fallback in the parent does not carry into a child.
 
 ```toml
 [agent]
