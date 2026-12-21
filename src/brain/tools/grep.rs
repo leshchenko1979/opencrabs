@@ -154,6 +154,8 @@ struct Report {
     stopped_entries: bool,
     stopped_time: bool,
     hits_capped: bool,
+    /// The result came from the regex retry, not the literal pass (#1272).
+    regex_retry: bool,
 }
 
 impl Report {
@@ -174,7 +176,8 @@ impl Tool for GrepTool {
         "Search for patterns in file contents. Supports literal string or regex search, one line per \
          hit (`path:line:text`), and optional context lines. Hidden (dot) files and directories are \
          skipped unless `include_hidden` is true; `.git`, `target`, `node_modules` and similar \
-         build/vendor trees are always skipped. Results are sorted by path then line."
+         build/vendor trees are always skipped. Results are sorted by path then line. A pattern \
+         whose only metacharacter is `|` is retried as regex when the literal pass finds nothing."
     }
 
     fn input_schema(&self) -> Value {
@@ -191,7 +194,7 @@ impl Tool for GrepTool {
                 },
                 "regex": {
                     "type": "boolean",
-                    "description": "Treat pattern as regex instead of literal string",
+                    "description": "Treat pattern as regex instead of literal string (default: a plain `a|b` alternation is retried as regex only when the literal pass finds nothing)",
                     "default": false
                 },
                 "case_insensitive": {
@@ -264,14 +267,7 @@ impl Tool for GrepTool {
             regex::escape(&input.pattern)
         };
 
-        let regex = if input.case_insensitive {
-            regex::RegexBuilder::new(&pattern_str)
-                .case_insensitive(true)
-                .build()
-        } else {
-            regex::Regex::new(&pattern_str)
-        }
-        .map_err(|e| ToolError::InvalidInput(format!("Invalid pattern: {}", e)))?;
+        let regex = build_regex(&pattern_str, input.case_insensitive)?;
 
         // Resolve search path (tilde expansion + absolute/relative resolution).
         let search_path = if let Some(ref p) = input.path {
@@ -307,30 +303,80 @@ impl Tool for GrepTool {
         // The walk is blocking — run it off the async executor, exactly as
         // `glob.rs` does after its 16-minute hang.
         let root = search_path.clone();
-        let scan =
-            tokio::task::spawn_blocking(move || scan_tree(root, &regex, &file_patterns, opts));
+        let retry_pattern =
+            (!input.regex && alternation_only(&input.pattern)).then(|| input.pattern.clone());
+        let retry_ci = input.case_insensitive;
+        let scan = tokio::task::spawn_blocking(move || {
+            let literal = scan_tree(root.clone(), &regex, &file_patterns, opts);
+            // Retry-on-empty (#1272): a caller writing `a|b` means alternation,
+            // but with `regex` off the whole string is escaped so the `|` is a
+            // literal and the search silently finds nothing. When the literal
+            // pass is empty AND `|` is the only metacharacter, re-scan as a
+            // regex and record that the result came from the retry. The gate
+            // keeps doubled-escapes (`a\\.b|c`), groups and `.` out — those
+            // would silently widen the search or not compile at all.
+            let Some(pattern) = retry_pattern else {
+                return literal;
+            };
+            if literal.total_matches > 0 || !literal.count_is_exact() {
+                return literal;
+            }
+            let Ok(re) = build_regex(&pattern, retry_ci) else {
+                return literal;
+            };
+            let retried = scan_tree(root, &re, &file_patterns, opts);
+            if retried.total_matches > 0 {
+                Report {
+                    regex_retry: true,
+                    ..retried
+                }
+            } else {
+                literal
+            }
+        });
 
         // Backstop: the inner loop checks the same deadline, so this only fires
         // if a single filesystem call blocks past it (a stuck network mount).
-        let mut report =
-            match tokio::time::timeout(WALK_TIMEOUT + Duration::from_secs(5), scan).await {
-                Ok(Ok(report)) => report,
-                Ok(Err(e)) => {
-                    return Ok(ToolResult::error(format!("grep scan failed: {e}")));
-                }
-                Err(_) => {
-                    return Ok(ToolResult::error(format!(
-                        "grep timed out after {}s scanning '{}'. The tree is too large or a \
+        let report = match tokio::time::timeout(WALK_TIMEOUT + Duration::from_secs(5), scan).await {
+            Ok(report) => report,
+            Err(_) => {
+                return Ok(ToolResult::error(format!(
+                    "grep timed out after {}s scanning '{}'. The tree is too large or a \
                      filesystem call is stuck — narrow `path` or pass a more specific \
                      `file_pattern`.",
-                        WALK_TIMEOUT.as_secs(),
-                        search_path.display()
-                    )));
-                }
-            };
+                    WALK_TIMEOUT.as_secs(),
+                    search_path.display()
+                )));
+            }
+        };
 
         Ok(ToolResult::success(render(&input, &mut report)))
     }
+}
+
+/// Compile `pattern` for matching, honouring case-insensitivity (#1272).
+fn build_regex(pattern: &str, case_insensitive: bool) -> Result<regex::Regex> {
+    let built = if case_insensitive {
+        regex::RegexBuilder::new(pattern)
+            .case_insensitive(true)
+            .build()
+    } else {
+        regex::Regex::new(pattern)
+    };
+    built.map_err(|e| ToolError::InvalidInput(format!("Invalid pattern: {}", e)))
+}
+
+/// True when `pattern` uses `|` and no other regex metacharacter — the band
+/// where a literal search is certainly a mistake and the regex reading is
+/// unambiguous (#1272).
+pub(crate) fn alternation_only(pattern: &str) -> bool {
+    pattern.contains('|')
+        && !pattern.chars().any(|c| {
+            matches!(
+                c,
+                '\\' | '.' | '(' | ')' | '[' | ']' | '{' | '}' | '*' | '+' | '?' | '^' | '$'
+            )
+        })
 }
 
 /// Walk `root` and collect every matching line. Blocking on purpose: it is
@@ -601,6 +647,11 @@ fn render(input: &GrepInput, report: &mut Report) -> String {
     // What the walk declined to look at. A zero that skipped `.github/workflows`
     // is the headline defect in #1131, so a caller must be able to tell it from
     // a real zero — and, with `include_hidden` off, that is one flag away.
+    if report.regex_retry {
+        out.push_str(
+            "\n(no literal match; the pattern was retried as regex — pass `regex: true` to do that directly)",
+        );
+    }
     if report.hidden_skipped > 0 {
         out.push_str(&format!(
             "\n({} hidden entr{} skipped — pass `include_hidden: true` to search them)",

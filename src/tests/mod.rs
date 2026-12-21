@@ -407,6 +407,7 @@ pub mod goal_evidence_test;
 pub mod goal_judge_test;
 pub mod goal_manage_criteria_test;
 pub mod goal_manage_test;
+pub mod grep_alternation_retry_test;
 pub mod group_history_test;
 pub mod headless_tool_surface_test;
 pub mod help_catalog_test;
