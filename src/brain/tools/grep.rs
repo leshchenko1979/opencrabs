@@ -154,8 +154,6 @@ struct Report {
     stopped_entries: bool,
     stopped_time: bool,
     hits_capped: bool,
-    /// The result came from the regex retry, not the literal pass (#1272).
-    regex_retry: bool,
 }
 
 impl Report {
@@ -177,7 +175,7 @@ impl Tool for GrepTool {
          hit (`path:line:text`), and optional context lines. Hidden (dot) files and directories are \
          skipped unless `include_hidden` is true; `.git`, `target`, `node_modules` and similar \
          build/vendor trees are always skipped. Results are sorted by path then line. `a|b` is \
-         retried as regex on a literal miss."
+         matched as alternation even with `regex` off."
     }
 
     fn input_schema(&self) -> Value {
@@ -260,8 +258,13 @@ impl Tool for GrepTool {
             input.limit = Some(200);
         }
 
-        // Build regex pattern
-        let pattern_str = if input.regex {
+        // Build regex pattern. `a|b` with `regex` off is switched to regex up
+        // front, never retried after a miss (#1272): a literal search for
+        // alternation is *known* to be empty — `|` is escaped, so it can only
+        // ever match those three characters — and a second scan on every miss
+        // would double the work for a result we could have predicted.
+        let alternation = !input.regex && alternation_only(&input.pattern);
+        let pattern_str = if input.regex || alternation {
             input.pattern.clone()
         } else {
             regex::escape(&input.pattern)
@@ -303,36 +306,10 @@ impl Tool for GrepTool {
         // The walk is blocking — run it off the async executor, exactly as
         // `glob.rs` does after its 16-minute hang.
         let root = search_path.clone();
-        let retry_pattern =
-            (!input.regex && alternation_only(&input.pattern)).then(|| input.pattern.clone());
-        let retry_ci = input.case_insensitive;
         let scan = tokio::task::spawn_blocking(move || {
-            let literal = scan_tree(root.clone(), &regex, &file_patterns, opts);
-            // Retry-on-empty (#1272): a caller writing `a|b` means alternation,
-            // but with `regex` off the whole string is escaped so the `|` is a
-            // literal and the search silently finds nothing. When the literal
-            // pass is empty AND `|` is the only metacharacter, re-scan as a
-            // regex and record that the result came from the retry. The gate
-            // keeps doubled-escapes (`a\\.b|c`), groups and `.` out — those
-            // would silently widen the search or not compile at all.
-            let Some(pattern) = retry_pattern else {
-                return literal;
-            };
-            if literal.total_matches > 0 || !literal.count_is_exact() {
-                return literal;
-            }
-            let Ok(re) = build_regex(&pattern, retry_ci) else {
-                return literal;
-            };
-            let retried = scan_tree(root, &re, &file_patterns, opts);
-            if retried.total_matches > 0 {
-                Report {
-                    regex_retry: true,
-                    ..retried
-                }
-            } else {
-                literal
-            }
+            // ONE scan. The alternation case was already compiled as a regex
+            // above, so there is nothing to re-run on a miss (#1272).
+            scan_tree(root, &regex, &file_patterns, opts)
         });
 
         // Backstop: the inner loop checks the same deadline, so this only fires
@@ -654,11 +631,6 @@ fn render(input: &GrepInput, report: &mut Report) -> String {
     // What the walk declined to look at. A zero that skipped `.github/workflows`
     // is the headline defect in #1131, so a caller must be able to tell it from
     // a real zero — and, with `include_hidden` off, that is one flag away.
-    if report.regex_retry {
-        out.push_str(
-            "\n(no literal match; retried as regex — pass `regex: true` to do that directly)",
-        );
-    }
     if report.hidden_skipped > 0 {
         out.push_str(&format!(
             "\n({} hidden entr{} skipped — pass `include_hidden: true` to search them)",

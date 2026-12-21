@@ -70,32 +70,39 @@ fn alternation_only_rejects_patterns_without_a_pipe() {
 }
 
 #[tokio::test]
-async fn plain_alternation_is_retried_and_reported() {
-    let dir = fixture("retry");
+async fn plain_alternation_matches_without_a_retry() {
+    let dir = fixture("switch");
     std::fs::write(dir.join("a.txt"), "alpha\nbeta\ngamma\n").unwrap();
 
-    // No literal "alpha|beta" exists, so today this is a silent zero.
+    // No literal "alpha|beta" exists. A switch-up-front finds both halves in
+    // ONE scan — no second pass, so no retry note (#1272).
     let out = run(
         &dir,
         json!({"pattern": "alpha|beta", "path": dir.to_str().unwrap()}),
     )
     .await;
 
-    assert!(out.contains("alpha"), "retry must find alpha: {out}");
-    assert!(out.contains("beta"), "retry must find beta: {out}");
+    assert!(out.contains("alpha"), "alternation must find alpha: {out}");
+    assert!(out.contains("beta"), "alternation must find beta: {out}");
     assert!(
-        out.contains("retried as regex"),
-        "the caller must be told the search was reinterpreted: {out}"
+        !out.contains("gamma"),
+        "alternation must not match the third line: {out}"
+    );
+    assert!(
+        !out.contains("retried"),
+        "there is no retry to report: {out}"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
-async fn a_pattern_that_matches_literally_is_never_retried() {
-    let dir = fixture("literal-hit");
-    // A file that genuinely contains the literal "alpha|beta".
-    std::fs::write(dir.join("a.txt"), "alpha|beta\nalpha\nbeta\n").unwrap();
+async fn a_file_containing_the_literal_pipe_still_matches() {
+    let dir = fixture("literal-pipe");
+    // A file that genuinely contains the literal "alpha|beta". Alternation
+    // still matches that line (it contains "alpha"), so nothing is lost — but
+    // the search now means alternation, which is the documented contract.
+    std::fs::write(dir.join("a.txt"), "alpha|beta\n").unwrap();
 
     let out = run(
         &dir,
@@ -105,11 +112,7 @@ async fn a_pattern_that_matches_literally_is_never_retried() {
 
     assert!(
         out.contains("alpha|beta"),
-        "literal hit must be returned: {out}"
-    );
-    assert!(
-        !out.contains("retried as regex"),
-        "a working literal search must not be reinterpreted: {out}"
+        "the literal-pipe line must still be found: {out}"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -120,8 +123,8 @@ async fn gated_patterns_keep_the_literal_zero() {
     let dir = fixture("gated");
     std::fs::write(dir.join("a.txt"), "alpha\nbeta\n").unwrap();
 
-    // `alpha.eta` as regex would match nothing here anyway, but the point is
-    // the gate does not retry: the output must stay the literal empty result.
+    // These carry metacharacters beyond `|`, so they stay literal — and a
+    // literal search for them finds nothing.
     for pattern in ["(alpha)|(beta)", "alpha|beta$", r"alpha\.|beta"] {
         let out = run(
             &dir,
@@ -129,8 +132,8 @@ async fn gated_patterns_keep_the_literal_zero() {
         )
         .await;
         assert!(
-            !out.contains("retried as regex"),
-            "gated pattern {pattern:?} must not retry: {out}"
+            out.contains("No matches found"),
+            "gated pattern {pattern:?} must stay literal: {out}"
         );
     }
 
@@ -138,7 +141,7 @@ async fn gated_patterns_keep_the_literal_zero() {
 }
 
 #[tokio::test]
-async fn explicit_regex_is_not_double_retried() {
+async fn explicit_regex_is_unchanged() {
     let dir = fixture("explicit");
     std::fs::write(dir.join("a.txt"), "alpha\nbeta\n").unwrap();
 
@@ -149,10 +152,5 @@ async fn explicit_regex_is_not_double_retried() {
     .await;
 
     assert!(out.contains("alpha"));
-    assert!(
-        !out.contains("retried as regex"),
-        "an explicit regex call must not report a retry: {out}"
-    );
-
-    let _ = std::fs::remove_dir_all(&dir);
+    assert!(out.contains("beta"));
 }
