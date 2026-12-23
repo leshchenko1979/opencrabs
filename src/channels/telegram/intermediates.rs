@@ -106,6 +106,11 @@ pub(crate) async fn try_send_intermediate_rich(
     // message and the tail's landed as two copies of one turn's text.
     match super::delivery_dedup::send_rich_turn_guarded(
         session_id, bot, chat_id, thread_id, text, media,
+        // #1291: the model-first refusal is a FINAL-reply rule. A progress
+        // update still repairs itself around a refused entry — its fallback is
+        // the HTML path below, which the reader already accepts for
+        // intermediates, and holding it would stall the running turn.
+        true,
     )
     .await
     {

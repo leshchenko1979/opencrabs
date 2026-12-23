@@ -245,6 +245,11 @@ pub(crate) struct GuardedSend {
 /// The `Ok` value carries the message id AND every media entry the rich retry
 /// ladder sacrificed to get the message out (#897). A duplicate suppression
 /// sacrifices nothing and answers with an empty list; so does a clean send.
+///
+/// `allow_sacrifice` is the #1291 switch, forwarded verbatim to
+/// [`super::rich::send_rich_with_media_target_id`]: `false` withholds a
+/// refused reply and returns the repairable-refusal error instead of dropping
+/// entries, `true` keeps the pre-#1291 repair ladder.
 pub(crate) async fn send_rich_turn_guarded(
     session_id: Uuid,
     bot: &teloxide::Bot,
@@ -252,6 +257,7 @@ pub(crate) async fn send_rich_turn_guarded(
     thread_id: Option<ThreadId>,
     markdown: &str,
     media: &[super::rich::mermaid::MediaEntry],
+    allow_sacrifice: bool,
 ) -> anyhow::Result<GuardedSend> {
     let thread = thread_id.map(|t| t.0.0);
     let key = content_key(markdown, media);
@@ -310,6 +316,7 @@ pub(crate) async fn send_rich_turn_guarded(
         media,
         "turn",
         "-",
+        allow_sacrifice,
     )
     .await;
 

@@ -80,8 +80,63 @@ fn options_pending(streaming: &Arc<std::sync::Mutex<StreamingState>>) -> bool {
 /// resolve runs seconds before Telegram's own server-side refetch, so
 /// `RICH_MESSAGE_PHOTO_NO_MEDIA_FOUND` is a race with a flaky renderer, not a
 /// structural rejection. Structural 400s (schema, content) are never retried.
+///
+/// #1291: a WITHHELD refusal is NEVER a renderer flake. The refusal diagnostic
+/// QUOTES Telegram's own error verbatim, so the same string can appear inside
+/// one — and a companion `is_no_media_found` retry would then fire a SECOND
+/// request for a reply the model is on its way to correcting. The refusal is
+/// checked first, so a withheld reply makes exactly one request.
 pub(crate) fn is_no_media_found(e: &anyhow::Error) -> bool {
+    if super::rich::withheld_refusal_detail(e).is_some() {
+        return false;
+    }
     format!("{e:#}").contains("RICH_MESSAGE_PHOTO_NO_MEDIA_FOUND")
+}
+
+/// #1291: withhold a reply Telegram refused and, while the turn still has its
+/// one correction, ask the model to repair it.
+///
+/// Returns `true` when a correction was queued, `false` when the re-entry latch
+/// is already spent — the bound that keeps a refusal from chaining synthetic
+/// turns forever (the correction turn delivers through this same path, so an
+/// unlatched re-entry would re-arm on its own refusal).
+///
+/// Nothing is sent from here: no HTML fallback, no chunked plain text, no
+/// detached media. The caller returns without delivering the reply, so the
+/// reader never sees a body that was trimmed to make the channel accept it.
+/// The SVG link the body already carried travels in the diagnostic, so a
+/// correction that drops the embedded diagram can still keep the working link.
+pub(crate) fn withhold_refused_rich_reply(
+    telegram_state: &TelegramState,
+    session_id: Uuid,
+    detail: &str,
+) -> bool {
+    if telegram_state.try_spend_image_reentry(session_id) {
+        let nudge = crate::brain::agent::service::nudge::rich_media_refusal_nudge(detail);
+        tracing::info!(
+            "Telegram: rich reply refused by Telegram (#1291) — correction turn queued for \
+             session {session_id}; NOTHING was delivered"
+        );
+        telegram_state.enqueue_detached_result(
+            session_id,
+            crate::brain::agent::QueuedUserMessage::system(
+                nudge,
+                // #1291: NEUTRAL on purpose. This label can reach the session
+                // history and any chrome that renders a push, so it must not
+                // announce that Telegram refused the reply or that anything
+                // went wrong — the reader sees the corrected reply and nothing
+                // else, and only the model is told what the channel said.
+                "🔄 adjusting the reply before sending it".to_string(),
+            ),
+        );
+        true
+    } else {
+        tracing::warn!(
+            "Telegram: rich reply refused by Telegram (#1291) for session {session_id}, and the \
+             correction latch is already spent — notice only; NOTHING was delivered"
+        );
+        false
+    }
 }
 
 /// One failure record for a media entry the rich plane SACRIFICED (#897).
@@ -1308,6 +1363,9 @@ pub(crate) async fn deliver_final_response(
                     None,
                     "turn",
                     "-",
+                    // #1291: the final reply is withheld on a media refusal,
+                    // never sacrificed.
+                    false,
                 )
                 .await
                 {
@@ -1417,6 +1475,30 @@ pub(crate) async fn deliver_final_response(
                         text_only
                     }
                     Err(e) => {
+                        // #1291: the final reply was withheld, not trimmed — the
+                        // rich send refused the media and this arm is still the
+                        // FINAL answer, so nothing must be written below the
+                        // intermediates either. Withhold and hand the
+                        // diagnostic to the model. NO flow line: a guard line here
+                        // would open a Telegram card and surface the refusal before
+                        // the model has corrected anything.
+                        if let Some(detail) = super::rich::withheld_refusal_detail(&e) {
+                            let queued =
+                                withhold_refused_rich_reply(telegram_state, session_id, &detail);
+                            tracing::warn!(
+                                "Telegram: fallback rich reply WITHHELD (#1291) — \
+                                 correction_queued={queued}; nothing was sent"
+                            );
+                            // Same placeholder teardown as the main rich arm: the
+                            // streaming bubble must not outlive the held reply, or
+                            // the reader is left with a spinner for an answer that
+                            // is still being rewritten.
+                            if let Some(mid) = streaming_msg_id.take() {
+                                best_effort_delete(bot, chat_id, mid, "withheld-rich cleanup")
+                                    .await;
+                            }
+                            return Ok(false);
+                        }
                         tracing::warn!(
                             "Telegram: rich fallback failed, keeping HTML intermediates: {e}"
                         );
@@ -1671,6 +1753,10 @@ pub(crate) async fn deliver_final_response(
                                 // body's images, in which case the references in
                                 // `rich_md` resolve against exactly these entries.
                                 rich_media,
+                                // #1291: the final reply is WITHHELD on a media
+                                // refusal, never sacrificed — the reader must not
+                                // be shown a body the model never wrote.
+                                false,
                             )
                             .await;
                             if rich_send.is_err()
@@ -1683,6 +1769,7 @@ pub(crate) async fn deliver_final_response(
                                 // guard lets this retry through (#500).
                                 rich_send = super::delivery_dedup::send_rich_turn_guarded(
                                     session_id, bot, chat_id, thread_id, &rich_md, rich_media,
+                                    false,
                                 )
                                 .await;
                             }
@@ -1796,6 +1883,47 @@ pub(crate) async fn deliver_final_response(
                                     true
                                 }
                                 Err(e) => {
+                                    // #1291: a WITHHELD refusal is a decision, not
+                                    // a failure. Telegram refused the media array
+                                    // and the sender withheld the reply rather than
+                                    // stripping entries to make it land. Every leg
+                                    // below this arm (detached media floors, the
+                                    // chunked plain-text path, the mermaid HTML
+                                    // retry) would hand the reader a body the model
+                                    // never wrote — so this arm returns HERE with
+                                    // nothing sent, and hands the channel's own
+                                    // diagnostic to the model through the turn's
+                                    // one correction.
+                                    if let Some(detail) = super::rich::withheld_refusal_detail(&e) {
+                                        // #1291: NO flow line here. `append_system_to_flow`
+                                        // opens/refreshes a real Telegram card, so writing the
+                                        // channel's error into it would surface the refusal to
+                                        // the reader before the model has corrected anything —
+                                        // exactly what this branch exists to prevent. The
+                                        // refusal is a LOG fact and a MODEL fact, never a chat
+                                        // fact: tracing carries it for us, the nudge carries it
+                                        // to the model, and the chat sees only the corrected
+                                        // reply.
+                                        let queued = withhold_refused_rich_reply(
+                                            telegram_state,
+                                            session_id,
+                                            &detail,
+                                        );
+                                        tracing::warn!(
+                                            "Telegram: final rich reply WITHHELD (#1291) — \
+                                             correction_queued={queued}; nothing was sent"
+                                        );
+                                        if let Some(mid) = streaming_msg_id.take() {
+                                            best_effort_delete(
+                                                bot,
+                                                chat_id,
+                                                mid,
+                                                "withheld-rich cleanup",
+                                            )
+                                            .await;
+                                        }
+                                        return Ok(false);
+                                    }
                                     tracing::warn!(
                                         "Telegram: rich delivery failed, using HTML: {e}"
                                     );

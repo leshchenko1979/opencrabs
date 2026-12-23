@@ -1152,6 +1152,9 @@ pub(crate) async fn send_rich_with_mermaid(
         None,
         origin,
         origin_detail,
+        // #1291: command and trailer replies keep the pre-#1291 repair ladder —
+        // the flag exists for the turn-delivery path, which withholds instead.
+        true,
     )
     .await
     .map(|_| ())
@@ -1170,6 +1173,7 @@ pub(crate) async fn send_rich_with_mermaid_id(
     reply_to: Option<i32>,
     origin: &str,
     origin_detail: &str,
+    allow_sacrifice: bool,
 ) -> anyhow::Result<(i32, Vec<SacrificedEntry>, Vec<String>)> {
     send_rich_with_mermaid_target_id_notes(
         api_url,
@@ -1180,6 +1184,7 @@ pub(crate) async fn send_rich_with_mermaid_id(
         markdown,
         origin,
         origin_detail,
+        allow_sacrifice,
     )
     .await
 }
@@ -1197,6 +1202,7 @@ pub(crate) async fn send_rich_with_mermaid_target_id(
     markdown: &str,
     origin: &str,
     origin_detail: &str,
+    allow_sacrifice: bool,
 ) -> anyhow::Result<(i32, Vec<SacrificedEntry>)> {
     // This form carries no media array of the caller's, so its receipt is the
     // "nothing to bind" one and the two-element shape stays as it was. The legs
@@ -1214,6 +1220,7 @@ pub(crate) async fn send_rich_with_mermaid_target_id(
         markdown,
         origin,
         origin_detail,
+        allow_sacrifice,
     )
     .await
     .map(|(id, sacrificed, _notes)| (id, sacrificed))
@@ -1232,6 +1239,7 @@ async fn send_rich_with_mermaid_target_id_notes(
     markdown: &str,
     origin: &str,
     origin_detail: &str,
+    allow_sacrifice: bool,
 ) -> anyhow::Result<(i32, Vec<SacrificedEntry>, Vec<String>)> {
     send_rich_with_media_target_id(
         api_url,
@@ -1243,6 +1251,7 @@ async fn send_rich_with_mermaid_target_id_notes(
         &[],
         origin,
         origin_detail,
+        allow_sacrifice,
     )
     .await
     .map(|(id, sacrificed, _receipt, mermaid_failures)| (id, sacrificed, mermaid_failures))
@@ -1271,11 +1280,267 @@ const MEDIA_ENTRY_REJECTIONS: [&str; 6] = [
 /// them is not about a single entry.
 const MAX_MEDIA_SACRIFICES: usize = 2;
 
+/// The diagnostic a withheld refusal carries (#1291): Telegram's own error, the
+/// family it named, the attachments the reply was carrying, the CANDIDATE
+/// entries the sacrifice ladder would have dropped (most likely first), and the
+/// vector links the body already holds.
+///
+/// Deliberately quotes no reply text: the entry labels (ids plus multipart part
+/// names) are all the model needs to recognise its own attachments, and a
+/// refusal diagnostic must never smuggle the reader's content into a system
+/// message.
+///
+/// The candidates are named as candidates, never as the confirmed offender:
+/// Telegram names a family and never an index, so the refusal says what KIND
+/// of entry it could not take, not WHICH one.
+pub(crate) fn repairable_refusal_detail(
+    media: &[super::mermaid::MediaEntry],
+    markdown: &str,
+    err: &str,
+    order: &[usize],
+) -> String {
+    let family = rejection_family(err)
+        .map(|kind| kind.as_str())
+        .unwrap_or("unknown");
+    let carried: Vec<String> = media
+        .iter()
+        .map(|entry| SacrificedEntry::of(entry).label())
+        .collect();
+    let candidates: Vec<String> = order
+        .iter()
+        .take(MAX_MEDIA_SACRIFICES)
+        .map(|index| SacrificedEntry::of(&media[*index]).label())
+        .collect();
+    // An EMPTY order means the refusal names a family this reply carries no
+    // entry of (#896), so the family hint cannot be turned into a candidate at
+    // all — say that rather than printing an empty bracket, which reads like a
+    // bug.
+    //
+    // #1291: an empty candidate list does NOT clear the attachments above. The
+    // family is read off the ERROR NAME, and a refusal can name one family
+    // while an entry of another is what it choked on — the #1291 incident was
+    // exactly `RICH_MESSAGE_PHOTO_INVALID` on a reply carrying a document and
+    // no photo. So the text must not read as "not one of these".
+    let candidate_sentence = if candidates.is_empty() {
+        format!(
+            "Candidate entries to drop: NONE — the refusal names the {family} family and \
+             this reply carries no {family} entry, so the family hint cannot be turned into \
+             a candidate. The family is a heuristic read off the error name, NOT a confirmed \
+             cause: an attachment of ANOTHER family can refuse this way (the #1291 incident \
+             refused a document reference as a photo error), so the list above is still \
+             suspect."
+        )
+    } else {
+        format!(
+            "Candidate entries to drop, most likely first: [{}]. They are candidates, NOT \
+             the confirmed offender: the family is a heuristic read off the error name, and \
+             an entry of another family can refuse the same way.",
+            candidates.join(", ")
+        )
+    };
+    // #1291: an EMPTY array is its own case, and the one that produced this
+    // whole issue: `RICH_MESSAGE_PHOTO_NO_MEDIA_FOUND` names a photo family the
+    // reply's body REFERENCES (`tg://photo?id=…`) while the array carries
+    // nothing at all, so printing "attachments the reply carried: []" beside a
+    // candidate sentence would read as though nothing was wrong.
+    let carried_sentence = if carried.is_empty() {
+        "Attachments the reply carried: NONE — the media array was EMPTY, so the \
+         entry Telegram is complaining about can only be a `tg://…?id=…` reference \
+         the body carries and the array cannot answer."
+            .to_string()
+    } else {
+        format!("Attachments the reply carried: [{}].", carried.join(", "))
+    };
+    let mut detail = format!(
+        "Telegram refused the rich message: {err}. Refusal family: {family} — Telegram \
+         names a family, never an entry, so which attachment is at fault is NOT known. \
+         {carried_sentence} {candidate_sentence} NOTHING was sent: the reply was \
+         withheld rather than stripped, so the user has seen none of it."
+    );
+    let svg = svg_links_in(markdown);
+    if !svg.is_empty() {
+        detail.push_str(&format!(
+            " Working SVG link(s) the body already carries, unaffected by the refusal: [{}].",
+            svg.join(", ")
+        ));
+    }
+    detail
+}
+
 /// Whether `err` names a media entry as the reason the rich send was refused.
 pub(crate) fn is_media_entry_rejection(err: &str) -> bool {
     MEDIA_ENTRY_REJECTIONS
         .iter()
         .any(|marker| err.contains(marker))
+}
+
+/// Prefix of the #1291 refusal error: Telegram refused the rich media body, the
+/// sender WITHHELD it instead of sacrificing entries, and the model is expected
+/// to correct its reply.
+///
+/// The marker is what lets a caller tell this error apart from every other
+/// rich-send failure. A refusal carrying it must NEVER be answered with the
+/// HTML dialect or the sacrifice ladder: both send the reader a body that is
+/// not the reply the model wrote (mutilated media, flattened tables), which is
+/// the outcome #1291 exists to remove. Instead the caller withholds the reply,
+/// tells the model what the channel refused, and lets it decide how to repair
+/// it.
+pub(crate) const RICH_MEDIA_REFUSAL_REPAIRABLE: &str = "RICH_MEDIA_REFUSAL_REPAIRABLE: ";
+
+/// The name inside [`RICH_MEDIA_REFUSAL_REPAIRABLE`], without its `": "`
+/// suffix — what a caller tests for, so a message that carries the marker in
+/// either form is recognised.
+const RICH_MEDIA_REFUSAL_NAME: &str = "RICH_MEDIA_REFUSAL_REPAIRABLE";
+
+/// Whether a *textual* error carries the #1291 refusal marker.
+///
+/// `contains`, not `starts_with`: the error travels up through `anyhow` and the
+/// caller may print it with its context (`{e:#}`), so the marker can sit after
+/// a prefix.
+///
+/// Test-only: the live decision is made by downcasting to [`RichMediaRefusal`]
+/// (see [`withheld_refusal_detail`]), and the textual form is only what a test
+/// pins so a `Display` round-trip stays classifierable.
+#[cfg(test)]
+pub(crate) fn is_repairable_refusal(err: &str) -> bool {
+    err.contains(RICH_MEDIA_REFUSAL_NAME)
+}
+
+/// The detail of a #1291 repairable refusal, without the marker — what the
+/// correction nudge hands the model.
+///
+/// `None` when `err` carries no marker, so a caller can tell the two apart in
+/// one step: `Some` is a decision to withhold, `None` is an ordinary failure
+/// that keeps its existing fallback ladder.
+pub(crate) fn repairable_refusal_detail_of(err: &str) -> Option<String> {
+    let at = err.find(RICH_MEDIA_REFUSAL_NAME)?;
+    let rest = &err[at + RICH_MEDIA_REFUSAL_NAME.len()..];
+    let rest = rest.strip_prefix(':').unwrap_or(rest);
+    Some(rest.trim().to_string())
+}
+
+/// #1291: the refusal a WITHHOLDING sender returns instead of trimming entries.
+///
+/// A TYPED error: `withheld_refusal_detail` downcasts to it, so the decision
+/// "withhold this reply and tell the model" travels as a value rather than as
+/// a string a caller has to pattern-match. Its `Display` still carries
+/// [`RICH_MEDIA_REFUSAL_REPAIRABLE`] so a place that only has the text stays
+/// classifiable.
+///
+/// Nothing may swallow it: the HTML dialect, the plain-text ladder, the
+/// detached-media floors and the `NO_MEDIA_FOUND` renderer retry would each
+/// hand the reader a body the model never wrote.
+#[derive(Debug, Clone)]
+pub(crate) struct RichMediaRefusal {
+    /// The model-facing diagnostic: Telegram's own error, the family, the
+    /// attachments by id and part NAME, the candidates and the working SVG
+    /// links. NEVER logged — part names are user content and an SVG link
+    /// encodes the diagram's text.
+    detail: String,
+    /// The log-safe classification of the same refusal ([`Self::summary`]).
+    summary: String,
+}
+
+impl RichMediaRefusal {
+    fn new(
+        detail: String,
+        media: &[super::mermaid::MediaEntry],
+        err: &str,
+        order: &[usize],
+    ) -> Self {
+        Self {
+            summary: refusal_log_summary(err, media.len(), order.len()),
+            detail,
+        }
+    }
+
+    /// The model-facing diagnostic — what the correction nudge hands the model.
+    pub(crate) fn detail(&self) -> &str {
+        &self.detail
+    }
+
+    /// What a LOG line may carry: the family Telegram named and how many
+    /// entries/candidates were involved. No part names, no SVG links.
+    pub(crate) fn summary(&self) -> &str {
+        &self.summary
+    }
+}
+
+impl std::fmt::Display for RichMediaRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{RICH_MEDIA_REFUSAL_REPAIRABLE}{}", self.detail)
+    }
+}
+
+impl std::error::Error for RichMediaRefusal {}
+
+/// #1291: build the withheld refusal for a rich send Telegram refused.
+///
+/// One place that names the decision, so the empty-array leg and the sacrifice
+/// ladder cannot drift: both return the SAME typed error carrying the SAME
+/// model-facing detail and the SAME log-safe summary.
+pub(crate) fn withheld_refusal(
+    media: &[super::mermaid::MediaEntry],
+    markdown: &str,
+    err: &str,
+) -> RichMediaRefusal {
+    let order = sacrifice_order(media, err);
+    let detail = repairable_refusal_detail(media, markdown, err, &order);
+    RichMediaRefusal::new(detail, media, err, &order)
+}
+
+/// Whether `e` is a #1291 withheld refusal, and if so its model-facing detail.
+///
+/// The typed payload is read first, so a refusal is recognised by what it IS;
+/// the textual marker is the fallback for an error that has been through
+/// `anyhow` context or a `bail!`, which keeps a refusal from ever being
+/// mistaken for an ordinary rich-send failure.
+pub(crate) fn withheld_refusal_detail(e: &anyhow::Error) -> Option<String> {
+    if let Some(refusal) = e.downcast_ref::<RichMediaRefusal>() {
+        return Some(refusal.detail().to_string());
+    }
+    repairable_refusal_detail_of(&format!("{e:#}"))
+}
+
+/// The LOG-SAFE classification of a withheld refusal (#1291 review).
+///
+/// The model-facing detail quotes attachments by id and part NAME (a filename
+/// is user content) and the `mermaid.ink/svg/…` links (an SVG payload can be
+/// large and encodes the diagram's text), so it is NOT what a log line gets.
+/// The log gets the classification: the family Telegram named, how many entries
+/// the reply carried, how many candidates the ladder would have tested, and
+/// Telegram's own short error.
+pub(crate) fn refusal_log_summary(err: &str, media_len: usize, candidates: usize) -> String {
+    let family = rejection_family(err)
+        .map(|kind| kind.as_str())
+        .unwrap_or("unknown");
+    let brief: String = err.chars().take(160).collect();
+    format!("family={family} entries={media_len} candidates={candidates} err={brief:?}")
+}
+
+/// Every `https://mermaid.ink/svg/…` link the body carries, in order (#1291).
+///
+/// `replacement_for` emits one beside every diagram it resolved, so a refused
+/// reply already contains the working vector link. The refusal diagnostic
+/// quotes them back to the model so a corrected reply that drops the embedded
+/// diagram can still keep the link — it is a plain URL and survives the
+/// refusal.
+fn svg_links_in(markdown: &str) -> Vec<String> {
+    let base = super::mermaid::MERMAID_INK_SVG_BASE;
+    let mut found: Vec<String> = Vec::new();
+    let mut rest = markdown;
+    while let Some(at) = rest.find(base) {
+        let tail = &rest[at..];
+        let end = tail
+            .find(|c: char| c == ')' || c == '"' || c.is_whitespace())
+            .unwrap_or(tail.len());
+        let url = &tail[..end];
+        if !found.iter().any(|kept| kept == url) {
+            found.push(url.to_string());
+        }
+        rest = &tail[end..];
+    }
+    found
 }
 
 /// The family a rejection name points at, so the first entry sacrificed is the
@@ -1425,8 +1690,31 @@ async fn retry_rich_media_around_offender(
     origin: &str,
     origin_detail: &str,
     err: &str,
+    allow_sacrifice: bool,
 ) -> anyhow::Result<(i32, Vec<SacrificedEntry>, RichMediaReceipt)> {
     use super::mermaid::neutralize_orphan_photo_refs;
+
+    let order = sacrifice_order(media, err);
+    if !allow_sacrifice {
+        // #1291: Telegram refused the media array and this caller does not
+        // accept a mutilated reply. Withhold instead of repairing: the entries
+        // the ladder WOULD have dropped are named in the error, the message is
+        // NOT sent in any dialect, and the caller tells the model what the
+        // channel refused so it can decide how to repair the reply.
+        //
+        // This gate sits ABOVE the identical-retry hedge on purpose. A
+        // withholding caller makes exactly ONE request per refusal: the hedge
+        // exists to rescue a sacrifice-path send cheaply, and a second request
+        // before the model has been told anything would both spend a round trip
+        // and blur the "one refusal, one request" contract the #1291 tests pin.
+        //
+        // The refusal is returned TYPED (see [`RichMediaRefusal`]) so the caller
+        // downcasts it rather than matching a sentence, and so its model-facing
+        // detail never has to be logged to be classifiable.
+        let refusal = withheld_refusal(media, markdown, err);
+        tracing::warn!("rich media send withheld (#1291): {}", refusal.summary());
+        return Err(refusal.into());
+    }
 
     if err.contains("IMAGE_PROCESS_FAILED") {
         tracing::warn!(
@@ -1452,7 +1740,6 @@ async fn retry_rich_media_around_offender(
         }
     }
 
-    let order = sacrifice_order(media, err);
     if order.is_empty() {
         // #896 AC-1: the refusal names a family this message does not carry, so
         // no sacrifice can test it. Spending an innocent entry here would trade
@@ -1582,6 +1869,13 @@ async fn retry_rich_media_around_offender(
 /// `media` array at all — `replacement_for` answers a failed fence with a
 /// failure block and NO entry — so `sacrificed` cannot carry them, and the
 /// model would never learn the diagram it wrote shipped as a block.
+///
+/// #1291: `allow_sacrifice` decides what a refusal does. `true` keeps the
+/// pre-#1291 behaviour — the retry ladder drops entries to make the reply
+/// land. `false` WITHHOLDS: nothing is sent in any dialect and the `Err`
+/// carries [`RICH_MEDIA_REFUSAL_REPAIRABLE`], which tells the caller to
+/// withhold the reply and ask the model to correct it rather than hand the
+/// reader a body the model never wrote.
 pub(crate) async fn send_rich_with_media_target_id(
     api_url: &str,
     token: &str,
@@ -1592,6 +1886,7 @@ pub(crate) async fn send_rich_with_media_target_id(
     local_media: &[super::mermaid::MediaEntry],
     origin: &str,
     origin_detail: &str,
+    allow_sacrifice: bool,
 ) -> anyhow::Result<(i32, Vec<SacrificedEntry>, RichMediaReceipt, Vec<String>)> {
     // Resolve every fence once: valid diagrams become markdown media
     // references, broken ones become legible failure blocks. Non-fence text
@@ -1614,7 +1909,14 @@ pub(crate) async fn send_rich_with_media_target_id(
         // rather than leaving a caller to guess (#923). The mermaid notes
         // travel regardless: a message whose ONLY fence failed has no media
         // array, and that is exactly the send the model must hear about.
-        return send_rich_markdown_target_id(
+        //
+        // #1291 review: `PHOTO_NO_MEDIA_FOUND` — and every other media-entry
+        // rejection — PRECISELY happens with an EMPTY array: the body still
+        // carries a `tg://photo?id=…` reference the array cannot answer. So a
+        // withholding caller must gate HERE too, or the refusal would escape
+        // into the HTML dialect below (and into delivery's own NO_MEDIA_FOUND
+        // companion retry) — the exact fallback #1291 exists to remove.
+        return match send_rich_markdown_target_id(
             api_url,
             token,
             chat_id,
@@ -1625,14 +1927,28 @@ pub(crate) async fn send_rich_with_media_target_id(
             origin_detail,
         )
         .await
-        .map(|id| {
-            (
+        {
+            Ok(id) => Ok((
                 id,
                 Vec::new(),
                 RichMediaReceipt::no_media_array(),
                 mermaid_failures,
-            )
-        });
+            )),
+            Err(e) if !allow_sacrifice => {
+                let err_text = format!("{e}");
+                if is_media_entry_rejection(&err_text) {
+                    let refusal = withheld_refusal(&[], &resolved, &err_text);
+                    tracing::warn!(
+                        "rich media send withheld on an EMPTY array (#1291): {}",
+                        refusal.summary()
+                    );
+                    Err(refusal.into())
+                } else {
+                    Err(e)
+                }
+            }
+            Err(e) => Err(e),
+        };
     }
 
     // Primary: markdown dialect + media array keeps pipe tables native.
@@ -1658,7 +1974,7 @@ pub(crate) async fn send_rich_with_media_target_id(
             // dialect, which flattens tables and detaches every document. The
             // retry ladder tries to keep the rich plane instead.
             let err_text = format!("{e}");
-            if is_media_entry_rejection(&err_text) && !media.is_empty() {
+            if is_media_entry_rejection(&err_text) {
                 match retry_rich_media_around_offender(
                     api_url,
                     token,
@@ -1670,6 +1986,7 @@ pub(crate) async fn send_rich_with_media_target_id(
                     origin,
                     origin_detail,
                     &err_text,
+                    allow_sacrifice,
                 )
                 .await
                 {
@@ -1677,6 +1994,17 @@ pub(crate) async fn send_rich_with_media_target_id(
                         return Ok((id, sacrificed, receipt, mermaid_failures));
                     }
                     Err(retry_err) => {
+                        // #1291: a WITHHELD refusal is not a retry that failed —
+                        // it is a decision. Pass it up UNTOUCHED (the typed
+                        // payload is what the caller withholds on, and NOTHING
+                        // is logged here: the refusal's own module already
+                        // logged the safe classification, and this error's
+                        // display quotes part names and SVG links). Falling
+                        // through to the HTML dialect would send the reader the
+                        // mutilated body this refusal exists to prevent.
+                        if withheld_refusal_detail(&retry_err).is_some() {
+                            return Err(retry_err);
+                        }
                         tracing::warn!(
                             "rich media retry did not recover ({retry_err}); \
                              falling back to html dialect"

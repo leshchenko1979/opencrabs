@@ -24,8 +24,10 @@
 //! refusal first and records every request body it is given.
 
 use crate::channels::telegram::rich::api::{
-    SacrificedEntry, is_media_entry_rejection, sacrifice_order, send_rich_with_media_target_id,
-    unactionable_family,
+    RICH_MEDIA_REFUSAL_REPAIRABLE, SacrificedEntry, is_media_entry_rejection,
+    is_repairable_refusal, repairable_refusal_detail, repairable_refusal_detail_of,
+    sacrifice_order, send_rich_with_media_target_id, unactionable_family, withheld_refusal,
+    withheld_refusal_detail,
 };
 use crate::channels::telegram::rich::mermaid::{MediaEntry, MediaKind};
 use std::time::Duration;
@@ -197,6 +199,9 @@ async fn a_refused_body_is_retried_identically_before_anything_is_dropped() {
         &media,
         "test",
         "-",
+        // #1291: the ladder's own coverage. `true` keeps the sacrifice repair;
+        // `false` is the withhold path, pinned separately below.
+        true,
     )
     .await
     .expect("the identical retry must land the same body");
@@ -256,6 +261,8 @@ async fn a_document_rejection_costs_one_document_and_not_the_whole_message() {
         &media,
         "test",
         "-",
+        // #1291: the ladder's own coverage — see the note in the retry test.
+        true,
     )
     .await
     .expect("a refusal about ONE entry must not sink the message");
@@ -369,6 +376,10 @@ async fn a_photo_refusal_on_a_document_only_reply_sacrifices_nothing() {
         &media,
         "test",
         "-",
+        // #1291: `true` keeps the pre-#1291 rule pinned here — a family the
+        // message does not carry falls back to HTML instead of burning an
+        // innocent document. The withhold path (`false`) is covered separately.
+        true,
     )
     .await
     .expect("the reply must still land — a refusal it cannot repair falls back, it does not fail");
@@ -400,4 +411,631 @@ async fn a_photo_refusal_on_a_document_only_reply_sacrifices_nothing() {
         "AC-2: the fallback carries no media array at all — nothing was sacrificed, \
          so no rich retry with a burned entry may exist: {second}"
     );
+}
+
+// ── #1291: a refusal the caller WITHHOLDS instead of repairing ────────────
+//
+// Measured: a reply carrying a mermaid diagram (`diag0`) and a document
+// (`doc0`) was refused `400 RICH_MESSAGE_PHOTO_INVALID`; the ladder dropped
+// `diag0`, retried, dropped `doc0`, and sent what was left. The reader got a
+// mutilated body and the model was told nothing at all.
+//
+// The model-first rule replaces that. A turn-delivery caller passes
+// `allow_sacrifice = false`; the send makes exactly ONE request, sends NOTHING
+// in any dialect, and returns a marked error carrying Telegram's own answer so
+// the caller can withhold the reply and let the model decide what to repair.
+// These tests pin that contract, the diagnostic's shape, the nudge's wording,
+// and the bound the correction latch puts on the loop.
+
+/// The read loop `serve_script` uses, extracted so the watcher below shares it.
+async fn read_request(sock: &mut tokio::net::TcpStream) -> Vec<u8> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let read = tokio::time::timeout(Duration::from_secs(10), sock.read(&mut chunk)).await;
+        let read = match read {
+            Ok(Ok(n)) => n,
+            Ok(Err(_)) | Err(_) => return buf,
+        };
+        if read == 0 {
+            return buf;
+        }
+        buf.extend_from_slice(&chunk[..read]);
+        if let Some(head_end) = find_head_end(&buf) {
+            let declared = declared_content_length(&buf[..head_end]);
+            if buf.len() >= head_end + declared {
+                return buf;
+            }
+        }
+    }
+}
+
+/// Serve the scripted answers, then keep listening for a SHORT quiet window and
+/// record any request that arrives after the script ran out.
+///
+/// `serve_script` cannot express "there was no second request": a fixed script
+/// ends and a stream that never sends anything looks identical to one that ends
+/// early. The extra vector is what makes "exactly one request" assertable.
+///
+/// The loop is driven by ARRIVALS, not by the script length: a fixed-count
+/// accept loop would block forever on a caller that correctly sent fewer
+/// requests than the script offered, which is exactly the behaviour the
+/// assertions below are checking. Whatever comes past the script is answered
+/// anyway (200) so the sender cannot hang — it lands in `extra`, where the
+/// caller's assertion fails loudly.
+async fn serve_script_then_watch(
+    listener: TcpListener,
+    script: Vec<(u16, &'static str)>,
+    quiet: Duration,
+) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+    let mut captured: Vec<Vec<u8>> = Vec::new();
+    let mut extra: Vec<Vec<u8>> = Vec::new();
+    loop {
+        let accepted = tokio::time::timeout(quiet, listener.accept()).await;
+        let Ok(Ok((mut sock, _))) = accepted else {
+            break;
+        };
+        let request = read_request(&mut sock).await;
+        let (status, description, index) = match script.get(captured.len()) {
+            Some((status, description)) => {
+                let index = captured.len();
+                captured.push(request);
+                (*status, *description, index)
+            }
+            None => {
+                let index = script.len() + extra.len();
+                extra.push(request);
+                (200, "", index)
+            }
+        };
+        let body = if status == 200 {
+            format!(r#"{{"ok":true,"result":{{"message_id":{}}}}}"#, 900 + index)
+        } else {
+            format!(r#"{{"ok":false,"error_code":{status},"description":"{description}"}}"#)
+        };
+        let resp = format!(
+            "HTTP/1.1 {status} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            if status == 200 { "OK" } else { "Bad Request" },
+            body.len()
+        );
+        sock.write_all(resp.as_bytes()).await.expect("write");
+        sock.flush().await.ok();
+    }
+    (captured, extra)
+}
+
+/// AC-1 (#1291): the first refusal of a reply the caller chose not to trim
+/// sends exactly ONE request and NOTHING to the reader.
+///
+/// The second scripted answer is (200) on purpose: if a sacrifice retry, the
+/// identical hedge or the HTML dialect fallback ran, it would find a working
+/// server and land — so the assertions below would fail loudly rather than on a
+/// connection error that looks the same as a clean hold.
+#[tokio::test]
+async fn a_withheld_refusal_makes_exactly_one_request_and_sends_nothing() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(serve_script_then_watch(
+        listener,
+        vec![(400, "Bad Request: RICH_MESSAGE_PHOTO_INVALID"), (200, "")],
+        Duration::from_millis(700),
+    ));
+
+    let media = vec![photo("diag0"), document("doc0", "q3-report.pdf")];
+    let body = "Here is the flow\n\n![flow](tg://photo?id=diag0)\n\n\
+                ![q3-report.pdf](tg://document?id=doc0)\n\n\
+                [SVG view](https://mermaid.ink/svg/abc123?type=png)";
+    let outcome = send_rich_with_media_target_id(
+        &format!("http://127.0.0.1:{port}"),
+        "TOKEN",
+        4242,
+        None,
+        None,
+        body,
+        &media,
+        "test",
+        "-",
+        // #1291: the turn-delivery path withholds instead of sacrificing.
+        false,
+    )
+    .await;
+
+    let (captured, extra) = tokio::time::timeout(Duration::from_secs(30), server)
+        .await
+        .expect("the scripted server must finish")
+        .expect("server task");
+
+    assert_eq!(
+        captured.len(),
+        1,
+        "a withheld refusal makes exactly one request"
+    );
+    assert!(
+        extra.is_empty(),
+        "NOTHING may follow a withheld refusal — no identical retry, no sacrifice, \
+         no HTML fallback — but {} request(s) arrived after it: {}",
+        extra.len(),
+        extra
+            .iter()
+            .map(|r| String::from_utf8_lossy(r).to_string())
+            .collect::<Vec<_>>()
+            .join(" || ")
+    );
+
+    let err = outcome.expect_err("a withheld refusal is an error, not a landed send");
+    let rendered = format!("{err:#}");
+    assert!(
+        is_repairable_refusal(&rendered),
+        "the error must carry the #1291 marker so the caller withholds: {rendered}"
+    );
+    let detail = repairable_refusal_detail_of(&rendered)
+        .expect("the marker must yield a detail for the model");
+    assert!(
+        detail.contains("RICH_MESSAGE_PHOTO_INVALID"),
+        "the detail must quote Telegram's own error: {detail}"
+    );
+}
+
+/// The empty-array refusal (#1291 review): `RICH_MESSAGE_PHOTO_NO_MEDIA_FOUND`
+/// happens PRECISELY when the media array is empty — the body still carries a
+/// `tg://photo?id=…` reference nothing can answer. That leg used to bypass the
+/// repair policy entirely (`is_media_entry_rejection && !media.is_empty()`), so
+/// the refusal escaped into the HTML dialect. It must withhold on one request.
+#[tokio::test]
+async fn a_withheld_refusal_on_an_empty_array_makes_exactly_one_request() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(serve_script_then_watch(
+        listener,
+        vec![
+            (400, "Bad Request: RICH_MESSAGE_PHOTO_NO_MEDIA_FOUND"),
+            (200, ""),
+        ],
+        Duration::from_millis(700),
+    ));
+
+    // No media array at all, but the body still references a photo.
+    let outcome = send_rich_with_media_target_id(
+        &format!("http://127.0.0.1:{port}"),
+        "TOKEN",
+        4242,
+        None,
+        None,
+        "Here is the flow\n\n![flow](tg://photo?id=ghost0)\n\n[SVG view](https://mermaid.ink/svg/abc123)",
+        &[],
+        "test",
+        "-",
+        false,
+    )
+    .await;
+
+    let (captured, extra) = tokio::time::timeout(Duration::from_secs(30), server)
+        .await
+        .expect("the scripted server must finish")
+        .expect("server task");
+    assert_eq!(
+        captured.len(),
+        1,
+        "an empty-array refusal must make exactly one request"
+    );
+    assert!(
+        extra.is_empty(),
+        "NO HTML dialect fallback may follow an empty-array refusal, but {} request(s) arrived",
+        extra.len()
+    );
+
+    let err = outcome.expect_err("an empty-array refusal must withhold, not land");
+    let detail = withheld_refusal_detail(&err)
+        .expect("an empty-array media refusal must be a TYPED withheld refusal");
+    assert!(
+        detail.contains("RICH_MESSAGE_PHOTO_NO_MEDIA_FOUND"),
+        "the detail must quote Telegram's error: {detail}"
+    );
+    assert!(
+        detail.contains("https://mermaid.ink/svg/abc123"),
+        "the working SVG link must survive into the correction context: {detail}"
+    );
+}
+
+/// #1291 review: a `NO_MEDIA_FOUND` refusal must NOT trigger delivery's own
+/// renderer-flake companion retry. The diagnostic QUOTES Telegram's error, so
+/// the same string sits inside it — `is_no_media_found` has to see the refusal
+/// first, or a withheld reply would be sent TWICE before the model sees it.
+#[test]
+fn a_withheld_refusal_is_never_a_no_media_found_flake() {
+    use crate::channels::telegram::delivery::is_no_media_found;
+
+    let media = vec![photo("diag0")];
+    let refusal = withheld_refusal(
+        &media,
+        "![flow](tg://photo?id=diag0)",
+        "Telegram rich API error (400): Bad Request: RICH_MESSAGE_PHOTO_NO_MEDIA_FOUND",
+    );
+    let err: anyhow::Error = refusal.into();
+    assert!(
+        withheld_refusal_detail(&err).is_some(),
+        "the error must be recognisable as a withheld refusal"
+    );
+    assert!(
+        !is_no_media_found(&err),
+        "a withheld refusal must never be mistaken for a renderer flake"
+    );
+
+    // The same failure WITHOUT the marker is still the flake it always was.
+    let plain = anyhow::anyhow!(
+        "Telegram rich API error (400): Bad Request: RICH_MESSAGE_PHOTO_NO_MEDIA_FOUND"
+    );
+    assert!(
+        is_no_media_found(&plain),
+        "an ordinary NO_MEDIA_FOUND failure keeps its companion retry"
+    );
+}
+
+/// #1291 review: the LOG line gets a classification, never the detail. The
+/// detail quotes the part NAME (user content) and the SVG link (which encodes
+/// the diagram's text), so a log line that printed it would leak both.
+#[test]
+fn the_refusal_log_summary_carries_a_classification_and_no_part_names() {
+    let media = vec![photo("diag0"), document("doc0", "quarterly-secret.pdf")];
+    let refusal = withheld_refusal(
+        &media,
+        "![flow](tg://photo?id=diag0) ![q3](tg://document?id=doc0) \
+         [SVG view](https://mermaid.ink/svg/SECRETSVGPAYLOAD?type=png)",
+        "Telegram rich API error (400): Bad Request: RICH_MESSAGE_PHOTO_INVALID",
+    );
+    let summary = refusal.summary();
+    assert!(
+        summary.contains("family=photo"),
+        "the summary names the family: {summary}"
+    );
+    assert!(
+        summary.contains("entries=2"),
+        "the summary counts the carried entries: {summary}"
+    );
+    for banned in [
+        "quarterly-secret.pdf",
+        "doc0",
+        "diag0",
+        "SECRETSVGPAYLOAD",
+        "mermaid.ink",
+    ] {
+        assert!(
+            !summary.contains(banned),
+            "the LOG summary must not carry {banned:?}: {summary}"
+        );
+    }
+    assert!(
+        refusal.detail().contains("quarterly-secret.pdf"),
+        "the MODEL detail still names the attachment"
+    );
+}
+
+/// The `IMAGE_PROCESS_FAILED` hedge is a repair, so a withholding caller must
+/// not spend it either — one refusal, one request.
+#[tokio::test]
+async fn a_withheld_refusal_never_spends_the_identical_retry_hedge() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(serve_script_then_watch(
+        listener,
+        vec![(400, "Bad Request: IMAGE_PROCESS_FAILED"), (200, "")],
+        Duration::from_millis(700),
+    ));
+
+    let media = vec![photo("img0")];
+    let outcome = send_rich_with_media_target_id(
+        &format!("http://127.0.0.1:{port}"),
+        "TOKEN",
+        4242,
+        None,
+        None,
+        "![p](tg://photo?id=img0)",
+        &media,
+        "test",
+        "-",
+        false,
+    )
+    .await;
+
+    let (captured, extra) = tokio::time::timeout(Duration::from_secs(30), server)
+        .await
+        .expect("the scripted server must finish")
+        .expect("server task");
+    assert_eq!(captured.len(), 1, "one refusal, one request");
+    assert!(
+        extra.is_empty(),
+        "the IMAGE_PROCESS_FAILED hedge must not fire for a withholding caller"
+    );
+    let err = outcome.expect_err("a withheld refusal must stay an error");
+    assert!(
+        withheld_refusal_detail(&err).is_some(),
+        "and it must stay a TYPED withheld refusal: {err:#}"
+    );
+}
+
+/// AC-2 + AC-3 (#1291): the diagnostic the model receives.
+///
+/// It names the entries the reply carried AND the candidates the ladder WOULD
+/// have dropped, most likely first — but calls them CANDIDATES, because
+/// Telegram names a family and never an index. It keeps the working
+/// `mermaid.ink/svg/` link, and it quotes NO reply prose: a refusal diagnostic
+/// is a system message and must never smuggle the reader's content into one.
+#[test]
+fn the_refusal_diagnostic_names_candidates_keeps_the_svg_link_and_quotes_no_prose() {
+    let media = vec![photo("diag0"), document("doc0", "q3-report.pdf")];
+    let order = sacrifice_order(&media, "Bad Request: RICH_MESSAGE_DOCUMENT_INVALID");
+    let body = "SECRET-REPLY-PROSE \
+                ![flow](tg://photo?id=diag0) \
+                ![q3-report.pdf](tg://document?id=doc0) \
+                [SVG view](https://mermaid.ink/svg/abc123?type=png)";
+    let detail = repairable_refusal_detail(
+        &media,
+        body,
+        "Bad Request: RICH_MESSAGE_DOCUMENT_INVALID",
+        &order,
+    );
+
+    assert!(
+        detail.contains("candidate") || detail.contains("Candidate"),
+        "the diagnostic must call the entries candidates: {detail}"
+    );
+    assert!(
+        detail.contains("NOT known") || detail.contains("not known"),
+        "the diagnostic must say the offender is NOT confirmed: {detail}"
+    );
+    assert!(
+        detail.contains("doc0") && detail.contains("q3-report.pdf"),
+        "the candidate document must be named by id and part name: {detail}"
+    );
+    assert!(
+        detail.contains("https://mermaid.ink/svg/abc123"),
+        "the working SVG link must travel into the correction context: {detail}"
+    );
+    assert!(
+        detail.contains("NOTHING was sent"),
+        "the diagnostic must say nothing reached the reader: {detail}"
+    );
+    assert!(
+        !detail.contains("SECRET-REPLY-PROSE"),
+        "no reply prose may ride the diagnostic: {detail}"
+    );
+}
+
+/// A marked error carries the detail; an unmarked one is an ordinary failure.
+/// A caller distinguishes "withhold" from "fall back" on this one call.
+#[test]
+fn only_a_marked_error_is_a_withheld_refusal() {
+    for plain in [
+        "Telegram rich API error (500 Internal Server Error): upstream died",
+        "Telegram rich API error (400 Bad Request): can't parse entities",
+        "connection reset by peer",
+    ] {
+        assert!(
+            repairable_refusal_detail_of(plain).is_none(),
+            "an unmarked error must keep its existing fallback: {plain}"
+        );
+        assert!(!is_repairable_refusal(plain), "unmarked: {plain}");
+    }
+
+    let marked = format!("{RICH_MEDIA_REFUSAL_REPAIRABLE}Telegram refused the rich message: x");
+    assert!(is_repairable_refusal(&marked));
+    assert_eq!(
+        repairable_refusal_detail_of(&marked),
+        Some("Telegram refused the rich message: x".to_string()),
+        "the marker must be stripped from the detail the model reads"
+    );
+}
+
+/// The correction nudge: the CHANNEL refused (not the model's markdown), the
+/// reader saw nothing, the entries are candidates, the SVG link must be kept,
+/// and an identical re-emit is forbidden.
+#[test]
+fn the_correction_nudge_blames_the_channel_and_keeps_the_svg_link() {
+    let nudge = crate::brain::agent::service::nudge::rich_media_refusal_nudge(
+        "Telegram refused the rich message: Bad Request: RICH_MESSAGE_PHOTO_INVALID. \
+         Refusal family: photo. Attachments the reply carried: [diag0, doc0 (q3-report.pdf)]. \
+         Working SVG link(s) the body already carries: [https://mermaid.ink/svg/abc123].",
+    );
+    assert!(
+        nudge.contains("CHANNEL"),
+        "the model must be told the CHANNEL refused: {nudge}"
+    );
+    assert!(
+        nudge.contains("NOT the problem"),
+        "the nudge must clear the model's markdown of blame: {nudge}"
+    );
+    assert!(
+        nudge.contains("NOTHING was shown") || nudge.contains("NOTHING was sent"),
+        "the model must know the reader saw nothing: {nudge}"
+    );
+    assert!(
+        nudge.contains("CANDIDATES"),
+        "the nudge must call the entries candidates: {nudge}"
+    );
+    assert!(
+        nudge.contains("mermaid.ink"),
+        "the nudge must tell the model to keep the working SVG link: {nudge}"
+    );
+    assert!(
+        nudge.contains("Do not re-emit the identical reply"),
+        "the nudge must forbid the identical retry that would refuse again: {nudge}"
+    );
+    assert!(
+        nudge.contains("RICH_MESSAGE_PHOTO_INVALID"),
+        "the nudge must quote Telegram's answer verbatim: {nudge}"
+    );
+}
+
+/// The EXHAUSTED recovery (#1291 acceptance): the correction turn's OWN
+/// delivery can be refused too. With the latch already spent, the second
+/// refusal must still send NOTHING and make exactly ONE request — the latch
+/// bounds the chain of synthetic turns, it does NOT re-open the fallback
+/// ladders.
+///
+/// The script's third answer is (200): a retry, a sacrifice or an HTML fallback
+/// on EITHER refusal would find a working server and land, so `captured.len()`
+/// and `extra.is_empty()` measure the hold rather than a transport error.
+#[tokio::test]
+async fn an_exhausted_correction_latch_still_sends_nothing() {
+    use crate::channels::telegram::TelegramState;
+    use crate::channels::telegram::delivery::withhold_refused_rich_reply;
+    use std::sync::Arc;
+
+    let state = Arc::new(TelegramState::new());
+    let sid = uuid::Uuid::new_v4();
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(serve_script_then_watch(
+        listener,
+        vec![
+            (400, "Bad Request: RICH_MESSAGE_PHOTO_INVALID"),
+            (400, "Bad Request: RICH_MESSAGE_PHOTO_INVALID"),
+            (200, ""),
+        ],
+        Duration::from_millis(700),
+    ));
+
+    let media = vec![photo("diag0")];
+    let mut corrections = 0;
+    // The turn, then its own correction turn: two refusals inside one exchange.
+    for attempt in 0..2 {
+        let outcome = send_rich_with_media_target_id(
+            &format!("http://127.0.0.1:{port}"),
+            "TOKEN",
+            4242,
+            None,
+            None,
+            "Here is the flow\n\n![flow](tg://photo?id=diag0)",
+            &media,
+            "test",
+            "-",
+            false,
+        )
+        .await;
+        let err = outcome.expect_err("every refusal in this exchange must withhold");
+        let detail = withheld_refusal_detail(&err)
+            .unwrap_or_else(|| panic!("attempt {attempt} must be a TYPED withheld refusal"));
+        if withhold_refused_rich_reply(&state, sid, &detail) {
+            corrections += 1;
+        }
+    }
+
+    let (captured, extra) = tokio::time::timeout(Duration::from_secs(30), server)
+        .await
+        .expect("the scripted server must finish")
+        .expect("server task");
+    assert_eq!(
+        captured.len(),
+        2,
+        "one request per refusal — no retry, no sacrifice, no HTML fallback"
+    );
+    assert!(
+        extra.is_empty(),
+        "an exhausted latch must not open a fallback leg either: {} late request(s)",
+        extra.len()
+    );
+    assert_eq!(
+        corrections, 1,
+        "the latch buys ONE correction per exchange, however many refusals repeat"
+    );
+    assert_eq!(
+        state.drain_queued_items(sid).len(),
+        1,
+        "and exactly one correction is queued"
+    );
+}
+
+// ── the correction latch: one correction per exchange, then notice-only ────
+
+mod correction_latch {
+    use crate::channels::telegram::TelegramState;
+    use crate::channels::telegram::delivery::withhold_refused_rich_reply;
+    use crate::channels::telegram::state::QueuedOrigin;
+    use std::sync::Arc;
+    use uuid::Uuid;
+
+    /// The bound: one withheld refusal buys ONE correction turn, and a second
+    /// withheld refusal inside the same exchange queues nothing. The correction
+    /// turn delivers through this same path, so an unlatched re-entry would
+    /// re-arm on its own refusal and chain synthetic turns forever.
+    #[test]
+    fn a_withheld_refusal_queues_one_correction_and_then_goes_quiet() {
+        let state = Arc::new(TelegramState::new());
+        let sid = Uuid::new_v4();
+
+        assert!(
+            withhold_refused_rich_reply(&state, sid, "Telegram refused the rich message: x"),
+            "the first withheld refusal must buy one correction turn"
+        );
+        for _ in 0..3 {
+            assert!(
+                !withhold_refused_rich_reply(&state, sid, "Telegram refused the rich message: x"),
+                "a second withheld refusal in the same exchange must be notice-only"
+            );
+        }
+
+        let queued = state.drain_queued_items(sid);
+        assert_eq!(
+            queued.len(),
+            1,
+            "exactly ONE correction may be queued, however often the refusal repeats"
+        );
+        assert_eq!(
+            queued[0].origin,
+            QueuedOrigin::DetachedWork,
+            "the correction must ride the detached-work rail so the resumed turn \
+             runs a full tool loop"
+        );
+        assert!(
+            queued[0]
+                .msg
+                .context_text
+                .contains("Telegram refused the rich message"),
+            "the model reads the channel's diagnostic: {}",
+            queued[0].msg.context_text
+        );
+    }
+
+    /// The queued entry's display label reaches session history and push chrome,
+    /// so it must NOT announce the refusal — the reader is meant to see only the
+    /// corrected reply.
+    #[test]
+    fn the_queued_correction_does_not_announce_the_refusal_in_the_chat() {
+        let state = Arc::new(TelegramState::new());
+        let sid = Uuid::new_v4();
+        assert!(withhold_refused_rich_reply(&state, sid, "detail"));
+
+        let queued = state.drain_queued_items(sid);
+        let label = &queued[0].msg.display_text;
+        let lower = label.to_lowercase();
+        for banned in [
+            "refused", "refusal", "withheld", "error", "rejected", "failed", "telegram",
+        ] {
+            assert!(
+                !lower.contains(banned),
+                "the queued display label must stay neutral (contains {banned:?}): {label}"
+            );
+        }
+        assert!(
+            !label.trim().is_empty(),
+            "the label must still read as honest progress, not be empty"
+        );
+    }
+
+    /// The latch re-arms on the user's next message (handler.rs), so a later
+    /// exchange is never starved by an earlier refusal.
+    #[test]
+    fn the_users_next_message_re_arms_the_correction_latch() {
+        let state = Arc::new(TelegramState::new());
+        let sid = Uuid::new_v4();
+
+        assert!(withhold_refused_rich_reply(&state, sid, "detail"));
+        assert!(!withhold_refused_rich_reply(&state, sid, "detail"));
+
+        state.clear_image_reentry(sid);
+        assert!(
+            withhold_refused_rich_reply(&state, sid, "detail"),
+            "a fresh exchange must be able to buy its own correction"
+        );
+    }
 }

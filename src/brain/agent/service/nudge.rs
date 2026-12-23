@@ -318,6 +318,50 @@ pub(crate) fn sacrificed_media_nudge(
     )
 }
 
+/// Correction for a reply Telegram REFUSED on the rich media plane that the
+/// sender WITHHELD rather than repair by sacrifice (#1291).
+///
+/// Deliberately NOT [`sacrificed_media_nudge`]. That one is sent AFTER a reply
+/// landed without its attachments; here NOTHING reached the user and the whole
+/// reply is waiting for a correction. Every sentence below is load-bearing:
+///
+/// * the refusal came from the CHANNEL, not from anything the model wrote — our
+///   own sender puts a document the model referenced as plain markdown into
+///   `![…](tg://document?id=doc0)` embed syntax, which is the form Telegram's
+///   rich API takes, so "your markdown was malformed" would send the model
+///   hunting a bug that does not exist;
+/// * Telegram names a family and never an entry, so the quoted candidates are
+///   candidates, and which attachment is at fault is NOT known;
+/// * the model decides the remedy. The three options are the ones that actually
+///   change what is sent: drop the attachment from the reply, send it as its
+///   own message, or change the diagram;
+/// * a working `mermaid.ink/svg/` link the body already carried is a plain URL
+///   and is NOT the thing Telegram refused — the model must keep it when the
+///   diagram itself is what gets dropped.
+///
+/// `detail` is the sender's own diagnostic (`repairable_refusal_detail_of`): it
+/// carries the channel's error, the family, the entries the reply carried and
+/// the candidate entries, and it quotes no reply text.
+pub(crate) fn rich_media_refusal_nudge(detail: &str) -> String {
+    format!(
+        "[System: Telegram (the CHANNEL) refused the reply you just wrote, so NOTHING \
+         was shown to the user — the reply was withheld, not trimmed, and the user has \
+         seen none of it. Your markdown was NOT the problem: our own sender rewrote \
+         your attachments into the embed syntax the rich API takes \
+         (`![…](tg://photo?id=diag0)`, `![…](tg://document?id=doc0)`), and Telegram \
+         refused the media array it built from them.\n\
+         Telegram's answer: {detail}\n\
+         The entries above are CANDIDATES, not the confirmed offender — Telegram names a \
+         media family and never an index, so which one it would not take is unknown.\n\
+         Re-emit the reply with a remedy you choose: drop the attachment from the reply \
+         (reference it by path instead), send it as its own separate message, or replace \
+         the diagram. If a diagram was refused, KEEP the mermaid.ink SVG link the reply \
+         already carries — it is a plain URL and reaches the user fine without any \
+         embedded media. Do not re-emit the identical reply unchanged: the same refusal \
+         will come back.]"
+    )
+}
+
 /// Post-delivery correction for a mermaid diagram that failed to RENDER at
 /// send time (#982).
 ///

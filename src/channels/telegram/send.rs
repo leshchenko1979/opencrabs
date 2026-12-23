@@ -681,6 +681,9 @@ pub(crate) async fn send_markdown_outbox(
             markdown,
             origin,
             origin_detail,
+            // #1291: the tool outbox has no turn to correct — it keeps the
+            // pre-#1291 repair ladder so a reply still reaches the reader.
+            true,
         )
         .await
         {
@@ -718,6 +721,9 @@ pub(crate) async fn send_markdown_outbox(
                         markdown,
                         origin,
                         origin_detail,
+                        // #1291: same as above — the outbox has no turn to
+                        // correct, so it keeps the repair ladder.
+                        true,
                     )
                     .await
                     {

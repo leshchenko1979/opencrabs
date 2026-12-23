@@ -36,7 +36,7 @@ pub(crate) mod table;
 // never go unused in the non-test target.
 pub(crate) use api::{
     RichMediaReceipt, SacrificedEntry, send_rich_with_media_target_id, send_rich_with_mermaid,
-    send_rich_with_mermaid_id, send_rich_with_mermaid_target_id,
+    send_rich_with_mermaid_id, send_rich_with_mermaid_target_id, withheld_refusal_detail,
 };
 pub(crate) use detect::{
     contains_table, is_atx_heading, prefers_rich_render, should_send_native_rich,

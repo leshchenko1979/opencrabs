@@ -308,6 +308,10 @@ async fn the_html_fallback_wraps_each_block_in_its_own_p_tag() {
         &media,
         "test",
         "-",
+        // #1291: this test drives the HTML-fallback leg, which only exists for
+        // callers that keep the pre-#1291 repair ladder. Withholding callers
+        // get the marked refusal instead and no second request.
+        true,
     )
     .await
     .expect("the html fallback must deliver the message");
