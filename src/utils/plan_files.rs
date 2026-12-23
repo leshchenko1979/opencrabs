@@ -1476,7 +1476,7 @@ pub async fn sync_md_to_json(session_id: Uuid) -> Result<(), String> {
                 tracing::warn!("Failed to restore refused plan .md write: {e}");
             }
             return Err(format!(
-                "PLAN TEMPLATE WRITE REFUSED: {}\n\nPlan template contract: each `**Label:**` must be a single line: label + space + text",
+                "PLAN TEMPLATE WRITE REFUSED: {}\n\nEach Context label needs a non-empty value on its line or an indented continuation line",
                 warnings.join("; ")
             ));
         }

@@ -514,7 +514,9 @@ async fn editing_reminder_and_plan_state_block_follow_state() {
         set_pre_init_editing(sid).await.unwrap();
         let block = plan_state_block(sid, None).await.unwrap();
         assert!(block.contains("Pre-init") && block.contains("mode='design'"));
+        assert!(block.contains("read-only shell commands"));
         let reminder = format_editing_reminder(None);
+        assert_eq!(block, reminder);
         assert!(reminder.contains("plan init") && !reminder.contains("operation=\"start\""));
         let _ = plan_files::discard_plan(sid).await;
 
@@ -522,10 +524,16 @@ async fn editing_reminder_and_plan_state_block_follow_state() {
         make_post_init(sid, GOLDEN_MD).await;
         let md = plan_md_path(sid).await.display().to_string();
         let block = plan_state_block(sid, None).await.unwrap();
-        assert!(block.contains(&md) && block.contains("No `plan start`"));
+        assert!(block.contains(&md) && block.contains("start/complete checklist tasks"));
         let reminder = format_editing_reminder(Some(plan_md_path(sid).await));
+        assert_eq!(block, reminder);
         assert!(reminder.contains(&md));
-        assert!(reminder.contains("No pasting plan in chat"));
+        assert!(reminder.contains("Problem, Target state, Intent"));
+        assert!(reminder.contains("## Implementation steps"));
+        assert!(reminder.contains("what could break"));
+        assert!(reminder.contains("how each step is verified"));
+        assert!(reminder.contains("Do not run shell commands"));
+        assert!(reminder.contains("paste the plan in chat"));
 
         // Active: block names the checklist and says plan start.
         assert!(matches!(

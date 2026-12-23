@@ -316,7 +316,7 @@ async fn sync_refuses_malformed_body_and_restores_previous_mirror() {
         let error = sync_md_to_json(sid).await.unwrap_err();
         assert!(error.contains("`**Target state:**` needs non-empty text after the label"));
         assert!(error.contains("`**Intent:**` needs non-empty text after the label"));
-        assert!(error.contains("each `**Label:**` must be a single line: label + space + text"));
+        assert!(error.contains("Each Context label needs a non-empty value on its line or an indented continuation line"));
         assert_eq!(std::fs::read_to_string(&md_path).unwrap(), valid);
         assert_eq!(load_plan(sid).await.unwrap().description, valid);
 

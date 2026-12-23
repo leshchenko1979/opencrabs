@@ -272,8 +272,8 @@ const DECLARED_EDITS: &[(&str, &str, &str)] = &[
     ),
     (
         "plan_mode_two_tracks",
-        "0793a3bf9391d20bcb3083135c7205918c7267e9e2f801920222a581db6f324f",
-        "#1263 (the widget 0/N sentence is the plan tool description's own)",
+        "0c0091c024b55f00efa1054881c92605914fd95f7d8383e7b0b2d6aadd63fcac",
+        "#1289 (pre-init read-only exploration and design Editing boundaries no longer conflict)",
     ),
     (
         "long_tasks_background",

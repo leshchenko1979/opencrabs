@@ -146,11 +146,11 @@ const POST_FIX_SECTION_SHA256: &[(&str, &str)] = &[
         "followup_suggestions",
         "dad4d6db759ee1ae5ffbc95cc4e4d9a5b81d1b281ec24bff4c3ec3909111f8ec",
     ),
-    // #1263: the widget 0/N sentence is the plan tool description's own.
-    // Declared in `DECLARED_EDITS` (preamble_parse_test.rs) with the same hash.
+    // #1289: pre-init read-only exploration and design Editing boundaries
+    // no longer conflict. Declared in `DECLARED_EDITS` with the same hash.
     (
         "plan_mode_two_tracks",
-        "0793a3bf9391d20bcb3083135c7205918c7267e9e2f801920222a581db6f324f",
+        "0c0091c024b55f00efa1054881c92605914fd95f7d8383e7b0b2d6aadd63fcac",
     ),
 ];
 

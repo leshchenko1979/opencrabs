@@ -4026,46 +4026,11 @@ pub(crate) async fn plan_state_block(
     let md = plan_files::plan_md_path(sid).await;
     match plan_files::plan_mode_state(sid).await {
         PlanModeState::NoPlan => None,
-        PlanModeState::PreInitEditing => Some(
-            "[PLAN MODE — injected by the harness, not from the user]\n\
-             \n\
-             **State:** Pre-init (no plan yet)\n\
-             \n\
-             **Now:**\n\
-             1. Explore with reads/search/bash\n\
-             2. Call: `plan init mode='design' title='<3-8 words>'`\n\
-             \n\
-             **Next:** Harness creates .md with template for you to edit.\n\
-             \n\
-             **Constraints:**\n\
-             - No project file edits\n\
-             - No pasting plan in chat"
-                .to_string(),
-        ),
+        PlanModeState::PreInitEditing => Some(format_editing_reminder(None)),
         PlanModeState::PostInitEditing => {
-            // PostInitEditing either has a design `.md` to refine (design track)
-            // or no `.md` at all — a checklist plan waiting on the user's
-            // Approve (#1145: checklist init no longer writes the scaffold).
-            // Don't point at a file that does not exist.
+            // A checklist plan has no design .md to refine (#1145).
             if md.exists() {
-                Some(format!(
-                    "[PLAN MODE — injected by the harness, not from the user]\n\
-                     \n\
-                     **State:** Editing design prose\n\
-                     **File:** {}\n\
-                     \n\
-                     **Now:**\n\
-                     1. Re-read .md\n\
-                     2. Refine design\n\
-                     \n\
-                     **Next:** Wait for `/execute` approval.\n\
-                     \n\
-                     **Constraints:**\n\
-                     - No `plan start`/`complete`\n\
-                     - No project file edits\n\
-                     - No pasting plan in chat",
-                    md.display()
-                ))
+                Some(format_editing_reminder(Some(md)))
             } else {
                 Some(format_checklist_editing_reminder().to_string())
             }
@@ -4168,36 +4133,18 @@ pub(crate) fn format_checklist_editing_reminder() -> &'static str {
 pub(crate) fn format_editing_reminder(md_path: Option<std::path::PathBuf>) -> String {
     match md_path {
         Some(md) => format!(
-            "[PLAN MODE — injected by the harness, not from the user]\n\
-             \n\
-             **State:** Editing design prose\n\
-             **File:** {}\n\
-             \n\
-             **Now:**\n\
-             1. Re-read .md\n\
-             2. Refine design\n\
-             \n\
-             **Next:** Wait for `/execute` approval.\n\
-             \n\
-             **Constraints:**\n\
-             - No `plan start`/`complete`\n\
-             - No project file edits\n\
-             - No pasting plan in chat",
+            "[PLAN MODE — Design Editing, injected by the harness]\n\
+             Edit the design in `{}`. Re-read it before changing it. Keep `## Context` \
+             (Problem, Target state, Intent) and numbered `## Implementation steps` \
+             complete; name what could break and how each step is verified. \
+             Do not run shell commands, edit project files, start/complete checklist \
+             tasks, or paste the plan in chat. When ready, stop and wait for approval.",
             md.display()
         ),
-        None => "[PLAN MODE — injected by the harness, not from the user]\n\
-                 \n\
-                 **State:** Pre-init (no plan yet)\n\
-                 \n\
-                 **Now:**\n\
-                 1. Explore with reads/search/bash\n\
-                 2. Call: `plan init mode='design' title='<3-8 words>'`\n\
-                 \n\
-                 **Next:** Harness creates .md with template for you to edit.\n\
-                 \n\
-                 **Constraints:**\n\
-                 - No project file edits\n\
-                 - No pasting plan in chat"
+        None => "[PLAN MODE — Pre-init, injected by the harness]\n\
+                 Explore with read-only tools, including read-only shell commands. \
+                 Then call `plan init mode='design' title='<3-8 words>'` \
+                 to create the design .md. Do not edit project files or paste a plan in chat."
             .to_string(),
     }
 }
