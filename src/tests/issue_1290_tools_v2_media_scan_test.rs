@@ -230,8 +230,24 @@ async fn a_synthesized_partial_reaches_the_wire_without_the_ledger() {
     );
 
     let mut server = mockito::Server::new_async().await;
+    // Created FIRST so it wins if the body is dirty: a wire payload carrying
+    // the ledger (or anything quoted inside it) hits this mock, whose
+    // `expect(0)` fails — the assertion is on the HTTP REQUEST BODY itself,
+    // not just on the outbox bookkeeping teloxide hands back.
+    let dirty_body = server
+        .mock("POST", "/botTESTTOKEN/SendMessage")
+        .match_body(mockito::Matcher::Regex(
+            "tools-v2|AGENTS\\.md|ghost\\.png".to_string(),
+        ))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(SEND_MESSAGE_OK)
+        .expect(0)
+        .create_async()
+        .await;
     let text_mock = server
         .mock("POST", "/botTESTTOKEN/SendMessage")
+        .match_body(mockito::Matcher::Regex("q3\\.pdf".to_string()))
         .with_status(200)
         .with_header("content-type", "application/json")
         .with_body(SEND_MESSAGE_OK)
@@ -275,5 +291,6 @@ async fn a_synthesized_partial_reaches_the_wire_without_the_ledger() {
     );
 
     text_mock.assert_async().await;
+    dirty_body.assert_async().await;
     no_photo.assert_async().await;
 }
