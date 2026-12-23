@@ -9413,11 +9413,15 @@ impl AgentService {
                      (loop broke without final LLM response)",
                     accumulated_text.len()
                 );
+                // #1290: the accumulated text carries the `<!-- tools-v2: … -->`
+                // ledgers appended for DB persistence. Shipping them as the
+                // synthesized answer exposed raw tool JSON to channels, whose
+                // media scans then read paths quoted inside it as attachment
+                // requests. Deliver only the user-visible text of the partial.
+                let partial_text = crate::utils::sanitize::strip_llm_artifacts(&accumulated_text);
                 LLMResponse {
                     id: String::new(),
-                    content: vec![ContentBlock::Text {
-                        text: accumulated_text.clone(),
-                    }],
+                    content: vec![ContentBlock::Text { text: partial_text }],
                     model: model_name.clone(),
                     resolved_model: None,
                     usage: crate::brain::provider::TokenUsage {

@@ -3676,7 +3676,12 @@ pub(crate) async fn handle_reaction(
     //
     // Before this, the path knew only `<<IMG:`: a `<<VID:…>>` the model echoed
     // shipped to the user as literal marker text, because nothing here read it.
-    let video_scan = crate::utils::extract_local_videos(&response.content, None);
+    // #1290: the scans below read the response as if every markdown-looking
+    // span were an attachment request. Strip the persisted `<!-- tools-v2 -->
+    // ledger first so JSON quoted from tool output is never extracted (same
+    // boundary as the delivery path).
+    let response_content = crate::utils::sanitize::strip_llm_artifacts(&response.content);
+    let video_scan = crate::utils::extract_local_videos(&response_content, None);
     let image_scan = crate::utils::strip_image_references(&video_scan.text, None);
     let text_only = image_scan.text;
     let text_only = crate::utils::sanitize::strip_llm_artifacts(&text_only);
