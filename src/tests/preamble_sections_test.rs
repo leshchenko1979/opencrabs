@@ -150,7 +150,7 @@ const POST_FIX_SECTION_SHA256: &[(&str, &str)] = &[
     // no longer conflict. Declared in `DECLARED_EDITS` with the same hash.
     (
         "plan_mode_two_tracks",
-        "0c0091c024b55f00efa1054881c92605914fd95f7d8383e7b0b2d6aadd63fcac",
+        "cfcc103e0fcb1b0046e2a0e6dc4ab76ff4453017381561f9b7f2e035bde384b5",
     ),
 ];
 

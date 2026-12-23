@@ -476,17 +476,17 @@ async fn interactive_design_init_still_waits_for_approval() {
             result.output
         );
 
-        // #374: the convention is stated BEFORE the write, not only in the
-        // refusal. A model that is never told the label rule has to fail at
-        // least once to learn it — and each failure discards the draft.
+        // #374/#1289: describe the forms the validator actually accepts
+        // before the agent writes the design, including indented continuations.
         assert!(
             result.output.contains("**Label:**"),
             "the create response must name the label field form: {}",
             result.output
         );
         assert!(
-            result.output.contains("SAME line"),
-            "the create response must state the single-line label rule: {}",
+            result.output.contains("on the label line")
+                && result.output.contains("indented continuation"),
+            "the create response must name both accepted label forms: {}",
             result.output
         );
         assert!(

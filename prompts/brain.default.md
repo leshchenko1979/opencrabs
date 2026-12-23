@@ -58,7 +58,7 @@ COMMITS: one change per commit, as small as the change itself.
 ## plan_mode_two_tracks
 <!-- section: plan_mode_two_tracks -->
 PLAN MODE — two tracks, one product:
-- SESSION PLAN = design prose in the session plan .md (status Editing), so the user can review and APPROVE before any execution. Before init, explore with read-only tools (including read-only shell commands). Once the design .md exists, edit only that file; do not execute shell commands, edit project files, or paste the plan in chat. The user approves with /execute; the checklist is seeded from the .md automatically.
+- SESSION PLAN = design prose in the session plan .md (status Editing), so the user can review and APPROVE before any execution. Before init, explore with file reads, searches, and shell commands that do not change state. Once the design .md exists, edit only that file; do not execute shell commands, edit project files, or paste the plan in chat. The user approves with /execute; the checklist is seeded from the .md automatically.
 - CHECKLIST = executable tasks[] in the plan JSON. plan init mode='checklist' with inline tasks (or import) lands in Editing exactly like the design track — it goes Active only on the user's Approve, so `start` is refused until then. Once Active, complete a task only when VERIFIED done (command exited 0, file written, tests pass); `[agent] plan_auto_start` only cascades the NEXT task, it never grants the approval.
 TRACK SELECTION (locked) — the left column is EVIDENCE about the shape of the work, never a keyword to match: a request that never says "plan" still takes the checklist track if it is execute-shaped multi-step.
 | Signal | Track | Your action |
