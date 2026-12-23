@@ -100,3 +100,80 @@ fn partial_synthesis_strips_the_ledger_but_keeps_the_answer() {
     assert_eq!(notice, partial);
     assert!(!notice.contains("tools-v2"));
 }
+
+// ---------------------------------------------------------------------------
+// Source-boundary guards: the behavioural tests above call the helpers
+// directly, so they would still pass if a production call site dropped the
+// pre-scan strip. These pin the call ORDER in the shipped sources.
+// ---------------------------------------------------------------------------
+
+const DELIVERY_SRC: &str = include_str!("../channels/telegram/delivery.rs");
+const HANDLER_SRC: &str = include_str!("../channels/telegram/handler.rs");
+const SEND_SRC: &str = include_str!("../channels/telegram/send.rs");
+const TOOL_LOOP_SRC: &str = include_str!("../brain/agent/service/tool_loop.rs");
+
+#[test]
+fn delivery_strips_before_the_media_scans() {
+    let strip = DELIVERY_SRC
+        .find("response.content = crate::utils::sanitize::strip_llm_artifacts(&response.content);")
+        .expect("delivery must strip response.content before scanning");
+    let video = DELIVERY_SRC
+        .find("extract_local_videos(&response.content")
+        .expect("delivery video scan on response.content");
+    let file = DELIVERY_SRC
+        .find("extract_local_files(&image_scan.text")
+        .expect("delivery file scan");
+    assert!(strip < video, "strip must run BEFORE extract_local_videos");
+    assert!(video < file);
+    // Exactly ONE pre-scan strip (no redundant second pass).
+    assert_eq!(
+        DELIVERY_SRC
+            .matches(
+                "response.content = crate::utils::sanitize::strip_llm_artifacts(&response.content);"
+            )
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn handler_strips_before_its_media_scans() {
+    let strip = HANDLER_SRC
+        .find("let response_content = crate::utils::sanitize::strip_llm_artifacts(&response.content);")
+        .expect("reaction path must strip before scanning");
+    let video = HANDLER_SRC
+        .find("extract_local_videos(&response_content")
+        .expect("reaction path video scan must read the stripped text");
+    assert!(strip < video);
+    assert!(
+        !HANDLER_SRC.contains("extract_local_videos(&response.content"),
+        "reaction path must not scan the raw response.content"
+    );
+}
+
+#[test]
+fn outbox_strips_before_its_media_scans() {
+    let strip = SEND_SRC
+        .find("let scan_markdown = crate::utils::sanitize::strip_llm_artifacts(markdown);")
+        .expect("outbox must strip before scanning");
+    let video = SEND_SRC
+        .find("extract_local_videos(&scan_markdown")
+        .expect("outbox video scan must read the stripped text");
+    assert!(strip < video);
+}
+
+#[test]
+fn synthesized_partial_uses_the_stripped_text() {
+    let strip = TOOL_LOOP_SRC
+        .find("let partial_text = crate::utils::sanitize::strip_llm_artifacts(&accumulated_text);")
+        .expect("synthesized partial must strip the accumulated ledger");
+    let block = TOOL_LOOP_SRC
+        .find("content: vec![ContentBlock::Text { text: partial_text }]")
+        .expect("synthesized partial must ship the stripped text");
+    assert!(strip < block);
+    let between = &TOOL_LOOP_SRC[strip..block];
+    assert!(
+        !between.contains("accumulated_text.clone()"),
+        "the synthesized ContentBlock must not carry the raw accumulated text"
+    );
+}

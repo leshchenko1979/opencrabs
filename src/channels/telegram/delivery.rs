@@ -462,17 +462,6 @@ pub(crate) async fn deliver_final_response(
                     }
                     None => None,
                 };
-            // #1290: the model's persisted `<!-- tools-v2: [...] -->` ledger is
-            // internal bookkeeping, and its JSON carries every path/markdown link
-            // a tool ever printed. The media scans below read `response.content`
-            // and would extract those inner references as reply attachments —
-            // reporting a pile of false "File not attached" failures for tool
-            // output the reader was never meant to see, and re-exposing the raw
-            // JSON inside that notice. Strip the artifacts BEFORE the scans so
-            // every plane (video → image → file → rich → text) starts from the
-            // same user-visible text; user-authored links survive untouched
-            // because only comment/tool blocks are removed.
-            response.content = crate::utils::sanitize::strip_llm_artifacts(&response.content);
             // Collect the reply's image references — `<<IMG:path>>` markers,
             // local markdown links, and REMOTE links — into one attachment
             // list. Remote targets are fetched here, so a link the model wrote
