@@ -2816,6 +2816,8 @@ pub(crate) async fn handle_message(
     // and General stays unnamed, because writing 1 on the wire is refused
     // (#1319).
     let chan_ids = channel_id_hint(
+        chat_title,
+        topic_name.as_deref(),
         msg.chat.id.0,
         session_resolve::topic_session_id(msg.is_topic_message, thread_id.map(|t| t.0.0)),
     );
@@ -4096,16 +4098,61 @@ pub(crate) fn join_midturn_batch(
     Some(batch)
 }
 
-/// Build the `chat_id: X[, thread_id: Y]` hint injected into the Telegram
-/// `[Channel: ...]` header (#533, mirror of upstream #510) so the agent knows
-/// which chat (and forum topic) it is in and can target it for cron reports or
-/// cross-surface sends without guessing. `thread_id` is present only for forum
-/// topic messages.
-pub(crate) fn channel_id_hint(chat_id: i64, thread_id: Option<i32>) -> String {
-    match thread_id {
-        Some(t) => format!("chat_id: {chat_id}, thread_id: {t}"),
-        None => format!("chat_id: {chat_id}"),
+/// Quote a chat/topic name for the `[Channel: ...]` header. A name is data the
+/// agent reads, never a delimiter: an embedded `"` would end the field early and
+/// make the rest of the header read as further fields, so it is escaped. Control
+/// characters (a newline in a pasted topic name) would break the single-line
+/// header outright and are collapsed to a space.
+fn quote_channel_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    format!("\"{}\"", cleaned.replace('"', "\\\""))
+}
+
+/// The name a chat is referred to by in the header, or `None` when the chat
+/// carries no usable one. `chat_title` falls back to "DM"/"unknown" for a chat
+/// with no title (#533's resolver), and rendering that fallback as a NAME would
+/// assert a chat called "unknown" — worse than the bare ids it replaced.
+fn channel_chat_name(chat_title: &str) -> Option<&str> {
+    let name = chat_title.trim();
+    (!name.is_empty() && !name.eq_ignore_ascii_case("unknown") && name != "DM").then_some(name)
+}
+
+/// Build the `chat: "<name>", topic: "<name>", chat_id: X[, thread_id: Y]`
+/// field list injected into the Telegram `[Channel: ...]` header (#533, mirror
+/// of upstream #510) so the agent knows which chat (and forum topic) it is in
+/// and can target it for cron reports or cross-surface sends without guessing,
+/// and can NAME it: owner rule forbids referring to a chat or topic by numeric
+/// id, and before #1286 the header carried no name at all, so a first turn in a
+/// topic had nothing to read it from.
+///
+/// Names lead, ids trail, in ONE parenthesised field list — the outer shape is
+/// unchanged, so anything keying on `chat_id:` inside the parens keeps working.
+/// A name segment is emitted only when the name is known: a DM has no chat name,
+/// General has no topic name (#1319), and a topic whose name has never been seen
+/// yet degrades to ids alone rather than to a placeholder. `thread_id` is
+/// present only for forum topic messages (#1708: gated by `topic_session_id` at
+/// the call site, never the raw per-reply id).
+pub(crate) fn channel_id_hint(
+    chat_title: &str,
+    topic_name: Option<&str>,
+    chat_id: i64,
+    thread_id: Option<i32>,
+) -> String {
+    let mut fields = Vec::new();
+    if let Some(name) = channel_chat_name(chat_title) {
+        fields.push(format!("chat: {}", quote_channel_name(name)));
     }
+    if let Some(name) = topic_name.map(str::trim).filter(|n| !n.is_empty()) {
+        fields.push(format!("topic: {}", quote_channel_name(name)));
+    }
+    fields.push(format!("chat_id: {chat_id}"));
+    if let Some(t) = thread_id {
+        fields.push(format!("thread_id: {t}"));
+    }
+    fields.join(", ")
 }
 
 /// Strip a `@bot_username` that Telegram appends as a COMMAND SUFFIX

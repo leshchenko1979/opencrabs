@@ -125,21 +125,69 @@ fn plain_followup_midturn_keeps_the_fold_in_wrapper() {
     assert_eq!(q.display_text, "also check the logs");
 }
 
-// ── channel_id_hint: chat_id / thread_id in the [Channel: ...] header (#533)
-// The agent needs the current chat_id (and forum thread_id) to target this
-// conversation for cron reports / cross-surface sends without guessing.
+// ── channel_id_hint: chat/topic NAME + chat_id / thread_id in the
+// [Channel: ...] header (#533 for the ids, #1286 for the names). The agent
+// needs both: the ids to target this conversation for cron reports /
+// cross-surface sends without guessing, and the NAMES because owner rule
+// forbids referring to a chat or topic by numeric id.
 
 #[test]
 fn channel_id_hint_includes_thread_for_forum_topics() {
     assert_eq!(
-        channel_id_hint(-1001234567890, Some(12)),
-        "chat_id: -1001234567890, thread_id: 12"
+        channel_id_hint("Devops", Some("Alerts"), -1001234567890, Some(12)),
+        "chat: \"Devops\", topic: \"Alerts\", chat_id: -1001234567890, thread_id: 12"
     );
 }
 
 #[test]
 fn channel_id_hint_omits_thread_for_plain_chats() {
-    assert_eq!(channel_id_hint(8535704842, None), "chat_id: 8535704842");
+    assert_eq!(
+        channel_id_hint("Some Group", None, 8535704842, None),
+        "chat: \"Some Group\", chat_id: 8535704842"
+    );
+}
+
+#[test]
+fn channel_id_hint_is_ids_only_for_a_dm() {
+    // `chat_title` is the resolver's "DM" fallback for a private chat: it is
+    // not a name, so rendering it would assert a chat called "DM". The header
+    // stays ids-only, exactly as before #1286.
+    assert_eq!(
+        channel_id_hint("DM", None, 8535704842, None),
+        "chat_id: 8535704842"
+    );
+}
+
+#[test]
+fn channel_id_hint_treats_an_unknown_title_as_absent() {
+    assert_eq!(
+        channel_id_hint("unknown", None, -1001234567890, None),
+        "chat_id: -1001234567890"
+    );
+}
+
+#[test]
+fn channel_id_hint_omits_an_unresolved_topic_name() {
+    // A topic whose name has never been seen (no live event, no DB row) still
+    // names its chat; the topic degrades to ids alone rather than a placeholder.
+    assert_eq!(
+        channel_id_hint("Opencrabs Dev Factory", None, -1003936827469, Some(129297)),
+        "chat: \"Opencrabs Dev Factory\", chat_id: -1003936827469, thread_id: 129297"
+    );
+    assert_eq!(
+        channel_id_hint("Opencrabs Dev Factory", Some("   "), -1003936827469, None),
+        "chat: \"Opencrabs Dev Factory\", chat_id: -1003936827469"
+    );
+}
+
+#[test]
+fn channel_id_hint_quotes_a_name_containing_quotes() {
+    // A name is data, never a delimiter: an unescaped `"` would end the field
+    // early and make the remainder of the header read as further fields.
+    assert_eq!(
+        channel_id_hint("Say \"hi\"", None, -100, None),
+        "chat: \"Say \\\"hi\\\"\", chat_id: -100"
+    );
 }
 
 // ── #1708: the banner's thread id must be the SAME value session routing
@@ -155,11 +203,13 @@ fn banner_never_shows_a_bare_reply_chain_thread_id() {
     // banner degrades to the bare chat id.
     for stray in [215, 220] {
         let shown = channel_id_hint(
+            "Group",
+            None,
             -1004233630800,
             topic_session_id(/* is_topic_message */ false, Some(stray)),
         );
         assert_eq!(
-            shown, "chat_id: -1004233630800",
+            shown, "chat: \"Group\", chat_id: -1004233630800",
             "#1708: stray reply-chain id {stray} must not reach the banner"
         );
     }
@@ -167,8 +217,13 @@ fn banner_never_shows_a_bare_reply_chain_thread_id() {
     // A real forum topic still names itself, so cross-surface sends keep
     // working there (#215 behaviour unchanged).
     assert_eq!(
-        channel_id_hint(-1001234567890, topic_session_id(true, Some(30045))),
-        "chat_id: -1001234567890, thread_id: 30045"
+        channel_id_hint(
+            "Group",
+            Some("Topic"),
+            -1001234567890,
+            topic_session_id(true, Some(30045)),
+        ),
+        "chat: \"Group\", topic: \"Topic\", chat_id: -1001234567890, thread_id: 30045"
     );
 }
 
@@ -181,10 +236,12 @@ fn banner_never_names_general() {
     // the banner — the model would then copy 1 onto the wire and every send
     // would be refused (#1319). The gate keeps General unnamed instead.
     let shown = channel_id_hint(
+        "Group",
+        None,
         -1001234567890,
         topic_session_id(/* is_topic_message */ false, Some(GENERAL_TOPIC_ID)),
     );
-    assert_eq!(shown, "chat_id: -1001234567890");
+    assert_eq!(shown, "chat: \"Group\", chat_id: -1001234567890");
     assert!(
         !shown.contains("thread_id"),
         "#1319: never advertise thread 1"
