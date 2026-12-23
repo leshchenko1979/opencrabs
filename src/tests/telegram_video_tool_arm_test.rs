@@ -172,14 +172,25 @@ fn a_picture_reference_is_left_to_the_image_family() {
 // The site's own source — the order and the writer a behavioural test cannot see
 // ---------------------------------------------------------------------------
 
-/// Where the tool arm feeds the video family the raw markdown.
-const VIDEO_WALK_ON_THE_MARKDOWN: &str = "extract_local_videos(markdown, None)";
+/// Where the tool arm strips the persisted `<!-- tools-v2 -->` ledger before
+/// the media scans (#1290).
+const PRE_SCAN_STRIP: &str =
+    "let scan_markdown = crate::utils::sanitize::strip_llm_artifacts(markdown);";
+
+/// Where the tool arm feeds the video family the SANITIZED markdown (the raw
+/// `markdown` parameter must never reach the scanner — #1290).
+const VIDEO_WALK_ON_THE_MARKDOWN: &str = "extract_local_videos(&scan_markdown, None)";
 
 /// Where the image family is fed the video family's stripped text.
 const IMAGE_WALK_ON_THE_VIDEO_TEXT: &str = "extract_local_images(\n        &video_scan.text,";
 
 #[test]
 fn the_tool_arm_walks_the_video_family_first() {
+    assert_eq!(
+        SEND_SRC.matches(PRE_SCAN_STRIP).count(),
+        1,
+        "the pre-scan strip anchor must be unique, else the pin proves nothing"
+    );
     assert_eq!(
         SEND_SRC.matches(VIDEO_WALK_ON_THE_MARKDOWN).count(),
         1,
@@ -190,16 +201,29 @@ fn the_tool_arm_walks_the_video_family_first() {
         1,
         "the anchor must be unique, else the pin proves nothing"
     );
+    let strip_at = SEND_SRC
+        .find(PRE_SCAN_STRIP)
+        .expect("the outbox strips the ledger before scanning (#1290)");
     let video_at = SEND_SRC
         .find(VIDEO_WALK_ON_THE_MARKDOWN)
-        .expect("the tool arm runs the video walk");
+        .expect("the tool arm runs the video walk on the sanitized text");
     let image_at = SEND_SRC
         .find(IMAGE_WALK_ON_THE_VIDEO_TEXT)
         .expect("the image walk runs on the video family's text");
     assert!(
+        strip_at < video_at,
+        "the ledger strip must run BEFORE the video walk: the JSON quotes \
+         markdown-looking spans from tool output that must not be extracted"
+    );
+    assert!(
         video_at < image_at,
         "video-first is load-bearing: image-first consumes a clip's markdown \
          reference and delivers nothing"
+    );
+    assert!(
+        !SEND_SRC.contains("extract_local_videos(markdown, None)"),
+        "the raw markdown must not be scanned — its tools-v2 ledger is not \
+         delivery input (#1290)"
     );
 }
 

@@ -177,3 +177,103 @@ fn synthesized_partial_uses_the_stripped_text() {
         "the synthesized ContentBlock must not carry the raw accumulated text"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Production wire path: a synthesized partial through `send_markdown_outbox`
+// ---------------------------------------------------------------------------
+
+/// A response shaped like a successful text send (same shape the other
+/// Telegram wire tests pin — only the routing is under test).
+const SEND_MESSAGE_OK: &str = r#"{"ok":true,"result":{"message_id":701,"date":1757166400,"chat":{"id":133526395,"type":"private"},"text":"ok"}}"#;
+
+/// Minimal PNG magic bytes, so a fixture picture is genuinely an image to the
+/// image family's content sniff.
+const PNG_BYTES: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x01\x02\x03\x04\x05\x06\x07";
+
+fn wire_bot(server: &mockito::ServerGuard) -> teloxide::Bot {
+    teloxide::Bot::with_client(
+        "TESTTOKEN",
+        reqwest_teloxide::Client::builder().build().unwrap(),
+    )
+    .set_api_url(server.url().parse().unwrap())
+}
+
+#[tokio::test]
+async fn a_synthesized_partial_reaches_the_wire_without_the_ledger() {
+    use crate::channels::telegram::send::send_markdown_outbox;
+    use teloxide::types::ChatId;
+
+    let _guard = crate::channels::telegram::governor::test_support::registry_guard().await;
+    // The rich-arm verdict reads `Config::current()`; pin it the same way
+    // `plain_outbox_image_test` does so parallel tests cannot flip the arm.
+    let mut pinned: crate::config::Config =
+        toml::from_str(include_str!("../../config.toml.example"))
+            .expect("embedded config.toml.example must parse");
+    pinned.channels.telegram.rich_messages = true;
+    crate::config::Config::set_current(pinned);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pdf = dir.path().join("q3.pdf");
+    std::fs::write(&pdf, b"%PDF-1.7\n").expect("write fixture");
+    let ghost_png = dir.path().join("ghost.png");
+    std::fs::write(&ghost_png, PNG_BYTES).expect("write fixture");
+
+    // The partial exactly as tool_loop now hands it over: the user's real
+    // link plus the persisted ledger, whose JSON quotes an embed and a tool
+    // path that must NEVER be extracted, uploaded, or shown on the wire.
+    let body = format!(
+        "Here is the report you asked for: [Q3 report]({pdf})\n\n\
+         <!-- tools-v2: [{{\"d\":\"Read notes.md\",\"s\":true,\"o\":\"see ![ghost]({ghost}) \
+         and [AGENTS.md](/root/redevest-ai/AGENTS.md)\"}}] -->",
+        pdf = pdf.display(),
+        ghost = ghost_png.display(),
+    );
+
+    let mut server = mockito::Server::new_async().await;
+    let text_mock = server
+        .mock("POST", "/botTESTTOKEN/SendMessage")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(SEND_MESSAGE_OK)
+        .expect(1)
+        .create_async()
+        .await;
+    let no_photo = server
+        .mock("POST", "/botTESTTOKEN/SendPhoto")
+        .expect(0)
+        .create_async()
+        .await;
+
+    let bot = wire_bot(&server);
+    let outbox = send_markdown_outbox(&bot, ChatId(133_526_395), None, &body, "tool", "send", None)
+        .await
+        .expect("the partial must deliver");
+
+    assert_eq!(
+        outbox.sent.len(),
+        1,
+        "one text chunk and no attachment: {:?}",
+        outbox.sent
+    );
+    let wire = &outbox.sent[0].1;
+    assert!(!wire.contains("tools-v2"), "no ledger on the wire: {wire}");
+    assert!(
+        !wire.contains("AGENTS.md"),
+        "no quoted tool path on the wire: {wire}"
+    );
+    assert!(
+        !wire.contains("ghost.png"),
+        "the ledger's embed is not delivery input: {wire}"
+    );
+    assert!(
+        wire.contains("q3.pdf"),
+        "the real user-authored link target survives: {wire}"
+    );
+    assert!(
+        !wire.contains("File not attached") && !wire.contains("not attached"),
+        "no false failure notice may ride the wire: {wire}"
+    );
+
+    text_mock.assert_async().await;
+    no_photo.assert_async().await;
+}
