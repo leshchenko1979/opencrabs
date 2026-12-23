@@ -771,7 +771,11 @@ pub(crate) async fn send_markdown_outbox(
     // sibling, so a `<<VID:https://…>>` stays verbatim here rather than being
     // fetched and re-uploaded. A future arm must NOT inherit the 50 MB
     // `sendVideo` ceiling — URL-sourced media has a smaller one.
-    let video_scan = crate::utils::extract_local_videos(markdown, None);
+    // #1290: strip the persisted `<!-- tools-v2 -->` ledger before the media
+    // scans — its JSON quotes tool-output paths/links that must not be read as
+    // attachment requests.
+    let scan_markdown = crate::utils::sanitize::strip_llm_artifacts(markdown);
+    let video_scan = crate::utils::extract_local_videos(&scan_markdown, None);
     let image_scan = crate::utils::resolve_remote_images(crate::utils::extract_local_images(
         &video_scan.text,
         None,
