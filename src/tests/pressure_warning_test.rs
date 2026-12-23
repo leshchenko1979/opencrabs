@@ -98,6 +98,24 @@ fn warning_text_mentions_persist_and_compaction() {
     assert!(!w.contains('%'));
 }
 
+/// #1287: the warning must name the three persistence tools the agent already
+/// has, not only the on-disk fallback. A model whose state lives in `plan`,
+/// `session_context` or `goal_manage` reads "plan JSON" as a file it must
+/// find itself.
+#[test]
+fn warning_text_names_the_persistence_tools() {
+    let w = context_pressure_warning();
+    for tool in ["plan tool", "session_context", "goal_manage"] {
+        assert!(
+            w.contains(tool),
+            "pressure warning must name `{tool}` so the model checkpoints there: {w}"
+        );
+    }
+    // Tool names stay bare (no backticks): the text lands in system_brain,
+    // model-facing only, and sibling nudges write tool names bare.
+    assert!(!w.contains('`'));
+}
+
 // ── AgentContext wiring (nudge appends to system_brain + counts tokens) ──
 
 #[test]

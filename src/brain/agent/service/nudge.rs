@@ -137,9 +137,12 @@ pub(crate) const PRESSURE_WARN_CEILING: f64 = super::request_budget::COMPACTION_
 /// the exact wording.
 pub fn context_pressure_warning() -> &'static str {
     "\n\n[SYSTEM WARNING - Context is filling up and auto-compaction will trigger soon. \
-     If you have critical state - active plan, key findings, partial work, decisions made - \
-     persist it to disk NOW (MEMORY.md, plan JSON, or a project file) so it survives the \
-     upcoming compaction. Do NOT stop or change task; just checkpoint your state.]"
+     Checkpoint critical state - active plan, key findings, partial work, decisions made - \
+     before the clip. The plan is persisted: keep the checklist current and the plan tool \
+     re-surfaces it in full after compaction. session_context stores facts, decisions and \
+     variables that ride the continuation note. goal_manage holds a checkable objective that keeps \
+     driving across turns. Or write it to disk (MEMORY.md, a project file). \
+     Do NOT stop or change task; just checkpoint your state.]"
 }
 
 /// Whether the current usage percentage is inside the warning band.
