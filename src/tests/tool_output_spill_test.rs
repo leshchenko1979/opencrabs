@@ -157,7 +157,7 @@ fn the_spill_path_is_an_optional_key_and_never_null() {
 fn the_ledger_spill_dir_is_the_override_not_the_host_path() {
     let home = tempfile::tempdir().expect("tempdir");
     let resolved =
-        crate::config::profile::with_home_override(home.path().to_path_buf(), || tool_output_dir());
+        crate::config::profile::with_home_override(home.path().to_path_buf(), tool_output_dir);
     assert_eq!(resolved, home.path().join("spill").join("tool_output"));
     assert_ne!(resolved.display().to_string(), TOOL_OUTPUT_DIR);
 }
