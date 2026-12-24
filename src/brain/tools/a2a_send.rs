@@ -31,7 +31,9 @@ impl Tool for A2aSendTool {
          'cancel' to cancel a running task. \
          Target the remote agent with EITHER its base URL or the 'profile' \
          parameter naming a local profile (see profile_list); exactly one is \
-         required."
+         required. This tool takes NO oc:// target URL — a 'profile' name is \
+         the same <name> that oc://profile/<name> (that profile's A2A \
+         endpoint) targets in session_notify (#1303)."
     }
 
     fn input_schema(&self) -> Value {
@@ -49,7 +51,7 @@ impl Tool for A2aSendTool {
                 },
                 "profile": {
                     "type": "string",
-                    "description": "Name of a local profile to target (see profile_list). Resolves via that profile's advertise_url, else http://bind:port. Mutually exclusive with 'url'"
+                    "description": "Name of a local profile to target (see profile_list) — the same <name> that oc://profile/<name> targets in session_notify (#1303). Resolves via that profile's advertise_url, else http://bind:port. Mutually exclusive with 'url'"
                 },
                 "message": {
                     "type": "string",

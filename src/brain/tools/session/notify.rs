@@ -131,13 +131,26 @@ impl Tool for SessionNotifyTool {
     }
 
     fn description(&self) -> &str {
-        "Push a message to another session's queue in this process. Against a mid-turn target it QUEUES \
-         instead of refusing, so a notify never derails the running turn (#373). When the target no \
-         longer owns its channel (a newer session replaced it on its chat/topic), the message is \
-         REDIRECTED to the occupying session with provenance framing, and delivery reports the redirect; \
-         interrupt does NOT override that gate. Every delivery carries a mechanical header \
-         [session-notify from=oc://profile/<name>/session/<uuid>]; to reply, pass that exact value back \
-         in target_session (it also takes a bare UUID or oc://session/<uuid>)."
+        // #1303: the served grammar comes from ONE const in
+        // `channels::target_resolver` (the opaqueness wall), never a
+        // hand-written subset here — a tool description is the only
+        // instruction surface that ships in every request.
+        static DESCRIPTION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+            format!(
+                "Push a message to another session's queue in this process. Against a mid-turn \
+                 target it QUEUES instead of refusing, so a notify never derails the running turn \
+                 (#373). When the target no longer owns its channel (a newer session replaced it on \
+                 its chat/topic), the message is REDIRECTED to the occupying session with \
+                 provenance framing, and delivery reports the redirect; interrupt does NOT \
+                 override that gate. Every delivery carries a mechanical header \
+                 [session-notify from=oc://profile/<name>/session/<uuid>]; to reply, pass that exact \
+                 value back in target_session (it also takes a bare UUID or oc://session/<uuid>).\n\
+                 The oc:// target grammar shared with every other target-taking tool — \
+                 target_session accepts the SESSION forms only (see its schema): {}",
+                crate::channels::target_resolver::TARGET_URL_GRAMMAR
+            )
+        });
+        DESCRIPTION.as_str()
     }
 
     fn input_schema(&self) -> Value {
@@ -151,7 +164,7 @@ impl Tool for SessionNotifyTool {
                 },
                 "target_session": {
                     "type": "string",
-                    "description": "The target session, in any of three forms (#1301): a bare UUID, an 'oc://session/<uuid>' URL, or the profile-scoped 'oc://profile/<name>/session/<uuid>' URL stamped on a notify you received. Same process: a UUID that lives on another instance returns the no_route refusal; a session on ANOTHER profile (the URL names one) is forwarded over that profile's A2A session/notify gateway, which must have [a2a] enabled. To reply to a cross-profile notify, pass the header's from= value straight back here — no UUID lookup, no guessing. Use a2a_send for a NEW task on another profile (accepts a local profile name or a url)."
+                    "description": "The target session — the SESSION subset of the oc:// target grammar ONLY: a bare UUID, an 'oc://session/<uuid>' URL, or the profile-scoped 'oc://profile/<name>/session/<uuid>' URL stamped on a notify you received. A FULL uuid is required here (no 8-char prefix), and a bare 'oc://profile/<name>' with no session is REFUSED — it names an endpoint, not a mailbox; channel URLs and 'here' belong to a channel target, not this parameter. Same process: a UUID that lives on another instance returns the no_route refusal; a session on ANOTHER profile (the URL names one) is forwarded over that profile's A2A session/notify gateway, which must have [a2a] enabled. To reply to a cross-profile notify, pass the header's from= value straight back here — no UUID lookup, no guessing. Use a2a_send for a NEW task on another profile (accepts a local profile name or a url)."
                 },
                 "reply": {
                     "type": "string",

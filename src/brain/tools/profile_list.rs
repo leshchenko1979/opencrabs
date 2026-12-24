@@ -164,7 +164,10 @@ impl Tool for ProfileListTool {
         "List OpenCrabs profiles and their A2A gateway endpoints (enabled \
          state, bind address, port, advertise_url when set). Use a returned \
          profile name as the 'profile' parameter of a2a_send instead of a raw \
-         URL. Flags enabled profiles that share a port."
+         URL, or as the <name> of the oc://profile/<name> (that profile's A2A \
+         endpoint) and oc://profile/<name>/session/<uuid> targets \
+         session_notify accepts (#1303). Flags enabled profiles that share a \
+         port."
     }
 
     fn input_schema(&self) -> Value {

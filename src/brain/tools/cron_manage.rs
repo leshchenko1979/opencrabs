@@ -6,7 +6,7 @@
 use super::error::Result;
 use super::r#trait::{Tool, ToolCapability, ToolExecutionContext, ToolResult};
 use crate::channels::target_resolver::{
-    extract_session_target, is_session_target, is_target_url, resolve_target,
+    TARGET_URL_GRAMMAR, extract_session_target, is_session_target, is_target_url, resolve_target,
 };
 use crate::db::models::CronJob;
 use crate::db::{CronJobPatch, CronJobRepository};
@@ -40,6 +40,19 @@ impl Tool for CronManageTool {
     }
 
     fn input_schema(&self) -> Value {
+        // #1303: the oc:// grammar is quoted whole from the ONE const in
+        // `channels::target_resolver` (the opaqueness wall) — the cron-specific
+        // delivery semantics below are the only thing this schema adds.
+        let deliver_to_description = format!(
+            "Where to deliver results. Channel deliveries are PASSIVE output messages only and do \
+             not start an agent turn; session deliveries inject into the target session's message \
+             queue and trigger an ACTIVE TURN. {TARGET_URL_GRAMMAR}. Every URL is resolved ONCE at \
+             create/update time and the concrete target is baked into the job, so a later channel \
+             re-bind never moves an existing job; an HTTP(S) URL instead means webhook delivery. A \
+             job delivers in THIS profile only — a cross-profile target (oc://profile/...) is \
+             refused at bake time, so use session_notify for those. On update, pass an empty \
+             string to clear delivery."
+        );
         serde_json::json!({
             "type": "object",
             "properties": {
@@ -83,7 +96,7 @@ impl Tool for CronManageTool {
                 },
                 "deliver_to": {
                     "type": "string",
-                    "description": "Where to deliver results. Channel deliveries ('oc://telegram/...', 'oc://discord/...', 'oc://slack/...', 'oc://whatsapp/...', or legacy 'telegram:<chat>[:<thread>]') are PASSIVE output messages only and do not start an agent turn. Session deliveries ('oc://session/<uuid-or-prefix>' or legacy 'session:<uuid>') inject into the target session's message queue and trigger an ACTIVE TURN. Formats: an oc:// target URL or 'here' (deliver to this conversation's channel; refused on headless surfaces) — URLs are resolved ONCE at create/update time and the concrete target is baked into the job; or an HTTP(S) URL for webhook delivery. On update, pass an empty string to clear delivery."
+                    "description": deliver_to_description
                 },
                 "deliver_api_key": {
                     "type": "string",
