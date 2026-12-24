@@ -518,7 +518,7 @@ Born from two real incidents (#646, #1178): hard-coded fixture constants broke o
 | Tests — Prompt Analyzer | 29 | `src/tests/prompt_analyzer_test.rs` |
 | Tests — Prompt Cache Split | 7 | `src/tests/prompt_cache_split_test.rs` |
 | Tests — Prompt Cache Stability | 3 | `src/tests/prompt_cache_stability_test.rs` |
-| Tests — Prompt Compiled Features | 16 | `src/tests/prompt_compiled_features_test.rs` |
+| Tests — Prompt Host Tools | 14 | `src/tests/prompt_host_tools_test.rs` |
 | Tests — Prompt Inline Edit Directive | 5 | `src/tests/prompt_inline_edit_directive_test.rs` |
 | Tests — Prompt Known Paths | 9 | `src/tests/prompt_known_paths_test.rs` |
 | Tests — Provider By Name Restore | 5 | `src/tests/provider_by_name_restore_test.rs` |
