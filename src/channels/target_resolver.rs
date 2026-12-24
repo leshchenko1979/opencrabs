@@ -19,7 +19,9 @@
 //! oc://discord/<channel_id>
 //! oc://slack/<channel_id>
 //! oc://whatsapp/<phone | jid>
-//! oc://here                              ambient — resolves against the origin stamp
+//! here                                   the bare token (no scheme) resolves
+//!                                        against the ambient origin stamp; a
+//!                                        `oc://here` URL is refused
 //! ```
 //!
 //! The legacy `telegram:<chat>[:<thread>]` deliver_to grammar stays accepted
@@ -158,6 +160,25 @@ fn parse_url(url: &str) -> Result<(&str, Vec<String>)> {
 /// The `here` token and its URL form — both resolve against the ambient
 /// origin stamp. A cron turn (headless) has no origin and must refuse.
 pub const HERE_TOKEN: &str = "here";
+
+/// The `oc://` target grammar as SERVED to agents (#1303).
+///
+/// The module doc above is the prose home; this const is the copy every
+/// target-taking tool's description embeds, because a tool description is
+/// the only instruction surface that ships in every request (a built-in
+/// skill body loads only when its slash command is used, and a brain file
+/// need not exist for the profile being addressed). Quoting this const
+/// instead of hand-writing a subset is what keeps the served grammar and
+/// the resolver from drifting apart — a tool that accepts a target quotes
+/// it whole, and only the resolver may parse what it describes (opaqueness
+/// wall, D11).
+pub const TARGET_URL_GRAMMAR: &str = "oc:// target URLs: oc://session/<uuid|8-char-prefix> · \
+     oc://profile/<name> (that profile's A2A endpoint) · oc://profile/<name>/session/<uuid> (a \
+     session on that profile) · oc://telegram/<chat_id>[/<thread>] (thread=1 => General topic; \
+     thread=0 is a parse error) · oc://discord/<channel_id> · oc://slack/<channel_id> · \
+     oc://whatsapp/<phone|jid> · 'here' (bare token, not a URL: the ambient origin \
+     conversation's channel; refused on headless surfaces) · legacy telegram:<chat>[:<thread>] \
+     and session:<uuid> forms stay accepted";
 
 /// Is this string an `oc://` URL or the `here` token? Cheap syntax check so
 /// consumers can decide whether to route through the resolver without

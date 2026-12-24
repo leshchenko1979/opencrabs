@@ -1199,6 +1199,7 @@ pub mod slack_thread_persistence_test;
 #[cfg(feature = "telegram")]
 pub mod stale_topic_eviction_test;
 pub mod subagent_notify_test;
+pub mod target_grammar_served_test;
 pub mod target_resolver_test;
 pub mod tasks_command_test;
 mod telegram_ack_cooldown_gate_test;
