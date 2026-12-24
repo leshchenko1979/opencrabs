@@ -36,7 +36,7 @@ FIRST LINE OF THIS SECTION, always, before any prose:
 **Obligation status: OPEN** or **Obligation status: DONE** or **Obligation status: UNKNOWN**
 Determine it from the completion evidence you record in section 1 below (\"Whether it was completed, committed, pushed, or still pending\") — do NOT guess, and do NOT carry a status forward from an earlier summary. A status MUST cite the command and the output that establishes it — a `git log` line, a store read, a message id, a run id. A status with no such citation is UNKNOWN, never OPEN: UNKNOWN is the honest answer, not a failure:
 - OPEN — the work is still owed. Write the DIRECTIVE exactly as specified below.
-- DONE — the work is already complete. Say so in one line and name the NEXT actual work instead. Do NOT restate the completed obligation as a directive.
+- DONE — the work is already complete. Say so in one line and name the NEXT actual work instead. Do NOT restate the completed obligation as a directive. If nothing is owed, that is a valid answer: write section 8 as `nothing owed — waiting for the user`, and do NOT invent work from an offer the agent made — an offer the user has not accepted is NOT an obligation.
 - UNKNOWN — you cannot tell from the conversation. State what must be checked before acting. Do NOT phrase it as a directive to continue.
 
 Write this as a DIRECTIVE, not a description. Use this format:
@@ -180,13 +180,14 @@ consolidation = """SCOPE: The input below is a set of prior compaction segment s
 [guidance]
 progress_stamp = """SECOND LINE OF THIS SECTION, always: a PROGRESS stamp, one line, no prose:
 \"PROGRESS: <what is ALREADY landed — commits and shas, files written, commands that ran> · next: <the one call from section 8>\".
-Never write \"nothing done yet\" or \"files untouched\" on its own: a clean tree is not evidence that no work happened, and this line is what lets the next agent tell \"recon paid, work not started\" apart from \"not started at all\"."""
+Never write \"nothing done yet\" or \"files untouched\" on its own: a clean tree is not evidence that no work happened, and this line is what lets the next agent tell \"recon paid, work not started\" apart from \"not started at all\". The trailing `next:` may read `none` when section 0 is DONE and nothing is owed: the stamp is still mandatory, but it must not point section 8 at a call that does not exist."""
 recovery_playbook = """Write a SPECIFIC recovery plan: which tools to call with which arguments to get back up to speed. Be concrete — include actual file paths, search queries, and commands.
 HARD RULE for every step you list: it must produce something THIS DOCUMENT DOES NOT ALREADY CONTAIN. A call that re-reads a file, re-runs `git status`/`git diff`, or repeats a `session_search` to confirm state recorded above is NOT a step — it returns the same answer, this document records it again, and the next compaction reproduces the same plan forever. Never open the playbook with a state check; open it with the action named in section 8.
 CORRECT step: \"edit `src/brain/tools/provider_vision.rs:57` — change `with_candidates` to take the 4-tuple\". WRONG step: \"run `git status` to see whether the edit landed\".
 And never name a step the project's own rules forbid (a build command whose law makes CI the only compile gate, a write outside the worktree): a plan that names an unlawful action is worse than no plan."""
 next_step = """State the single most important thing the agent should do when it wakes up, as ONE concrete call carrying its exact value: the file and line to edit (with the change), the command to run (with its arguments), the URL to read. If the task is clear, continue immediately. If ambiguous, ask the user ONE focused follow-up question.
-NEVER phrase this as a state check — \"confirm the tree is clean\", \"verify X is still there\", \"check whether the build passed\": section 0 has already stated that state, so re-reading it cannot advance the work. A state check is always satisfiable, so it is never done."""
+NEVER phrase this as a state check — \"confirm the tree is clean\", \"verify X is still there\", \"check whether the build passed\": section 0 has already stated that state, so re-reading it cannot advance the work. A state check is always satisfiable, so it is never done.
+`nothing owed — waiting for the user` is a legal answer for section 8: use it when section 0 is DONE and the user has not accepted anything. An offer the agent made in its last message is NOT an obligation — do not promote it into section 8 unless the user accepted it."""
 
 [continuation.regular]
 fun = """[SYSTEM: Context was auto-compacted. The summary above includes a snapshot of recent messages before compaction.

@@ -586,6 +586,17 @@ fn next_step_guidance_requires_one_concrete_call() {
         g.contains("always satisfiable, so it is never done"),
         "§8 must state WHY a state check is rejected: {g}"
     );
+    // #1295: a DONE obligation must have a lawful way to owe nothing. Without
+    // these two sentences every answer in §8's vocabulary is an imperative, so
+    // the summariser invents a next step out of the agent's own closing offer.
+    assert!(
+        g.contains("nothing owed — waiting for the user"),
+        "§8 must name the nothing-owed answer a DONE obligation writes: {g}"
+    );
+    assert!(
+        g.contains("is NOT an obligation"),
+        "§8 must say an unaccepted offer is not an obligation: {g}"
+    );
 }
 
 #[test]
@@ -603,5 +614,49 @@ fn progress_stamp_guidance_forces_landed_state_on_one_line() {
     assert!(
         g.contains("recon paid, work not started"),
         "§0 must name the misreading it prevents: {g}"
+    );
+    // #1295: the stamp is mandatory even when the ledger is empty, so the
+    // trailing `next:` must be allowed to say `none` — otherwise the mandatory
+    // stamp forces a pointer into a section 8 that has no call to point at.
+    assert!(
+        g.contains("may read `none`"),
+        "§0 must allow `next: none` when section 0 is DONE: {g}"
+    );
+}
+
+/// #1295: the DONE branch is where the empty-ledger permission has to live.
+///
+/// Measured 2026-12-23 (default profile, session `c0271c73`, marker row seq
+/// 274): §0 said `**Obligation status: DONE**`, §8 ordered a walkthrough, and
+/// the resumed lane re-answered the owner — the answer had already been sent.
+/// The DONE branch ordered "name the NEXT actual work instead", and §8's
+/// vocabulary has no word for "nothing", so the summariser lifted the agent's
+/// own closing offer out of the last message and wrote it as an imperative.
+#[test]
+fn done_branch_permits_an_empty_ledger() {
+    let prompts = crate::brain::agent::service::prompt_file::CompactionPrompts::compiled_default();
+    let body = prompts.raw_body();
+    let done_at = body.find("- DONE ").expect("the DONE branch must exist");
+    let unknown_at = body
+        .find("- UNKNOWN ")
+        .expect("the UNKNOWN branch must exist");
+    assert!(
+        done_at < unknown_at,
+        "the DONE branch must precede the UNKNOWN branch"
+    );
+    let done_arm = &body[done_at..unknown_at];
+    assert!(
+        done_arm.contains("nothing owed — waiting for the user"),
+        "the DONE branch must name the empty-ledger answer: {done_arm}"
+    );
+    assert!(
+        done_arm.contains("offer the agent made"),
+        "the DONE branch must say an offer the agent made is not work owed: {done_arm}"
+    );
+    // The #499 ban must survive the edit: an empty ledger is not a licence to
+    // re-bless the completed obligation as the live task.
+    assert!(
+        done_arm.contains("Do NOT restate the completed obligation as a directive"),
+        "the DONE branch must keep the #499 ban: {done_arm}"
     );
 }
