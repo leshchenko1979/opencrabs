@@ -16,10 +16,13 @@ const SENDER: &str = "6c1c9cb9-8243-4def-abe5-d926d0ca8bed";
 #[test]
 fn strips_notify_header_and_returns_sender() {
     let ctx = format!("[session-notify from={SENDER}]\n\nhello from the other topic");
-    let (sender, body) = split_bg_echo_parts(&ctx);
+    let (header, body) = split_bg_echo_parts(&ctx);
+    let header = header.expect("header parses");
+    assert_eq!(header.addr, SENDER);
+    assert_eq!(header.name, None);
     assert_eq!(
-        sender,
-        Some(NotifySender::Session(Uuid::parse_str(SENDER).unwrap()))
+        header.reply,
+        crate::brain::agent::service::notify_header::Reply::No
     );
     assert_eq!(body, "hello from the other topic");
 }
@@ -30,8 +33,8 @@ fn cli_sender_label_is_carried_verbatim() {
     // `from=cli:<label>` — no sender session exists, so the label rides the
     // header verbatim and the echo renders it without a session lookup.
     let ctx = "[session-notify from=cli:oc-deploy]\n\nbuild green";
-    let (sender, body) = split_bg_echo_parts(ctx);
-    assert_eq!(sender, Some(NotifySender::CliTooling("oc-deploy")));
+    let (header, body) = split_bg_echo_parts(ctx);
+    assert_eq!(header.expect("header parses").addr, "cli:oc-deploy");
     assert_eq!(body, "build green");
 }
 
@@ -733,4 +736,53 @@ fn only_a_completion_push_skips_the_echo_line() {
             "{origin:?} must keep its `📥 in:` line — the tag is the news"
         );
     }
+}
+
+// ── #1301: the profile-scoped return address + three-line header ───────
+
+#[test]
+fn split_notify_header_accepts_a_profile_session_url_sender() {
+    let u = Uuid::parse_str("6c1c9cb9-8243-4def-abe5-d926d0ca8bed").unwrap();
+    let ctx = format!("[session-notify from=oc://profile/ops/session/{u}]\n\nbody");
+    let (sender, body) = split_notify_header(&ctx);
+    assert_eq!(
+        sender,
+        Some(NotifySender::SessionUrl {
+            profile: "ops".into(),
+            session: u
+        })
+    );
+    assert_eq!(body.trim(), "body");
+}
+
+#[test]
+fn split_notify_header_rejects_a_malformed_profile_url() {
+    // Strict header: a URL that is not the exact session form drops the
+    // whole echo rather than half-parsing a profile name.
+    let bad = "[session-notify from=oc://profile/ops]\n\nbody";
+    let (sender, body) = split_notify_header(bad);
+    assert_eq!(sender, None);
+    assert_eq!(body, bad);
+    let bad_uuid = "[session-notify from=oc://profile/ops/session/zz]\n\nbody";
+    assert_eq!(split_notify_header(bad_uuid).0, None);
+}
+
+#[test]
+fn split_bg_echo_parts_drops_the_ctx_and_reply_frame_lines() {
+    let u = Uuid::parse_str("6c1c9cb9-8243-4def-abe5-d926d0ca8bed").unwrap();
+    let ctx = format!(
+        "[session-notify from=oc://profile/ops/session/{u}]\n\
+         [session-notify-ctx reply=sender name=Ops Lane]\n\
+         [session-notify-reply: answer via session_notify to the from= address — not in your channel]\n\
+         \nbody"
+    );
+    let (header, body) = split_bg_echo_parts(&ctx);
+    let header = header.expect("header parses");
+    assert_eq!(header.addr, format!("oc://profile/ops/session/{u}"));
+    assert_eq!(header.name.as_deref(), Some("Ops Lane"));
+    assert_eq!(
+        header.reply,
+        crate::brain::agent::service::notify_header::Reply::Sender
+    );
+    assert_eq!(body, "body");
 }

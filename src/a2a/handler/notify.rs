@@ -24,8 +24,22 @@
 //! default [`DEFAULT_CLI_SENDER_LABEL`], overridable via the `sender`
 //! param (CLI: `--sender`). The telegram echo surface renders the label
 //! verbatim; the recipient's model still reads the mechanical frame.
+//!
+//! CROSS-PROFILE FRAMING (#1301): a `session_notify` forwarded from another
+//! profile carries its return address as `from_addr` (a profile-scoped
+//! session URL) and its display name as `from_name` — separate params, so
+//! the address is never rendered and the name is. Header construction and
+//! parsing live in `brain::agent::service::notify_header` (the ONE owner of
+//! the three-line wire shape); this handler only validates the params and
+//! calls its builder. `reply=sender` is REFUSED for a `cli:` sender (it has
+//! no mailbox) — `reply=owner` or `no` only.
+//!
+//! RECEIPTS (`session/notify-status`, #199) are in-memory for THIS receiving
+//! process: an id minted on another profile is visible only to the profile
+//! whose gateway handled it.
 
 use crate::a2a::types::*;
+use crate::brain::agent::service::notify_header::{Reply, notify_frame, sanitize_name};
 use crate::brain::agent::service::notify_policy::{
     CONFIRM_CAP, DeliveryMode, URGENT_FRAME, confirm_route, resolve_mode, validate_sender_label,
 };
@@ -36,18 +50,12 @@ use crate::brain::agent::service::session_routes::deliver_to_session;
 use crate::brain::agent::{PushOrigin, QueuedUserMessage};
 use crate::services::{ServiceContext, SessionService};
 
-/// The CLI lane's prefix inside the mechanical `[session-notify from=…]`
-/// header (#23). The CLI verb runs as a separate process with no sender
-/// session, so it stamps `cli:<label>` instead of a uuid; the telegram echo
-/// surface (`channels::telegram::resume::split_notify_header`) recognizes
-/// the prefix and renders the carried label verbatim. Agent-to-agent pushes
-/// keep the bare-uuid shape (#1203/#1225).
-pub(crate) const CLI_SENDER_PREFIX: &str = "cli:";
-
-/// Default sender label for CLI notifications (#23) — overridable via the
-/// `sender` JSON-RPC param / the `--sender` CLI flag (owner amendment
-/// 2026-08-28).
-pub(crate) const DEFAULT_CLI_SENDER_LABEL: &str = "CLI tooling";
+// The `cli:<label>` prefix and its default label live in the header module
+// (#1301) — ONE owner of the wire shape. Re-exported here so the telegram
+// echo and the A2A test suites keep importing them from this path.
+pub(crate) use crate::brain::agent::service::notify_header::{
+    CLI_SENDER_PREFIX, DEFAULT_CLI_SENDER_LABEL,
+};
 
 /// Handle a `session/notify` JSON-RPC call (#23).
 ///
@@ -100,6 +108,81 @@ pub async fn handle_session_notify(
     // overridable by the caller. Validation lives in the SHARED policy
     // module (fork #146) — the same rules the tool and the CLI verb run;
     // only the empty-label default differs (CLI lane defaults, not errors).
+    //
+    // #1301: a cross-profile `session_notify` arrives with its return address
+    // as SEPARATE params — `from_addr` (a profile-scoped session URL) and
+    // `from_name` (the sender's display name). The legacy `sender` stays the
+    // CLI lane's label (#23); the two never mix.
+    let from_addr = match params.get("from_addr") {
+        None => None,
+        Some(v) => {
+            let raw = v.as_str().map(str::trim).unwrap_or("");
+            let scoped = crate::channels::target_resolver::session_address(raw)
+                .is_some_and(|a| a.profile.is_some());
+            if !scoped {
+                return JsonRpcResponse::error(
+                    req_id,
+                    error_codes::INVALID_PARAMS,
+                    format!(
+                        "'from_addr' must be a profile-scoped session address \
+                         (oc://profile/<name>/session/<uuid>): {v}"
+                    ),
+                );
+            }
+            Some(raw.to_string())
+        }
+    };
+    let from_name: Option<String> = match params.get("from_name") {
+        None => None,
+        Some(v) => {
+            let raw = v.as_str().map(str::trim).unwrap_or("");
+            if raw.is_empty() {
+                return JsonRpcResponse::error(
+                    req_id,
+                    error_codes::INVALID_PARAMS,
+                    "'from_name' must be a non-empty string",
+                );
+            }
+            if let Err(e) = validate_sender_label(raw) {
+                return JsonRpcResponse::error(
+                    req_id,
+                    error_codes::INVALID_PARAMS,
+                    format!("'from_name': {e}"),
+                );
+            }
+            sanitize_name(raw)
+        }
+    };
+    // `reply` (#1301): `no` (default) | `sender` | `owner`. `sender` needs a
+    // real session mailbox, which only a `from_addr` sender has — a
+    // `cli:<label>` lane names a process, never a session.
+    let reply = match params.get("reply") {
+        None => Reply::No,
+        Some(v) => match v.as_str().and_then(Reply::parse) {
+            Some(r) => r,
+            None => {
+                return JsonRpcResponse::error(
+                    req_id,
+                    error_codes::INVALID_PARAMS,
+                    format!("'reply' must be one of {}: {v}", Reply::VOCABULARY),
+                );
+            }
+        },
+    };
+    if from_addr.is_none() && reply == Reply::Sender {
+        return JsonRpcResponse::error(
+            req_id,
+            error_codes::INVALID_PARAMS,
+            "reply 'sender' requires a session mailbox — a cli:<label> sender has none; \
+             use reply 'owner' or 'no'",
+        );
+    }
+
+    // Sender label (#23): no sender session exists for the CLI lane, so the
+    // label is carried verbatim — default DEFAULT_CLI_SENDER_LABEL,
+    // overridable by the caller. Validation lives in the SHARED policy
+    // module (fork #146) — the same rules the tool and the CLI verb run;
+    // only the empty-label default differs (CLI lane defaults, not errors).
     let sender = match params.get("sender").and_then(serde_json::Value::as_str) {
         Some(raw) => {
             let label = raw.trim();
@@ -113,6 +196,10 @@ pub async fn handle_session_notify(
         }
         None => DEFAULT_CLI_SENDER_LABEL.to_string(),
     };
+
+    // Attribution key for the notify journal: the sender address for a
+    // cross-profile push, the CLI label otherwise.
+    let sender = from_addr.clone().unwrap_or(sender);
 
     // Delivery policy (fork #146): the A2A surface carries the SAME policy
     // ontology as the agent tool — `delivery {mode, quiet_for_secs,
@@ -237,17 +324,26 @@ pub async fn handle_session_notify(
         );
     }
 
-    // Same message shape as the agent's session_notify tool
-    // (tools/subagent/notify.rs): SessionNotify origin so the topic-echo
-    // surface renders the push (#1221), and a mechanical sender frame. The
-    // CLI lane stamps `cli:<label>` instead of a uuid — there is no sender
-    // session; the echo renders the label verbatim.
+    // Same message shape as the agent's session_notify tool: SessionNotify
+    // origin so the topic-echo surface renders the push (#1221), and the
+    // three-line mechanical header from the ONE header module (#1301). The
+    // visible text shows the display NAME and never the address.
+    let from_value = from_addr
+        .clone()
+        .unwrap_or_else(|| format!("{CLI_SENDER_PREFIX}{sender}"));
+    let who = match &from_name {
+        Some(n) => n.clone(),
+        None => match crate::channels::target_resolver::session_address(&from_value) {
+            Some(a) => a.session.simple().to_string()[..8].to_owned(),
+            None => sender.clone(),
+        },
+    };
     let header = match &title {
-        Some(t) => format!("📨 {t} (from {sender}):"),
-        None => format!("📨 notify from {sender}:"),
+        Some(t) => format!("📨 {t} (from {who}):"),
+        None => format!("📨 notify from {who}:"),
     };
     let mut msg = QueuedUserMessage {
-        context_text: format!("[session-notify from={CLI_SENDER_PREFIX}{sender}]\n\n{message}"),
+        context_text: notify_frame(&from_value, from_name.as_deref(), reply, &message),
         display_text: format!("{header}\n{message}"),
         origin: PushOrigin::SessionNotify,
         bg_meta: None,

@@ -48,13 +48,15 @@ pub enum TargetDestination {
         thread: Option<i32>,
         session: Option<Uuid>,
     },
-    /// A session on ANOTHER profile (#1301): this process cannot deliver it
-    /// locally — the delivery surface forwards it to that profile's A2A
-    /// `session/notify` gateway. `session` stays `None` here because a uuid
-    /// from a foreign database means nothing in this one.
-    ProfileSession { profile: String, session: Uuid },
-    /// Another profile's A2A endpoint (#1301) — the profile, no session.
-    Profile { profile: String },
+    /// A target that resolves to ANOTHER profile (#1301): `oc://profile/<name>`
+    /// (no session) or `oc://profile/<name>/session/<uuid>`. This process
+    /// cannot deliver it locally — the notify layer dials that profile's A2A
+    /// `session/notify` gateway. `session` stays opaque here: a uuid from a
+    /// foreign database means nothing in this one.
+    RemoteProfile {
+        profile: String,
+        session: Option<Uuid>,
+    },
 }
 
 /// The result of resolving an `oc://` target URL.
@@ -82,12 +84,9 @@ impl ResolvedTarget {
                 Some(t) if *t != GENERAL_TOPIC_ID => format!("{channel}:{chat_id}:{t}"),
                 _ => format!("{channel}:{chat_id}"),
             },
-            // #1301: a profile-scoped destination bakes back to its own URL
-            // form so a stored target round-trips through the parser.
-            TargetDestination::ProfileSession { profile, session } => {
-                profile_session_url(profile, *session)
-            }
-            TargetDestination::Profile { profile } => profile_endpoint_url(profile),
+            // #1301: a remote-profile target cannot be baked into a
+            // deliver_to string — no local delivery surface speaks it.
+            TargetDestination::RemoteProfile { .. } => String::new(),
         }
     }
 }
@@ -167,90 +166,44 @@ pub fn is_target_url(s: &str) -> bool {
     s.starts_with("oc://") || s == HERE_TOKEN
 }
 
+/// The session a header `from=` address designates, with its profile
+/// scoping (#1301). `profile` is `None` for the legacy bare session URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionAddr {
+    pub profile: Option<String>,
+    pub session: Uuid,
+}
+
 /// Build the return-address URL for `session` on `profile` (#1301).
 ///
-/// This is the ONE constructor for the header's `from=oc://profile/<name>/session/<uuid>`
-/// form, so the opaqueness wall holds: no other module writes `oc://` strings.
-pub fn profile_session_url(profile: &str, session: Uuid) -> String {
-    format!("oc://profile/{}/session/{session}", encode_segment(profile))
-}
-
-/// Build the endpoint URL for a profile (#1301): `oc://profile/<name>`.
-pub fn profile_endpoint_url(profile: &str) -> String {
-    format!("oc://profile/{}", encode_segment(profile))
-}
-
-/// A parsed `oc://profile/...` target (#1301). Consumers get the pieces
-/// without ever inspecting an `oc://` string themselves.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ProfileTarget {
-    /// `oc://profile/<name>` — that profile's A2A endpoint.
-    Endpoint { profile: String },
-    /// `oc://profile/<name>/session/<uuid>` — a session on that profile.
-    Session { profile: String, session: Uuid },
-}
-
-/// The profile scoping of an `oc://profile/...` URL, or `None` when the
-/// string is not a profile URL at all (any other authority, or not a URL).
-///
-/// Parsing stays HERE so consumers (the `session_notify` tool, the header
-/// parser) only ask "is this a profile target, and which one" — the wall
-/// forbids them from reading the segments themselves.
-pub fn parse_profile_target(url: &str) -> Result<Option<ProfileTarget>> {
-    if !url.starts_with("oc://") {
-        return Ok(None);
-    }
-    let (authority, segments) = parse_url(url)?;
-    if authority != "profile" {
-        return Ok(None);
-    }
-    if segments.is_empty() {
-        bail!("oc://profile needs a profile name: '{url}'");
-    }
-    let profile = segments[0].clone();
-    validate_profile_name(&profile, url)?;
-    match segments.len() {
-        1 => Ok(Some(ProfileTarget::Endpoint { profile })),
-        3 if segments[1] == "session" => {
-            let session = Uuid::parse_str(&segments[2])
-                .map_err(|_| anyhow!("session id in '{url}' is not a UUID: '{}'", segments[2]))?;
-            Ok(Some(ProfileTarget::Session { profile, session }))
-        }
-        _ => bail!(
-            "malformed oc://profile url '{url}' — expected oc://profile/<name> or \
-             oc://profile/<name>/session/<uuid>"
-        ),
+/// This is the ONE constructor for the header's
+/// `from=oc://profile/<name>/session/<uuid>` form (and for the profile-less
+/// `oc://session/<uuid>` when `profile` is `None`), so the opaqueness wall
+/// holds: no other module writes `oc://` strings.
+pub fn session_address_url(profile: Option<&str>, session: Uuid) -> String {
+    match profile {
+        Some(name) => format!("oc://profile/{}/session/{session}", encode_segment(name)),
+        None => format!("oc://session/{session}"),
     }
 }
 
-/// `oc://profile/<name>/session/<uuid>` as `(profile, session)`, or `None`
-/// when the string is any other kind of target (a channel URL, a local
-/// session URL, a legacy `telegram:` string). Token-level only: the input
-/// must be a single URL with no surrounding whitespace.
-pub fn split_session_url(url: &str) -> Option<(String, Uuid)> {
-    if url.chars().any(char::is_whitespace) {
-        return None;
-    }
-    match parse_profile_target(url) {
-        Ok(Some(ProfileTarget::Session { profile, session })) => Some((profile, session)),
+/// Read a session address: the profile (when the URL carries one) and the
+/// session id. PURE grammar — no profile-name validation, no config or
+/// session-list lookup, so it is safe to call from the header parser on
+/// untrusted text.
+pub fn session_address(url: &str) -> Option<SessionAddr> {
+    let (authority, segments) = parse_url(url).ok()?;
+    match authority {
+        "session" if segments.len() == 1 => Some(SessionAddr {
+            profile: None,
+            session: Uuid::parse_str(&segments[0]).ok()?,
+        }),
+        "profile" if segments.len() == 3 && segments[1] == "session" => Some(SessionAddr {
+            profile: Some(segments[0].clone()),
+            session: Uuid::parse_str(&segments[2]).ok()?,
+        }),
         _ => None,
     }
-}
-
-/// Validate a decoded profile name: a directory-ish name with no path
-/// separators or whitespace. A name that cannot exist on disk is refused here
-/// rather than resolving to a misleading "unknown profile".
-fn validate_profile_name(name: &str, url: &str) -> Result<()> {
-    if name.is_empty() {
-        bail!("empty profile name in '{url}'");
-    }
-    if name.contains('/') || name.contains('\\') || name.chars().any(char::is_control) {
-        bail!("profile name '{name}' in '{url}' contains a path separator or control character");
-    }
-    if name == "." || name == ".." {
-        bail!("profile name '{name}' in '{url}' is not a directory name");
-    }
-    Ok(())
 }
 
 /// Extract session target identifier string from a target URL or legacy deliver_to string.
@@ -427,22 +380,41 @@ pub async fn resolve_target(
             })
         }
         "profile" => {
-            // #1301: a profile-scoped target names another profile's A2A
-            // endpoint (no session) or a session living on that profile. The
-            // profile EXISTENCE check belongs to the dialer (the notify layer
-            // resolves the endpoint and reports unknown/disabled profiles);
-            // the remote session id stays opaque here — a foreign uuid means
-            // nothing in this process's database.
-            match parse_profile_target(url)? {
-                Some(ProfileTarget::Endpoint { profile }) => Ok(ResolvedTarget {
+            // #1301: a profile-scoped target — another profile's A2A endpoint
+            // (`oc://profile/<name>`) or a session on that profile. PURE
+            // grammar: the profile EXISTENCE check belongs to the dialer (the
+            // notify layer resolves the endpoint and reports unknown/disabled
+            // profiles); the remote session id stays opaque here — a foreign
+            // uuid means nothing in this process's database.
+            if segments.is_empty() {
+                bail!("oc://profile needs a profile name: '{url}'");
+            }
+            let profile = segments[0].clone();
+            crate::config::profile::validate_profile_name(&profile)?;
+            match segments.len() {
+                1 => Ok(ResolvedTarget {
                     session: None,
-                    destination: TargetDestination::Profile { profile },
+                    destination: TargetDestination::RemoteProfile {
+                        profile,
+                        session: None,
+                    },
                 }),
-                Some(ProfileTarget::Session { profile, session }) => Ok(ResolvedTarget {
-                    session: None,
-                    destination: TargetDestination::ProfileSession { profile, session },
-                }),
-                None => bail!("not an oc://profile url: '{url}'"),
+                3 if segments[1] == "session" => {
+                    let session = Uuid::parse_str(&segments[2]).map_err(|_| {
+                        anyhow!("session id in '{url}' is not a UUID: '{}'", segments[2])
+                    })?;
+                    Ok(ResolvedTarget {
+                        session: None,
+                        destination: TargetDestination::RemoteProfile {
+                            profile,
+                            session: Some(session),
+                        },
+                    })
+                }
+                _ => bail!(
+                    "malformed oc://profile url '{url}' — expected oc://profile/<name> or \
+                     oc://profile/<name>/session/<uuid>"
+                ),
             }
         }
         other => {

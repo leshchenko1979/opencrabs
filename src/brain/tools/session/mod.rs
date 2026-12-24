@@ -11,6 +11,7 @@
 //! session layer at `brain::agent::service::notify_policy`; this module is the
 //! tool adapter for that same layer.
 
+pub(crate) mod cross_profile;
 pub(crate) mod notify;
 
 pub use notify::SessionNotifyTool;

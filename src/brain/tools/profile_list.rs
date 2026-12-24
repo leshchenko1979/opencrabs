@@ -58,6 +58,36 @@ pub(crate) fn effective_a2a_url(cfg: &A2aConfig) -> String {
     }
 }
 
+/// Error text for targeting an a2a-disabled profile (#1161 wording).
+pub(crate) fn profile_disabled_error(name: &str) -> String {
+    format!("profile '{name}' has a2a disabled - set [a2a] enabled=true in its config")
+}
+
+/// Resolve a local profile name to its reachable A2A endpoint (#1161, #1301):
+/// `(base_url, api_key)`. `advertise_url` when set, else `http://{bind}:{port}`.
+/// Unknown names get the valid roster listed so the caller can self-correct.
+///
+/// ONE resolver for both surfaces that dial a profile by name: `a2a_send
+/// profile=<name>` (#1161) and the `oc://profile/<name>` target (#1301).
+pub(crate) fn resolve_profile_endpoint(
+    name: &str,
+) -> std::result::Result<(String, Option<String>), String> {
+    let profiles = list_profiles().map_err(|e| format!("failed to list profiles: {e}"))?;
+    if !profiles.iter().any(|p| p.name == name) {
+        let valid: Vec<&str> = profiles.iter().map(|p| p.name.as_str()).collect();
+        return Err(format!(
+            "Unknown profile '{}'. Valid profiles: {}",
+            name,
+            valid.join(", ")
+        ));
+    }
+    let (cfg, _found) = load_profile_a2a(name).map_err(|e| e.to_string())?;
+    if !cfg.enabled {
+        return Err(profile_disabled_error(name));
+    }
+    Ok((effective_a2a_url(&cfg), cfg.api_key.clone()))
+}
+
 /// Render the roster. Pure so tests can pin output shape, the api_key ban,
 /// and collision warnings without touching a real profile directory.
 ///

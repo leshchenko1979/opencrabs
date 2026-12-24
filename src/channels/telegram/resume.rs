@@ -10,6 +10,7 @@ use super::handler::*;
 use super::send::{best_effort_delete, fire_chat_action};
 use crate::a2a::handler::notify::CLI_SENDER_PREFIX;
 use crate::brain::agent::service::background_tasks;
+use crate::brain::agent::service::notify_header::NotifyHeader;
 use crate::brain::agent::{AgentService, ProgressCallback, ProgressEvent};
 use crate::config::Config;
 use crate::db::ChannelMessageRepository;
@@ -188,14 +189,11 @@ pub(crate) fn build_enqueue_callback(
                     let (wire, classic_html) = if let Some(meta) = msg.bg_meta.clone() {
                         build_bg_receipt_card(&meta)
                     } else {
-                        let (sender, body) = split_bg_echo_parts(&msg.context_text);
-                        match sender {
-                            Some(NotifySender::Session(s)) => {
-                                let label = sender_label(&state, &bot, s, chat_id).await;
+                        let (header, body) = split_bg_echo_parts(&msg.context_text);
+                        match header {
+                            Some(h) => {
+                                let label = notify_label(&state, &bot, &h, chat_id).await;
                                 build_notify_receipt_card(&label, &body).await
-                            }
-                            Some(NotifySender::CliTooling(label)) => {
-                                build_notify_receipt_card(label, &body).await
                             }
                             // Defensive: a BackgroundTask push without meta
                             // (parked by an older binary, #1242 redelivery) keeps
@@ -1505,45 +1503,51 @@ pub(crate) async fn resume_session_inner(
     Ok(())
 }
 
-/// Producer stamped into a `[session-notify from=…]` header.
-///
-/// Cross-session pushes name the real sender session uuid (the agent tool,
-/// #1203) — the echo humanizes it via [`sender_label`]. The CLI lane (#23)
-/// has NO sender session (the verb runs as a separate process), so it
-/// stamps `cli:<label>` ([`CLI_SENDER_PREFIX`]); the echo renders the
-/// carried label verbatim instead of a session lookup.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A sender classification for the header (#1301): the rendered
+/// classification of `NotifyHeader.addr`. Kept for the echo tests and for
+/// `notify_fingerprint`'s tag byte — the wire shape itself is owned by
+/// `brain::agent::service::notify_header`.
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum NotifySender<'a> {
     /// A real sender session (`from=<uuid>`).
     Session(Uuid),
     /// The CLI lane (`from=cli:<label>`, #23): the label renders verbatim.
     CliTooling(&'a str),
+    /// A sender on ANOTHER profile (`from=oc://profile/<name>/session/<uuid>`).
+    SessionUrl { profile: String, session: Uuid },
 }
 
-/// Split the mechanical `[session-notify from=<uuid>]` header (#1203) off a
-/// push's context text. Absent or malformed header → `(None, whole text)`.
-/// A `cli:`-prefixed sender (#23) yields [`NotifySender::CliTooling`]
-/// carrying the label after the prefix; an EMPTY label is malformed and
-/// falls through to `(None, whole text)`.
+/// Thin adapter over `notify_header::parse_notify_header` (#1301): the ONE
+/// parser of the wire shape lives in `brain::agent::service::notify_header`;
+/// this maps its `NotifyHeader` onto the rendered [`NotifySender`]
+/// classification the echo tests assert on.
+#[cfg(test)]
 pub(crate) fn split_notify_header(context_text: &str) -> (Option<NotifySender<'_>>, &str) {
-    let trimmed = context_text.trim_start();
-    let Some(after_open) = trimmed.strip_prefix("[session-notify from=") else {
-        return (None, trimmed);
+    use crate::brain::agent::service::notify_header::parse_notify_header;
+    let (header, rest) = parse_notify_header(context_text);
+    let Some(header) = header else {
+        return (None, rest);
     };
-    let Some(close) = after_open.find(']') else {
-        return (None, trimmed);
-    };
-    let rest = after_open[close + 1..].trim_start();
-    let candidate = &after_open[..close];
-    if let Some(label) = candidate.strip_prefix(CLI_SENDER_PREFIX) {
+    if let Some(label) = header.addr.strip_prefix(CLI_SENDER_PREFIX) {
         let label = label.trim();
         if !label.is_empty() {
             return (Some(NotifySender::CliTooling(label)), rest);
         }
+        return (None, rest);
     }
-    match Uuid::parse_str(candidate) {
-        Ok(sender) => (Some(NotifySender::Session(sender)), rest),
-        Err(_) => (None, trimmed),
+    if let Ok(sender) = Uuid::parse_str(&header.addr) {
+        return (Some(NotifySender::Session(sender)), rest);
+    }
+    match crate::channels::target_resolver::session_address(&header.addr) {
+        Some(addr) => (
+            Some(NotifySender::SessionUrl {
+                profile: addr.profile.unwrap_or_default(),
+                session: addr.session,
+            }),
+            rest,
+        ),
+        None => (None, rest),
     }
 }
 
@@ -1560,8 +1564,14 @@ pub(crate) fn strip_system_framing(text: &str) -> &str {
         .unwrap_or(trimmed)
 }
 
-/// Split a push's text into `(sender, clean_body)`: notify header and System
-/// framing both removed. `sender` is `None` for plain background-task pushes.
+/// Split a push's text into `(header, clean_body)`: the three-line notify
+/// header and System framing both removed. `header` is `None` for plain
+/// background-task pushes.
+///
+/// #1301: the wire shape is owned by `brain::agent::service::notify_header`
+/// — this asks its parser for the header (which already consumes every
+/// leading `[session-notify` scaffolding line: `from=`, the ctx line and the
+/// reply instruction line) and then strips the push's own scaffolding.
 ///
 /// The push body is producer-controlled scaffolding around user-facing
 /// content: a `[System: ...]` block opened at the start of the body is the
@@ -1569,9 +1579,48 @@ pub(crate) fn strip_system_framing(text: &str) -> &str {
 /// is the real payload. Strip the wrapper, keep inner content + tail (#1225
 /// leftover: the squash shipped tests asserting this shape but the old
 /// whole-string-only strip could never satisfy them).
-pub(crate) fn split_bg_echo_parts(context_text: &str) -> (Option<NotifySender<'_>>, String) {
-    let (sender, rest) = split_notify_header(context_text);
-    (sender, strip_push_scaffolding(rest))
+pub(crate) fn split_bg_echo_parts(context_text: &str) -> (Option<NotifyHeader>, String) {
+    let (header, rest) =
+        crate::brain::agent::service::notify_header::parse_notify_header(context_text);
+    (header, strip_push_scaffolding(rest))
+}
+
+/// Human display label for a notify header (#1301): the sender's display
+/// NAME when the ctx line carried one, else the CLI label carried after
+/// `cli:`, else a session label — a profile-scoped address from another
+/// database renders as `short@profile` (no local lookup can name it), a
+/// local session through [`sender_label`] — else the short id. The ADDRESS
+/// itself is never rendered.
+pub(crate) async fn notify_label(
+    state: &TelegramState,
+    bot: &teloxide::Bot,
+    header: &NotifyHeader,
+    recipient_chat: i64,
+) -> String {
+    if let Some(name) = header
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+    {
+        return name.to_string();
+    }
+    if let Some(label) = header.addr.strip_prefix(CLI_SENDER_PREFIX) {
+        let label = label.trim();
+        if !label.is_empty() {
+            return label.to_string();
+        }
+    }
+    if let Some(addr) = crate::channels::target_resolver::session_address(&header.addr) {
+        return match addr.profile {
+            Some(profile) => format!("{}@{}", short_session_id(addr.session), profile),
+            None => sender_label(state, bot, addr.session, recipient_chat).await,
+        };
+    }
+    if let Ok(session) = Uuid::parse_str(&header.addr) {
+        return sender_label(state, bot, session, recipient_chat).await;
+    }
+    short_session_id(Uuid::nil())
 }
 
 /// Aggressive scaffolding strip for push bodies: if the text opens with a
@@ -1943,19 +1992,20 @@ pub(crate) fn build_notify_roll_line(label: &str, body: &str) -> String {
 /// session uuid apart from a CLI label spelling the same text.
 /// DefaultHasher is deliberate: this is per-session display dedup, not a
 /// security boundary.
-pub(crate) fn notify_fingerprint(sender: &NotifySender<'_>, body: &str) -> u64 {
+pub(crate) fn notify_fingerprint(header: &NotifyHeader, body: &str) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    match sender {
-        NotifySender::Session(u) => {
-            0u8.hash(&mut hasher);
-            u.as_bytes().hash(&mut hasher);
-        }
-        NotifySender::CliTooling(label) => {
+    header.addr.hash(&mut hasher);
+    match &header.name {
+        Some(name) => {
             1u8.hash(&mut hasher);
-            label.hash(&mut hasher);
+            name.hash(&mut hasher);
         }
+        None => 0u8.hash(&mut hasher),
     }
+    // #1301: the reply obligation is part of the identity — two notifies
+    // differing only in what they ask of the recipient are two notifies.
+    header.reply.token().hash(&mut hasher);
     body.hash(&mut hasher);
     hasher.finish()
 }
@@ -1982,8 +2032,8 @@ pub(crate) async fn fold_notify_into_roll(
     thread_id: Option<teloxide::types::ThreadId>,
     context_text: &str,
 ) -> bool {
-    let (sender, body) = split_bg_echo_parts(context_text);
-    let Some(sender) = sender else {
+    let (header, body) = split_bg_echo_parts(context_text);
+    let Some(header) = header else {
         return false;
     };
     let Some(handle) = state.live_flow(session_id) else {
@@ -2002,19 +2052,14 @@ pub(crate) async fn fold_notify_into_roll(
     // lock, so racing folds can't both pass. A duplicate returns `true`
     // (keeps the caller's bubble gated off) without re-rendering; the
     // content still reaches the session via the normal queue path.
-    let fingerprint = notify_fingerprint(&sender, &body);
+    let fingerprint = notify_fingerprint(&header, &body);
     if state.note_notify_fold(session_id, fingerprint) {
         tracing::debug!(
             "[bg-resume] #61: duplicate notify fold suppressed for session {session_id}"
         );
         return true;
     }
-    let label = match sender {
-        NotifySender::Session(s) => sender_label(state, bot, s, chat_id).await,
-        // CLI lane (#23): no sender session to humanize — carried label
-        // renders verbatim (build_notify_roll_line neutralizes brackets).
-        NotifySender::CliTooling(l) => l.to_string(),
-    };
+    let label = notify_label(state, bot, &header, chat_id).await;
     let line = build_notify_roll_line(&label, &body);
     super::flow::append_system_to_flow(
         bot,

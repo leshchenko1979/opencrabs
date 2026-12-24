@@ -334,6 +334,7 @@ pub mod cron_session_target_test;
 pub mod cron_test;
 pub mod cron_tool_registry_test;
 pub mod cron_trigger_pipeline_test;
+pub mod cross_profile_notify_test;
 pub mod cross_provider_model_leak_guard_test;
 pub mod ctrl_c_snap_docs_test;
 pub mod custom_model_paste_test;
@@ -1165,6 +1166,7 @@ pub mod memory_search_code_graph_test;
 #[cfg(feature = "code-graph")]
 pub mod memory_symbol_extractor_tree_test;
 pub mod no_direct_terminal_writes_test;
+pub mod notify_header_test;
 pub mod notify_policy_test;
 pub mod notify_queue_offer_counter_test;
 pub mod notify_queue_reap_order_test;

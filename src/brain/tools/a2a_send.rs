@@ -430,27 +430,13 @@ pub(crate) fn extract_response_text(task: &Value) -> String {
 }
 
 /// Error text for targeting an a2a-disabled profile (#1161 wording).
-pub(crate) fn profile_disabled_error(name: &str) -> String {
-    format!("profile '{name}' has a2a disabled - set [a2a] enabled=true in its config")
-}
+/// Re-exported from `profile_list` — ONE copy for both surfaces that dial a
+/// profile by name (#1161 `a2a_send`, #1301 `oc://profile` notify targets).
+pub(crate) use super::profile_list::profile_disabled_error;
 
 /// Resolve a local profile name to its reachable A2A URL (#1161):
 /// `advertise_url` when set, else `http://{bind}:{port}`. Unknown names get
 /// the valid roster listed so the model can self-correct.
 fn resolve_profile_target(name: &str) -> std::result::Result<String, String> {
-    let profiles = crate::config::profile::list_profiles()
-        .map_err(|e| format!("failed to list profiles: {e}"))?;
-    if !profiles.iter().any(|p| p.name == name) {
-        let valid: Vec<&str> = profiles.iter().map(|p| p.name.as_str()).collect();
-        return Err(format!(
-            "Unknown profile '{}'. Valid profiles: {}",
-            name,
-            valid.join(", ")
-        ));
-    }
-    let (cfg, _found) = super::profile_list::load_profile_a2a(name).map_err(|e| e.to_string())?;
-    if !cfg.enabled {
-        return Err(profile_disabled_error(name));
-    }
-    Ok(super::profile_list::effective_a2a_url(&cfg))
+    super::profile_list::resolve_profile_endpoint(name).map(|(url, _api_key)| url)
 }

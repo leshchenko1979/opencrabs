@@ -8,6 +8,7 @@
 //! — the calling model can neither forge nor omit the `[session-notify
 //! from=<uuid>]` header prepended to every delivery.
 
+use crate::brain::agent::service::notify_header::{Reply, notify_frame, sanitize_name};
 use crate::brain::agent::service::notify_policy::{
     CONFIRM_CAP, DeliveryMode, URGENT_FRAME, confirm_route, resolve_mode,
 };
@@ -135,8 +136,8 @@ impl Tool for SessionNotifyTool {
          longer owns its channel (a newer session replaced it on its chat/topic), the message is \
          REDIRECTED to the occupying session with provenance framing, and delivery reports the redirect; \
          interrupt does NOT override that gate. Every delivery carries a mechanical header \
-         [session-notify from=<sender session id>]; to reply, call session_notify with target_session set \
-         to that id."
+         [session-notify from=oc://profile/<name>/session/<uuid>]; to reply, pass that exact value back \
+         in target_session (it also takes a bare UUID or oc://session/<uuid>)."
     }
 
     fn input_schema(&self) -> Value {
@@ -150,7 +151,16 @@ impl Tool for SessionNotifyTool {
                 },
                 "target_session": {
                     "type": "string",
-                    "description": "UUID of the target session (from session_search list/query, or the from=<id> header of a session_notify you received). Same process and profile only: a target on another instance/profile returns the no_route refusal. Cross-profile targets go through a2a_send (accepts a local profile name or a url) or the CLI's global --profile flag."
+                    "description": "The target session, in any of three forms (#1301): a bare UUID, an 'oc://session/<uuid>' URL, or the profile-scoped 'oc://profile/<name>/session/<uuid>' URL stamped on a notify you received. Same process: a UUID that lives on another instance returns the no_route refusal; a session on ANOTHER profile (the URL names one) is forwarded over that profile's A2A session/notify gateway, which must have [a2a] enabled. To reply to a cross-profile notify, pass the header's from= value straight back here — no UUID lookup, no guessing. Use a2a_send for a NEW task on another profile (accepts a local profile name or a url)."
+                },
+                "reply": {
+                    "type": "string",
+                    "enum": ["no", "sender", "owner"],
+                    "description": "Who owes a reply to this notify (#1301). Default 'no' (no reply instruction). 'sender': the recipient answers the sending session — via session_notify to the from= address, not in its own channel. 'owner': the recipient answers the human owner in its own channel/topic. The header carries reply= and the instruction sentence under the strict [session-notify from=...] bracket."
+                },
+                "sender_name": {
+                    "type": "string",
+                    "description": "Optional display NAME of the sending session for the recipient's header (#1301). Separate from the address so a same-profile echo never leaks a bare uuid. Defaults to the calling session's title; sanitized (max 64 chars, no ']' or newlines)."
                 },
                 "message": {
                     "type": "string",
@@ -196,7 +206,7 @@ impl Tool for SessionNotifyTool {
                     "description": "Legacy alias for delivery.mode, DEPRECATED — prefer delivery.mode. `true` UPGRADES a non-quiet resolution to the urgent 'interrupt' tier (#393); absent or `false` selects nothing. Pairing `true` with delivery.mode 'quiet' is an error, because the two disagree. It does not arm a refusal gate: deliveries still queue for the target's next tool-loop boundary."
                 }
             },
-            "required": ["target_session"]
+            "required": []
         })
     }
 
@@ -208,7 +218,7 @@ impl Tool for SessionNotifyTool {
         // Editing lane from the mutator block while it pushed into a peer's
         // queue. Declaring SystemModification is the load-bearing fix; the
         // explicit `hints()` below pins the remaining axes.
-        vec![ToolCapability::SystemModification]
+        vec![ToolCapability::SystemModification, ToolCapability::Network]
     }
 
     fn hints(&self) -> ToolHints {
@@ -220,8 +230,10 @@ impl Tool for SessionNotifyTool {
             destructive: false,
             // Two sends with the same args deliver two messages.
             idempotent: false,
-            // Same-process routing only — a2a_send is the cross-instance path.
-            open_world: false,
+            // Same-process routing is the common path, but a profile-scoped
+            // target dials ANOTHER profile's A2A gateway (#1301) — a tool that
+            // can cross the process boundary is open-world.
+            open_world: true,
         }
     }
 
@@ -246,14 +258,6 @@ impl Tool for SessionNotifyTool {
                     .into(),
             ));
         }
-        let target = input
-            .get("target_session")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| ToolError::InvalidInput("'target_session' is required".into()))?;
-        let target: uuid::Uuid = target.parse().map_err(|_| {
-            ToolError::InvalidInput(format!("'target_session' is not a valid UUID: {target}"))
-        })?;
-
         // v2 surface (fork #50): `action` dispatches the verb family. v1
         // shipped "send" only; depth-3 receipts add "status" — a real
         // consumer for the notification ids the send verdicts carry.
@@ -281,10 +285,68 @@ impl Tool for SessionNotifyTool {
             ));
         }
 
+        // Target (#1301): `target_session` is a bare UUID, `oc://session/<uuid>`,
+        // or `oc://profile/<name>/session/<uuid>`. A local session — or our OWN
+        // profile's URL — takes the same-process fast path below; a session on
+        // ANOTHER profile goes out over that profile's A2A `session/notify`
+        // gateway.
+        let spec = resolve_target_input(&input)?;
+        let target: uuid::Uuid = match &spec {
+            TargetSpec::Local(id) => *id,
+            TargetSpec::Remote { session, .. } => *session,
+        };
+
+        // reply (#1301): `no | sender | owner`, default `no`. The tool always
+        // has a real sender session, so `sender` is permitted here (the A2A
+        // handler refuses it for a `cli:<label>` sender with no mailbox).
+        let reply = match input.get("reply").and_then(Value::as_str) {
+            None => Reply::No,
+            Some(raw) => Reply::parse(raw).ok_or_else(|| {
+                ToolError::InvalidInput(format!(
+                    "'reply' must be one of {}: {raw}",
+                    Reply::VOCABULARY
+                ))
+            })?,
+        };
+
         // Mechanical sender signature — from execution context, not model text.
+        // The return address is the profile-scoped URL (#1301) so a recipient
+        // on another profile can reply against the exact string. The display
+        // NAME is a separate axis: an explicit `sender_name`, else the calling
+        // session's title — never rendered from the address.
         let from = context.session_id;
+        let own_profile = crate::config::profile::current_profile_name();
+        let from_addr =
+            crate::channels::target_resolver::session_address_url(Some(&own_profile), from);
+        let from_name: Option<String> = match input.get("sender_name").and_then(Value::as_str) {
+            Some(raw) => {
+                let cleaned = sanitize_name(raw);
+                if cleaned.is_none() && !raw.trim().is_empty() {
+                    return Err(ToolError::InvalidInput(
+                        "'sender_name' is empty after sanitization".into(),
+                    ));
+                }
+                cleaned
+            }
+            None => sender_display_name(context, from).await,
+        };
+
+        let goal = input
+            .get("goal")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let goal_max_turns = input
+            .get("goal_max_turns")
+            .and_then(Value::as_u64)
+            .map(|n| n as u32);
+        let confirm = input
+            .get("confirm")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
         let mut msg = crate::brain::agent::QueuedUserMessage {
-            context_text: format!("[session-notify from={from}]\n\n{message}"),
+            context_text: notify_frame(&from_addr, from_name.as_deref(), reply, message),
             display_text: format!("📨 notify from {}:\n{message}", short_id(from)),
             origin: crate::brain::agent::PushOrigin::SessionNotify,
             bg_meta: None,
@@ -316,6 +378,68 @@ impl Tool for SessionNotifyTool {
         if matches!(mode, DeliveryMode::Interrupt) {
             msg.context_text = format!("{URGENT_FRAME}{}", msg.context_text);
             msg.display_text = format!("{URGENT_FRAME}{}", msg.display_text);
+        }
+
+        // Cross-profile target (#1301): this process cannot reach that
+        // session's queue — the message goes out over the profile's A2A
+        // `session/notify` gateway instead of any local route.
+        if let TargetSpec::Remote { profile, session } = &spec {
+            // `confirm` watches THIS process's receiving machinery; on a
+            // remote profile the answer comes from the peer's own handler, so
+            // a local poll would report an absence it cannot observe.
+            if confirm {
+                return Err(ToolError::InvalidInput(format!(
+                    "'confirm' cannot be honoured for a cross-profile target \
+                     ({profile}:{session}) — the wake watch runs in the dialing process, \
+                     not the peer's"
+                )));
+            }
+            let notify_id = uuid::Uuid::new_v4();
+            let request = crate::brain::tools::session::cross_profile::RemoteNotify {
+                profile: profile.as_str(),
+                session: *session,
+                message,
+                from_addr: from_addr.as_str(),
+                from_name: from_name.as_deref(),
+                reply,
+                mode: &mode,
+                notify_id,
+                goal,
+                goal_max_turns,
+                timeout_secs: context.timeout_secs,
+            };
+            let detail = match crate::brain::tools::session::cross_profile::send_remote(request)
+                .await
+            {
+                Ok(detail) => detail,
+                Err(reason) => {
+                    return Ok(verdict(
+                        false,
+                        "transport_error",
+                        format!(
+                            "Cannot deliver to session {session} on profile '{profile}': {reason}"
+                        ),
+                        &[
+                            ("notify_target", format!("{profile}:{session}")),
+                            ("notify_reason", "cross_profile_failed".into()),
+                            ("notify_id", notify_id.to_string()),
+                        ],
+                    ));
+                }
+            };
+            return Ok(verdict(
+                true,
+                "delivered",
+                format!(
+                    "Forwarded to profile '{profile}', session {session} via its A2A \
+                     session/notify gateway. {detail}"
+                ),
+                &[
+                    ("notify_target", format!("{profile}:{session}")),
+                    ("notify_id", notify_id.to_string()),
+                    ("notify_profile", profile.clone()),
+                ],
+            ));
         }
 
         use crate::brain::agent::service::notify_receipts;
@@ -425,16 +549,6 @@ impl Tool for SessionNotifyTool {
         }
 
         let target_str = target.to_string();
-
-        let goal = input
-            .get("goal")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let goal_max_turns = input
-            .get("goal_max_turns")
-            .and_then(Value::as_u64)
-            .map(|n| n as u32);
 
         async fn maybe_set_goal(
             target_id: uuid::Uuid,
@@ -590,11 +704,6 @@ impl Tool for SessionNotifyTool {
         // set it `false` for `turn-end` and start REFUSING deliveries that
         // today queue. The urgent tier is expressed in the frame, not here.
         let interrupt = true;
-        let confirm = input
-            .get("confirm")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-
         // Depth-3 receipt (fork #50): every success-path verdict carries an
         // id the sender can poll with action:"status" — the tool-loop drain
         // point stamps it injected when the target's queue is consumed.
@@ -790,4 +899,64 @@ impl Tool for SessionNotifyTool {
             }
         }
     }
+}
+
+/// The two shapes a `session_notify` target can take (#1301).
+enum TargetSpec {
+    /// A session in THIS process's database (bare `target_session`, an
+    /// `oc://session/<id>` URL, or an `oc://profile/<own>/session/<uuid>` one).
+    Local(uuid::Uuid),
+    /// A session on ANOTHER profile: reachable only over that profile's A2A
+    /// `session/notify` gateway.
+    Remote {
+        profile: String,
+        session: uuid::Uuid,
+    },
+}
+
+/// Resolve the tool's target input (#1301): `target_session` accepts a bare
+/// UUID, an `oc://session/<uuid>` URL, or an `oc://profile/<name>/session/<uuid>`
+/// URL. A profile-scoped URL naming OUR OWN profile stays local; any other
+/// profile goes out over its A2A `session/notify` gateway. A bare
+/// `oc://profile/<name>` (no session) is refused — it names an endpoint, not
+/// a mailbox.
+fn resolve_target_input(input: &Value) -> Result<TargetSpec> {
+    let Some(raw) = input.get("target_session").and_then(Value::as_str) else {
+        return Err(ToolError::InvalidInput(
+            "'target_session' is required (a session UUID, or an oc:// session URL)".into(),
+        ));
+    };
+    let raw = raw.trim();
+    let own_profile = crate::config::profile::current_profile_name();
+
+    if crate::channels::target_resolver::is_target_url(raw) {
+        let Some(addr) = crate::channels::target_resolver::session_address(raw) else {
+            return Err(ToolError::InvalidInput(format!(
+                "'target_session' is not a session target: '{raw}' — expected \
+                 oc://session/<uuid> or oc://profile/<name>/session/<uuid>"
+            )));
+        };
+        return Ok(match addr.profile {
+            Some(profile) if profile != own_profile => TargetSpec::Remote {
+                profile,
+                session: addr.session,
+            },
+            _ => TargetSpec::Local(addr.session),
+        });
+    }
+
+    let id: uuid::Uuid = raw.parse().map_err(|_| {
+        ToolError::InvalidInput(format!("'target_session' is not a valid UUID: {raw}"))
+    })?;
+    Ok(TargetSpec::Local(id))
+}
+
+/// The display NAME of the calling session (#1301): its title, sanitized.
+/// `None` when the session has no title or no service context to read it
+/// from — the header then omits `name=`, never a bare uuid.
+async fn sender_display_name(context: &ToolExecutionContext, id: uuid::Uuid) -> Option<String> {
+    let svc = context.service_context.as_ref()?;
+    let repo = SessionRepository::new(svc.pool());
+    let session = repo.find_by_id(id).await.ok()??;
+    session.title.as_deref().and_then(sanitize_name)
 }

@@ -270,7 +270,11 @@ fn schema_ships_status_verb_and_notify_id_param() {
         serde_json::json!(["send", "status"])
     );
     assert!(schema["properties"]["notify_id"].is_object());
-    // 'message' moved off required so status calls validate; the send
-    // path still refuses a missing/empty message at execute time.
-    assert_eq!(schema["required"], serde_json::json!(["target_session"]));
+    // #1273 moved 'message' off required so status calls validate; #1301
+    // folded the URL forms INTO 'target_session' and added the reply
+    // obligation, so NO field is unconditionally required and the send path
+    // refuses a missing target at execute time instead.
+    assert_eq!(schema["required"], serde_json::json!([]));
+    assert!(schema["properties"]["target_session"].is_object());
+    assert!(schema["properties"]["reply"].is_object());
 }

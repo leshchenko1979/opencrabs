@@ -483,3 +483,125 @@ async fn distinct_notify_ids_both_deliver() {
         "distinct ids are distinct notifies"
     );
 }
+
+// ── #1301: reply obligation + a profile-scoped sender address ───────────
+
+#[tokio::test]
+async fn reply_sender_is_refused_for_a_cli_label_sender() {
+    // A CLI label names a process, not a session: it has no mailbox, so
+    // reply=sender cannot be honoured. Protocol-level refusal, before lookup.
+    let ctx = placeholder_service_context().await;
+    let mut p = params(&uuid::Uuid::new_v4().to_string(), "ping");
+    p["reply"] = serde_json::json!("sender");
+    let resp = handle_session_notify(serde_json::json!(60), p, ctx).await;
+    let err = resp.error.expect("error response");
+    assert_eq!(err.code, error_codes::INVALID_PARAMS);
+    assert!(err.message.contains("no mailbox"), "{}", err.message);
+    assert!(err.message.contains("owner"), "{}", err.message);
+}
+
+#[tokio::test]
+async fn unknown_reply_is_a_protocol_error() {
+    let ctx = placeholder_service_context().await;
+    let mut p = params(&uuid::Uuid::new_v4().to_string(), "ping");
+    p["reply"] = serde_json::json!("loud");
+    let resp = handle_session_notify(serde_json::json!(61), p, ctx).await;
+    let err = resp.error.expect("error response");
+    assert_eq!(err.code, error_codes::INVALID_PARAMS);
+    assert!(
+        err.message.contains("no | sender | owner"),
+        "{}",
+        err.message
+    );
+}
+
+#[tokio::test]
+async fn from_addr_must_be_a_profile_scoped_session_address() {
+    let ctx = placeholder_service_context().await;
+    let mut p = params(&uuid::Uuid::new_v4().to_string(), "ping");
+    p["from_addr"] = serde_json::json!("11111111-2222-3333-4444-555555555555");
+    let resp = handle_session_notify(serde_json::json!(62), p, ctx).await;
+    let err = resp.error.expect("error response");
+    assert_eq!(err.code, error_codes::INVALID_PARAMS);
+    assert!(err.message.contains("from_addr"), "{}", err.message);
+}
+
+#[tokio::test]
+async fn from_name_must_be_a_valid_sender_label() {
+    let ctx = placeholder_service_context().await;
+    let mut p = params(&uuid::Uuid::new_v4().to_string(), "ping");
+    p["from_name"] = serde_json::json!("bad]name");
+    let resp = handle_session_notify(serde_json::json!(63), p, ctx).await;
+    let err = resp.error.expect("error response");
+    assert_eq!(err.code, error_codes::INVALID_PARAMS);
+    assert!(err.message.contains("from_name"), "{}", err.message);
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn from_addr_is_stamped_verbatim_with_the_three_line_header() {
+    // Cross-profile notify (#1301): the sender is the return address
+    // `oc://profile/<name>/session/<uuid>` plus a display name and a reply
+    // obligation. The address is stamped verbatim (no `cli:` prefix), and
+    // the ctx/reply lines ride UNDER the header — never inside its brackets.
+    let _guard = test_guard();
+    let ctx = placeholder_service_context().await;
+    let session = SessionService::new(ctx.clone())
+        .create_session(Some("#1301 cross-profile receive".to_string()))
+        .await
+        .expect("session row created");
+    let sid = session.id;
+
+    let captured: Arc<Mutex<Option<QueuedUserMessage>>> = Arc::new(Mutex::new(None));
+    let sink = captured.clone();
+    register_session_route(
+        sid,
+        Arc::new(move |_id, queued| {
+            *sink.lock().unwrap() = Some(queued);
+        }),
+    );
+
+    let remote = uuid::Uuid::new_v4();
+    let from_addr = format!("oc://profile/ops/session/{remote}");
+    let mut p = params(&sid.to_string(), "ping");
+    p["from_addr"] = serde_json::json!(from_addr);
+    p["from_name"] = serde_json::json!("Ops Lane");
+    p["reply"] = serde_json::json!("sender");
+    let resp = handle_session_notify(serde_json::json!(64), p, ctx).await;
+    assert!(resp.error.is_none(), "{resp:?}");
+    assert_eq!(outcome_of(&resp), "delivered");
+    let queued = captured.lock().unwrap().take().expect("message enqueued");
+    assert_eq!(
+        queued.context_text,
+        format!(
+            "[session-notify from={from_addr}]\n\
+             [session-notify-ctx reply=sender name=Ops Lane]\n\
+             [session-notify-reply: answer via session_notify to the from= address — not in your channel]\n\
+             \nping"
+        )
+    );
+    // The echo surface reads the three-line frame back into its parts.
+    let (header, body) =
+        crate::channels::telegram::resume::split_bg_echo_parts(&queued.context_text);
+    let header = header.expect("header parses");
+    assert_eq!(header.addr, from_addr);
+    assert_eq!(header.name.as_deref(), Some("Ops Lane"));
+    assert_eq!(
+        header.reply,
+        crate::brain::agent::service::notify_header::Reply::Sender
+    );
+    assert_eq!(body, "ping");
+    // …and the legacy adapter classifies the address as a foreign session.
+    let (sender, legacy_body) =
+        crate::channels::telegram::resume::split_notify_header(&queued.context_text);
+    assert_eq!(
+        sender,
+        Some(
+            crate::channels::telegram::resume::NotifySender::SessionUrl {
+                profile: "ops".into(),
+                session: remote
+            }
+        )
+    );
+    assert_eq!(legacy_body, "ping");
+}

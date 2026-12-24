@@ -1079,11 +1079,11 @@ pub(crate) async fn bake_delivery_target(
     // that profile's gateway). A cron row cannot deliver there — the delivery
     // path is legacy-grammar only — so refuse at bake time rather than storing
     // a URL the fire-time surface would silently drop.
-    let parsed_profile =
-        crate::channels::target_resolver::parse_profile_target(raw).map_err(|e| e.to_string())?;
-    if parsed_profile.is_some() {
+    if let Some(profile) =
+        crate::channels::target_resolver::session_address(raw).and_then(|addr| addr.profile)
+    {
         return Err(format!(
-            "'{raw}' targets another profile — a cron job cannot deliver there; \
+            "'{raw}' targets profile '{profile}' — a cron job delivers in this profile only; \
              use session_notify for cross-profile messages"
         ));
     }

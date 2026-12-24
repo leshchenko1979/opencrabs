@@ -127,22 +127,30 @@ fn roll_line_under_cap_has_no_ellipsis() {
 /// #61 fold-dedupe: identical (sender, body) pairs fingerprint equal.
 #[test]
 fn notify_fingerprint_matches_same_notify() {
-    let sender_uuid = Uuid::parse_str("11111111-2222-3333-4444-555555555555").unwrap();
-    let s = NotifySender::Session(sender_uuid);
+    use crate::brain::agent::service::notify_header::{NotifyHeader, Reply};
+    let s = NotifyHeader {
+        addr: "11111111-2222-3333-4444-555555555555".into(),
+        name: None,
+        reply: Reply::No,
+    };
     assert_eq!(
         notify_fingerprint(&s, "same body"),
         notify_fingerprint(&s, "same body")
     );
 }
 
-/// #61 fold-dedupe: body or sender differences diverge; the tag byte
-/// keeps a session uuid apart from a CLI label spelling the same text.
+/// #61 fold-dedupe: body or sender differences diverge; #1301: a display
+/// name or a reply obligation is part of the identity too.
 #[test]
 fn notify_fingerprint_diverges_on_body_or_sender() {
-    let u1 = Uuid::parse_str("11111111-2222-3333-4444-555555555555").unwrap();
-    let u2 = Uuid::parse_str("99999999-2222-3333-4444-555555555555").unwrap();
-    let s1 = NotifySender::Session(u1);
-    let s2 = NotifySender::Session(u2);
+    use crate::brain::agent::service::notify_header::{NotifyHeader, Reply};
+    let h = |addr: &str, name: Option<&str>, reply| NotifyHeader {
+        addr: addr.into(),
+        name: name.map(str::to_string),
+        reply,
+    };
+    let s1 = h("11111111-2222-3333-4444-555555555555", None, Reply::No);
+    let s2 = h("99999999-2222-3333-4444-555555555555", None, Reply::No);
     assert_ne!(
         notify_fingerprint(&s1, "body"),
         notify_fingerprint(&s1, "other body"),
@@ -153,7 +161,7 @@ fn notify_fingerprint_diverges_on_body_or_sender() {
         notify_fingerprint(&s2, "body"),
         "sender change diverges"
     );
-    let cli = NotifySender::CliTooling("11111111-2222-3333-4444-555555555555");
+    let cli = h("cli:11111111-2222-3333-4444-555555555555", None, Reply::No);
     assert_ne!(
         notify_fingerprint(&s1, "body"),
         notify_fingerprint(&cli, "body"),
@@ -163,6 +171,22 @@ fn notify_fingerprint_diverges_on_body_or_sender() {
         notify_fingerprint(&cli, "body"),
         notify_fingerprint(&cli, "body"),
         "cli label stable"
+    );
+    let named = h(
+        "11111111-2222-3333-4444-555555555555",
+        Some("Ops Lane"),
+        Reply::No,
+    );
+    assert_ne!(
+        notify_fingerprint(&s1, "body"),
+        notify_fingerprint(&named, "body"),
+        "display name diverges"
+    );
+    let asked = h("11111111-2222-3333-4444-555555555555", None, Reply::Sender);
+    assert_ne!(
+        notify_fingerprint(&s1, "body"),
+        notify_fingerprint(&asked, "body"),
+        "reply obligation diverges"
     );
 }
 

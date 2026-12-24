@@ -300,11 +300,18 @@ fn test_schema_requires_target_and_message() {
         .iter()
         .map(|v| v.as_str().expect("required entry is a string"))
         .collect();
-    // v2 (#1273): only target_session is required — `message` became optional
-    // with the action verb family (action=status polls a receipt, sends no text).
-    // Mirrors the in-file schema test in subagent/notify.rs.
-    assert_eq!(required, vec!["target_session"]);
+    // #1273 moved `message` off required so status calls validate; #1301
+    // added `target` (an oc:// URL) as the alternative to `target_session`,
+    // so the target is checked at execute time and nothing is unconditionally
+    // required.
+    assert!(required.is_empty(), "required: {required:?}");
     assert!(schema["properties"]["target_session"].is_object());
+    assert!(
+        schema["properties"]["target"].is_null(),
+        "no separate target key"
+    );
+    assert!(schema["properties"]["reply"].is_object());
+    assert!(schema["properties"]["sender_name"].is_object());
     assert!(schema["properties"]["message"].is_object());
 }
 
@@ -798,5 +805,186 @@ fn test_an_unroutable_session_is_reported_as_such() {
     assert_eq!(
         deliver_to_session(Uuid::new_v4(), msg(), false),
         Delivery::NoRoute
+    );
+}
+
+// ── #1301: `target_session` URL routing + reply on the notify denote ─────
+
+#[tokio::test]
+async fn target_url_session_form_takes_the_local_fast_path() {
+    let session = Uuid::new_v4();
+    let captured: std::sync::Arc<std::sync::Mutex<Option<QueuedUserMessage>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
+    let sink = captured.clone();
+    register_session_route(
+        session,
+        std::sync::Arc::new(move |_id, queued| {
+            *sink.lock().unwrap() = Some(queued);
+        }),
+    );
+    let context = ToolExecutionContext::new(Uuid::new_v4());
+    let outcome = SessionNotifyTool
+        .execute(
+            serde_json::json!({
+                "target_session": format!("oc://session/{session}"),
+                "message": "ping",
+                "reply": "sender"
+            }),
+            &context,
+        )
+        .await
+        .expect("tool executes");
+    assert!(
+        outcome.success,
+        "local URL target must deliver: {outcome:?}"
+    );
+    let queued = captured.lock().unwrap().take().expect("message enqueued");
+    // The header is the profile-scoped return address; the reply instruction
+    // rides UNDER it — never inside the brackets.
+    let profile = crate::config::profile::current_profile_name();
+    let expected = format!(
+        "[session-notify from=oc://profile/{profile}/session/{}]\n\
+         [session-notify-ctx reply=sender]\n\
+         [session-notify-reply: answer via session_notify to the from= address — not in your channel]\n\
+         \nping",
+        context.session_id
+    );
+    assert_eq!(queued.context_text, expected);
+}
+
+#[tokio::test]
+async fn sender_name_rides_the_ctx_line_and_never_the_brackets() {
+    let session = Uuid::new_v4();
+    let captured: std::sync::Arc<std::sync::Mutex<Option<QueuedUserMessage>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
+    let sink = captured.clone();
+    register_session_route(
+        session,
+        std::sync::Arc::new(move |_id, queued| {
+            *sink.lock().unwrap() = Some(queued);
+        }),
+    );
+    let context = ToolExecutionContext::new(Uuid::new_v4());
+    let outcome = SessionNotifyTool
+        .execute(
+            serde_json::json!({
+                "target_session": session.to_string(),
+                "message": "ping",
+                "sender_name": "Ops Lane"
+            }),
+            &context,
+        )
+        .await
+        .expect("tool executes");
+    assert!(outcome.success, "{outcome:?}");
+    let queued = captured.lock().unwrap().take().expect("message enqueued");
+    let (header, body) =
+        crate::brain::agent::service::notify_header::parse_notify_header(&queued.context_text);
+    let header = header.expect("header parses");
+    assert_eq!(header.name.as_deref(), Some("Ops Lane"));
+    assert_eq!(
+        header.reply,
+        crate::brain::agent::service::notify_header::Reply::No
+    );
+    assert_eq!(body, "ping");
+}
+
+#[tokio::test]
+async fn own_profile_url_stays_local() {
+    let session = Uuid::new_v4();
+    let profile = crate::config::profile::current_profile_name();
+    let captured: std::sync::Arc<std::sync::Mutex<Option<QueuedUserMessage>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
+    let sink = captured.clone();
+    register_session_route(
+        session,
+        std::sync::Arc::new(move |_id, queued| {
+            *sink.lock().unwrap() = Some(queued);
+        }),
+    );
+    let context = ToolExecutionContext::new(Uuid::new_v4());
+    let outcome = SessionNotifyTool
+        .execute(
+            serde_json::json!({
+                "target_session": format!("oc://profile/{profile}/session/{session}"),
+                "message": "ping"
+            }),
+            &context,
+        )
+        .await
+        .expect("tool executes");
+    assert!(outcome.success, "own-profile URL must deliver: {outcome:?}");
+    assert!(captured.lock().unwrap().is_some());
+}
+
+#[tokio::test]
+async fn foreign_profile_unknown_name_is_refused_without_a_dial() {
+    // A profile that does not exist: the endpoint resolver refuses before any
+    // network leg, and the tool reports an honest transport_error verdict.
+    let context = ToolExecutionContext::new(Uuid::new_v4());
+    let outcome = SessionNotifyTool
+        .execute(
+            serde_json::json!({
+                "target_session": format!("oc://profile/definitely-not-a-profile-xyz/session/{}", Uuid::new_v4()),
+                "message": "ping"
+            }),
+            &context,
+        )
+        .await
+        .expect("tool returns a verdict");
+    assert!(!outcome.success, "unknown profile must not succeed");
+    assert_eq!(
+        outcome.metadata.get("notify_state").map(String::as_str),
+        Some("transport_error")
+    );
+    assert_eq!(
+        outcome.metadata.get("notify_reason").map(String::as_str),
+        Some("cross_profile_failed")
+    );
+    // A failing verdict carries its text in `error` (the house shape).
+    let detail = outcome.error.as_deref().unwrap_or_default();
+    assert!(
+        detail.contains("Valid profiles") || detail.contains("Unknown profile"),
+        "got: {detail:?}"
+    );
+}
+
+#[tokio::test]
+async fn missing_target_and_bad_reply_are_input_errors() {
+    let context = ToolExecutionContext::new(Uuid::new_v4());
+    let err = SessionNotifyTool
+        .execute(serde_json::json!({"message": "ping"}), &context)
+        .await
+        .expect_err("no target is an input error");
+    assert!(err.to_string().contains("target_session"), "{err}");
+
+    let err = SessionNotifyTool
+        .execute(
+            serde_json::json!({
+                "target_session": Uuid::new_v4().to_string(),
+                "message": "ping",
+                "reply": "loud"
+            }),
+            &context,
+        )
+        .await
+        .expect_err("unknown reply is an input error");
+    assert!(err.to_string().contains("no | sender | owner"), "{err}");
+}
+
+#[tokio::test]
+async fn profile_endpoint_target_is_refused_with_a_usable_hint() {
+    let context = ToolExecutionContext::new(Uuid::new_v4());
+    let err = SessionNotifyTool
+        .execute(
+            serde_json::json!({"target_session": "oc://profile/ops", "message": "ping"}),
+            &context,
+        )
+        .await
+        .expect_err("a profile endpoint names no session");
+    let text = err.to_string();
+    assert!(
+        text.contains("oc://profile/<name>/session/<uuid>"),
+        "{text}"
     );
 }
