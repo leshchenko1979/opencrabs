@@ -365,3 +365,54 @@ async fn resolve_target_reads_the_profile_authority() {
         .unwrap_err();
     assert!(bad_name.to_string().contains("reserved"), "{bad_name}");
 }
+
+/// #1301: the `profile` arm is pure grammar — it consults no config and no
+/// session list, and a profile NAMED like a channel authority is just a path
+/// segment (never an authority collision).
+#[tokio::test]
+async fn resolve_target_profile_authority_is_grammar_only() {
+    let w = FakeWorld::new();
+    let u = Uuid::new_v4();
+
+    // A profile called `telegram` is a segment under the `profile` authority,
+    // not the `telegram` authority: the destination is RemoteProfile, and the
+    // channel map is never consulted (no bindings exist in FakeWorld).
+    let r = resolve_target(&format!("oc://profile/telegram/session/{u}"), None, &w, &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        r.destination,
+        TargetDestination::RemoteProfile {
+            profile: "telegram".into(),
+            session: Some(u)
+        }
+    );
+    assert_eq!(r.session, None);
+
+    // An unknown profile resolves identically — existence is the dialer's
+    // business, not the grammar's.
+    let e = resolve_target("oc://profile/does-not-exist", None, &w, &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        e.destination,
+        TargetDestination::RemoteProfile {
+            profile: "does-not-exist".into(),
+            session: None
+        }
+    );
+
+    // A name with a space is refused by validate_profile_name, in both the
+    // raw and the percent-encoded spelling.
+    for url in [
+        "oc://profile/bad name",
+        "oc://profile/bad%20name",
+        "oc://profile/bad name/session/11111111-2222-3333-4444-555555555555",
+    ] {
+        let err = resolve_target(url, None, &w, &[]).await.unwrap_err();
+        assert!(
+            err.to_string().contains("profile name can only contain"),
+            "{url} -> {err}"
+        );
+    }
+}
