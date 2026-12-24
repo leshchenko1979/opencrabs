@@ -496,7 +496,7 @@ async fn reply_sender_is_refused_for_a_cli_label_sender() {
     let resp = handle_session_notify(serde_json::json!(60), p, ctx).await;
     let err = resp.error.expect("error response");
     assert_eq!(err.code, error_codes::INVALID_PARAMS);
-    assert!(err.message.contains("no mailbox"), "{}", err.message);
+    assert!(err.message.contains("session mailbox"), "{}", err.message);
     assert!(err.message.contains("owner"), "{}", err.message);
 }
 

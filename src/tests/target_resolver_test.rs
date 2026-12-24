@@ -358,9 +358,10 @@ async fn resolve_target_reads_the_profile_authority() {
         .await
         .unwrap_err();
     assert!(bad_uuid.to_string().contains("UUID"), "{bad_uuid}");
-    // An invalid profile name is the resolver's refusal (config validation).
+    // An invalid profile name is the resolver's refusal (config validation):
+    // `default` is reserved for the default profile home, never an oc:// name.
     let bad_name = resolve_target("oc://profile/default/session/zz", None, &w, &[])
         .await
         .unwrap_err();
-    assert!(bad_name.to_string().contains("oc://profile"), "{bad_name}");
+    assert!(bad_name.to_string().contains("reserved"), "{bad_name}");
 }
