@@ -10,7 +10,8 @@
 //! take the existing sequential path untouched.
 
 use super::tool_loop::{
-    build_tool_result_content, extract_path_for_recent_buffer, strip_ansi_output,
+    LEDGER_OUTPUT_CAP_CHARS, build_tool_result_content, extract_path_for_recent_buffer,
+    strip_ansi_output, summarize_tool_output,
 };
 use super::types::{ProgressCallback, ProgressEvent};
 use crate::brain::provider::ContentBlock;
@@ -58,7 +59,7 @@ struct ToolOutcome {
 pub(crate) struct ParallelBatchOutcome {
     pub results: Vec<ContentBlock>,
     pub descriptions: Vec<String>,
-    pub outputs: Vec<(bool, String)>,
+    pub outputs: Vec<(bool, String, Option<String>)>,
     /// Count of successful tool runs (drives the phantom-detection counters).
     pub successes: usize,
     /// The cancel token fired mid-batch; later tools did not run.
@@ -231,7 +232,7 @@ impl super::AgentService {
                     if let Some(ref cb) = cb {
                         let summary: String = strip_ansi_output(&outcome.content)
                             .chars()
-                            .take(2000)
+                            .take(LEDGER_OUTPUT_CAP_CHARS)
                             .collect();
                         cb(
                             session_id,
@@ -410,8 +411,12 @@ impl super::AgentService {
                     });
                 }
             }
-            let output_summary: String = strip_ansi_output(&o.content).chars().take(2000).collect();
-            out.outputs.push((o.success, output_summary));
+            // The ledger summary + spill path for this result, from the same
+            // helper the sequential sites use, so one number governs both the
+            // persisted summary and the spill trigger (#1300).
+            let (output_summary, spill_path) =
+                summarize_tool_output(session_id, &o.tool_id, &o.content).await;
+            out.outputs.push((o.success, output_summary, spill_path));
             // #1170: the same guidance-on-use injection the sequential
             // success path performs. This branch is not optional for the
             // feature: a multi-tool batch of auto-approved tools runs HERE

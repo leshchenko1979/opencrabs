@@ -57,7 +57,22 @@ pub(crate) fn check_intra_turn_time_marker(
 }
 
 /// Default inline byte threshold for tool results before disk spilling (16 KB ≈ 4,000 tokens).
+///
+/// This is the **prompt-preview** rewrite trigger: the point past which the
+/// model-facing tool_result is replaced by a head/tail preview plus the spill
+/// path. It is NOT the persistence cap — see [`LEDGER_OUTPUT_CAP_CHARS`].
 pub(crate) const DEFAULT_MAX_INLINE_TOOL_BYTES: usize = 16_000;
+
+/// Characters of a tool result kept in the persisted ledger entry, and the
+/// length past which the full body is spilled to disk.
+///
+/// This is the **persistence** cap. It is a separate number from
+/// [`DEFAULT_MAX_INLINE_TOOL_BYTES`] on purpose: conflating a prompt-preview
+/// trigger with a persistence cap is what produced #752, where two constants
+/// decided one thing and a 16 001–50 000 byte result came back with a
+/// truncation notice for bytes it had not truncated. One number governs both
+/// the ledger summary and the spill trigger here, via [`summarize_tool_output`].
+pub(crate) const LEDGER_OUTPUT_CAP_CHARS: usize = 2_000;
 
 /// Number of head lines to keep in truncated preview.
 pub(crate) const PREVIEW_HEAD_LINES: usize = 40;
@@ -164,6 +179,93 @@ pub(crate) fn build_head_tail_preview(content: &str, max_preview_bytes: usize) -
     cap_inline_bytes(&preview_text, max_preview_bytes)
 }
 
+/// Write one tool result's full body to the spill dir and return the path.
+///
+/// The single write leg behind BOTH spill reasons: the 16 KB in-turn preview
+/// rewrite ([`process_tool_results_capping`]) and the 2 000-char persistence
+/// cap ([`summarize_tool_output`]). Extracted so the two cannot disagree about
+/// the path, the sanitised call id, or what a failed write returns (#1300).
+///
+/// `Some(path)` only when the write succeeded — a caller must never name a
+/// file that was not written.
+pub(crate) async fn spill_tool_output(
+    session_id: Uuid,
+    tool_use_id: &str,
+    content: &str,
+) -> Option<String> {
+    // Sanitize tool_use_id for filesystem safety
+    let sanitized_id: String = tool_use_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    // `tool_output_dir()`, not the constant: under a test build with a home
+    // override this is the test's own spill dir (#930), so the spill a test
+    // writes is the one its own sweep can see and count.
+    let spill_dir = tool_output_dir();
+    let file_path = format!(
+        "{}/session_{}_{}.log",
+        spill_dir.display(),
+        session_id,
+        sanitized_id
+    );
+
+    if let Err(e) = tokio::fs::create_dir_all(&spill_dir).await {
+        tracing::warn!(
+            "Failed to create tool output dir {}: {e}",
+            spill_dir.display()
+        );
+        return None;
+    }
+    if let Err(e) = tokio::fs::write(&file_path, content.as_bytes()).await {
+        tracing::warn!("Failed to write spilled tool output to {file_path}: {e}");
+        return None;
+    }
+    Some(file_path)
+}
+
+/// The ledger summary of one tool result, plus the spill path when its body
+/// outgrew [`LEDGER_OUTPUT_CAP_CHARS`].
+///
+/// One number decides both the persisted summary and the spill trigger, so a
+/// body can never be cut to 2 000 chars without its full text being reachable
+/// at the path the ledger carries in `p` (#1300). The body spilled is the RAW
+/// one, byte-identical to what [`process_tool_results_capping`] writes.
+pub(crate) async fn summarize_tool_output(
+    session_id: Uuid,
+    tool_use_id: &str,
+    raw: &str,
+) -> (String, Option<String>) {
+    let cleaned = strip_ansi_output(raw);
+    if cleaned.chars().count() <= LEDGER_OUTPUT_CAP_CHARS {
+        return (cleaned, None);
+    }
+    let summary: String = cleaned.chars().take(LEDGER_OUTPUT_CAP_CHARS).collect();
+    let spill = spill_tool_output(session_id, tool_use_id, raw).await;
+    (summary, spill)
+}
+
+/// One ledger entry: `d` (description), `s` (success), `o` (summary) and `p`
+/// (spill path) ONLY when there is one — never `"p":null`, so an unspilled
+/// entry is byte-identical to the pre-#1300 shape.
+pub(crate) fn ledger_entry_json(
+    desc: &str,
+    success: bool,
+    output: &str,
+    spill: Option<&str>,
+) -> serde_json::Value {
+    let mut entry = serde_json::json!({"d": desc, "s": success, "o": output});
+    if let Some(path) = spill {
+        entry["p"] = serde_json::Value::String(path.to_string());
+    }
+    entry
+}
+
 /// Process and cap tool result content blocks.
 ///
 /// Anything past [`DEFAULT_MAX_INLINE_TOOL_BYTES`] is SPILLED to disk at
@@ -194,43 +296,18 @@ pub(crate) async fn process_tool_results_capping(
             let total_bytes = content.len();
             let total_lines = content.lines().count();
 
-            // Sanitize tool_use_id for filesystem safety
-            let sanitized_id: String = tool_use_id
-                .chars()
-                .map(|c| {
-                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                        c
-                    } else {
-                        '_'
-                    }
-                })
-                .collect();
-            // `tool_output_dir()`, not the constant: under a test build with a
-            // home override this is the test's own spill dir (#930), so the
-            // spill a test writes is the one its own sweep can see and count.
-            let spill_dir = tool_output_dir();
-            let file_path = format!(
-                "{}/session_{}_{}.log",
-                spill_dir.display(),
-                session_id,
-                sanitized_id
+            // Write full raw content to disk. `Some` only when the write
+            // landed: the notice must never name a file that is not there.
+            let spill_path = spill_tool_output(session_id, tool_use_id, content).await;
+
+            let mut notice = format!(
+                "\n\n[Output truncated: {total_bytes} bytes ({total_lines} lines) exceeded {effective_limit} bytes limit.\n"
             );
-
-            // Write full raw content to disk
-            if let Err(e) = tokio::fs::create_dir_all(&spill_dir).await {
-                tracing::warn!(
-                    "Failed to create tool output dir {}: {e}",
-                    spill_dir.display()
-                );
+            if let Some(ref path) = spill_path {
+                notice.push_str(&format!("Full output saved to: {path}\n"));
             }
-            if let Err(e) = tokio::fs::write(&file_path, content.as_bytes()).await {
-                tracing::warn!("Failed to write spilled tool output to {file_path}: {e}");
-            }
-
-            let notice = format!(
-                "\n\n[Output truncated: {total_bytes} bytes ({total_lines} lines) exceeded {effective_limit} bytes limit.\n\
-                 Full output saved to: {file_path}\n\
-                 To inspect: use read_file with start_line/line_count, grep on the file, or head/tail it.]"
+            notice.push_str(
+                "To inspect: use read_file with start_line/line_count, grep on the file, or head/tail it.]",
             );
             let max_preview = effective_limit.saturating_sub(notice.len());
             let preview_text = build_head_tail_preview(content, max_preview);
@@ -241,7 +318,7 @@ pub(crate) async fn process_tool_results_capping(
                 "Tool result content spilled to disk: {} → {} bytes (path: {})",
                 total_bytes,
                 content.len(),
-                file_path
+                spill_path.as_deref().unwrap_or("none — write failed")
             );
         }
     }
@@ -7949,7 +8026,7 @@ impl AgentService {
             // Execute tools and build response message
             let mut tool_results = Vec::new();
             let mut tool_descriptions: Vec<String> = Vec::new(); // For DB persistence
-            let mut tool_outputs: Vec<(bool, String)> = Vec::new(); // (success, output) parallel to descriptions
+            let mut tool_outputs: Vec<(bool, String, Option<String>)> = Vec::new(); // (success, output, spill path) parallel to descriptions
             // #1139: a tool RESULT may ask for the turn to end (`await`'s park
             // path). Distinct from `halts_turn`, which is a static per-tool
             // property that only stops the batch. Read at the boundary below,
@@ -7984,7 +8061,7 @@ impl AgentService {
                 if batch.successes > 0 {
                     phantom_retries_used = 0;
                     tool_calls_completed_this_turn += batch.successes;
-                    turn_tool_output.extend(batch.outputs.iter().map(|(_, out)| out.clone()));
+                    turn_tool_output.extend(batch.outputs.iter().map(|(_, out, _)| out.clone()));
                 }
                 tool_results = batch.results;
                 tool_descriptions = batch.descriptions;
@@ -8063,7 +8140,7 @@ impl AgentService {
                             // guidance so the model learns the canonical name or
                             // routing inline instead of guessing again (#767).
                             let err = format!("Tool not found: {}", tool_name);
-                            tool_outputs.push((false, err.clone()));
+                            tool_outputs.push((false, err.clone(), None));
                             let mut content = err;
                             if let Some(hints) = crate::brain::hints::hints_for(
                                 &tool_name,
@@ -8095,8 +8172,11 @@ impl AgentService {
                                         false,
                                         Some("user_denied_approval"),
                                     );
-                                    tool_outputs
-                                        .push((false, "User denied permission".to_string()));
+                                    tool_outputs.push((
+                                        false,
+                                        "User denied permission".to_string(),
+                                        None,
+                                    ));
                                     tool_results.push(ContentBlock::ToolResult {
                                         tool_use_id: tool_id,
                                         content: "User denied permission to execute this tool"
@@ -8297,11 +8377,14 @@ impl AgentService {
                                             }
                                         }
 
-                                        let output_summary: String = strip_ansi_output(&content)
-                                            .chars()
-                                            .take(2000)
-                                            .collect();
-                                        tool_outputs.push((success, output_summary.clone()));
+                                        let (output_summary, spill_path) =
+                                            summarize_tool_output(session_id, &tool_id, &content)
+                                                .await;
+                                        tool_outputs.push((
+                                            success,
+                                            output_summary.clone(),
+                                            spill_path,
+                                        ));
                                         if let Some(ref cb) = progress_callback {
                                             cb(
                                                 session_id,
@@ -8419,11 +8502,14 @@ impl AgentService {
                                                 }
                                             });
                                         }
-                                        let output_summary: String = strip_ansi_output(&err_msg)
-                                            .chars()
-                                            .take(2000)
-                                            .collect();
-                                        tool_outputs.push((false, output_summary.clone()));
+                                        let (output_summary, spill_path) =
+                                            summarize_tool_output(session_id, &tool_id, &err_msg)
+                                                .await;
+                                        tool_outputs.push((
+                                            false,
+                                            output_summary.clone(),
+                                            spill_path,
+                                        ));
                                         if let Some(ref cb) = progress_callback {
                                             cb(
                                                 session_id,
@@ -8479,7 +8565,7 @@ impl AgentService {
                             }
                             Err(e) => {
                                 tracing::error!("Approval callback error: {}", e);
-                                tool_outputs.push((false, format!("Approval failed: {}", e)));
+                                tool_outputs.push((false, format!("Approval failed: {}", e), None));
                                 tool_results.push(ContentBlock::ToolResult {
                                     tool_use_id: tool_id,
                                     content: format!("Approval request failed: {}", e),
@@ -8510,7 +8596,7 @@ impl AgentService {
                              no interactive approval available. Set `agent.approval_policy` to \
                              \"auto-always\", or re-run with `--auto-approve`."
                         );
-                        tool_outputs.push((false, denial.clone()));
+                        tool_outputs.push((false, denial.clone(), None));
                         tool_results.push(ContentBlock::ToolResult {
                             tool_use_id: tool_id,
                             content: denial,
@@ -8661,9 +8747,9 @@ impl AgentService {
                             });
                         }
 
-                        let output_summary: String =
-                            strip_ansi_output(&content).chars().take(2000).collect();
-                        tool_outputs.push((success, output_summary.clone()));
+                        let (output_summary, spill_path) =
+                            summarize_tool_output(session_id, &tool_id, &content).await;
+                        tool_outputs.push((success, output_summary.clone(), spill_path));
                         if let Some(ref cb) = progress_callback {
                             cb(
                                 session_id,
@@ -8770,8 +8856,9 @@ impl AgentService {
                                 }
                             });
                         }
-                        let output_summary: String = err_msg.chars().take(2000).collect();
-                        tool_outputs.push((false, output_summary.clone()));
+                        let (output_summary, spill_path) =
+                            summarize_tool_output(session_id, &tool_id, &err_msg).await;
+                        tool_outputs.push((false, output_summary.clone(), spill_path));
                         if let Some(ref cb) = progress_callback {
                             cb(
                                 session_id,
@@ -8826,10 +8913,11 @@ impl AgentService {
                 if !accumulated_text.is_empty() {
                     accumulated_text.push('\n');
                 }
-                let entries: Vec<serde_json::Value> = tool_descriptions.iter()
+                let entries: Vec<serde_json::Value> = tool_descriptions
+                    .iter()
                     .zip(tool_outputs.iter())
-                    .map(|(desc, (success, output))| {
-                        serde_json::json!({"d": desc, "s": success, "o": output})
+                    .map(|(desc, (success, output, spill))| {
+                        ledger_entry_json(desc, *success, output, spill.as_deref())
                     })
                     .collect();
 
@@ -8839,7 +8927,7 @@ impl AgentService {
                 // lines below — after that the turn's tool work is unrecoverable
                 // in memory, and the judge runs later in the same turn.
                 turn_tool_receipts.extend(tool_descriptions.iter().zip(tool_outputs.iter()).map(
-                    |(desc, (success, _))| {
+                    |(desc, (success, _, _))| {
                         crate::brain::goal::evidence::receipt_line(desc, *success)
                     },
                 ));

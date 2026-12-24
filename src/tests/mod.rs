@@ -1104,6 +1104,7 @@ pub mod tool_context_origin_target_test;
 pub mod tool_execution_repo_test;
 pub mod tool_loop_helpers_test;
 pub mod tool_name_heal_test;
+pub mod tool_output_spill_test;
 pub mod tui_drop_path_test;
 pub mod tui_dropped_path_test;
 pub mod tui_error_test;
