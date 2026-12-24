@@ -767,7 +767,7 @@ fn push_runtime_info(prompt: &mut String, runtime_info: Option<&RuntimeInfo>) {
         chrono::Utc::now().format("%Y-%m-%d")
     ));
     push_known_paths(prompt);
-    push_compiled_features(prompt);
+    push_host_tools(prompt);
     prompt.push('\n');
 }
 
@@ -829,86 +829,66 @@ fn push_home_anchor_and_expansion_rule(prompt: &mut String) {
     );
 }
 
-/// List of OpenCrabs features compiled into this binary. Built at
-/// runtime from `cfg!(feature = "...")` checks against every feature
-/// declared in `Cargo.toml::[features]`. Used to teach the agent
-/// what it already has — without this, newly-onboarded users get
-/// told "let me implement local STT from scratch" when local-stt is
-/// already a default feature with a working backend.
+/// CLI tools worth telling the agent about, in reporting order.
 ///
-/// If you add a new feature to `Cargo.toml`, add it here too — the
-/// `prompt_compiled_features_test::all_cargo_features_are_listed`
-/// sentinel will fail otherwise.
-pub(crate) fn compiled_features() -> Vec<&'static str> {
-    let mut out = Vec::new();
-    if cfg!(feature = "telegram") {
-        out.push("telegram");
-    }
-    if cfg!(feature = "telegram-userbot") {
-        out.push("telegram-userbot");
-    }
-    if cfg!(feature = "whatsapp") {
-        out.push("whatsapp");
-    }
-    if cfg!(feature = "discord") {
-        out.push("discord");
-    }
-    if cfg!(feature = "slack") {
-        out.push("slack");
-    }
-    if cfg!(feature = "trello") {
-        out.push("trello");
-    }
-    if cfg!(feature = "local-stt") {
-        out.push("local-stt");
-    }
-    if cfg!(feature = "local-tts") {
-        out.push("local-tts");
-    }
-    if cfg!(feature = "browser") {
-        out.push("browser");
-    }
-    if cfg!(feature = "rtk") {
-        out.push("rtk");
-    }
-    if cfg!(feature = "pdfium") {
-        out.push("pdfium");
-    }
-    if cfg!(feature = "code-graph") {
-        out.push("code-graph");
-    }
-    if cfg!(feature = "codemode") {
-        out.push("codemode");
-    }
-    if cfg!(feature = "profiling") {
-        out.push("profiling");
-    }
-    if cfg!(feature = "eval") {
-        out.push("eval");
-    }
-    out
+/// A FIXED list, never a directory scan: the emitted line sits in the cached
+/// prompt prefix, so a list that depended on scan order would bust the prefix
+/// cache. Names the coreutils replacements an agent otherwise does without
+/// (ripgrep for grep, jq/yq for JSON) plus the two awk dialects that change
+/// flag support. POSIX basics are deliberately excluded — the bash tool's own
+/// description already owns the shell question.
+pub(crate) const HOST_TOOL_CANDIDATES: &[&str] = &[
+    "rg", "fd", "sd", "bat", "ag", "ack", "jq", "yq", "htmlq", "xmllint", "perl", "python3",
+    "gawk", "mawk",
+];
+
+/// The subset of [`HOST_TOOL_CANDIDATES`] resolvable on this process's `PATH`.
+///
+/// Resolved through `which`, so the test is executability, not mere presence —
+/// a non-executable file sharing a tool's name is not a tool. Cached in a
+/// `OnceLock` for the LIFE of the process on purpose: this line lives in the
+/// cached prompt prefix, and a list that changed between turns would spend the
+/// prefix cache every time. Adding a tool mid-session therefore needs a
+/// restart, which is the same trade every compiled-in runtime fact makes.
+///
+/// An empty `PATH` (or a probe that resolves nothing) yields an empty slice —
+/// the caller emits nothing rather than an empty claim.
+pub(crate) fn host_tools() -> &'static [&'static str] {
+    static FOUND: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+    FOUND.get_or_init(|| {
+        HOST_TOOL_CANDIDATES
+            .iter()
+            .copied()
+            .filter(|name| which::which(name).is_ok())
+            .collect()
+    })
 }
 
-/// Append the "Built-in features" line that surfaces what's compiled
-/// into this binary so the agent reaches for existing capabilities
-/// instead of writing new ones from scratch (issue: new user asked
-/// for "local STT/TTS implementation" and the agent started coding
-/// when both are default features with working backends).
-pub(crate) fn push_compiled_features(prompt: &mut String) {
-    let features = compiled_features();
-    if features.is_empty() {
+/// Append the "Host tools" line: WHAT this machine actually has on `PATH`.
+///
+/// The agent otherwise reaches for a coreutils fallback — or writes a Python
+/// script — because nothing told it ripgrep and jq are installed. Two lines
+/// fix that: the probed names, and the standing licence to prefer them over a
+/// fallback.
+///
+/// Names NOT found are simply not mentioned. An unprobed absence is not a
+/// fact, and stating one would make every subsequent `command -v` check look
+/// redundant while being the only thing that ever verified it.
+///
+/// Emits NOTHING when the probe found nothing (minimal container, empty
+/// `PATH`): a blank list would read as "no tools here", which is a claim the
+/// probe cannot support.
+pub(crate) fn push_host_tools(prompt: &mut String) {
+    let found = host_tools();
+    if found.is_empty() {
         return;
     }
     prompt.push_str(&format!(
-        "Built-in features compiled into this binary: {}\n\
-         Before implementing any of these capabilities from scratch, USE the built-in. \
-         If the user asks for a feature listed here, it already works — don't re-build it. \
-         If a listed feature seems inactive (e.g. STT/TTS for a voice note), it is \
-         UNCONFIGURED, not missing — configure it yourself (base_url, a local/offline model, \
-         or enable the provider via `config_manager` / `/onboard` / `/models`); never write a \
-         replacement. Only if they ask for a Cargo feature NOT in this list (e.g. `pdfium`) \
-         tell them to rebuild with `--features <name>` instead of writing fresh code.\n",
-        features.join(", ")
+        "Host tools: {}\n\
+         Use a listed tool over a coreutils fallback; for anything not named, check \
+         with `command -v` first. POSIX basics (awk, sed, grep, find, xargs) are \
+         assumed present.\n",
+        found.join(", ")
     ));
 }
 

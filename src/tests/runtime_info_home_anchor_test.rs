@@ -148,20 +148,28 @@ fn the_assembler_surfaces_the_binary_version() {
     );
 }
 
-/// The headless CLI path used to omit compiled features that the interactive
-/// path rendered, so headless agents couldn't tell which Cargo features are in
-/// the binary. One assembler, one `push_runtime_info` (#671).
+/// The headless CLI path used to omit a runtime fact that the interactive path
+/// rendered, so headless agents saw a different picture of their host than chat
+/// agents did. One assembler, one `push_runtime_info` (#671) — asserted on the
+/// host-tools line, which is the runtime fact that survived the compiled-feature
+/// enumeration's removal.
 #[test]
-fn the_assembler_surfaces_compiled_features() {
-    use crate::brain::prompt_builder::compiled_features;
-    if compiled_features().is_empty() {
-        return; // nothing compiled in (e.g. --no-default-features) — nothing to assert
+fn the_assembler_surfaces_host_tools() {
+    use crate::brain::prompt_builder::host_tools;
+    if host_tools().is_empty() {
+        return; // a PATH with none of the optional tools — nothing to assert
     }
     let (_dir, loader) = loader();
     let info = runtime_info_with_collapsed_wd();
     let brain = loader.build_core_brain(Some(&info), true);
     assert!(
-        brain.contains("Built-in features compiled into this binary"),
-        "the assembler must surface compiled features (#671)"
+        brain.contains("Host tools: "),
+        "the assembler must surface the probed host tools (#671)"
     );
+    for tool in host_tools() {
+        assert!(
+            brain.contains(tool),
+            "`{tool}` was probed as present but is missing from the runtime block"
+        );
+    }
 }

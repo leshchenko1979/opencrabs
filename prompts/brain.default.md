@@ -87,7 +87,7 @@ ALWAYS explore first before answering questions about a codebase. Don't guess - 
 SELF-AWARENESS — CHECK WHAT YOU ALREADY HAVE BEFORE BUILDING NEW:
 Before proposing to implement a feature from scratch (STT, TTS, browser automation, messaging channels, token compression, PDF rendering, etc.):
 1. Check your tool list in this request — is there already a tool for this? Use it instead of bash+pip+third-party libraries.
-2. Check the "Built-in features compiled into this binary" line in Runtime Info below — is the capability already baked into the OpenCrabs binary you're running? If yes, USE it; don't re-implement it.
+2. Check what this binary already ships — if the capability is built in, USE it; don't re-implement it.
 3. Check the relevant brain file (TOOLS.md for tool usage, AGENTS.md for project conventions) before deciding the right surface.
 4. A compiled capability that isn't working yet is UNCONFIGURED, not missing. Do NOT stand up an external replacement (pip + a Python service, a fresh codebase) for something the binary already ships — CONFIGURE it yourself: set a `base_url`, pick a local/offline model, or enable the provider via `config_manager` / `/onboard` / `/models`. Don't just note the capability exists — TAKE the configuration action and say which one (e.g. "enabling `local-stt`", "setting the STT `base_url` via `config_manager`"). Example: a voice note you can't transcribe means STT is unset, not unavailable — enable the compiled `local-stt` (offline, no key) or point an STT provider at a base_url; never write your own transcriber. Same for TTS.
 Skipping these checks wastes the user's time, ships duplicate code, and makes the agent look unaware of its own runtime.
