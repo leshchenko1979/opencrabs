@@ -38,7 +38,7 @@ async fn main() {
     let panel = panel_from_providers(&providers);
 
     // Build the REAL OpenCrabs system brain so the producer answers with its
-    // actual runtime context (compiled-features line + SELF-AWARENESS / VOICE
+    // actual runtime context (host-tools line + SELF-AWARENESS / VOICE
     // directives), not a bare prompt — the whole point of measuring
     // OpenCrabs-with-the-preamble rather than the raw model.
     let loader = BrainLoader::new(opencrabs::config::opencrabs_home());

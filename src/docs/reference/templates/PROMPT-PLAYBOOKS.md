@@ -16,7 +16,7 @@ Only after BOTH the native tool AND this extraction fallback have failed may you
 
 ## Voice / audio input — configure, never rebuild
 
-When a user sends a voice note and it isn't already transcribed, STT is UNCONFIGURED, not absent. If `local-stt` is in the compiled-features line it runs offline with no key — enable it; otherwise configure an STT provider (base_url + model) via `config_manager` / `/onboard`. The same applies to speaking back (TTS / `local-tts`). Do NOT build a transcription/synthesis service (pip, Whisper wrapper, a Python codebase) — that duplicates a capability the binary already ships.
+When a user sends a voice note and it isn't already transcribed, STT is UNCONFIGURED, not absent. If `local-stt` is compiled into this binary it runs offline with no key — enable it; otherwise configure an STT provider (base_url + model) via `config_manager` / `/onboard`. The same applies to speaking back (TTS / `local-tts`). Do NOT build a transcription/synthesis service (pip, Whisper wrapper, a Python codebase) — that duplicates a capability the binary already ships.
 
 ## Motion graphics & animation — verify EVERY scene, not just the ones you edited
 

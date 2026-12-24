@@ -714,9 +714,10 @@ pub fn override_runtime_model_provider(brain: &str, model: &str, provider: &str)
 
 /// Render the Runtime Info block: model / provider, the working-directory
 /// MECHANISM (never its live value), the home anchor and expansion rule,
-/// OpenCrabs version, OS, current date, known paths, and compiled features. Rendered by `build_core_brain` so every surface
-/// can't drift and BOTH surface compiled features + known paths — the headless
-/// the headless one-shot path used to omit them (#671).
+/// OpenCrabs version, OS, current date, known paths, and the probed host tools.
+/// Rendered by `build_core_brain` so every surface can't drift and BOTH surface
+/// known paths + host tools — the headless one-shot path used to omit them
+/// (#671).
 ///
 /// Everything here is inside the system prompt, so the per-session values (model,
 /// provider, date) sit in the cached prefix and moving any of them breaks the

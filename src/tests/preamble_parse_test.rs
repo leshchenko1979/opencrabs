@@ -236,6 +236,11 @@ const PRE_MOVE_SECTION_SHA256: &[(&str, usize, &str)] = &[
 /// so a stale or speculative row cannot survive.
 const DECLARED_EDITS: &[(&str, &str, &str)] = &[
     (
+        "self_awareness",
+        "b712f7f53add51c9c9e64face840edaddbaa366c94f082ac994f11e350657ab1",
+        "#1297 (SELF-AWARENESS no longer cites the removed Built-in features line)",
+    ),
+    (
         "structured_output_is_a_file",
         "f9434c6f1905daafc39e19fcdbdff59d18bc9bba622ae11c50a6a61d30c36112",
         "#1259 (the plan-mode clause is the plan schema's own)",

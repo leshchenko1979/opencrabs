@@ -105,10 +105,11 @@ const POST_FIX_SECTION_SHA256: &[(&str, &str)] = &[
         "ea27a6fbc1cea0bdb5090ff05cc8c929d3de2c17382a70ef3f0ea27d2dd08d91",
     ),
     // #1243: five literal `\n` replaced with real newlines, then #1241 merged
-    // the two "tool_search before you start" items into one.
+    // the two "tool_search before you start" items into one. #1297: the
+    // SELF-AWARENESS bullet no longer cites the removed Built-in features line.
     (
         "self_awareness",
-        "4be50adb21896a914e5225b118b5db84db00870d01a626217b44e9f41363197a",
+        "b712f7f53add51c9c9e64face840edaddbaa366c94f082ac994f11e350657ab1",
     ),
     (
         "project_directives",
