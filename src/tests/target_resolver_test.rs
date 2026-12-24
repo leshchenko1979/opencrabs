@@ -247,3 +247,125 @@ fn session_target_deliver_to_format() {
     };
     assert_eq!(rt.deliver_to(), format!("session:{u}"));
 }
+
+// ── #1301: the `profile` authority and its helpers ──────────────────────
+
+#[test]
+fn profile_session_url_round_trips_through_split_session_url() {
+    use crate::channels::target_resolver::{profile_session_url, split_session_url};
+    let u = Uuid::new_v4();
+    let url = profile_session_url("ops", u);
+    assert_eq!(url, format!("oc://profile/ops/session/{u}"));
+    assert_eq!(split_session_url(&url), Some(("ops".to_string(), u)));
+}
+
+#[test]
+fn profile_endpoint_url_encodes_the_name() {
+    use crate::channels::target_resolver::{
+        ProfileTarget, parse_profile_target, profile_endpoint_url,
+    };
+    let url = profile_endpoint_url("my profile");
+    assert!(url.starts_with("oc://profile/"), "{url}");
+    // The encoded name decodes back to the original, and no raw space leaks
+    // into the token (the header parser is whitespace-strict).
+    assert!(!url.contains(' '), "{url}");
+    let parsed = parse_profile_target(&url).unwrap().expect("profile url");
+    assert_eq!(
+        parsed,
+        ProfileTarget::Endpoint {
+            profile: "my profile".to_string()
+        }
+    );
+    // A path separator or a dot-segment is refused, not encoded around.
+    assert!(parse_profile_target(&profile_endpoint_url("a/b")).is_err());
+    assert!(parse_profile_target(&profile_endpoint_url("..")).is_err());
+}
+
+#[test]
+fn parse_profile_target_reads_both_forms_and_rejects_the_rest() {
+    use crate::channels::target_resolver::{ProfileTarget, parse_profile_target};
+    let u = Uuid::new_v4();
+    assert_eq!(
+        parse_profile_target(&format!("oc://profile/ops/session/{u}"))
+            .unwrap()
+            .unwrap(),
+        ProfileTarget::Session {
+            profile: "ops".into(),
+            session: u
+        }
+    );
+    assert_eq!(
+        parse_profile_target("oc://profile/ops").unwrap().unwrap(),
+        ProfileTarget::Endpoint {
+            profile: "ops".into()
+        }
+    );
+    // Not a profile URL at all → None, never an error.
+    assert_eq!(parse_profile_target("oc://session/abc").unwrap(), None);
+    assert_eq!(parse_profile_target("telegram:123").unwrap(), None);
+    // Malformed profile URLs are errors naming the two valid forms.
+    let e = parse_profile_target("oc://profile/ops/other").unwrap_err();
+    assert!(e.to_string().contains("oc://profile/<name>"), "{e}");
+    let e = parse_profile_target(&format!("oc://profile/ops/session/{u}/extra")).unwrap_err();
+    assert!(e.to_string().contains("oc://profile"), "{e}");
+    assert!(parse_profile_target("oc://profile/ops/session/not-a-uuid").is_err());
+    assert!(parse_profile_target("oc://profile/").is_err());
+}
+
+#[test]
+fn split_session_url_is_strict_about_shape_and_tokens() {
+    use crate::channels::target_resolver::split_session_url;
+    let u = Uuid::new_v4();
+    assert!(split_session_url(&format!("oc://profile/ops/session/{u}")).is_some());
+    // A token-level parser: surrounding whitespace disqualifies the string.
+    assert_eq!(
+        split_session_url(&format!("  oc://profile/ops/session/{u}")),
+        None
+    );
+    assert_eq!(
+        split_session_url(&format!("oc://profile/ops/session/{u} x")),
+        None
+    );
+    // Other authorities are not profile session URLs.
+    assert_eq!(split_session_url(&format!("oc://session/{u}")), None);
+    assert_eq!(split_session_url("oc://profile/ops"), None);
+}
+
+#[tokio::test]
+async fn resolve_target_reads_the_profile_authority() {
+    let w = FakeWorld::new();
+    let u = Uuid::new_v4();
+    let r = resolve_target(&format!("oc://profile/ops/session/{u}"), None, &w, &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        r.destination,
+        TargetDestination::ProfileSession {
+            profile: "ops".into(),
+            session: u
+        }
+    );
+    assert_eq!(r.session, None, "a foreign uuid is never this DB's session");
+    assert_eq!(r.deliver_to(), format!("oc://profile/ops/session/{u}"));
+
+    let e = resolve_target("oc://profile/ops", None, &w, &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        e.destination,
+        TargetDestination::Profile {
+            profile: "ops".into()
+        }
+    );
+    assert_eq!(e.deliver_to(), "oc://profile/ops");
+
+    // A bad profile path is a parse error, and the message names the shape.
+    let bad = resolve_target("oc://profile/ops/nope", None, &w, &[])
+        .await
+        .unwrap_err();
+    assert!(bad.to_string().contains("oc://profile"), "{bad}");
+    let bad_uuid = resolve_target("oc://profile/ops/session/zz", None, &w, &[])
+        .await
+        .unwrap_err();
+    assert!(bad_uuid.to_string().contains("UUID"), "{bad_uuid}");
+}

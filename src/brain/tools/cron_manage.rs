@@ -1075,6 +1075,19 @@ pub(crate) async fn bake_delivery_target(
         return Ok(raw.to_string()); // legacy grammar or webhook — untouched
     }
 
+    // #1301: a profile-scoped target names a session on ANOTHER profile (or
+    // that profile's gateway). A cron row cannot deliver there — the delivery
+    // path is legacy-grammar only — so refuse at bake time rather than storing
+    // a URL the fire-time surface would silently drop.
+    let parsed_profile =
+        crate::channels::target_resolver::parse_profile_target(raw).map_err(|e| e.to_string())?;
+    if parsed_profile.is_some() {
+        return Err(format!(
+            "'{raw}' targets another profile — a cron job cannot deliver there; \
+             use session_notify for cross-profile messages"
+        ));
+    }
+
     // Live world: the ChannelManager behind the tool context's session's
     // agent, when the surface wired one. Interactive sessions have it; cron
     // and daemon surfaces do not — `here` then refuses (no origin) and
