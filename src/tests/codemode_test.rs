@@ -1830,3 +1830,127 @@ async fn spawn_agent_still_refuses_a_real_unknown_key() {
         "the real typo must still be named: {message}"
     );
 }
+
+// ═══════════════════════════════════════════════════════════════════════════
+// #1293 — the `edit_file` batch is reachable from the CodeMode surface
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// The batch reaches the tool from a bound call, and the preamble advertises it.
+///
+/// Two halves, both asserted without needing a monty worker: the generated
+/// signature (built from the tool's own `input_schema()`, `bindings.rs`) must
+/// carry `edits=`, and the keyword-name check the drive loop runs BEFORE the
+/// tool must accept `edits` — a key absent from the schema is refused as an
+/// unknown keyword, which would make the feature unreachable from `run_code`
+/// while the tool itself worked fine.
+#[tokio::test]
+async fn the_edit_file_batch_is_advertised_and_accepted_by_the_bound_surface() {
+    let (registry, _manager) = parent_registry().await;
+    let dir = std::env::temp_dir().join(format!("oc-codemode-1293-bind-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let file = dir.join("bound-batch.txt");
+    std::fs::write(&file, "alpha\nbeta\ngamma\n").expect("seed");
+
+    let mut context = parent_context(&registry);
+    context.auto_approve = true;
+
+    let bound = find("edit_file", &context).expect("a parent session binds edit_file");
+    assert!(
+        bound.tool.input_schema()["properties"]["edits"].is_object(),
+        "edit_file's schema must declare `edits` — that is the ONLY source the \
+         signature and the keyword check read: {}",
+        bound.tool.input_schema()
+    );
+
+    // The EDIT_FILE line specifically: `hashline_edit`'s signature already
+    // carries a required `edits=`, so a bare `contains("edits=")` would pass
+    // even if edit_file never advertised it.
+    let pre = preamble(&context);
+    let edit_file_line = pre
+        .lines()
+        .find(|line| line.starts_with("  edit_file("))
+        .unwrap_or_else(|| panic!("the preamble must carry an edit_file signature: {pre}"));
+    assert!(
+        edit_file_line.contains("edits="),
+        "the generated edit_file signature must advertise `edits`: {edit_file_line}"
+    );
+
+    let input = json!({
+        "path": file.display().to_string(),
+        "edits": [
+            {"old_text": "alpha", "new_text": "ALPHA"},
+            {"old_text": "gamma", "new_text": "GAMMA"}
+        ]
+    });
+    assert_eq!(
+        check_kwarg_names(&bound, &input),
+        Ok(()),
+        "the drive loop refuses a key the schema omits, so `edits` must pass it"
+    );
+
+    let result = execute_bound(&bound, input, &context)
+        .await
+        .expect("an approved writer call must execute");
+    assert!(result.success, "the batch must succeed: {:?}", result.error);
+    assert_eq!(
+        std::fs::read_to_string(&file).expect("read back"),
+        "ALPHA\nbeta\nGAMMA\n",
+        "both entries must have landed from ONE bound call"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The monty PROGRAM leg: one interpreter, one call, two entries, both landed.
+///
+/// Skips rather than fails where no `monty` worker is installed — `ci-shared.yml`
+/// installs none, so a hard failure here would be a report about the worker
+/// inventory, not about the batch. The test above already covers the binding
+/// path unconditionally; this one proves the whole program route when it can.
+#[tokio::test]
+async fn a_run_code_program_lands_a_two_entry_edit_file_batch() {
+    if crate::brain::tools::codemode::worker::resolve_monty_worker_from_env().is_err() {
+        eprintln!(
+            "skipping a_run_code_program_lands_a_two_entry_edit_file_batch: no `monty` worker on \
+             this host, so no program can run"
+        );
+        return;
+    }
+
+    let (registry, _manager) = parent_registry().await;
+    let dir = std::env::temp_dir().join(format!("oc-codemode-1293-prog-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let file = dir.join("program-batch.txt");
+    std::fs::write(&file, "alpha\nbeta\ngamma\n").expect("seed");
+
+    let mut context = parent_context(&registry);
+    context.auto_approve = true;
+    context.working_directory = dir.clone();
+
+    let program = format!(
+        "edit_file(path=\"{}\", edits=[{{\"old_text\": \"alpha\", \"new_text\": \"ALPHA\"}}, \
+         {{\"old_text\": \"gamma\", \"new_text\": \"GAMMA\"}}])\nprint(\"batch done\")",
+        file.display()
+    );
+    let tool = RunCodeTool::new(DEFAULT_CODEMODE_TIMEOUT_SECS);
+    let result = tool
+        .execute(json!({"code": program}), &context)
+        .await
+        .expect("run_code must return a result, not panic");
+
+    assert!(
+        result.success,
+        "the program must run: {}",
+        result.error.unwrap_or_default()
+    );
+    assert!(
+        result.output.contains("batch done"),
+        "the program must run to completion, not just reach the bound call: {}",
+        result.output
+    );
+    assert_eq!(
+        std::fs::read_to_string(&file).expect("read back"),
+        "ALPHA\nbeta\nGAMMA\n",
+        "both entries of the batch must be on disk after ONE program call"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
