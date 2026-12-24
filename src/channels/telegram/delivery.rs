@@ -93,25 +93,51 @@ pub(crate) fn is_no_media_found(e: &anyhow::Error) -> bool {
     format!("{e:#}").contains("RICH_MESSAGE_PHOTO_NO_MEDIA_FOUND")
 }
 
-/// #1291: withhold a reply Telegram refused and, while the turn still has its
-/// one correction, ask the model to repair it.
+/// What a withheld rich refusal decided to do with the reply (#1291, #1292).
 ///
-/// Returns `true` when a correction was queued, `false` when the re-entry latch
-/// is already spent — the bound that keeps a refusal from chaining synthetic
-/// turns forever (the correction turn delivers through this same path, so an
-/// unlatched re-entry would re-arm on its own refusal).
+/// Two outcomes, both carrying the decision the caller must act on — the
+/// refusal never goes unanswered and, at exhaustion, the reader is never left
+/// with silence:
+///
+/// * [`Self::CorrectionQueued`] — the #1292 retry budget had room, so one
+///   correction turn is queued and NOTHING is sent now (the withhold-first
+///   rule: while retries remain, no body reaches the user).
+/// * [`Self::BudgetExhausted`] — the retries are spent, so the caller must
+///   DELIVER the reply degraded: the refused media removed, an honest note in
+///   its place, the working SVG link kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WithholdOutcome {
+    /// A correction turn was queued; the reply is withheld for now.
+    CorrectionQueued,
+    /// The #1292 retry budget is spent: DEGRADE and deliver, never stay silent.
+    BudgetExhausted,
+}
+
+/// #1291: withhold a reply Telegram refused and, while the #1292 retry budget
+/// still has room, ask the model to repair it.
+///
+/// The budget is [`TELEGRAM_MEDIA_CORRECTION_BUDGET`] per user exchange
+/// (`TelegramState::try_spend_media_correction`), so a refusal re-enters the
+/// model MORE THAN ONCE (#1292) while staying finite — the correction turn
+/// delivers through this same path, so an unbounded budget would chain
+/// synthetic turns on its own refusal. `clear_image_reentry` re-arms it for
+/// the user's next message.
 ///
 /// Nothing is sent from here: no HTML fallback, no chunked plain text, no
-/// detached media. The caller returns without delivering the reply, so the
-/// reader never sees a body that was trimmed to make the channel accept it.
-/// The SVG link the body already carried travels in the diagnostic, so a
-/// correction that drops the embedded diagram can still keep the working link.
+/// detached media. While a correction is queued the caller returns without
+/// delivering the reply, so the reader never sees a body that was trimmed to
+/// make the channel accept it. The SVG link the body already carried travels
+/// in the diagnostic, so a correction that drops the embedded diagram can
+/// still keep the working link.
+///
+/// When the budget is spent this returns [`WithholdOutcome::BudgetExhausted`]
+/// and the caller must DEGRADE — see [`degraded_rich_body`].
 pub(crate) fn withhold_refused_rich_reply(
     telegram_state: &TelegramState,
     session_id: Uuid,
     detail: &str,
-) -> bool {
-    if telegram_state.try_spend_image_reentry(session_id) {
+) -> WithholdOutcome {
+    if telegram_state.try_spend_media_correction(session_id) {
         let nudge = crate::brain::agent::service::nudge::rich_media_refusal_nudge(detail);
         tracing::info!(
             "Telegram: rich reply refused by Telegram (#1291) — correction turn queued for \
@@ -129,14 +155,212 @@ pub(crate) fn withhold_refused_rich_reply(
                 "🔄 adjusting the reply before sending it".to_string(),
             ),
         );
-        true
+        WithholdOutcome::CorrectionQueued
     } else {
+        // #1292: the retry budget is spent. Silence was the #1291 trade and the
+        // owner rejected it: the caller must now deliver the reply DEGRADED
+        // rather than leaving the reader with nothing.
         tracing::warn!(
             "Telegram: rich reply refused by Telegram (#1291) for session {session_id}, and the \
-             correction latch is already spent — notice only; NOTHING was delivered"
+             media correction budget (#1292) is spent — degrading the reply for delivery"
         );
-        false
+        WithholdOutcome::BudgetExhausted
     }
+}
+
+/// #1292: the body to DELIVER once the media correction budget is spent.
+///
+/// Resolves any mermaid fences the way the sender would — so the `diagN`
+/// references exist to be rewritten at all — then replaces EVERY managed media
+/// reference (the resolved `diagN`, the local `imgN` / `vidN` / `docN`) with
+/// the honest note that takes its place, and returns a body carrying no media
+/// reference at all.
+///
+/// That is what makes the degraded send deliverable with an EMPTY media array:
+/// a reference the array cannot answer is the whole-message 400 the refusal
+/// was about, so leaving one behind would just refuse again. The prose, the
+/// tables and every `mermaid.ink/svg/…` hatch link the sender emitted beside a
+/// diagram stay byte-intact — the link is a plain URL and still opens the
+/// vector render.
+///
+/// `local_media` is the caller's own array (empty on the arms that send none).
+/// Fence resolution is skipped when the sender would skip it
+/// ([`should_render_mermaid`]), so a reply that shipped a raw fence keeps
+/// shipping it raw.
+pub(crate) async fn degraded_rich_body(
+    markdown: &str,
+    local_media: &[super::rich::mermaid::MediaEntry],
+) -> String {
+    let (resolved, mermaid_media) = if super::rich::mermaid::should_render_mermaid(markdown) {
+        let (text, media, _failures) =
+            super::rich::mermaid::resolve_markdown_media_reporting(markdown).await;
+        (text, media)
+    } else {
+        (markdown.to_string(), Vec::new())
+    };
+    let mut all: Vec<super::rich::mermaid::MediaEntry> = local_media.to_vec();
+    all.extend(mermaid_media);
+    super::rich::mermaid::degrade_media_refs(&resolved, &all)
+}
+
+/// What a DEGRADED rich send produced (#1292): the message id the reply landed
+/// on and the body that actually shipped. The body is what the caller records
+/// as the turn's answer — the refused body carries references the reader must
+/// never see, and the stored row must match the bubble.
+pub(crate) struct DegradedSend {
+    pub(crate) message_id: i32,
+    pub(crate) body: String,
+    pub(crate) sacrificed: Vec<super::rich::SacrificedEntry>,
+    pub(crate) mermaid_failures: Vec<String>,
+}
+
+/// #1292: SEND the reply degraded, with an EMPTY media array.
+///
+/// This is the exhaustion path the issue requires: the reader gets *something*
+/// — the reply's prose, its tables and every working `mermaid.ink/svg/…` link,
+/// with each refused attachment replaced by an honest note — instead of the
+/// #1291 silence.
+///
+/// `allow_sacrifice = true` here and NOT false. The withhold phase is over: a
+/// refusal of THIS send must not withhold again (that would be the same silence
+/// one layer down), so the pre-#1291 ladder — and past it the HTML dialect —
+/// is the last resort. With an empty array the ladder has nothing to sacrifice,
+/// so what it really buys is that fallback.
+///
+/// Routed through [`super::delivery_dedup::send_rich_turn_guarded`] so the
+/// degraded body is under the #500 duplicate guard like every other rich send:
+/// it is a SECOND body for the same turn, and the one sender that skips the
+/// guard is the one that can still land twice.
+///
+/// If even the rich send fails, the body goes out as a plain message, so no
+/// failure of this helper ends in silence either. `None` therefore means only
+/// that even plain text could not be sent.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn send_degraded_rich_reply(
+    session_id: Uuid,
+    bot: &Bot,
+    chat_id: ChatId,
+    thread_id: Option<teloxide::types::ThreadId>,
+    markdown: &str,
+    local_media: &[super::rich::mermaid::MediaEntry],
+) -> Option<DegradedSend> {
+    let body = degraded_rich_body(markdown, local_media).await;
+    tracing::warn!(
+        "Telegram: rich reply refused and the media correction budget is spent (#1292) — \
+         sending the reply DEGRADED ({} chars, empty media array)",
+        body.len()
+    );
+    // The array is deliberately EMPTY: every managed reference was rewritten
+    // to a note above, so there is nothing left for an entry to resolve
+    // against — and an unresolvable reference is the whole-message 400 this
+    // path exists to get past.
+    match super::delivery_dedup::send_rich_turn_guarded(
+        session_id,
+        bot,
+        chat_id,
+        thread_id,
+        &body,
+        &[],
+        // Post-withhold: a refusal here must not withhold again.
+        true,
+    )
+    .await
+    {
+        Ok(sent) => Some(DegradedSend {
+            message_id: sent.message_id,
+            body,
+            sacrificed: sent.sacrificed,
+            mermaid_failures: sent.mermaid_failures,
+        }),
+        Err(e) => {
+            tracing::error!("Telegram: degraded rich send failed (#1292): {e}");
+            // Never silence: plain text still carries the degraded body, the
+            // honest notes included.
+            match message_in_thread(bot, chat_id, thread_id, &body).await {
+                Ok(m) => Some(DegradedSend {
+                    message_id: m.id.0,
+                    body,
+                    sacrificed: Vec::new(),
+                    mermaid_failures: Vec::new(),
+                }),
+                Err(e2) => {
+                    tracing::error!(
+                        "Telegram: degraded plain-text fallback ALSO failed (#1292): {e2}"
+                    );
+                    None
+                }
+            }
+        }
+    }
+}
+
+/// #1292: adopt a delivered DEGRADED bubble as the turn's final answer.
+///
+/// Same bookkeeping the rich success arms do — the message id, the merge
+/// candidate the suggestion controls ride, the sacrifice / mermaid notes the
+/// post-delivery ladders would have reported — plus the `channel_messages` row.
+/// The row is written here because the arms that degrade return straight out
+/// of `deliver_final_response`, which skips the tail's own record; without it
+/// a group chat talks to itself in the dark on the next turn.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn adopt_degraded_reply(
+    sent: DegradedSend,
+    bot: &Bot,
+    chat_id: ChatId,
+    thread_id: Option<teloxide::types::ThreadId>,
+    telegram_state: &Arc<TelegramState>,
+    channel_msg_repo: &ChannelMessageRepository,
+    chat_title: &str,
+    streaming: &Arc<std::sync::Mutex<StreamingState>>,
+    streaming_msg_id: &mut Option<MessageId>,
+) -> i32 {
+    let id = sent.message_id;
+    // The degraded send carries an EMPTY media array, so nothing can be
+    // sacrificed — what it can report is a fence the renderer could not draw
+    // (#982), which already ships as a failure block inside the body. Log the
+    // counts; there is no post-delivery ladder to hand them to, because the
+    // ladder's correction would be a second turn after the budget is spent.
+    tracing::warn!(
+        "Telegram: degraded reply delivered as msg {id} (#1292) — {} sacrificed, {} \
+         mermaid failure(s)",
+        sent.sacrificed.len(),
+        sent.mermaid_failures.len()
+    );
+    if let Some(mid) = streaming_msg_id.take() {
+        best_effort_delete(bot, chat_id, mid, "degraded-rich cleanup").await;
+    }
+    // The two facts the tail would have published had this arm not returned
+    // early: the merge candidate `render_suggestions` TAKES off the turn
+    // state, and the second copy quiet mode folds (#679). Skipping them would
+    // silently drop the suggestion controls from a degraded answer.
+    let bubble = super::state::MergeBubble {
+        message_id: teloxide::types::MessageId(id),
+        body: super::state::BubbleBody::Markdown(sent.body.clone()),
+    };
+    {
+        let mut s = streaming.lock().unwrap_or_else(|e| e.into_inner());
+        s.published_answer = Some(bubble.clone());
+        s.final_bubble = Some(bubble);
+    }
+    let bot_display_name = telegram_state
+        .bot_username()
+        .await
+        .map(|u| format!("@{u}"))
+        .unwrap_or_else(|| "OpenCrabs".to_string());
+    // #908: the body recorded below IS the markdown that went on the wire, so
+    // the row is a legal cross-turn glue target and the plane is the rich one.
+    record_bot_reply(
+        channel_msg_repo,
+        chat_id.0,
+        chat_title,
+        &bot_display_name,
+        &sent.body,
+        Some(id),
+        thread_id,
+        ShipPlane::RichMd,
+    )
+    .await;
+    id
 }
 
 /// One failure record for a media entry the rich plane SACRIFICED (#897).
@@ -1483,21 +1707,65 @@ pub(crate) async fn deliver_final_response(
                         // would open a Telegram card and surface the refusal before
                         // the model has corrected anything.
                         if let Some(detail) = super::rich::withheld_refusal_detail(&e) {
-                            let queued =
-                                withhold_refused_rich_reply(telegram_state, session_id, &detail);
-                            tracing::warn!(
-                                "Telegram: fallback rich reply WITHHELD (#1291) — \
-                                 correction_queued={queued}; nothing was sent"
-                            );
-                            // Same placeholder teardown as the main rich arm: the
-                            // streaming bubble must not outlive the held reply, or
-                            // the reader is left with a spinner for an answer that
-                            // is still being rewritten.
-                            if let Some(mid) = streaming_msg_id.take() {
-                                best_effort_delete(bot, chat_id, mid, "withheld-rich cleanup")
-                                    .await;
+                            match withhold_refused_rich_reply(telegram_state, session_id, &detail) {
+                                WithholdOutcome::CorrectionQueued => {
+                                    tracing::warn!(
+                                        "Telegram: fallback rich reply WITHHELD (#1291) — \
+                                         correction_queued=true; nothing was sent"
+                                    );
+                                    // Same placeholder teardown as the main rich arm: the
+                                    // streaming bubble must not outlive the held reply, or
+                                    // the reader is left with a spinner for an answer that
+                                    // is still being rewritten.
+                                    if let Some(mid) = streaming_msg_id.take() {
+                                        best_effort_delete(
+                                            bot,
+                                            chat_id,
+                                            mid,
+                                            "withheld-rich cleanup",
+                                        )
+                                        .await;
+                                    }
+                                    return Ok(false);
+                                }
+                                WithholdOutcome::BudgetExhausted => {
+                                    // #1292: the retry budget is spent, so the reader
+                                    // gets the reply DEGRADED instead of silence — the
+                                    // refused media replaced by honest notes, the SVG
+                                    // links intact. This arm owns this send (it is the
+                                    // final answer), so it records the row and returns
+                                    // delivered.
+                                    tracing::warn!(
+                                        "Telegram: fallback rich reply refused and the media \
+                                         correction budget (#1292) is spent — degrading"
+                                    );
+                                    if let Some(sent) = send_degraded_rich_reply(
+                                        session_id,
+                                        bot,
+                                        chat_id,
+                                        thread_id,
+                                        &rich_md,
+                                        &[],
+                                    )
+                                    .await
+                                    {
+                                        adopt_degraded_reply(
+                                            sent,
+                                            bot,
+                                            chat_id,
+                                            thread_id,
+                                            telegram_state,
+                                            channel_msg_repo,
+                                            chat_title,
+                                            streaming,
+                                            &mut streaming_msg_id,
+                                        )
+                                        .await;
+                                        return Ok(true);
+                                    }
+                                    return Ok(false);
+                                }
                             }
-                            return Ok(false);
                         }
                         tracing::warn!(
                             "Telegram: rich fallback failed, keeping HTML intermediates: {e}"
@@ -1904,25 +2172,63 @@ pub(crate) async fn deliver_final_response(
                                         // fact: tracing carries it for us, the nudge carries it
                                         // to the model, and the chat sees only the corrected
                                         // reply.
-                                        let queued = withhold_refused_rich_reply(
+                                        match withhold_refused_rich_reply(
                                             telegram_state,
                                             session_id,
                                             &detail,
-                                        );
-                                        tracing::warn!(
-                                            "Telegram: final rich reply WITHHELD (#1291) — \
-                                             correction_queued={queued}; nothing was sent"
-                                        );
-                                        if let Some(mid) = streaming_msg_id.take() {
-                                            best_effort_delete(
-                                                bot,
-                                                chat_id,
-                                                mid,
-                                                "withheld-rich cleanup",
-                                            )
-                                            .await;
+                                        ) {
+                                            WithholdOutcome::CorrectionQueued => {
+                                                tracing::warn!(
+                                                    "Telegram: final rich reply WITHHELD (#1291) \
+                                                     — correction_queued=true; nothing was sent"
+                                                );
+                                                if let Some(mid) = streaming_msg_id.take() {
+                                                    best_effort_delete(
+                                                        bot,
+                                                        chat_id,
+                                                        mid,
+                                                        "withheld-rich cleanup",
+                                                    )
+                                                    .await;
+                                                }
+                                                return Ok(false);
+                                            }
+                                            WithholdOutcome::BudgetExhausted => {
+                                                // #1292: the retry budget is SPENT, so the
+                                                // reader gets the reply DEGRADED rather than
+                                                // nothing at all — each refused media
+                                                // reference replaced by an honest note, every
+                                                // working `mermaid.ink/svg/…` link kept. This
+                                                // arm owns the final answer, so it records the
+                                                // row and answers delivered.
+                                                tracing::warn!(
+                                                    "Telegram: final rich reply refused and the \
+                                                     media correction budget (#1292) is spent — \
+                                                     degrading the reply for delivery"
+                                                );
+                                                if let Some(sent) = send_degraded_rich_reply(
+                                                    session_id, bot, chat_id, thread_id, &rich_md,
+                                                    rich_media,
+                                                )
+                                                .await
+                                                {
+                                                    adopt_degraded_reply(
+                                                        sent,
+                                                        bot,
+                                                        chat_id,
+                                                        thread_id,
+                                                        telegram_state,
+                                                        channel_msg_repo,
+                                                        chat_title,
+                                                        streaming,
+                                                        &mut streaming_msg_id,
+                                                    )
+                                                    .await;
+                                                    return Ok(true);
+                                                }
+                                                return Ok(false);
+                                            }
                                         }
-                                        return Ok(false);
                                     }
                                     tracing::warn!(
                                         "Telegram: rich delivery failed, using HTML: {e}"
