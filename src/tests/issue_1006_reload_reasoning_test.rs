@@ -124,7 +124,11 @@ fn clean_rows_with_hoist_keeps_reasoning_in_thinking_column() {
             .is_some_and(|t| t.contains("Turn-1 chain of thought"))
     );
     assert!(!rows[0].content.contains("tools-v2"));
-    assert_eq!(rows[0].content.trim(), "Turn-1 visible answer.");
+    assert!(
+        rows[0].content.starts_with("Turn-1 visible answer."),
+        "the visible answer survives ahead of the tool stub: {}",
+        rows[0].content
+    );
 }
 
 #[test]

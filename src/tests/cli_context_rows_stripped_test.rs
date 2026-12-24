@@ -67,20 +67,29 @@ fn visible(rows: &[DbMessage]) -> String {
 #[test]
 fn ledgers_and_reasoning_are_dropped_without_a_thinking_hoist() {
     let mut rows = vec![ledger_row()];
-    let raw_len = rows[0].content.len();
 
     clean_rows_for_llm(&mut rows, false);
 
     let text = visible(&rows);
-    assert_eq!(text.trim(), "Suite green, landing the edit now.");
+    assert!(
+        text.starts_with("Suite green, landing the edit now."),
+        "the visible answer survives the clean, ahead of the stub: {text}"
+    );
+    assert!(
+        text.contains("- bash: cargo test --all-features → ok"),
+        "the stub still says which calls the row made: {text}"
+    );
+    assert!(
+        !text.contains("\"o\":"),
+        "the ledger's JSON, and with it the payload, is gone: {text}"
+    );
+    assert!(
+        !text.contains("running 8300 tests"),
+        "the tool output itself must not reach the provider: {text}"
+    );
     assert!(
         rows[0].thinking.is_none(),
         "no hoist: the reasoning is gone, not moved"
-    );
-    assert!(
-        text.len() * 10 < raw_len,
-        "the cleaned row is a small fraction of the persisted one ({} of {raw_len})",
-        text.len()
     );
 }
 
@@ -90,7 +99,11 @@ fn a_thinking_hoist_keeps_the_reasoning_in_the_thinking_column() {
 
     clean_rows_for_llm(&mut rows, true);
 
-    assert_eq!(visible(&rows).trim(), "Suite green, landing the edit now.");
+    assert!(
+        visible(&rows).starts_with("Suite green, landing the edit now."),
+        "the visible answer survives the clean, ahead of the stub: {}",
+        visible(&rows)
+    );
     let thinking = rows[0].thinking.as_deref().expect("reasoning hoisted");
     assert!(thinking.starts_with("The user wants the suite run"));
     assert!(

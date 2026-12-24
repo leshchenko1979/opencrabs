@@ -309,6 +309,7 @@ pub mod context_simple_path_cleaned_test;
 pub mod context_store_concurrent_save_test;
 pub mod context_store_gc_test;
 pub mod context_store_stamp_test;
+pub mod context_tool_stub_test;
 pub mod context_window_test;
 pub mod core_tool_names_test;
 pub mod corrupted_tool_call_test;
