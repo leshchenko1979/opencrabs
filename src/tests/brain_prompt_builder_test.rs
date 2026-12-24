@@ -392,7 +392,7 @@ fn volatile_sections_follow_the_static_brain_and_runtime_info_is_last() {
     }
 
     // Runtime Info is genuinely LAST: no section header follows it, and only
-    // its own body (Known paths, compiled features) remains.
+    // its own body (Known paths, host tools) remains.
     let runtime_pos = brain
         .find(RUNTIME_INFO_HEADER)
         .expect("Runtime Info must be rendered");
