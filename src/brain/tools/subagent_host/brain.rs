@@ -72,22 +72,24 @@ pub fn child_identity_block(
     parent: Option<Uuid>,
     agent_id: &str,
 ) -> String {
-    let mut block = format!(
+    // ONE `format!` rather than three `push_str(&format!(..))` calls: nothing
+    // to allocate twice, and the orphan case is a visibly empty middle line
+    // instead of a branch around a write.
+    let lane_line = match parent {
+        Some(lane) => format!(
+            "- Your commit actor is your PARENT LANE: `{lane}` — pass it as `OC_ACTOR` / put it in \
+             the `Session-Id` trailer. Your own session uuid is refused there (oc-commit rc 6).\n"
+        ),
+        None => String::new(),
+    };
+    format!(
         "\n\n## Your identity\n\n\
-- Your own session id: `{child_session_id}` — the daemon routes on it, the `sessions`/`messages` \
-rows are keyed by it, and `$OPENCRABS_SESSION_ID` inside bash equals it. It is NOT your commit actor.\n"
-    );
-    if let Some(lane) = parent {
-        block.push_str(&format!(
-            "- Your commit actor is your PARENT LANE: `{lane}` — pass it as `OC_ACTOR` / put it in the \
-`Session-Id` trailer. Your own session uuid is refused there (oc-commit rc 6).\n"
-        ));
-    }
-    block.push_str(&format!(
-        "- Your agent id is `{agent_id}` (8 chars) — a handle for `tell`/`status`/`cancel`, and it is \
-NOT a session id. Never pad, truncate or \"complete\" it into a uuid.\n"
-    ));
-    block
+         - Your own session id: `{child_session_id}` — the daemon routes on it, the \
+         `sessions`/`messages` rows are keyed by it, and `$OPENCRABS_SESSION_ID` inside bash equals \
+         it. It is NOT your commit actor.\n{lane_line}\
+         - Your agent id is `{agent_id}` (8 chars) — a handle for `tell`/`status`/`cancel`, and it is \
+         NOT a session id. Never pad, truncate or \"complete\" it into a uuid.\n"
+    )
 }
 
 /// Stack a child's notes, the headless preamble, the answer channel and its
