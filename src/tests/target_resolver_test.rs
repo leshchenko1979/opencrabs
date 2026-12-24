@@ -291,7 +291,7 @@ fn session_address_is_pure_grammar_and_rejects_the_rest() {
     assert!(session_address(&format!("  oc://profile/ops/session/{u}")).is_none());
     assert!(session_address(&format!("oc://profile/ops/session/{u} x")).is_none());
     // Other authorities and shapes are not session addresses.
-    assert!(session_address(&format!("oc://telegram/123")).is_none());
+    assert!(session_address("oc://telegram/123").is_none());
     assert!(
         session_address("oc://profile/ops").is_none(),
         "endpoint has no session"

@@ -275,7 +275,6 @@ async fn a_non_delivery_outcome_from_the_peer_is_an_error() {
 }
 
 #[tokio::test]
-#[expect(clippy::await_holding_lock)]
 async fn an_a2a_disabled_profile_is_refused_before_any_dial() {
     let mut server = mockito::Server::new_async().await;
     let never = server
@@ -310,7 +309,6 @@ async fn an_a2a_disabled_profile_is_refused_before_any_dial() {
 }
 
 #[tokio::test]
-#[expect(clippy::await_holding_lock)]
 async fn an_unknown_profile_lists_the_valid_roster() {
     let _home = temp_home_with_profile("mockpeer", "enabled = true\n");
 
@@ -338,7 +336,6 @@ async fn an_unknown_profile_lists_the_valid_roster() {
 }
 
 #[tokio::test]
-#[expect(clippy::await_holding_lock)]
 async fn session_notify_tool_routes_a_foreign_profile_target_over_the_gateway() {
     let mut server = mockito::Server::new_async().await;
     let peer_session = uuid::Uuid::new_v4();
@@ -400,7 +397,6 @@ async fn session_notify_tool_routes_a_foreign_profile_target_over_the_gateway() 
 }
 
 #[tokio::test]
-#[expect(clippy::await_holding_lock)]
 async fn confirm_is_refused_for_a_cross_profile_target() {
     let session = uuid::Uuid::new_v4();
     let context = ToolExecutionContext::new(uuid::Uuid::new_v4());
