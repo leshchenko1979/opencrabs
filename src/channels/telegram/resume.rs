@@ -1509,11 +1509,11 @@ pub(crate) async fn resume_session_inner(
 /// `brain::agent::service::notify_header`.
 #[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum NotifySender<'a> {
+pub(crate) enum NotifySender {
     /// A real sender session (`from=<uuid>`).
     Session(Uuid),
     /// The CLI lane (`from=cli:<label>`, #23): the label renders verbatim.
-    CliTooling(&'a str),
+    CliTooling(String),
     /// A sender on ANOTHER profile (`from=oc://profile/<name>/session/<uuid>`).
     SessionUrl { profile: String, session: Uuid },
 }
@@ -1523,7 +1523,7 @@ pub(crate) enum NotifySender<'a> {
 /// this maps its `NotifyHeader` onto the rendered [`NotifySender`]
 /// classification the echo tests assert on.
 #[cfg(test)]
-pub(crate) fn split_notify_header(context_text: &str) -> (Option<NotifySender<'_>>, &str) {
+pub(crate) fn split_notify_header(context_text: &str) -> (Option<NotifySender>, &str) {
     use crate::brain::agent::service::notify_header::parse_notify_header;
     let (header, rest) = parse_notify_header(context_text);
     let Some(header) = header else {
@@ -1532,7 +1532,7 @@ pub(crate) fn split_notify_header(context_text: &str) -> (Option<NotifySender<'_
     if let Some(label) = header.addr.strip_prefix(CLI_SENDER_PREFIX) {
         let label = label.trim();
         if !label.is_empty() {
-            return (Some(NotifySender::CliTooling(label)), rest);
+            return (Some(NotifySender::CliTooling(label.to_string())), rest);
         }
         return (None, rest);
     }

@@ -432,6 +432,7 @@ pub(crate) fn extract_response_text(task: &Value) -> String {
 /// Error text for targeting an a2a-disabled profile (#1161 wording).
 /// Re-exported from `profile_list` — ONE copy for both surfaces that dial a
 /// profile by name (#1161 `a2a_send`, #1301 `oc://profile` notify targets).
+#[cfg(test)]
 pub(crate) use super::profile_list::profile_disabled_error;
 
 /// Resolve a local profile name to its reachable A2A URL (#1161):

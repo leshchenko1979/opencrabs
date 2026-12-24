@@ -42,7 +42,7 @@ fn cli_sender_label_is_carried_verbatim() {
 fn cli_label_survives_surrounding_whitespace() {
     let ctx = "[session-notify from=cli: CI runner ]\n\nbody";
     let (sender, body) = split_notify_header(ctx);
-    assert_eq!(sender, Some(NotifySender::CliTooling("CI runner")));
+    assert_eq!(sender, Some(NotifySender::CliTooling("CI runner".into())));
     assert_eq!(body, "body");
 }
 
