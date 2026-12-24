@@ -125,8 +125,19 @@ fn replace_once(
 /// entry and a batch that fails has changed nothing on disk (the #593 failure
 /// class: a partial batch reporting success). The error names the 0-based entry
 /// index, how many entries matched before it, and the matcher's own diagnostic.
-fn apply_batch(content: &str, edits: &[BatchEdit]) -> std::result::Result<String, String> {
+///
+/// Returns the final buffer AND the buffer as each entry left it
+/// (`snapshots[i]` is what entry `i` produced; `snapshots.len() == edits.len()`).
+/// The snapshots are what makes a batch receipt honest (#1296): diffing only
+/// the original against the final buffer collapses a chain into its net effect,
+/// so `[alpha→ALPHA-ONE, ALPHA-ONE→ALPHA-CHAINED]` reads as one single-slice
+/// change and nothing in the receipt shows the chain ran.
+fn apply_batch(
+    content: &str,
+    edits: &[BatchEdit],
+) -> std::result::Result<(String, Vec<String>), String> {
     let mut current = content.to_string();
+    let mut snapshots = Vec::with_capacity(edits.len());
     for (i, edit) in edits.iter().enumerate() {
         current = match replace_once(&current, &edit.old_text, &edit.new_text) {
             Ok(next) => next,
@@ -138,8 +149,9 @@ fn apply_batch(content: &str, edits: &[BatchEdit]) -> std::result::Result<String
                 ));
             }
         };
+        snapshots.push(current.clone());
     }
-    Ok(current)
+    Ok((current, snapshots))
 }
 
 impl EditTool {
@@ -458,9 +470,18 @@ impl Tool for EditTool {
         // Apply the operation(s). A batch runs against the SAME buffer in order,
         // so entry N+1 sees entry N's output, and a single failing entry aborts
         // before anything is written — no partial file (#1293, #593).
-        let (new_content, edits_applied) = match plan {
+        // (final buffer, receipt diff, batch note). A batch's diff is built
+        // from the per-entry snapshots, not from original vs final (#1296).
+        let (new_content, diff, batch_note) = match plan {
             EditPlan::Batch(batch) => match apply_batch(&content, &batch.edits) {
-                Ok(new_content) => (new_content, Some(batch.edits.len())),
+                Ok((new_content, snapshots)) => {
+                    let diff = build_batch_diff(&content, &snapshots);
+                    // A batch reports how many edits it applied, so one call's
+                    // receipt says what it did; a single-pair call keeps the
+                    // exact wording it always had (#1293).
+                    let note = format!("{} edits applied. ", batch.edits.len());
+                    (new_content, diff, Some(note))
+                }
                 Err(msg) => return Ok(ToolResult::error(msg)),
             },
             EditPlan::Single(parsed) => {
@@ -568,7 +589,8 @@ impl Tool for EditTool {
                             .to_string()
                     }
                 };
-                (new_content, None)
+                let diff = build_edit_diff(&content, &new_content);
+                (new_content, diff, None)
             }
         };
 
@@ -596,17 +618,10 @@ impl Tool for EditTool {
         let lines_before = content.lines().count();
         let lines_after = new_content.lines().count();
 
-        // Build a compact diff for context (shown in expanded tool details)
-        let diff = build_edit_diff(&content, &new_content);
-        // A batch reports how many edits it applied, so one call's receipt says
-        // what it did; a single-pair call keeps the exact wording it always had.
-        let batch_note = match edits_applied {
-            Some(n) => format!("{n} edits applied. "),
-            None => String::new(),
-        };
         let mut output = format!(
-            "Successfully edited {}. {batch_note}Lines: {} → {}\n",
+            "Successfully edited {}. {}Lines: {} → {}\n",
             path.display(),
+            batch_note.unwrap_or_default(),
             lines_before,
             lines_after
         );
@@ -626,96 +641,336 @@ impl Tool for EditTool {
     }
 }
 
-/// Build a compact unified-style diff between old and new content.
-/// Shows only changed lines with `-`/`+` prefixes (capped at 40 diff lines).
-pub(crate) fn build_edit_diff(old: &str, new: &str) -> String {
-    let old_lines: Vec<&str> = old.lines().collect();
-    let new_lines: Vec<&str> = new.lines().collect();
+/// The most diff BODY lines a receipt carries before it truncates (#1296):
+/// `- `, `+ ` and context lines count, `@@` hunk headers do not. A receipt at
+/// the cap that is a complete patch is replayable; one that was cut off is
+/// marked with [`DIFF_TRUNCATED_MARKER`] and is NOT.
+const MAX_DIFF_LINES: usize = 40;
 
-    let mut diff = String::new();
-    let mut diff_lines = 0usize;
-    let max_diff_lines = 40;
+/// Context lines echoed around each change group. A `-`/`+`-only diff with no
+/// context and no position is NOT replayable — you cannot tell where the
+/// unchanged lines belong — so the receipt is a real unified diff: `@@` hunk
+/// headers plus this much context (#1296).
+const DIFF_CONTEXT: usize = 3;
 
-    // Simple LCS-based diff: walk both sequences
-    let mut i = 0;
-    let mut j = 0;
-    while i < old_lines.len() || j < new_lines.len() {
-        if diff_lines >= max_diff_lines {
-            diff.push_str("... (diff truncated)\n");
-            break;
-        }
-        if i < old_lines.len() && j < new_lines.len() && old_lines[i] == new_lines[j] {
-            // Lines match — skip (context not needed for compact diff)
-            i += 1;
-            j += 1;
-        } else {
-            // Find how far ahead the old line appears in new (or vice versa)
-            let new_ahead = new_lines[j..]
-                .iter()
-                .position(|l| i < old_lines.len() && *l == old_lines[i]);
-            let old_ahead = old_lines[i..]
-                .iter()
-                .position(|l| j < new_lines.len() && *l == new_lines[j]);
+/// Cell cap on the LCS table, so a pathological pair cannot allocate its way
+/// out of memory: 1M cells of `u32` is 4 MiB. Past the cap the table is not
+/// built and the middle renders as one whole-block `-` group then one
+/// whole-block `+` group — coarser, but still a correct, replayable patch.
+const MAX_LCS_CELLS: usize = 1_000_000;
 
-            match (new_ahead, old_ahead) {
-                (Some(na), Some(oa)) if na <= oa => {
-                    // new has insertions before the match
-                    for line in &new_lines[j..j + na] {
-                        diff.push_str(&format!("+ {}\n", line));
-                        diff_lines += 1;
-                        if diff_lines >= max_diff_lines {
-                            break;
-                        }
-                    }
-                    j += na;
-                }
-                (Some(_), Some(oa)) => {
-                    // old has deletions before the match
-                    for line in &old_lines[i..i + oa] {
-                        diff.push_str(&format!("- {}\n", line));
-                        diff_lines += 1;
-                        if diff_lines >= max_diff_lines {
-                            break;
-                        }
-                    }
-                    i += oa;
-                }
-                (Some(na), None) => {
-                    for line in &new_lines[j..j + na] {
-                        diff.push_str(&format!("+ {}\n", line));
-                        diff_lines += 1;
-                        if diff_lines >= max_diff_lines {
-                            break;
-                        }
-                    }
-                    j += na;
-                }
-                (None, Some(oa)) => {
-                    for line in &old_lines[i..i + oa] {
-                        diff.push_str(&format!("- {}\n", line));
-                        diff_lines += 1;
-                        if diff_lines >= max_diff_lines {
-                            break;
-                        }
-                    }
-                    i += oa;
-                }
-                (None, None) => {
-                    // No match ahead — emit both as changed
-                    if i < old_lines.len() {
-                        diff.push_str(&format!("- {}\n", old_lines[i]));
-                        diff_lines += 1;
-                        i += 1;
-                    }
-                    if diff_lines < max_diff_lines && j < new_lines.len() {
-                        diff.push_str(&format!("+ {}\n", new_lines[j]));
-                        diff_lines += 1;
-                        j += 1;
-                    }
-                }
-            }
+/// Closes a receipt whose diff did not fit [`MAX_DIFF_LINES`].
+///
+/// It says the receipt is a PATCH and this one is cut off, so what is above it
+/// is NOT replayable — a replay test can skip those cases explicitly instead
+/// of reading a partial receipt as the whole change (#1296). The marker it
+/// replaced said only `... (diff truncated)`, which reads as a cosmetic note
+/// on a complete diff.
+pub(crate) const DIFF_TRUNCATED_MARKER: &str = "... (diff truncated — not replayable)";
+
+/// One line of the edit script.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiffOp<'a> {
+    Equal(&'a str),
+    Delete(&'a str),
+    Insert(&'a str),
+}
+
+/// Accumulates receipt lines under the [`MAX_DIFF_LINES`] body budget, and
+/// guarantees that running out of budget always ends the receipt with
+/// [`DIFF_TRUNCATED_MARKER`]: a partial receipt must never look complete.
+struct DiffWriter {
+    out: String,
+    /// Body lines left. `0` does not yet mean truncated — it may be an exact
+    /// fit — so truncation is recorded separately, when something was dropped.
+    left: usize,
+    truncated: bool,
+}
+
+impl DiffWriter {
+    fn new(max_body_lines: usize) -> Self {
+        Self {
+            out: String::new(),
+            left: max_body_lines,
+            truncated: false,
         }
     }
 
-    diff
+    /// Record that the rest of the diff was dropped, exactly once.
+    fn mark_truncated(&mut self) {
+        if !self.truncated {
+            self.truncated = true;
+            self.out.push_str(DIFF_TRUNCATED_MARKER);
+            self.out.push('\n');
+        }
+    }
+
+    /// Emit a whole line that is NOT diff body (a `@@` header, or a batch's
+    /// `edits[i]:` label). Refused once the budget is spent, since nothing may
+    /// be emitted under a header that carries no body.
+    fn push_line(&mut self, line: &str) -> bool {
+        if self.truncated || self.left == 0 {
+            return false;
+        }
+        self.out.push_str(line);
+        self.out.push('\n');
+        true
+    }
+
+    /// Spend one body line on `prefix` + `body`. Returns false (marking the
+    /// receipt truncated) when the budget is gone.
+    fn push_body(&mut self, prefix: &str, body: &str) -> bool {
+        if self.truncated || self.left == 0 {
+            self.mark_truncated();
+            return false;
+        }
+        self.left -= 1;
+        self.out.push_str(prefix);
+        self.out.push_str(body);
+        self.out.push('\n');
+        true
+    }
+
+    /// A batch label is a heading, not body: it is budgeted like a header so a
+    /// long batch of no-change entries cannot grow the receipt without bound.
+    fn push_heading(&mut self, line: &str) -> bool {
+        if self.truncated || self.left == 0 {
+            return false;
+        }
+        self.left -= 1;
+        self.out.push_str(line);
+        self.out.push('\n');
+        true
+    }
+
+    fn is_exhausted(&self) -> bool {
+        self.left == 0
+    }
+
+    fn finish(self) -> String {
+        self.out
+    }
+}
+
+/// Build a unified diff between `old` and `new`, as a receipt fragment.
+///
+/// The output is a patch: applying the `@@` hunks to `old` reproduces `new`
+/// exactly. That is the whole point (#1296) — the renderer this replaced was a
+/// "how far ahead does the other line appear" heuristic, not an LCS, so on a
+/// reordering it emitted `+ b` / `- b` for the same line and never named the
+/// line that actually moved, and its output did not replay (600/600 invalid on
+/// adjacent swaps, 38.3% over 8,000 random pairs).
+///
+/// Capped at [`MAX_DIFF_LINES`] body lines. When the diff does not fit, the
+/// receipt is cut off and ends with [`DIFF_TRUNCATED_MARKER`] — it is then
+/// explicitly NOT a replayable patch.
+pub(crate) fn build_edit_diff(old: &str, new: &str) -> String {
+    let old_lines: Vec<&str> = old.lines().collect();
+    let new_lines: Vec<&str> = new.lines().collect();
+    let mut writer = DiffWriter::new(MAX_DIFF_LINES);
+    render_ops(&diff_ops(&old_lines, &new_lines), &mut writer);
+    writer.finish()
+}
+
+/// Build the diff body of a batch receipt: one labelled block per entry, each
+/// showing that entry's OWN effect, under one shared [`MAX_DIFF_LINES`] budget
+/// (#1296).
+///
+/// `snapshots[i]` is the buffer after entry `i` was applied, so entry `i`'s
+/// before-image is `i == 0 ? content : snapshots[i - 1]`. Diffing only
+/// `content` against the final buffer would hide a chain:
+/// `[alpha→ALPHA-ONE, ALPHA-ONE→ALPHA-CHAINED]` renders as a single `- alpha` /
+/// `+ ALPHA-CHAINED` with no trace of the intermediate, which is the same diff
+/// a one-entry batch would print.
+///
+/// Entries past the cap are omitted, and the marker says the receipt is cut
+/// off and is not replayable.
+pub(crate) fn build_batch_diff(content: &str, snapshots: &[String]) -> String {
+    let mut writer = DiffWriter::new(MAX_DIFF_LINES);
+    let mut before: &str = content;
+
+    for (i, after) in snapshots.iter().enumerate() {
+        let before_lines: Vec<&str> = before.lines().collect();
+        let after_lines: Vec<&str> = after.lines().collect();
+        let ops = diff_ops(&before_lines, &after_lines);
+        let changed = ops.iter().any(|op| !matches!(op, DiffOp::Equal(_)));
+        before = after;
+
+        let mut label = format!("edits[{i}]:");
+        if !changed {
+            // The entry matched, but the buffer came out byte-equal (e.g.
+            // `old_text == new_text`). Say so rather than heading an empty
+            // block, which would read as an entry that was dropped.
+            label.push_str(" (no change)");
+        }
+        if !writer.push_heading(&label) {
+            writer.mark_truncated();
+            break;
+        }
+        if changed {
+            render_ops(&ops, &mut writer);
+        }
+    }
+
+    writer.finish()
+}
+
+/// Render an edit script as unified hunks: one `@@ -start,len +start,len @@`
+/// header per change group, `- ` / `+ ` for changed lines and two leading
+/// spaces for context. Stops at the writer's budget, which marks the cut.
+fn render_ops(ops: &[DiffOp<'_>], writer: &mut DiffWriter) {
+    // Where the next line sits in old/new BEFORE each op, so a hunk header is
+    // computed from the script alone rather than tracked while walking.
+    let mut old_at = vec![0usize; ops.len() + 1];
+    let mut new_at = vec![0usize; ops.len() + 1];
+    for (i, op) in ops.iter().enumerate() {
+        old_at[i + 1] = old_at[i] + usize::from(!matches!(op, DiffOp::Insert(_)));
+        new_at[i + 1] = new_at[i] + usize::from(!matches!(op, DiffOp::Delete(_)));
+    }
+
+    let changed: Vec<usize> = ops
+        .iter()
+        .enumerate()
+        .filter(|(_, op)| !matches!(op, DiffOp::Equal(_)))
+        .map(|(i, _)| i)
+        .collect();
+    if changed.is_empty() {
+        return;
+    }
+
+    // Merge changes whose context would touch or overlap, so a hunk per
+    // changed line does not burn the cap on a scattered edit.
+    let mut groups: Vec<(usize, usize)> = Vec::new();
+    for idx in changed {
+        match groups.last_mut() {
+            Some(last) if idx <= last.1 + 1 + 2 * DIFF_CONTEXT => last.1 = idx,
+            _ => groups.push((idx, idx)),
+        }
+    }
+
+    for (first, last) in groups {
+        if writer.is_exhausted() {
+            writer.mark_truncated();
+            return;
+        }
+        let start = first.saturating_sub(DIFF_CONTEXT);
+        let end = (last + 1 + DIFF_CONTEXT).min(ops.len());
+        let old_len = old_at[end] - old_at[start];
+        let new_len = new_at[end] - new_at[start];
+        // Unified-diff convention: a zero-length range names the line BEFORE
+        // the insertion point, and an insertion at the top of the file is
+        // `-0,0`.
+        let old_start = if old_len == 0 {
+            old_at[start]
+        } else {
+            old_at[start] + 1
+        };
+        let new_start = if new_len == 0 {
+            new_at[start]
+        } else {
+            new_at[start] + 1
+        };
+
+        if !writer.push_line(&format!(
+            "@@ -{old_start},{old_len} +{new_start},{new_len} @@"
+        )) {
+            writer.mark_truncated();
+            return;
+        }
+        for op in &ops[start..end] {
+            let (prefix, line) = match op {
+                DiffOp::Equal(line) => ("  ", line),
+                DiffOp::Delete(line) => ("- ", line),
+                DiffOp::Insert(line) => ("+ ", line),
+            };
+            if !writer.push_body(prefix, line) {
+                return;
+            }
+        }
+    }
+}
+
+/// The edit script from `old` to `new`: trim the common prefix and suffix, run
+/// a real LCS over what is left, and keep the matching prefix/suffix as context.
+fn diff_ops<'a>(old: &[&'a str], new: &[&'a str]) -> Vec<DiffOp<'a>> {
+    let mut prefix = 0;
+    while prefix < old.len() && prefix < new.len() && old[prefix] == new[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while suffix < old.len() - prefix
+        && suffix < new.len() - prefix
+        && old[old.len() - 1 - suffix] == new[new.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    let old_mid = &old[prefix..old.len() - suffix];
+    let new_mid = &new[prefix..new.len() - suffix];
+
+    let mut ops = Vec::with_capacity(old.len() + new.len() - prefix - suffix);
+    ops.extend(old[..prefix].iter().copied().map(DiffOp::Equal));
+    ops.extend(lcs_ops(old_mid, new_mid));
+    ops.extend(old[old.len() - suffix..].iter().copied().map(DiffOp::Equal));
+    ops
+}
+
+/// LCS edit script for two middles.
+///
+/// Dynamic programming over the full table (`dp[i][j]` = LCS length of
+/// `old[i..]` against `new[j..]`, filled from the end). Above
+/// [`MAX_LCS_CELLS`] the table is not allocated: the result is one whole-block
+/// delete group then one whole-block insert group, which is coarse but still a
+/// correct, replayable patch — the alternative is emitting garbage.
+fn lcs_ops<'a>(old: &[&'a str], new: &[&'a str]) -> Vec<DiffOp<'a>> {
+    let whole_block = || -> Vec<DiffOp<'a>> {
+        old.iter()
+            .copied()
+            .map(DiffOp::Delete)
+            .chain(new.iter().copied().map(DiffOp::Insert))
+            .collect()
+    };
+
+    if old.is_empty() {
+        return new.iter().copied().map(DiffOp::Insert).collect();
+    }
+    if new.is_empty() {
+        return old.iter().copied().map(DiffOp::Delete).collect();
+    }
+
+    let width = new.len() + 1;
+    let cells = match (old.len() + 1).checked_mul(width) {
+        Some(cells) if cells <= MAX_LCS_CELLS => cells,
+        _ => return whole_block(),
+    };
+
+    let mut dp = vec![0u32; cells];
+    for (i, old_line) in old.iter().enumerate().rev() {
+        for (j, new_line) in new.iter().enumerate().rev() {
+            dp[i * width + j] = if old_line == new_line {
+                dp[(i + 1) * width + j + 1] + 1
+            } else {
+                dp[(i + 1) * width + j].max(dp[i * width + j + 1])
+            };
+        }
+    }
+
+    let mut ops = Vec::with_capacity(old.len() + new.len());
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < old.len() && j < new.len() {
+        if old[i] == new[j] {
+            ops.push(DiffOp::Equal(old[i]));
+            i += 1;
+            j += 1;
+        } else if dp[(i + 1) * width + j] >= dp[i * width + j + 1] {
+            ops.push(DiffOp::Delete(old[i]));
+            i += 1;
+        } else {
+            ops.push(DiffOp::Insert(new[j]));
+            j += 1;
+        }
+    }
+    ops.extend(old[i..].iter().copied().map(DiffOp::Delete));
+    ops.extend(new[j..].iter().copied().map(DiffOp::Insert));
+    ops
 }
