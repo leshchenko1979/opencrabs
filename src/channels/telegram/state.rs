@@ -27,6 +27,20 @@ type IngestLanes = HashMap<(i64, Option<i32>), std::collections::BTreeSet<i32>>;
 /// #59: bound on rescued dead-host records (FIFO eviction).
 const STALE_HOST_CAP: usize = 32;
 
+/// #1292: how many rich-media correction turns one user exchange may buy
+/// BEFORE the reply is delivered degraded instead.
+///
+/// #1291's one-shot latch made a permanently un-sendable reply silent. The
+/// owner wants "several retries" and then a DELIVERED degraded reply, never
+/// silence; three is the owner-approved number the coin design table carries.
+/// The issue states only that the bound must stay FINITE and stay per user
+/// message — it names no value — so the count lives here and nowhere else.
+///
+/// The bound is per exchange, not per refusal: it is re-armed by
+/// [`TelegramState::clear_image_reentry`] when the user sends their next
+/// message, so a later turn is never starved by an earlier one.
+pub(crate) const TELEGRAM_MEDIA_CORRECTION_BUDGET: u32 = 3;
+
 #[derive(Clone)]
 pub(crate) struct MergedHost {
     pub message_id: MessageId,
@@ -342,6 +356,21 @@ pub struct TelegramState {
     /// bound covers one user exchange (the turn plus any resumed turns it
     /// spawns) and a genuine failure in a later turn still heals.
     image_reentry_spent: std::sync::Mutex<std::collections::HashSet<Uuid>>,
+    /// #1292: how many rich-media correction turns this session has already
+    /// spent in the current user exchange.
+    ///
+    /// #1291 bounded the refusal loop with a one-shot latch, which turned a
+    /// permanently un-sendable reply into COMPLETE SILENCE: the first refusal
+    /// bought one correction, the correction's own refusal found the latch
+    /// spent, and the reader got nothing at all. A refusal now buys up to
+    /// [`TELEGRAM_MEDIA_CORRECTION_BUDGET`] corrections, and once those are
+    /// gone the reply is DELIVERED DEGRADED (refused media replaced by an
+    /// honest note) rather than withheld into silence.
+    ///
+    /// Cleared by the same [`Self::clear_image_reentry`] re-arm the user's
+    /// next message drives, so the budget is per exchange exactly as the
+    /// #286 image latch is — a later turn is never starved by an earlier one.
+    media_corrections_spent: std::sync::Mutex<HashMap<Uuid, u32>>,
     /// #61: sessions with a LIVE flow roll on screen — the in-flight
     /// `StreamingState` plus the chat coordinates its block renders in.
     /// The push-echo path consults this to decide that a session notify
@@ -547,6 +576,7 @@ impl TelegramState {
             pending_reactions: std::sync::Mutex::new(HashMap::new()),
             active_turns: std::sync::Mutex::new(std::collections::HashSet::new()),
             image_reentry_spent: std::sync::Mutex::new(std::collections::HashSet::new()),
+            media_corrections_spent: std::sync::Mutex::new(HashMap::new()),
             live_flows: std::sync::Mutex::new(HashMap::new()),
             notify_fold_dedup: std::sync::Mutex::new(HashMap::new()),
             chat_newest_msg_id: std::sync::Mutex::new(HashMap::new()),
@@ -2053,6 +2083,53 @@ impl TelegramState {
             Err(e) => tracing::error!(
                 "Telegram: could not re-arm the image re-entry latch for session {session_id}: {e}"
             ),
+        }
+        // #1292: the media correction budget re-arms on the same event — a new
+        // exchange starts with a full budget, never inheriting the previous
+        // turn's spend.
+        match self.media_corrections_spent.lock() {
+            Ok(mut map) => {
+                map.remove(&session_id);
+            }
+            Err(e) => tracing::error!(
+                "Telegram: could not re-arm the media correction budget for session {session_id}: {e}"
+            ),
+        }
+    }
+
+    /// #1292: spend ONE rich-media correction turn for `session_id`, up to
+    /// [`TELEGRAM_MEDIA_CORRECTION_BUDGET`] per user exchange.
+    ///
+    /// Returns `true` while the budget has room (a correction is queued), and
+    /// `false` the first time it is exhausted — which is the signal the caller
+    /// must DEGRADE the reply to (deliver it with the refused media removed
+    /// and an honest note) rather than withholding it into silence.
+    ///
+    /// Distinct from [`Self::try_spend_image_reentry`] on purpose: that latch
+    /// is the post-delivery media re-entry bound (#286) and is shared with the
+    /// image/file/video/sacrifice legs, which keep their one-correction
+    /// contract. This is the #1292 refusal budget alone.
+    ///
+    /// NOTE: counting starts at 1 so a budget of N allows exactly N corrections.
+    pub(crate) fn try_spend_media_correction(&self, session_id: Uuid) -> bool {
+        match self.media_corrections_spent.lock() {
+            Ok(mut map) => {
+                let spent = map.entry(session_id).or_insert(0);
+                if *spent >= TELEGRAM_MEDIA_CORRECTION_BUDGET {
+                    return false;
+                }
+                *spent += 1;
+                true
+            }
+            Err(e) => {
+                // Poisoned: refusing the correction is the safe answer — it
+                // degrades the reply instead of risking an unbounded chain of
+                // synthetic turns.
+                tracing::error!(
+                    "Telegram: media correction budget unreadable for session {session_id}: {e}"
+                );
+                false
+            }
         }
     }
 

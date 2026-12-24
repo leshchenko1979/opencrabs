@@ -866,39 +866,37 @@ fn the_correction_nudge_blames_the_channel_and_keeps_the_svg_link() {
     );
 }
 
-/// The EXHAUSTED recovery (#1291 acceptance): the correction turn's OWN
-/// delivery can be refused too. With the latch already spent, the second
-/// refusal must still send NOTHING and make exactly ONE request — the latch
-/// bounds the chain of synthetic turns, it does NOT re-open the fallback
-/// ladders.
+/// #1292: the retry budget is SPENT after [`TELEGRAM_MEDIA_CORRECTION_BUDGET`]
+/// refusals in one exchange — and the last refusal no longer withholds into
+/// silence: it answers [`WithholdOutcome::BudgetExhausted`], which is the
+/// signal the delivery arms use to send the reply DEGRADED.
 ///
-/// The script's third answer is (200): a retry, a sacrifice or an HTML fallback
-/// on EITHER refusal would find a working server and land, so `captured.len()`
-/// and `extra.is_empty()` measure the hold rather than a transport error.
+/// The scripted server answers (400) to every leg: a retry, a sacrifice or an
+/// HTML fallback inside the api call would find the same refusal, and
+/// `captured.len()` measures the hold rather than a transport error.
 #[tokio::test]
-async fn an_exhausted_correction_latch_still_sends_nothing() {
+async fn a_withheld_refusal_queues_corrections_until_the_budget_is_spent() {
     use crate::channels::telegram::TelegramState;
+    use crate::channels::telegram::delivery::WithholdOutcome;
     use crate::channels::telegram::delivery::withhold_refused_rich_reply;
+    use crate::channels::telegram::state::TELEGRAM_MEDIA_CORRECTION_BUDGET;
     use std::sync::Arc;
 
     let state = Arc::new(TelegramState::new());
     let sid = uuid::Uuid::new_v4();
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let port = listener.local_addr().unwrap().port();
+    let legs = TELEGRAM_MEDIA_CORRECTION_BUDGET as usize + 1;
     let server = tokio::spawn(serve_script_then_watch(
         listener,
-        vec![
-            (400, "Bad Request: RICH_MESSAGE_PHOTO_INVALID"),
-            (400, "Bad Request: RICH_MESSAGE_PHOTO_INVALID"),
-            (200, ""),
-        ],
+        vec![(400, "Bad Request: RICH_MESSAGE_PHOTO_INVALID"); legs],
         Duration::from_millis(700),
     ));
 
     let media = vec![photo("diag0")];
-    let mut corrections = 0;
-    // The turn, then its own correction turn: two refusals inside one exchange.
-    for attempt in 0..2 {
+    let mut queued_outcomes = 0;
+    let mut exhausted = 0;
+    for _ in 0..legs {
         let outcome = send_rich_with_media_target_id(
             &format!("http://127.0.0.1:{port}"),
             "TOKEN",
@@ -914,9 +912,10 @@ async fn an_exhausted_correction_latch_still_sends_nothing() {
         .await;
         let err = outcome.expect_err("every refusal in this exchange must withhold");
         let detail = withheld_refusal_detail(&err)
-            .unwrap_or_else(|| panic!("attempt {attempt} must be a TYPED withheld refusal"));
-        if withhold_refused_rich_reply(&state, sid, &detail) {
-            corrections += 1;
+            .unwrap_or_else(|| panic!("each leg must be a TYPED withheld refusal"));
+        match withhold_refused_rich_reply(&state, sid, &detail) {
+            WithholdOutcome::CorrectionQueued => queued_outcomes += 1,
+            WithholdOutcome::BudgetExhausted => exhausted += 1,
         }
     }
 
@@ -926,59 +925,69 @@ async fn an_exhausted_correction_latch_still_sends_nothing() {
         .expect("server task");
     assert_eq!(
         captured.len(),
-        2,
+        legs,
         "one request per refusal — no retry, no sacrifice, no HTML fallback"
     );
     assert!(
         extra.is_empty(),
-        "an exhausted latch must not open a fallback leg either: {} late request(s)",
+        "an exhausted budget must not open a fallback leg inside the api call: {} late request(s)",
         extra.len()
     );
     assert_eq!(
-        corrections, 1,
-        "the latch buys ONE correction per exchange, however many refusals repeat"
+        queued_outcomes, TELEGRAM_MEDIA_CORRECTION_BUDGET as usize,
+        "the budget buys MORE THAN ONE correction per exchange (#1292)"
+    );
+    assert_eq!(
+        exhausted, 1,
+        "and the first refusal past the budget is the one that must DEGRADE"
     );
     assert_eq!(
         state.drain_queued_items(sid).len(),
-        1,
-        "and exactly one correction is queued"
+        TELEGRAM_MEDIA_CORRECTION_BUDGET as usize,
+        "exactly the budget's worth of corrections was queued"
     );
 }
 
-// ── the correction latch: one correction per exchange, then notice-only ────
+// ── the correction budget: N corrections per exchange, then DEGRADE ────────
 
 mod correction_latch {
     use crate::channels::telegram::TelegramState;
-    use crate::channels::telegram::delivery::withhold_refused_rich_reply;
-    use crate::channels::telegram::state::QueuedOrigin;
+    use crate::channels::telegram::delivery::{WithholdOutcome, withhold_refused_rich_reply};
+    use crate::channels::telegram::state::{QueuedOrigin, TELEGRAM_MEDIA_CORRECTION_BUDGET};
     use std::sync::Arc;
     use uuid::Uuid;
 
-    /// The bound: one withheld refusal buys ONE correction turn, and a second
-    /// withheld refusal inside the same exchange queues nothing. The correction
-    /// turn delivers through this same path, so an unlatched re-entry would
-    /// re-arm on its own refusal and chain synthetic turns forever.
+    /// #1292: the bound is the budget — the first
+    /// [`TELEGRAM_MEDIA_CORRECTION_BUDGET`] withheld refusals in one exchange
+    /// each buy a correction turn, and the next one answers
+    /// `BudgetExhausted` (the caller DEGRADES instead of withholding into
+    /// silence). The correction turn delivers through this same path, so an
+    /// unbounded budget would chain synthetic turns forever.
     #[test]
-    fn a_withheld_refusal_queues_one_correction_and_then_goes_quiet() {
+    fn a_withheld_refusal_queues_the_budget_then_answers_degrade() {
         let state = Arc::new(TelegramState::new());
         let sid = Uuid::new_v4();
 
-        assert!(
-            withhold_refused_rich_reply(&state, sid, "Telegram refused the rich message: x"),
-            "the first withheld refusal must buy one correction turn"
-        );
+        for attempt in 0..TELEGRAM_MEDIA_CORRECTION_BUDGET {
+            assert_eq!(
+                withhold_refused_rich_reply(&state, sid, "Telegram refused the rich message: x"),
+                WithholdOutcome::CorrectionQueued,
+                "refusal {attempt} is still inside the budget and must queue a correction"
+            );
+        }
         for _ in 0..3 {
-            assert!(
-                !withhold_refused_rich_reply(&state, sid, "Telegram refused the rich message: x"),
-                "a second withheld refusal in the same exchange must be notice-only"
+            assert_eq!(
+                withhold_refused_rich_reply(&state, sid, "Telegram refused the rich message: x"),
+                WithholdOutcome::BudgetExhausted,
+                "past the budget every refusal must signal DEGRADE, never silence"
             );
         }
 
         let queued = state.drain_queued_items(sid);
         assert_eq!(
             queued.len(),
-            1,
-            "exactly ONE correction may be queued, however often the refusal repeats"
+            TELEGRAM_MEDIA_CORRECTION_BUDGET as usize,
+            "exactly the budget's worth of corrections may be queued"
         );
         assert_eq!(
             queued[0].origin,
@@ -1003,7 +1012,10 @@ mod correction_latch {
     fn the_queued_correction_does_not_announce_the_refusal_in_the_chat() {
         let state = Arc::new(TelegramState::new());
         let sid = Uuid::new_v4();
-        assert!(withhold_refused_rich_reply(&state, sid, "detail"));
+        assert_eq!(
+            withhold_refused_rich_reply(&state, sid, "detail"),
+            WithholdOutcome::CorrectionQueued
+        );
 
         let queued = state.drain_queued_items(sid);
         let label = &queued[0].msg.display_text;
@@ -1022,20 +1034,230 @@ mod correction_latch {
         );
     }
 
-    /// The latch re-arms on the user's next message (handler.rs), so a later
+    /// The budget re-arms on the user's next message (handler.rs), so a later
     /// exchange is never starved by an earlier refusal.
     #[test]
-    fn the_users_next_message_re_arms_the_correction_latch() {
+    fn the_users_next_message_re_arms_the_correction_budget() {
         let state = Arc::new(TelegramState::new());
         let sid = Uuid::new_v4();
 
-        assert!(withhold_refused_rich_reply(&state, sid, "detail"));
-        assert!(!withhold_refused_rich_reply(&state, sid, "detail"));
+        for _ in 0..TELEGRAM_MEDIA_CORRECTION_BUDGET {
+            assert_eq!(
+                withhold_refused_rich_reply(&state, sid, "detail"),
+                WithholdOutcome::CorrectionQueued
+            );
+        }
+        assert_eq!(
+            withhold_refused_rich_reply(&state, sid, "detail"),
+            WithholdOutcome::BudgetExhausted
+        );
 
         state.clear_image_reentry(sid);
-        assert!(
+        assert_eq!(
             withhold_refused_rich_reply(&state, sid, "detail"),
+            WithholdOutcome::CorrectionQueued,
             "a fresh exchange must be able to buy its own correction"
+        );
+    }
+
+    /// #1292: the budget is PER EXCHANGE — one session spending its budget
+    /// must not starve another.
+    #[test]
+    fn the_budget_is_scoped_per_session() {
+        let state = Arc::new(TelegramState::new());
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+
+        for _ in 0..TELEGRAM_MEDIA_CORRECTION_BUDGET {
+            assert_eq!(
+                withhold_refused_rich_reply(&state, a, "detail"),
+                WithholdOutcome::CorrectionQueued
+            );
+        }
+        assert_eq!(
+            withhold_refused_rich_reply(&state, a, "detail"),
+            WithholdOutcome::BudgetExhausted
+        );
+        assert_eq!(
+            withhold_refused_rich_reply(&state, b, "detail"),
+            WithholdOutcome::CorrectionQueued,
+            "another session's exchange keeps its own budget"
+        );
+    }
+}
+
+// ── #1292: the DEGRADED body that replaces the exhausted silence ───────────
+
+mod degraded_body {
+    use crate::channels::telegram::rich::mermaid::svg_link_md;
+    use crate::channels::telegram::rich::mermaid::{
+        MediaEntry, MediaKind, degrade_media_refs, degraded_media_note,
+    };
+
+    fn photo(id: &str) -> MediaEntry {
+        MediaEntry {
+            id: id.to_string(),
+            url: None,
+            bytes: None,
+            kind: MediaKind::Photo,
+            name: None,
+        }
+    }
+
+    fn document(id: &str, name: &str) -> MediaEntry {
+        MediaEntry {
+            id: id.to_string(),
+            url: None,
+            bytes: None,
+            kind: MediaKind::Document,
+            name: Some(name.to_string()),
+        }
+    }
+
+    /// The note names the media FAMILY the reader lost and the part name when
+    /// there is one — a note that said only "attachment" would be the same
+    /// silence in prose form.
+    #[test]
+    fn the_note_names_the_family_and_the_part() {
+        let doc = document("doc0", "q3-report.pdf");
+        assert_eq!(
+            degraded_media_note(Some(&doc), "doc0"),
+            "⚠️ File not attached — the channel could not deliver it: q3-report.pdf"
+        );
+        let clip = MediaEntry {
+            id: "vid0".to_string(),
+            url: None,
+            bytes: None,
+            kind: MediaKind::Video,
+            name: None,
+        };
+        assert_eq!(
+            degraded_media_note(Some(&clip), "vid0"),
+            "⚠️ Video not attached — the channel could not deliver it: vid0"
+        );
+        // A mermaid render's own id means nothing to a reader, and the SVG
+        // hatch link beside it survives, so the note names the DIAGRAM.
+        let diag = photo("diag0");
+        assert_eq!(
+            degraded_media_note(Some(&diag), "diag0"),
+            "⚠️ Diagram not attached — the channel could not deliver it: the rendered diagram"
+        );
+        // A reference with no entry in the array still degrades — leaving it
+        // behind would be the very reference the array cannot answer.
+        assert_eq!(
+            degraded_media_note(None, "img7"),
+            "⚠️ Attachment not attached — the channel could not deliver it: img7"
+        );
+    }
+
+    /// The degraded body carries NO managed reference at all (that is what makes
+    /// it deliverable with an empty media array) and keeps the prose intact.
+    #[test]
+    fn every_managed_reference_is_replaced_but_the_prose_survives() {
+        let media = vec![photo("diag0"), document("doc0", "q3-report.pdf")];
+        let body = "Here is the flow:\n\n\
+                    ![flow](tg://photo?id=diag0)\n\n\
+                    The steps are sequenced by the queue.\n\n\
+                    See ![report](tg://document?id=doc0)\n";
+        let degraded = degrade_media_refs(body, &media);
+
+        for prefix in [
+            "tg://photo",
+            "tg://document",
+            "tg://video",
+            "tg://audio",
+            "attach://",
+        ] {
+            assert!(
+                !degraded.contains(prefix),
+                "no managed reference may survive the degrade ({prefix}): {degraded}"
+            );
+        }
+        assert!(
+            degraded.contains("Here is the flow:"),
+            "the prose must survive byte-intact: {degraded}"
+        );
+        assert!(
+            degraded.contains("The steps are sequenced by the queue."),
+            "a table or paragraph between the attachments must survive: {degraded}"
+        );
+        assert!(
+            degraded.contains("⚠️ Diagram not attached"),
+            "the diagram's note must take the embed's place: {degraded}"
+        );
+        assert!(
+            degraded
+                .contains("⚠️ File not attached — the channel could not deliver it: q3-report.pdf"),
+            "the document's note must name the part: {degraded}"
+        );
+        // The `![alt](…)` scaffolding must not be left dangling around a note.
+        assert!(
+            !degraded.contains("![flow]") && !degraded.contains("![report]"),
+            "the whole embed span is replaced, not half of it: {degraded}"
+        );
+    }
+
+    /// The OWNER-visible promise of #1292: the reply the reader receives keeps
+    /// every working `mermaid.ink/svg/…` link. It is a plain markdown LINK, not
+    /// an embed, so the degrade must leave it byte-intact.
+    #[test]
+    fn the_working_svg_link_survives_the_degrade() {
+        let style =
+            crate::channels::telegram::rich::mermaid::MermaidStyle::from_values("auto", "auto");
+        let source = "graph TD\n  A[one] --> B[two]";
+        let link = svg_link_md(&style, source);
+        assert!(
+            link.contains("https://mermaid.ink/svg/"),
+            "the fixture must carry the real hatch link: {link}"
+        );
+        let body = format!("![diagram](tg://photo?id=diag0){link}after the diagram");
+        let degraded = degrade_media_refs(&body, &[photo("diag0")]);
+
+        assert!(
+            degraded.contains("https://mermaid.ink/svg/"),
+            "the working SVG link must survive the degrade: {degraded}"
+        );
+        assert!(
+            degraded.contains("after the diagram"),
+            "and the prose after it: {degraded}"
+        );
+        assert!(
+            !degraded.contains("tg://photo"),
+            "while the refused embed goes: {degraded}"
+        );
+    }
+
+    /// A bare `attach://<id>` reference (the bytes path's form) is degraded too,
+    /// and re-running the rewrite is a no-op — the note it wrote carries no
+    /// prefix the scan would match again.
+    #[test]
+    fn the_bytes_path_reference_degrades_and_the_rewrite_is_idempotent() {
+        let media = vec![photo("img0")];
+        let body = "Attached: ![pic](attach://img0) done.";
+        let once = degrade_media_refs(body, &media);
+        assert!(
+            !once.contains("attach://"),
+            "the attach:// reference must be replaced: {once}"
+        );
+        assert!(
+            once.contains("⚠️ Image not attached — the channel could not deliver it: img0"),
+            "with the honest note in its place: {once}"
+        );
+        assert_eq!(
+            degrade_media_refs(&once, &media),
+            once,
+            "a second pass must be a no-op, or a retried degrade would nest notes"
+        );
+    }
+
+    /// Text with no managed reference is returned unchanged — the degrade is not
+    /// a rewriter of ordinary replies.
+    #[test]
+    fn an_ordinary_reply_is_untouched() {
+        let body = "Plain answer, a [link](https://example.com) and a `tg://` mention in code.";
+        assert_eq!(
+            degrade_media_refs(body, &[]),
+            body,
+            "nothing managed means nothing rewritten"
         );
     }
 }

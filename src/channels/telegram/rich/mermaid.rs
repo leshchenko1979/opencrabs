@@ -1487,6 +1487,159 @@ const ORPHAN_MEDIA_SCHEMES: [(&str, &str); 5] = [
     ("attach://", "attach:"),
 ];
 
+/// #1292: the markdown EMBED that names media entry `id`, as the rich plane
+/// writes it: `![alt](tg://<scheme>?id=<id>)` optionally with a `"title"`.
+///
+/// The degraded rewrite only ever replaces an ENTIRE embed span, so the
+/// reader gets the honest note in the attachment's place instead of a
+/// half-eaten `![alt](...)` left dangling beside it.
+pub(crate) fn degraded_media_note(entry: Option<&MediaEntry>, id: &str) -> String {
+    let noun = match entry.map(|e| e.kind) {
+        Some(MediaKind::Video) => "Video",
+        Some(MediaKind::Document) => "File",
+        Some(MediaKind::Photo) if id.starts_with("diag") => "Diagram",
+        Some(MediaKind::Photo) => "Image",
+        None => "Attachment",
+    };
+    let name = match entry.and_then(|e| e.name.as_deref()) {
+        Some(name) => name.to_string(),
+        // A mermaid render's own id (`diag0`) means nothing to a reader, and
+        // the SVG hatch link the body carries right after it stays intact —
+        // naming the id would point at an attachment that is not there.
+        None if id.starts_with("diag") => "the rendered diagram".to_string(),
+        None => id.to_string(),
+    };
+    format!("⚠️ {noun} not attached — the channel could not deliver it: {name}")
+}
+
+/// #1292: rewrite every managed media reference in `text` into the honest
+/// note that takes its place, returning the body to DELIVER DEGRADED with NO
+/// media array at all.
+///
+/// This is what the sender does once the #1292 correction budget is spent: the
+/// reader gets the reply the model wrote — its prose, its tables, and the
+/// working `mermaid.ink` SVG link — with each refused attachment replaced by a
+/// note naming what is missing. Never silence, and never a reference the array
+/// cannot answer (which is exactly what the channel refused in the first
+/// place).
+///
+/// Every form the writer emits is covered: the markdown EMBEDS a picture or
+/// clip rides as (`![…](tg://photo?id=img0)`), the plain markdown LINK a
+/// document rides as (`[report.pdf](tg://document?id=doc0)`), and the bare
+/// `attach://<id>` form. A reference naming an entry in `media` is replaced by
+/// that entry's note (kind + part name); a reference whose id is NOT in `media`
+/// is replaced by a generic attachment note — at degradation time no managed
+/// reference may survive, because the degraded send carries no array to resolve
+/// it against.
+///
+/// The scan is a plain byte walk on ASCII markers, so it is safe on any UTF-8
+/// body and never re-enters an earlier replacement's text.
+pub(crate) fn degrade_media_refs(text: &str, media: &[MediaEntry]) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    while i < text.len() {
+        let rest = &text[i..];
+        // Three entry points: a markdown EMBED `![…](…)`, a plain markdown
+        // LINK `[…](…)` (the form a document's rich body carries:
+        // `[report.pdf](tg://document?id=doc0)`), and a bare `attach://<id>`
+        // reference.
+        if rest.starts_with("![")
+            && let Some(end) = markdown_embed_end(rest)
+        {
+            let span = &rest[..end];
+            if let Some(id) = managed_media_id(span) {
+                let entry = media.iter().find(|m| m.id == id);
+                out.push_str(&degraded_media_note(entry, id));
+                i += end;
+                continue;
+            }
+        }
+        if rest.starts_with('[')
+            && let Some(end) = markdown_link_end(rest)
+        {
+            let span = &rest[..end];
+            if let Some(id) = managed_media_id(span) {
+                let entry = media.iter().find(|m| m.id == id);
+                out.push_str(&degraded_media_note(entry, id));
+                i += end;
+                continue;
+            }
+        }
+        if let Some(prefix) = ORPHAN_MEDIA_SCHEMES
+            .iter()
+            .map(|(prefix, _)| *prefix)
+            .find(|prefix| rest.starts_with(*prefix))
+        {
+            let after = &rest[prefix.len()..];
+            let id_len = after
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+                .count();
+            if id_len > 0 {
+                let id = &after[..id_len];
+                let entry = media.iter().find(|m| m.id == id);
+                out.push_str(&degraded_media_note(entry, id));
+                i += prefix.len() + id_len;
+                continue;
+            }
+        }
+        let ch = rest.chars().next().expect("i lies on a char boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// End offset of the markdown embed starting at `rest[0]` (which starts with
+/// `![`), or `None` when `rest` does not open one.
+fn markdown_embed_end(rest: &str) -> Option<usize> {
+    // Strip only the `!`: what remains is the `[label](target)` link form, so
+    // the two scanners share one implementation.
+    let after_bang = rest.strip_prefix('!')?;
+    markdown_link_end(after_bang).map(|end| end + 1)
+}
+
+/// End offset of the markdown LINK starting at `rest[0]` (which starts with
+/// `[`), or `None` when `rest` does not open one.
+///
+/// The plain `[label](target)` form is where a DOCUMENT's reference lives in a
+/// rich body — `[report.pdf](tg://document?id=doc0)` — while a picture or clip
+/// rides as an embed. Degrading only the `![…](…)` embeds would leave the
+/// document link behind, and a link whose target the array cannot answer is
+/// still the whole-message 400 the degrade exists to get past (with a note
+/// spliced into the URL, which is worse).
+fn markdown_link_end(rest: &str) -> Option<usize> {
+    let after_bracket = rest.strip_prefix('[')?;
+    let close_alt = after_bracket.find(']')?;
+    let after_alt = &after_bracket[close_alt + 1..];
+    let after_paren = after_alt.strip_prefix('(')?;
+    // A target is a single token: the URL, optionally followed by a `"title"`,
+    // and never contains a `)`.
+    let close_paren = after_paren.find(')')?;
+    // Everything consumed up to `]`: `[` + label + `]` + `(`.
+    let head = rest.len() - after_paren.len();
+    Some(head + close_paren + 1)
+}
+
+/// The media id an embed or link span names, when it is a MANAGED reference —
+/// one of the `tg://…?id=` / `attach://` forms the rich plane writes.
+fn managed_media_id(span: &str) -> Option<&str> {
+    let url_start = span.find("](")? + 2;
+    let url = &span[url_start..];
+    for (prefix, _) in ORPHAN_MEDIA_SCHEMES {
+        if let Some(after) = url.strip_prefix(prefix) {
+            let id_len = after
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+                .count();
+            if id_len > 0 {
+                return Some(&after[..id_len]);
+            }
+        }
+    }
+    None
+}
+
 /// Rewrite a media reference in an already-resolved rich body whose id has no
 /// matching [`MediaEntry`] into its non-triggering form (probe-verified 200,
 /// 2026-09-11) — see [`ORPHAN_MEDIA_SCHEMES`] for the five forms covered. Telegram
