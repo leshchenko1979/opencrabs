@@ -259,6 +259,56 @@ fn queued_preview_truncates_multibyte_on_char_boundary() {
     );
 }
 
+/// #1301: a cross-profile push carries the sender's display NAME on the ctx
+/// line and a profile-scoped ADDRESS on line 1. The card renders the name and
+/// NEVER the address — in both the rich HTML wire and the classic fallback.
+#[tokio::test]
+async fn cross_profile_notify_card_renders_the_name_and_never_the_address() {
+    let state = TelegramState::new();
+    let bot = teloxide::Bot::new("42:TEST");
+    let remote = Uuid::parse_str("6c1c9cb9-8243-4def-abe5-d926d0ca8bed").unwrap();
+    let ctx = format!(
+        "[session-notify from=oc://profile/ops/session/{remote}]\n\
+         [session-notify-ctx reply=sender name=Ops Lane]\n\
+         [session-notify-reply: answer via session_notify to the from= address — not in your channel]\n\
+         \nbody line"
+    );
+    let (header, body) = split_bg_echo_parts(&ctx);
+    let header = header.expect("header parses");
+    let label = notify_label(&state, &bot, &header, -100_999).await;
+    assert_eq!(label, "Ops Lane", "the name is the display label");
+    let (wire, classic) = build_notify_receipt_card(&label, &body).await;
+    let BubbleWire::Html(rich) = &wire else {
+        panic!("notify card rides the HTML rich wire (#85)");
+    };
+    assert!(rich.contains("Ops Lane"), "{rich}");
+    assert!(
+        !rich.contains("oc://"),
+        "the address never reaches the chat: {rich}"
+    );
+    assert!(classic.contains("Ops Lane"), "{classic}");
+    assert!(
+        !classic.contains("oc://"),
+        "the address never reaches the chat: {classic}"
+    );
+}
+
+/// A legacy push (bare uuid, no name) still renders the `sender_label`
+/// lookup result — the DM arm labels the bot itself, never the reader.
+#[tokio::test]
+async fn legacy_uuid_notify_card_renders_the_sender_label_lookup() {
+    let state = TelegramState::new();
+    state.set_bot_username("test_bot".to_owned()).await;
+    let sender = Uuid::parse_str("11111111-2222-3333-4444-555555555555").unwrap();
+    state.register_session_chat(sender, 12345, None).await;
+    let bot = teloxide::Bot::new("42:TEST");
+    let ctx = format!("[session-notify from={sender}]\n\nbody line");
+    let (header, _body) = split_bg_echo_parts(&ctx);
+    let header = header.expect("header parses");
+    let label = notify_label(&state, &bot, &header, -100_999).await;
+    assert_eq!(label, "test_bot");
+}
+
 /// Guards the roll's empty case: no body to preview must degrade to an empty
 /// string, never a panic or a dangling envelope header.
 #[test]
