@@ -470,7 +470,7 @@ jobs:
         timeout-minutes: 30
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold -C target-cpu=x86-64-v3"
           # mold + Forge's DEFAULT whole-program LTO is the ONE known-broken
           # cell (duplicate strong symbols). LTO off, mold stays the linker.
           FORGE_LTO: "0"
@@ -545,7 +545,7 @@ jobs:
         timeout-minutes: 45
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold -C target-cpu=x86-64-v3"
           FORGE_LTO: "0"
           # Same loud-fallback contract as the build step: a test binary
           # compiled by LLVM is not a Forge verdict either.
@@ -584,7 +584,7 @@ jobs:
         timeout-minutes: 10
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold -C target-cpu=x86-64-v3"
           FORGE_LTO: "0"
           # Doc tests count for --no-llvm-fallback too (docs/cli.md): a doctest
           # whose rustdocflags select another backend fails loudly rather than
@@ -658,6 +658,7 @@ jobs:
             echo "forge_lto=${FORGE_LTO:-unset} (0 = forge whole-program LTO OFF; [profile.ci] still declares lto=thin)"
             echo "codegen_units=16"
             echo "linker=clang -fuse-ld=mold"
+            echo "target_cpu=x86-64-v3 (AVX2 required at load; pre-Haswell hosts must build from source, #1302)"
             rustc -vV | grep -E '^(host|release):'
           } > build-flags.txt
 
@@ -1778,7 +1779,7 @@ jobs:
         timeout-minutes: 40
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold -C target-cpu=x86-64-v3"
           # Moved out of the run block on purpose -- see NO `${{ }}` above.
           # NOT set here: it comes from the `Resolve shipped feature set` step
           # via $GITHUB_ENV, which is the whole point of that step. A step-level
@@ -2201,7 +2202,7 @@ jobs:
         timeout-minutes: 15
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold -C target-cpu=x86-64-v3"
           # $GITHUB_ENV from the resolve step (one resolution per job).
           CARGO_PROFILE_CI_STRIP: "false"
           CARGO_BUILD_JOBS: "3"
