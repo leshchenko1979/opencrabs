@@ -349,11 +349,17 @@ pub(crate) async fn resume_child(
     // was built from this very call. Resolve has already run either way, which is
     // the ordering that matters.
     let notes = brain::child_prompt(manager.get_read_only(agent_id).unwrap_or(false), true, "");
-    let full_prompt = brain::stack_child_prompt(&notes, prompt);
+    // #1299: a resumed child needs its ids just as much as a fresh one — the
+    // original spawn's identity block was consumed by the first run's context.
+    // The lane comes off the child's own record and may be ABSENT for an
+    // orphan whose parent edge is gone: `None` omits the lane line rather than
+    // printing an empty uuid the model could copy into a trailer.
+    let parent_of_child = manager.get_parent_session_id(agent_id);
+    let full_prompt =
+        brain::stack_child_prompt(&notes, session_id, parent_of_child, agent_id, prompt);
 
     // Delivery identity (#1197): on natural completion the parent must be woken
     // even though nobody registered a waiter for this resume.
-    let parent_of_child = manager.get_parent_session_id(agent_id);
     let child_label = manager.get_label(agent_id);
 
     // Everything the runtime needs, and nothing it must not know about: the

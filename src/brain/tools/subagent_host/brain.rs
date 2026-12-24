@@ -1,6 +1,7 @@
 use crate::brain::prompt_builder::{BrainLoader, RuntimeInfo};
 use crate::brain::tools::error::collapse_home;
 use std::path::Path;
+use uuid::Uuid;
 
 pub const READ_ONLY_CAPABILITY_NOTE: &str = "[Capability note: This sub-agent runs with a read-restricted tool registry (#1173) — file reads, search, and web research only. Tools for shell execution, file writes, and further sub-agents are absent.]\n\n";
 
@@ -47,8 +48,50 @@ pub fn child_prompt(read_only: bool, include_brain: bool, prompt: &str) -> Strin
     format!("{}{}", prefix, prompt)
 }
 
-/// Stack a child's notes, the headless preamble and the answer channel onto
-/// its task — the ONE ordering, in one place.
+/// Who a child IS, as ids — the block appended right after the answer channel
+/// (#1299).
+///
+/// A child was never told its own session uuid, so when asked for one it padded
+/// the only id it had ever seen — the 8-char agent id — into a 36-char
+/// v4-shaped uuid and stamped a phantom `Session-Id` trailer.
+///
+/// The commit-actor line is LEARNED THE HARD WAY: `oc-commit` gate 2c exits rc 6
+/// (`child-actor-refused`) when the actor is a child session, and the refusal
+/// names `OC_ACTOR=<lane-uuid>` as the remedy. So the LANE (parent session) is
+/// the commit actor, NEVER the child's own uuid. The child's own uuid is still
+/// named, but for what it actually is: the routing id / `$OPENCRABS_SESSION_ID`.
+///
+/// `parent` is `Option`: an orphan whose parent edge the record no longer
+/// carries omits the lane line rather than printing an empty uuid the model
+/// would copy into a trailer.
+///
+/// One owner for this prose: `stack_child_prompt` calls it, so spawn and resume
+/// share ONE ordering and ONE rendering — never a second hand-rolled format.
+pub fn child_identity_block(
+    child_session_id: Uuid,
+    parent: Option<Uuid>,
+    agent_id: &str,
+) -> String {
+    let mut block = format!(
+        "\n\n## Your identity\n\n\
+- Your own session id: `{child_session_id}` — the daemon routes on it, the `sessions`/`messages` \
+rows are keyed by it, and `$OPENCRABS_SESSION_ID` inside bash equals it. It is NOT your commit actor.\n"
+    );
+    if let Some(lane) = parent {
+        block.push_str(&format!(
+            "- Your commit actor is your PARENT LANE: `{lane}` — pass it as `OC_ACTOR` / put it in the \
+`Session-Id` trailer. Your own session uuid is refused there (oc-commit rc 6).\n"
+        ));
+    }
+    block.push_str(&format!(
+        "- Your agent id is `{agent_id}` (8 chars) — a handle for `tell`/`status`/`cancel`, and it is \
+NOT a session id. Never pad, truncate or \"complete\" it into a uuid.\n"
+    ));
+    block
+}
+
+/// Stack a child's notes, the headless preamble, the answer channel and its
+/// identity onto its task — the ONE ordering, in one place.
 ///
 /// Two sites used to build this concatenation by hand and had already drifted:
 /// `spawn.rs` stacked `notes + preamble + channel + task`, while `resume_run.rs`
@@ -58,18 +101,33 @@ pub fn child_prompt(read_only: bool, include_brain: bool, prompt: &str) -> Strin
 /// neither. (Resume re-asserts only the read-only note, never the lean-context
 /// one — see the call site for why.)
 ///
+/// The identity block sits after the answer channel and before the task: the
+/// channel explains who the child may talk to, the identity says who it is
+/// (#1299), and the task is appended LAST, unmodified.
+///
 /// The task is appended LAST and unmodified, so it stays byte-exact by
 /// construction rather than by subtracting the task's length from the stack:
 /// there is no arithmetic left to get off by one.
-pub fn stack_child_prompt(notes: &str, prompt: &str) -> String {
+pub fn stack_child_prompt(
+    notes: &str,
+    child_session_id: Uuid,
+    parent_session_id: Option<Uuid>,
+    agent_id: &str,
+    prompt: &str,
+) -> String {
     format!(
-        "{}{}{}{}",
+        "{}{}{}{}{}",
         notes,
         crate::cli::tool_setup::HEADLESS_PREAMBLE.trim_start_matches('\n'),
         // #859: the preamble just told this child it cannot ask anyone
         // anything. It can — its parent is one `report_progress` away — and
         // without this line a blocked child guesses instead of parking.
         crate::cli::tool_setup::SUBAGENT_ANSWER_CHANNEL.trim_start_matches('\n'),
+        // #1299: and the ids it was never given — its own session uuid, the
+        // parent LANE that is its commit actor, and what the 8-char agent id
+        // is NOT.
+        child_identity_block(child_session_id, parent_session_id, agent_id)
+            .trim_start_matches('\n'),
         prompt
     )
 }

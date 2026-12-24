@@ -605,7 +605,17 @@ impl Tool for SpawnAgentTool {
         // appends the task verbatim, so the task is byte-exact by
         // construction.
         let notes = brain::child_prompt(effective_read_only, include_brain, "");
-        let full_prompt = brain::stack_child_prompt(&notes, &prompt);
+        // #1299: the child was never told who it is, so it padded its 8-char
+        // agent id into a phantom 36-char session uuid. The parent LANE
+        // (`context.session_id`, this very session) is the child's commit
+        // actor — its own uuid is refused by oc-commit (rc 6).
+        let full_prompt = brain::stack_child_prompt(
+            &notes,
+            child_session_id,
+            Some(context.session_id),
+            agent_id.as_str(),
+            &prompt,
+        );
 
         // #1185: the plan whose delegation this child must RELEASE when it
         // exits, gated exactly like the SET above — a delegation that was never
