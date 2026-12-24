@@ -64,6 +64,94 @@ pub(crate) const CONFIRM_CAP: Duration = Duration::from_secs(10);
 /// line, so a pathological value must not eat the preview budget.
 pub(crate) const SENDER_LABEL_MAX_CHARS: usize = 64;
 
+/// Who owes a reply to a notify (#1301). It rides a frame LINE under the
+/// header, never inside the brackets — the header parser is strict and a
+/// malformed bracket drops the whole echo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum Rsvp {
+    /// Nobody asked (default): the line is omitted entirely.
+    #[default]
+    None,
+    /// Reply to the sender session — refused when the sender is not a real
+    /// session (a `cli:<label>` sender has no mailbox).
+    Sender,
+    /// Reply to the owner (the human operating the target session).
+    Owner,
+}
+
+/// The wire token written into an rsvp parameter, for error messages.
+pub(crate) fn rsvp_token(rsvp: Rsvp) -> &'static str {
+    match rsvp {
+        Rsvp::None => "none",
+        Rsvp::Sender => "sender",
+        Rsvp::Owner => "owner",
+    }
+}
+
+/// Parse the `rsvp` value: `none | sender | owner`, default `none`. Anything
+/// else is refused with the valid vocabulary.
+pub(crate) fn parse_rsvp(raw: Option<&str>) -> std::result::Result<Rsvp, String> {
+    match raw.map(str::trim) {
+        None | Some("") | Some("none") => Ok(Rsvp::None),
+        Some("sender") => Ok(Rsvp::Sender),
+        Some("owner") => Ok(Rsvp::Owner),
+        Some(other) => Err(format!(
+            "rsvp '{other}' is not valid — expected none | sender | owner"
+        )),
+    }
+}
+
+/// Refuse `rsvp=sender` when the sender has no mailbox (#1301): a CLI label
+/// names a process, not a session, so a reply to it cannot be routed.
+pub(crate) fn validate_rsvp(
+    rsvp: Rsvp,
+    sender_is_session: bool,
+) -> std::result::Result<(), String> {
+    if matches!(rsvp, Rsvp::Sender) && !sender_is_session {
+        return Err(
+            "rsvp 'sender' refused: the sender is not a session (a cli:<label> sender \
+             has no mailbox) — use rsvp 'owner' or 'none'"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// The frame LINE for an rsvp, or `None` when nobody asked. It sits on its
+/// own line directly under the `[session-notify from=…]` header.
+pub(crate) fn rsvp_line(rsvp: Rsvp) -> Option<&'static str> {
+    match rsvp {
+        Rsvp::None => None,
+        Rsvp::Sender => Some("rsvp: sender"),
+        Rsvp::Owner => Some("rsvp: owner"),
+    }
+}
+
+/// The full mechanical context text for a push (#1203, #1301): header, the
+/// optional rsvp frame line, then the body. ONE builder so the tool and the
+/// A2A handler cannot drift on the wire shape.
+pub(crate) fn notify_context_text(from: &str, rsvp: Rsvp, message: &str) -> String {
+    match rsvp_line(rsvp) {
+        Some(line) => format!("[session-notify from={from}]\n{line}\n\n{message}"),
+        None => format!("[session-notify from={from}]\n\n{message}"),
+    }
+}
+
+/// Drop a leading `rsvp: sender|owner|none` frame line from a push body (the
+/// echo side), so the reader sees the human text, not the frame. An
+/// unrecognised line passes through untouched.
+pub(crate) fn strip_rsvp_line(body: &str) -> &str {
+    let trimmed = body.trim_start_matches(['\n', '\r']);
+    for token in ["rsvp: sender", "rsvp: owner", "rsvp: none"] {
+        if let Some(rest) = trimmed.strip_prefix(token)
+            && (rest.is_empty() || rest.starts_with(['\n', '\r']))
+        {
+            return rest.trim_start_matches(['\n', '\r']);
+        }
+    }
+    trimmed
+}
+
 /// Validate a caller-supplied sender label (fork #146, one copy for the
 /// A2A handler and the CLI verb): the label rides inside
 /// `[session-notify from=cli:<label>]`, so it may not contain the closing
