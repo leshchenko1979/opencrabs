@@ -64,7 +64,9 @@ impl ChildRunner for AgentService {
                 // the recorded grant instead of on the main registry, where a
                 // `read_only` child would come back writable.
                 crate::brain::agent::PendingOrigin::SubAgent,
-                None,
+                // #1305: a child's turn prompt is harness-delivered, never the
+                // human — the row is Scaffold, not left to the text classifier.
+                Some(crate::db::models::MessageKind::Scaffold),
             )
             .await?;
         Ok(ChildTurnOutcome {
