@@ -333,7 +333,7 @@ async fn the_retired_obligation_is_written_through_to_the_rows() {
     messages
         .create_message(
             session.id,
-            crate::db::models::MessageKind::Compaction,
+            crate::db::models::MessageKind::CompactionRestart,
             open_marker(),
         )
         .await
@@ -341,7 +341,7 @@ async fn the_retired_obligation_is_written_through_to_the_rows() {
     messages
         .create_message(
             session.id,
-            crate::db::models::MessageKind::Compaction,
+            crate::db::models::MessageKind::CompactionDelta,
             delta_marker(),
         )
         .await

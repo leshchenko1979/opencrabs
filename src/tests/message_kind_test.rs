@@ -41,7 +41,7 @@ use async_trait::async_trait;
 
 use crate::brain::agent::PushOrigin;
 use crate::brain::agent::compaction_boundary::{
-    kind_of_legacy, kind_of_legacy_parts, kind_or_legacy, user_row_kind,
+    MarkerKind, classify_row, kind_of_legacy, kind_of_legacy_parts, kind_or_legacy, user_row_kind,
 };
 use crate::brain::agent::context::{AgentContext, COMPACTION_MARKER_PREFIX};
 use crate::brain::agent::service::AgentService;
@@ -213,14 +213,16 @@ async fn the_snapshot_probe_sees_the_missing_column() {
     );
 }
 
-// ─── 2. the enum and the five constructors ──────────────────────────────────
+// ─── 2. the enum and its constructors ───────────────────────────────────────
 
 #[test]
 fn the_storage_text_round_trips_for_every_variant() {
     for kind in [
         MessageKind::Human,
         MessageKind::Agent,
-        MessageKind::Compaction,
+        MessageKind::CompactionRestart,
+        MessageKind::CompactionDelta,
+        MessageKind::CompactionSuspended,
         MessageKind::Scaffold,
         MessageKind::Push,
     ] {
@@ -237,6 +239,10 @@ fn the_storage_text_round_trips_for_every_variant() {
     assert_eq!(MessageKind::from_str(""), None);
     assert_eq!(MessageKind::from_str("human "), None);
     assert_eq!(MessageKind::from_str("compacted"), None);
+    // The pre-#1308 single `compaction` value is deliberately not readable:
+    // one value covered three marker kinds, so the reader falls back to the
+    // text and names the exact one.
+    assert_eq!(MessageKind::from_str("compaction"), None);
 }
 
 /// Every constructor records its own kind AND the role that kind is stored
@@ -257,12 +263,21 @@ fn every_constructor_sets_its_kind_and_its_storage_role() {
     assert_eq!(agent.role, "assistant", "the agent's answer is assistant");
     assert!(agent.content.is_empty(), "the placeholder starts empty");
 
-    let compaction = Message::compaction(sid, "[CONTEXT COMPACTION — x]".to_string(), 3);
-    assert_eq!(compaction.kind.as_deref(), Some("compaction"));
+    let compaction = Message::compaction_restart(sid, "[CONTEXT COMPACTION — x]".to_string(), 3);
+    assert_eq!(compaction.kind.as_deref(), Some("compaction_restart"));
     assert_eq!(
         compaction.role, "user",
         "a mid-array `system` row 400s on Anthropic and is dropped by Gemini"
     );
+
+    let delta = Message::compaction_delta(sid, "[CONTEXT COMPACTION — x]".to_string(), 4);
+    assert_eq!(delta.kind.as_deref(), Some("compaction_delta"));
+    assert_eq!(delta.role, "user");
+
+    let suspended =
+        Message::compaction_suspended(sid, "[CONTEXT COMPACTION SUSPENDED — x]".to_string(), 5);
+    assert_eq!(suspended.kind.as_deref(), Some("compaction_suspended"));
+    assert_eq!(suspended.role, "user");
 
     let scaffold = Message::scaffold(sid, "[System: notice]".to_string(), 4);
     assert_eq!(scaffold.kind.as_deref(), Some("scaffold"));
@@ -294,10 +309,14 @@ fn a_legacy_compaction_banner_reads_as_compaction() {
         crate::brain::agent::compaction_boundary::SUSPENDED_MARKER_PREFIX
     );
 
-    for banner in [&restart, &delta, &suspended] {
+    for (banner, expected) in [
+        (&restart, MessageKind::CompactionRestart),
+        (&delta, MessageKind::CompactionDelta),
+        (&suspended, MessageKind::CompactionSuspended),
+    ] {
         assert_eq!(
             kind_of_legacy(&unlabelled("user", banner)),
-            Some(MessageKind::Compaction),
+            Some(expected),
             "{banner}"
         );
     }
@@ -415,7 +434,7 @@ fn the_writer_records_what_the_reader_would_classify() {
     );
     assert_eq!(
         user_row_kind(&format!("{COMPACTION_MARKER_PREFIX} — x"), false),
-        MessageKind::Compaction
+        MessageKind::CompactionRestart
     );
     assert_eq!(
         user_row_kind(&format!("{BUSY_LANE_WRAPPER}[System: x]"), false),
@@ -466,8 +485,11 @@ fn a_restart_notice_records_scaffold_and_a_replay_still_defers() {
 /// from, not a read failure.
 #[test]
 fn the_recorded_column_outranks_the_fallback() {
-    let recorded = Message::compaction(Uuid::new_v4(), "plain words".to_string(), 0);
-    assert_eq!(kind_or_legacy(&recorded), Some(MessageKind::Compaction));
+    let recorded = Message::compaction_restart(Uuid::new_v4(), "plain words".to_string(), 0);
+    assert_eq!(
+        kind_or_legacy(&recorded),
+        Some(MessageKind::CompactionRestart)
+    );
 
     // Same bytes, no column: the fallback reads them as the human's own text.
     assert_eq!(
@@ -477,11 +499,71 @@ fn the_recorded_column_outranks_the_fallback() {
 
     // A value from a build that knew a sixth kind (or a hand-edited row) reads
     // as no column at all, so the reader degrades to the fallback instead of
-    // inventing a variant. `Message::compaction` stores role `user`.
+    // inventing a variant. `Message::compaction_restart` stores role `user`.
     let mut unreadable = recorded.clone();
     unreadable.kind = Some("who-knows".to_string());
     assert_eq!(unreadable.kind_enum(), None);
     assert_eq!(kind_or_legacy(&unreadable), Some(MessageKind::Human));
+}
+
+/// #1308: the three compaction kinds are as fine-grained as `MarkerKind`, so a
+/// recorded `compaction_delta` row answers the WHOLE question — `classify_row`
+/// returns `DeltaSegment` WITHOUT reading a byte of the text.
+///
+/// The proof is the DELIBERATELY unclassifiable content: plain words would
+/// classify as `None` (not a marker at all) and a restart banner would
+/// classify as `Restart`; the column alone says `DeltaSegment`. The NULL arm
+/// still reads the text, which is what keeps pre-column rows working.
+#[test]
+fn a_recorded_compaction_kind_answers_without_reading_the_text() {
+    // 1. Would NOT classify: plain prose, no banner prefix at all.
+    let mut prose = Message::compaction_delta(Uuid::new_v4(), "just some words".to_string(), 0);
+    assert_eq!(prose.kind.as_deref(), Some("compaction_delta"));
+    assert_eq!(classify_row(&prose), Some(MarkerKind::DeltaSegment));
+
+    // 2. Would classify as a RESTART from its text: the recorded delta kind
+    //    wins, so the row is not a reload boundary.
+    let mut restart_shaped = Message::compaction_delta(
+        Uuid::new_v4(),
+        format!("{COMPACTION_MARKER_PREFIX} — The conversation was compacted."),
+        0,
+    );
+    assert_eq!(
+        classify_row(&restart_shaped),
+        Some(MarkerKind::DeltaSegment)
+    );
+    assert!(!crate::brain::agent::compaction_boundary::is_reload_boundary(&restart_shaped));
+
+    // Each compaction kind maps to its own marker kind, from the column alone.
+    for (kind, expected) in [
+        (MessageKind::CompactionRestart, MarkerKind::Restart),
+        (MessageKind::CompactionDelta, MarkerKind::DeltaSegment),
+        (MessageKind::CompactionSuspended, MarkerKind::Suspended),
+    ] {
+        let row = Message::of_kind(Uuid::new_v4(), "no banner here".to_string(), 0, kind);
+        assert_eq!(classify_row(&row), Some(expected), "{kind}");
+    }
+
+    // A non-compaction recorded kind is never a marker, banner text or not.
+    let mut human = Message::human(
+        Uuid::new_v4(),
+        format!("{COMPACTION_MARKER_PREFIX} — The conversation was compacted."),
+        0,
+    );
+    assert_eq!(classify_row(&human), None);
+
+    // The NULL arm still reads the text — the pre-column path is unchanged.
+    prose.kind = None;
+    restart_shaped.kind = None;
+    assert_eq!(classify_row(&prose), None, "plain words are not a marker");
+    assert_eq!(classify_row(&restart_shaped), Some(MarkerKind::Restart));
+
+    // And the pre-#1308 `"compaction"` text is NOT a variant: it falls through
+    // to the NULL-style text read, which names the exact marker from the
+    // banner instead of guessing one of the three.
+    human.kind = Some("compaction".to_string());
+    assert_eq!(human.kind_enum(), None);
+    assert_eq!(classify_row(&human), Some(MarkerKind::Restart));
 }
 
 // ─── 4. the write funnel ────────────────────────────────────────────────────
@@ -513,13 +595,13 @@ async fn the_funnel_persists_kind_and_reads_it_back() {
     let compaction = message_service
         .create_message(
             session.id,
-            MessageKind::Compaction,
+            MessageKind::CompactionRestart,
             "[CONTEXT COMPACTION — summary]".to_string(),
         )
         .await
         .unwrap();
     assert_eq!(compaction.role, "user");
-    assert_eq!(compaction.kind.as_deref(), Some("compaction"));
+    assert_eq!(compaction.kind.as_deref(), Some("compaction_restart"));
 
     for created in [human, agent, compaction] {
         let loaded = message_service
@@ -735,7 +817,7 @@ async fn the_serialized_request_body_carries_no_kind() {
     message_service
         .create_message(
             session.id,
-            MessageKind::Compaction,
+            MessageKind::CompactionRestart,
             format!("{COMPACTION_MARKER_PREFIX} — summary"),
         )
         .await
@@ -760,7 +842,7 @@ async fn the_serialized_request_body_carries_no_kind() {
         .await
         .unwrap();
     let kinds: Vec<&str> = rows.iter().filter_map(|m| m.kind.as_deref()).collect();
-    for expected in ["human", "agent", "compaction", "scaffold", "push"] {
+    for expected in ["human", "agent", "compaction_restart", "scaffold", "push"] {
         assert!(
             kinds.contains(&expected),
             "fixture: the session must carry a `{expected}` row, got {kinds:?}"

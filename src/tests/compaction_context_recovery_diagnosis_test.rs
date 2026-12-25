@@ -115,7 +115,7 @@ async fn compaction_tail_must_not_drop_newer_rows_after_sequence_reuse() {
     }
     svc.create_message(
         session_id,
-        crate::db::models::MessageKind::Compaction,
+        crate::db::models::MessageKind::CompactionRestart,
         format!(
             "{COMPACTION_MARKER_PREFIX} — The conversation was automatically compacted.\n\nAfter reuse."
         ),
