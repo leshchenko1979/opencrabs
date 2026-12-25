@@ -1520,7 +1520,10 @@ async fn cmd_chat_inner(
                                          restart — re-delivering the push (session {})",
                                         &session_id.simple().to_string()[..8]
                                     ),
-                                    origin: crate::brain::agent::PushOrigin::Recovery,
+                                    // #1305: the row this persists carries the text composed
+                                    // above, not the human's words — a daemon notice, so it
+                                    // must not defer to the text classifier.
+                                    origin: crate::brain::agent::PushOrigin::RecoveryNotice,
                                     bg_meta: None,
                                     history_text: None,
                                 },
@@ -1750,7 +1753,9 @@ async fn cmd_chat_inner(
                                                          claim (#1242): session {}",
                                                         &session_id.simple().to_string()[..8]
                                                     ),
-                                                    origin: crate::brain::agent::PushOrigin::Recovery,
+                                                    // #1305: `resumed_turn_prompt` is chrome
+                                                    // composed by this daemon, never the human.
+                                                    origin: crate::brain::agent::PushOrigin::RecoveryNotice,
                                                     bg_meta: None,
                                                     history_text: None,
                                                 },
