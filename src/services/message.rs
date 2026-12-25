@@ -5,7 +5,6 @@
 use crate::db::{models::Message, models::MessageKind, repository::MessageRepository};
 use crate::services::ServiceContext;
 use anyhow::{Context, Result};
-use chrono::Utc;
 use uuid::Uuid;
 
 /// Everything recorded on an assistant row once its turn ends.
