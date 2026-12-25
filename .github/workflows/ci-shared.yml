@@ -126,6 +126,17 @@ on:
         required: false
         default: ""
         type: string
+      # ADDITIVE (#426). ONE new input, defaulted to `ci`, so every existing
+      # caller (ship-linux.yml, gate.yml) reaches the build with exactly the
+      # profile it reached before — ship-linux.yml passes no `profile` at all
+      # and lands on `ci`. The optimised nightly (opt-linux.yml) passes
+      # `release`. See `Resolve cargo profile` in `linux-amd64` for the
+      # blank-means-ci normalisation.
+      profile:
+        description: 'Cargo profile to build with (ci = thin LTO, release = fat LTO).'
+        required: false
+        type: string
+        default: 'ci'
 
 env:
   CARGO_TERM_COLOR: always
@@ -223,11 +234,30 @@ jobs:
     # post-verify exit 1). Pin the OLDEST image we support; bump it only when
     # the host itself moves.
     runs-on: ubuntu-24.04
-    # 90, NOT 60 (2026-12-07, factory#338). This job BUILDS AND TESTS:
-    # build 30 + test 45 + doctest 10 = 85 min of declared step caps, and a job
-    # cap below their sum means the job clock kills a leg mid-run and archives
-    # an empty log (the #331 class). The job cap is the backstop ABOVE the sum,
-    # never the primary guard.
+    # PROFILE-DEPENDENT (#426): ci = 90 (CHANGED NOTHING for ship-linux.yml's
+    # timings), release = 240. Before this the wall was a flat 90 sized for the
+    # ci-only sum (30+45+10=85). The SAME job now serves two profiles, and the
+    # two branches are derived from their own declared step caps:
+    #   ci      : resolve 2 + build  30 + test 45 + doctest 10 =  87 <=  90
+    #   release : resolve 2 + build 180 + test 45 + doctest 10 = 237 <= 240
+    #             (test and doctest are SKIPPED on release by their own
+    #             `if:`, so 2 + 180 = 182 is what the release path can consume;
+    #             the 45 and 10 are counted ANYWAY because the Gate 5 invariant
+    #             sums every declared step cap with no exclusions — an
+    #             if-guarded step still occupies the clock whenever its
+    #             condition holds, so subtracting it is never safe.)
+    # 240 is a CEILING that still kills a hang: a fat-LTO build measured
+    # 68-136 min, so 237 of declared caps (182 of reachable work) fits under
+    # it with room for the 3-4x thin->fat step.
+    #
+    # NOTE FOR THE GATE 5 INVARIANT BELOW (#426): the invariant used to parse
+    # only an INTEGER value for `timeout-minutes:`, so a profile-dependent wall
+    # was skipped silently and this job dropped out of the measurement (the
+    # count fell 5 -> 4 with no message). It now resolves an EXPRESSION to the
+    # LARGEST integer alternative — the worst case the job clock can see — so
+    # this job is measured as wall 240 against 2 + 180 + 45 + 10 = 237, and the
+    # guard got stricter, never looser. Both branches stay <= their wall:
+    # 87 <= 90 (ci) and 237 <= 240 (release).
     #
     # HISTORY, because this wall has now been wrong twice: it was set to 60 on
     # 2026-12-06 against a 30+15+10=55 sum, and `fd1a2c049b` raised the test cap
@@ -235,7 +265,7 @@ jobs:
     # "45 stays under the job's 60" — true of the step in isolation, false of
     # the 85 total. The invariant was written twenty lines above the number
     # that broke it. Any future change to a step cap MUST re-read this block.
-    timeout-minutes: 90
+    timeout-minutes: ${{ inputs.profile == 'release' && 240 || 90 }}
     steps:
       - name: Sync from origin
         uses: actions/checkout@v5
@@ -461,13 +491,51 @@ jobs:
           echo "fork_version: '$FV' (derived — Cargo.toml '$VER' + fork-cycle '$CYC' + 1)"
           printf 'OPENCRABS_FORK_VERSION=%s\n' "$FV" >> "$GITHUB_ENV"
 
-      - name: Build ([profile.ci], no tests) — Forge backend
+      # CARGO PROFILE RESOLUTION (#426). THE single reader of the additive
+      # `profile` input: the build command, the target path, the smoke check,
+      # the artifact suffix and the provenance rider all key off these outputs,
+      # so they cannot disagree about which profile was built. Blank or
+      # whitespace-only input means `ci` — ship-linux.yml passes no `profile`
+      # at all, and an empty `--profile ""` would make forge fail instead.
+      # Only the two known profiles are accepted: the value is interpolated
+      # into `--profile` and into a filesystem path, so a free-form value would
+      # be both a flag-injection and a path-traversal surface.
+      - name: Resolve cargo profile (normalise; blank = ci; validate)
+        id: cargo_profile
+        timeout-minutes: 2
+        env:
+          IN_PROFILE: ${{ inputs.profile }}
+        run: |
+          set -euo pipefail
+          P="$(printf '%s' "${IN_PROFILE:-}" | tr -d '[:space:]')"
+          [ -n "$P" ] || P="ci"
+          case "$P" in
+            ci|release) ;;
+            *) echo "::error::unknown cargo profile '$P' (allowed: ci, release; blank = ci)"; exit 1 ;;
+          esac
+          echo "profile=$P" >> "$GITHUB_OUTPUT"
+          echo "target_dir=target/$P" >> "$GITHUB_OUTPUT"
+          if [ "$P" = "ci" ]; then
+            echo "artifact_suffix=" >> "$GITHUB_OUTPUT"
+          else
+            echo "artifact_suffix=-$P" >> "$GITHUB_OUTPUT"
+          fi
+          echo "cargo profile resolved to '$P' -> target/$P/opencrabs"
+
+      - name: Build ([profile.${{ steps.cargo_profile.outputs.profile }}], no tests) — Forge backend
         # Sized against THIS step, never the job wall: six consecutive green
         # LLVM runs measured 7.0/8.5/18.8/9.4/15.8/7.2 min (max 18.8m). Forge
         # measured 665 s (11.1m) on the same tree, so 30m stays ~1.6x the worst
         # LLVM run and ~2.7x the forge run. Lowered from 35 so build+test+doctest
-        # caps (30+45+10=85) fit inside the 90m job cap.
-        timeout-minutes: 30
+        # caps (30+45+10=85) fit inside the job cap.
+        #
+        # PROFILE-DEPENDENT (#426): `ci` keeps its 30m cap unchanged (the
+        # shipped lane's numbers are untouched). `release` is the same tree at
+        # fat LTO + 1 codegen unit — a thin-to-fat step measured 3-4x (fat
+        # builds observed 68-136 min), so its cap is 180m and the job wall is
+        # 240m. The Gate 5 invariant reads an expression as its LARGEST
+        # alternative, so it sums this as 180: 2 + 180 + 45 + 10 = 237 <= 240.
+        timeout-minutes: ${{ steps.cargo_profile.outputs.profile == 'release' && 180 || 30 }}
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold -C target-cpu=x86-64-v3"
@@ -499,9 +567,13 @@ jobs:
           # inputs.* is never interpolated INSIDE a run: block (file header rule);
           # it reaches the shell as an env var, so it cannot inject syntax.
           FEATURES: ${{ inputs.features }}
+          # Resolved by `Resolve cargo profile` above (blank -> ci, validated),
+          # passed via env and NEVER interpolated into the run block.
+          PROFILE: ${{ steps.cargo_profile.outputs.profile }}
         run: |
           set -o pipefail
-          forge build --locked --profile ci --no-default-features --features "$FEATURES" 2>&1 | tee /tmp/forge-build.log
+          [ -n "${PROFILE:-}" ] || { echo "::error::PROFILE is empty — the Resolve cargo profile step must run first"; exit 1; }
+          forge build --locked --profile "$PROFILE" --no-default-features --features "$FEATURES" 2>&1 | tee /tmp/forge-build.log
           RC=${PIPESTATUS[0]}
           # HOW MUCH ACTUALLY WENT THROUGH FORGE. One `forge: warning:` line per
           # crate forge handed to LLVM. The probe above already proved the
@@ -520,6 +592,14 @@ jobs:
           fi
 
       - name: Run tests (forge, shipped feature set, BLOCKING verdict)
+        # PROFILE-GATED (#426, owner order: the optimised build needs NO test
+        # verdict — the same sha was already tested by the `ci` release track).
+        # Note the tests run the `ci` profile regardless, so on a `release`
+        # build this leg would compile a SECOND profile and test a binary that
+        # is not the one being shipped. The `ci` path (ship-linux.yml) is
+        # unchanged: this step still runs there and the
+        # `forge test --profile ci` command below is byte-identical.
+        if: ${{ steps.cargo_profile.outputs.profile == 'ci' }}
         # THE DOUBLE-COMPILE REMOVAL. This job used to only BUILD; the trunk
         # gate's `test` job compiled the SAME configuration again, cold. Running
         # the tests HERE, right after the build, means the dependency compile
@@ -577,6 +657,10 @@ jobs:
           exit "$RC"
 
       - name: Doctests (forge; the fast runner does not run them)
+        # SKIPPED for a non-`ci` profile for the same reason as the test leg
+        # above (#426): the optimised build ships no test verdict, and doctests
+        # would recompile the `ci` profile this step never built.
+        if: ${{ steps.cargo_profile.outputs.profile == 'ci' }}
         # `forge test --fast` runs libtest binaries only, exactly as nextest
         # does; rustdoc compiles doctests separately. Without this step the
         # executable doc examples silently stop being tested. Runs only when the
@@ -642,21 +726,31 @@ jobs:
 
       # No `strip` step here: `[profile.ci]` inherits `[profile.release]`, whose
       # `strip = true` (Cargo.toml on the gated tree) cargo already applies to
-      # the artifact this step produces. A second `strip target/ci/opencrabs`
-      # only re-stripped an already-stripped binary.
+      # the artifact this step produces — and `[profile.release]` carries the
+      # same setting itself. A second `strip target/<profile>/opencrabs` only
+      # re-stripped an already-stripped binary.
 
       # Provenance rider (v0.4.17): what produced this binary travels with
       # it — the IDENTITY chain records flags, not just shas.
       - name: Record build provenance
+        env:
+          PROFILE: ${{ steps.cargo_profile.outputs.profile }}
         run: |
+          if [ "$PROFILE" = "release" ]; then
+            LTO_NOTE="[profile.release] declares lto=fat"
+            CGU=1
+          else
+            LTO_NOTE="[profile.ci] still declares lto=thin"
+            CGU=16
+          fi
           {
             echo "source_repository=${{ inputs.source_repository }}"
             echo "source_ref=${{ inputs.source_ref }}"
             echo "features=${{ inputs.features }}"
-            echo "cargo_profile=ci"
+            echo "cargo_profile=$PROFILE"
             echo "codegen_backend=forge"
-            echo "forge_lto=${FORGE_LTO:-unset} (0 = forge whole-program LTO OFF; [profile.ci] still declares lto=thin)"
-            echo "codegen_units=16"
+            echo "forge_lto=${FORGE_LTO:-unset} (0 = forge whole-program LTO OFF; $LTO_NOTE)"
+            echo "codegen_units=$CGU"
             echo "linker=clang -fuse-ld=mold"
             echo "target_cpu=x86-64-v3 (AVX2 required at load; pre-Haswell hosts must build from source, #1302)"
             rustc -vV | grep -E '^(host|release):'
@@ -668,16 +762,27 @@ jobs:
       # `--version` — not `--help` — because the dynamic loader must actually
       # map and relocate the binary for it to print anything.
       - name: Smoke the artifact (loader check)
-        run: ./target/ci/opencrabs --version
+        # The PATH is profile-derived: a hardcoded target/ci here would smoke a
+        # STALE thin binary (or fail on a release-only runner).
+        env:
+          TARGET_DIR: ${{ steps.cargo_profile.outputs.target_dir }}
+        run: ./"$TARGET_DIR"/opencrabs --version
 
       # Binary filename stays `opencrabs-linux-amd64` (swap scripts
       # depend on it); only the ARTIFACT name carries the set.
+      #
+      # ARTIFACT NAME (#426): for profile == ci it is BYTE-IDENTICAL to what
+      # shipped before — `opencrabs-linux-amd64-<features>` — because oc-swap
+      # downloads it by exact name (`opencrabs-linux-amd64-$FEATURES`,
+      # oc-swap:924) and oc-verify-artifact resolves a run by sha+name. A
+      # non-ci profile appends `-<profile>` so the two lanes' artifacts can
+      # never be mistaken for one another in the same run listing.
       - name: Upload binary
         uses: actions/upload-artifact@v4
         with:
-          name: opencrabs-linux-amd64-${{ inputs.features }}
+          name: opencrabs-linux-amd64-${{ inputs.features }}${{ steps.cargo_profile.outputs.artifact_suffix }}
           path: |
-            target/ci/opencrabs
+            ${{ steps.cargo_profile.outputs.target_dir }}/opencrabs
             build-flags.txt
           if-no-files-found: error
       # SAVE half of the Forge store cache. Same trust policy as `Cache cargo`
@@ -877,8 +982,31 @@ jobs:
           import glob, os, re, sys, tempfile
 
           # A 4-space `timeout-minutes:` is the JOB wall; an 8-space one is a STEP cap.
-          WALL = re.compile(r'^ {4}timeout-minutes:\s*(\d+)\s*(#.*)?$')
-          CAP = re.compile(r'^ {8}timeout-minutes:\s*(\d+)\s*(#.*)?$')
+          # THE VALUE MAY BE AN EXPRESSION (#426): a profile-dependent
+          # timeout-minutes expression (a ternary choosing between a per-profile
+          # integer, e.g. 'profile == release' ? 240 : 90 — written without the
+          # double-brace form so GitHub's expression scanner does not try to
+          # evaluate this comment inside a run block) is read as the LARGEST
+          # integer alternative — the worst case the job clock can see. Before
+          # this the value had to be a literal, so a profile-dependent wall was
+          # silently SKIPPED and the job dropped out of the measurement with no
+          # message. Resolving to the max keeps the job measured and only ever
+          # makes this guard stricter: a job whose real wall is the smaller
+          # alternative still passes everything it passed before.
+          WALL = re.compile(r'^ {4}timeout-minutes:\s*(.+?)\s*(#.*)?$')
+          CAP = re.compile(r'^ {8}timeout-minutes:\s*(.+?)\s*(#.*)?$')
+
+
+          def _minutes(v):
+              # Literal int, or the MAX integer alternative of an expression.
+              v = v.strip()
+              if v.isdigit():
+                  return int(v)
+              if v.startswith('$' + '{{'):  # split so GitHub does not scan this as an expression
+                  nums = [int(n) for n in re.findall(r'\b(\d+)\b', v)]
+                  if nums:
+                      return max(nums)
+              return None
           # A job header is a 2-space key, but ONLY inside a top-level `jobs:` block.
           JOB = re.compile(r'^ {2}["\']?([A-Za-z0-9_.-]+)["\']?:\s*$')
           KEY = re.compile(r'^ {4}["\']?([A-Za-z0-9_.-]+)["\']?:\s*(#.*)?$')
@@ -911,12 +1039,16 @@ jobs:
                           continue
                       w = WALL.match(line)
                       if w:
-                          cur['wall'] = int(w.group(1))
+                          mins = _minutes(w.group(1))
+                          if mins is not None:
+                              cur['wall'] = mins
                           continue
                       if in_steps:
                           c = CAP.match(line)
                           if c:
-                              cur['caps'].append(int(c.group(1)))
+                              mins = _minutes(c.group(1))
+                              if mins is not None:
+                                  cur['caps'].append(mins)
                           continue
                       k = KEY.match(line)
                       if k and k.group(1) == 'steps':

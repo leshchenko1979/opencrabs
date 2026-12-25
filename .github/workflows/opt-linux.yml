@@ -1,0 +1,352 @@
+name: Ship optimised binary (Linux amd64, fat LTO)
+
+# THE NIGHTLY OPTIMISED TRACK (#426, factory#426). One extra nightly build of
+# the SAME tree with Cargo's `release` profile (fat LTO, 1 codegen unit)
+# instead of `ci` (thin LTO, 16 codegen units), published to its own release
+# assets so the host installer and the Miidas image have ONE durable download
+# path that does not touch the fork lane.
+#
+# ---------------------------------------------------------------------------
+# WHY A SEPARATE WORKFLOW AND NOT A `profile` INPUT ON THE SHIP CARRIER
+# ---------------------------------------------------------------------------
+# ci-shared.yml now accepts an additive `profile` input (default `ci`), so the
+# build body is shared and NOT duplicated here. What must NOT be shared is the
+# WORKFLOW FILE (`ship-linux.yml`), for two independent reasons:
+#
+#  1. oc-verify-artifact resolves a build BY SHA (factory#422). If the ship
+#     carrier could also run for a second profile, then for one sha the chain
+#     would see TWO candidate runs and silently pick one — the unbound-artifact
+#     ambiguity of factory#422. The ship chain must keep exactly ONE run per
+#     sha, and the ONLY thing that gives it exactly one is a second file that
+#     fires on a different schedule.
+#  2. The host tools filter by workflow NAME, not by job: `oc-ship:3198` keeps
+#     only `.github/workflows/ship-linux.yml` runs and `oc-swap:330` selects
+#     an artifact by `--workflow "$wf"`. A run of THIS file is therefore
+#     invisible to the ship chain by construction — the optimised lane can
+#     never be mistaken for, or accidentally consumed by, a ship.
+#
+# And the build itself is not a second implementation: the `build` job below is
+# a thin `uses: ./.github/workflows/ci-shared.yml` call with `mode: build` and
+# `profile: release`, so the forge command, toolchain pin (1.100.1), flags,
+# feature set and caching are the shipped ones BY REFERENCE. No `cargo build`
+# or `forge build` appears in this file.
+#
+# NO TEST VERDICT HERE: `rust-tests` in ci-shared.yml is `mode == 'gate'` only,
+# and the `Run tests` / `Doctests` steps in `linux-amd64` are gated to
+# `profile == 'ci'`, so a `mode: build, profile: release` call compiles and
+# smokes the binary but runs no suite. That is deliberate (owner order): the
+# SAME sha already carries the thin-profile verdict from ship-linux.yml.
+#
+# ---------------------------------------------------------------------------
+# THE TAG IS NOT THE IDENTITY
+# ---------------------------------------------------------------------------
+# `opt-latest` is a ROLLING tag: each publish deletes its assets and re-uploads
+# them, and the tag ref is force-moved. So a consumer MUST verify the bytes it
+# downloads against `SHA256SUMS` (and the recorded sha in `build-flags.txt` /
+# the `SHA` asset), NEVER against the tag name — the name can point at a
+# different sha tomorrow. The immutable `opt-<sha7>` tag exists for retention
+# and pinning only; even it is a name, not an identity.
+#
+# ---------------------------------------------------------------------------
+# NAMES ARE DISJOINT FROM THE HOST-SIDE FORK PUBLISHER
+# ---------------------------------------------------------------------------
+# `oc-deploy-lib.sh: publish_fork_release` (~:780-900) owns tags `fork-latest`
+# (clobbered) / `fork-<sha7>` (immutable) with assets
+# `opencrabs-fork-linux-amd64.tar.gz`, `SHA256SUMS`, `build-flags.txt`. This
+# file publishes `opt-latest` (clobbered) / `opt-<sha7>` (immutable) with
+# `opencrabs-opt-linux-amd64.tar.gz`, `SHA256SUMS`, `build-flags.txt`, `SHA`.
+# Different tag namespace, different tarball name — the two publishers can run
+# in either order and neither's release is mistaken for the other's. The
+# fork-side helper is host-only (`gh` in a sourced bash function) and is NOT
+# reusable from a workflow; the publish steps below re-state its contract
+# rather than importing it.
+#
+# Every release created here passes `--latest=false`: an `opt-*` release must
+# never take the repository's "Latest" badge away from the fork release that
+# `evolve` / `is_newer_release` read.
+
+on:
+  schedule:
+    # 20:00 UTC = 23:00 MSK (the quieter window on the fork's shared runner
+    # minutes; the fat-LTO build runs 68-136 min on a cold store).
+    - cron: '0 20 * * *'
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: 'Branch, tag or full sha to build (empty = current main tip)'
+        required: false
+        default: ''
+        type: string
+
+# OWN concurrency group (per the brief), disjoint from ship-linux.yml's
+# `ship-linux-` prefix: a nightly opt build can neither displace nor be
+# displaced by a ship. `cancel-in-progress: false` because a fat-LTO compile is
+# 1-2 hours of work that must never be thrown away mid-flight.
+concurrency:
+  group: opt-linux-${{ github.event_name == 'push' && 'push' || github.run_id }}
+  cancel-in-progress: false
+
+# It publishes a release.
+permissions:
+  contents: write
+
+jobs:
+  # ------------------------------------------------------------------ DEDUPE --
+  # A quiet night costs ZERO build minutes: if `opt-latest` already records the
+  # resolved sha (and still carries the tarball), the build job is skipped and
+  # this workflow exits green with `OPT-SKIP sha=<sha> (already built)`.
+  #
+  # NON-VACUOUS BY CONSTRUCTION — every "cannot prove it is already built"
+  # path falls through to BUILD:
+  #   * `opt-latest` MISSING (the very first night)  -> BUILD
+  #   * `opt-latest` exists without the tarball asset -> BUILD
+  #   * recorded sha unreadable (no SHA asset, no `sha=` line in notes) -> BUILD
+  #   * recorded sha != resolved sha -> BUILD
+  # Only exact equality of two 40-hex shas with a present tarball SKIPS.
+  gate:
+    name: opt gate (dedupe)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      sha: ${{ steps.resolve.outputs.sha }}
+      build: ${{ steps.dedupe.outputs.build }}
+    steps:
+      # Resolve the tree to build. On a schedule there is no input, so the
+      # default branch tip is asked of the API (never a hardcoded sha); a
+      # dispatch may name any ref. ci-shared.yml's Gate 1 requires a full
+      # 40-hex, so a short name is expanded HERE, once.
+      - name: Resolve the sha to build
+        id: resolve
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SOURCE_REF: ${{ inputs.source_ref }}
+        run: |
+          set -euo pipefail
+          REF="${SOURCE_REF:-main}"
+          SHA="$(gh api "repos/$REPO/commits/$REF" --jq .sha)"
+          printf '%s' "$SHA" | grep -Eq '^[0-9a-f]{40}$' \
+            || { echo "::error::could not resolve '$REF' to a full 40-hex sha (got '$SHA')"; exit 1; }
+          echo "resolved: $REF -> $SHA (event=${{ github.event_name }})"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+
+      - name: "Dedupe: skip iff opt-latest already records this exact sha"
+        id: dedupe
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ steps.resolve.outputs.sha }}
+        run: |
+          set -euo pipefail
+          BUILD=true   # fail-open: any missing evidence means BUILD
+          DL=""
+          cleanup() { [ -z "$DL" ] || rm -rf "$DL"; }
+          trap cleanup EXIT
+
+          if ! ASSETS="$(gh release view opt-latest --repo "$REPO" --json assets --jq '.assets[].name' 2>/dev/null)"; then
+            echo "dedupe: opt-latest release NOT FOUND (or unreadable) -> BUILD (a missing release never skips)"
+          elif ! grep -qx 'opencrabs-opt-linux-amd64.tar.gz' <<< "$ASSETS"; then
+            echo "dedupe: opt-latest exists but carries no opencrabs-opt-linux-amd64.tar.gz -> BUILD"
+          else
+            REC=""
+            DL="$(mktemp -d)"
+            if gh release download opt-latest --repo "$REPO" --pattern SHA --dir "$DL" --clobber >/dev/null 2>&1 \
+               && [ -f "$DL/SHA" ]; then
+              REC="$(head -1 "$DL/SHA" | tr -d '[:space:]')"
+            fi
+            if ! grep -Eq '^[0-9a-f]{40}$' <<< "$REC"; then
+              # fallback: the publish step writes a `sha=<40hex>` line in the notes
+              BODY="$(gh release view opt-latest --repo "$REPO" --json body --jq .body 2>/dev/null || true)"
+              REC="$(grep -m1 '^sha=' <<< "$BODY" 2>/dev/null | cut -d= -f2- | tr -d '[:space:]' || true)"
+            fi
+            if ! grep -Eq '^[0-9a-f]{40}$' <<< "$REC"; then
+              echo "dedupe: opt-latest carries no readable recorded sha (no SHA asset, no 'sha=' note) -> BUILD"
+            elif [ "$REC" = "$SHA" ]; then
+              echo "OPT-SKIP sha=$SHA (already built)"
+              BUILD=false
+            else
+              echo "dedupe: opt-latest records $REC, this run resolves $SHA -> BUILD"
+            fi
+          fi
+          echo "build=$BUILD" >> "$GITHUB_OUTPUT"
+          if [ "$BUILD" = "true" ]; then
+            echo "OPT-BUILD sha=$SHA (profile=release, fat LTO)"
+          else
+            echo "OPT-SKIP sha=$SHA (already built)"
+          fi
+
+  # ------------------------------------------------------------------- BUILD --
+  # THE SAME build body as the ship lane: a thin workflow_call, no duplicated
+  # flags. `mode: build` = the `linux-amd64` family (order gates + build +
+  # smoke), `profile: release` = `forge build --profile release` (fat LTO,
+  # codegen-units=1) into `target/release/opencrabs`, artifact
+  # `opencrabs-linux-amd64-<features>-release`, and the ci-only test/doctest
+  # steps skipped.
+  #
+  # NO `timeout-minutes:` ON THIS JOB — GitHub rejects it on a job that calls a
+  # reusable workflow (`uses:` jobs accept only name/uses/with/secrets/needs/
+  # if/strategy/concurrency/permissions). The build's wall is the CALLEE's:
+  # ci-shared.yml `linux-amd64: timeout-minutes: 240` (build step cap 180 for
+  # the release profile + resolve 2 + the skipped test legs), which is the 240
+  # named in the brief.
+  build:
+    name: opt build
+    needs: gate
+    if: ${{ needs.gate.outputs.build == 'true' }}
+    uses: ./.github/workflows/ci-shared.yml
+    with:
+      mode: build
+      source_repository: ${{ github.repository }}
+      source_ref: ${{ needs.gate.outputs.sha }}
+      # THE SAME shipped feature set as ship-linux.yml (that file's dispatch
+      # default is the single source of truth; this literal mirrors it so the
+      # optimised binary carries exactly the released channels).
+      features: telegram,code-graph,browser,eval,codemode
+      # Derived on the runner from Cargo.toml + committed fork-cycle, exactly as
+      # the ship carrier does it.
+      fork_version: derive
+      # The ONE difference from the ship carrier.
+      profile: release
+
+  # ----------------------------------------------------------------- PUBLISH --
+  publish:
+    name: opt publish (opt-latest + opt-<sha7>)
+    needs: [gate, build]
+    if: ${{ needs.gate.outputs.build == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: write
+    steps:
+      # The artifact the called workflow uploaded is in THIS run (reusable
+      # workflows share the caller's run). Its name is the profile-suffixed one
+      # ci-shared.yml derives: opencrabs-linux-amd64-<features>-release.
+      - name: Download the built release-profile artifact
+        timeout-minutes: 5
+        uses: actions/download-artifact@v4
+        with:
+          name: opencrabs-linux-amd64-telegram,code-graph,browser,eval,codemode-release
+          path: dl
+
+      # Stage the release payload. The TARBALL MUST HAVE A MEMBER NAMED
+      # EXACTLY `opencrabs` — the host tool extracts that name (same contract
+      # the fork publisher honours in `publish_fork_release`). `SHA256SUMS`
+      # lines are "sha256␠␠filename" so `sha256sum -c` works against them.
+      - name: Stage assets (tarball, SHA256SUMS, build-flags.txt, SHA, notes)
+        id: stage
+        timeout-minutes: 5
+        env:
+          SHA: ${{ needs.gate.outputs.sha }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          WORKFLOW: ${{ github.workflow }}
+          FEATURES: telegram,code-graph,browser,eval,codemode
+        run: |
+          set -euo pipefail
+          BIN="$(find dl -type f -name opencrabs | head -1)"
+          [ -n "$BIN" ] || { echo "::error::no opencrabs binary in the downloaded artifact"; find dl -type f | head -20; exit 1; }
+          STAGE="$(mktemp -d)"
+          echo "STAGE=$STAGE" >> "$GITHUB_ENV"
+          cp "$BIN" "$STAGE/opencrabs"
+          tar -czf "$STAGE/opencrabs-opt-linux-amd64.tar.gz" -C "$STAGE" opencrabs
+          # recorded identity: a plain 40-hex file, readable without a token
+          printf '%s\n' "$SHA" > "$STAGE/SHA"
+          cat > "$STAGE/build-flags.txt" <<'FLAGS'
+          profile=release
+          lto=fat
+          codegen-units=1
+          FLAGS
+          {
+            printf 'sha=%s\n' "$SHA"
+            printf 'source_ref=%s\n' "$SHA"
+            printf 'source_repository=%s\n' "${{ github.repository }}"
+            printf 'run_id=%s\n' "$RUN_ID"
+            printf 'run_attempt=%s\n' "$RUN_ATTEMPT"
+            printf 'workflow=%s\n' "$WORKFLOW"
+            printf 'features=%s\n' "$FEATURES"
+            printf 'artifact=opencrabs-opt-linux-amd64.tar.gz\n'
+            printf 'cargo_profile_block=[profile.release] (opt-level=3, lto=fat, codegen-units=1, strip=true, panic=unwind)\n'
+          } >> "$STAGE/build-flags.txt"
+          ( cd "$STAGE" && sha256sum opencrabs-opt-linux-amd64.tar.gz build-flags.txt SHA > SHA256SUMS )
+          cat > "$STAGE/RELEASE-NOTES.md" <<NOTES
+          Optimised opencrabs build for Linux amd64 (cargo profile \`release\`: fat LTO, 1 codegen unit).
+
+          sha=$SHA
+          - run: $RUN_ID.$RUN_ATTEMPT ($WORKFLOW)
+          - features: $FEATURES
+          - assets: \`opencrabs-opt-linux-amd64.tar.gz\` (member \`opencrabs\`), \`SHA256SUMS\`, \`build-flags.txt\`, \`SHA\`
+
+          \`opt-latest\` is a ROLLING tag: its assets are replaced on every publish and the tag is force-moved. Verify the downloaded bytes against \`SHA256SUMS\` — never against the tag name.
+          NOTES
+          echo "--- SHA256SUMS ---"
+          cat "$STAGE/SHA256SUMS"
+
+      # Immutable companion tag: created ONCE per sha, never moved. If it is
+      # already there this is a re-run of the same sha, so skip with a message
+      # and stay green (idempotent, exactly like the fork publisher's
+      # fork-<sha7> leg).
+      - name: Publish immutable opt-<sha7> (create once; skip if present)
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ needs.gate.outputs.sha }}
+        run: |
+          set -euo pipefail
+          SHA7="${SHA:0:7}"
+          TAG="opt-$SHA7"
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            echo "publish: $TAG already exists — immutable tag left untouched (skip)"
+            exit 0
+          fi
+          gh release create "$TAG" --repo "$REPO" --target "$SHA" --latest=false \
+            --title "opencrabs opt $SHA7 (fat LTO)" \
+            --notes-file "$STAGE/RELEASE-NOTES.md" \
+            "$STAGE/opencrabs-opt-linux-amd64.tar.gz" "$STAGE/SHA256SUMS" \
+            "$STAGE/build-flags.txt" "$STAGE/SHA"
+          echo "publish: $TAG created (immutable, target $SHA)"
+
+      # Rolling tag: CLOBBERED, not moved. Delete the assets first (that is
+      # what "rolling" means here — the tarball under opt-latest always matches
+      # the current tree), then upload the fresh set, then bring the release
+      # object's target and the tag ref along (best-effort: the download URL
+      # resolves by tag NAME, so the assets are already correct).
+      - name: Publish rolling opt-latest (delete assets first, then upload)
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ needs.gate.outputs.sha }}
+        run: |
+          set -euo pipefail
+          ASSETS=("$STAGE/opencrabs-opt-linux-amd64.tar.gz" "$STAGE/SHA256SUMS" "$STAGE/build-flags.txt" "$STAGE/SHA")
+          # `--latest=false` on CREATE only: an opt release must never steal the
+          # repo's "Latest" badge from the fork release `evolve` reads.
+          CREATE_ARGS=(--repo "$REPO" --target "$SHA" --latest=false
+            --title "opencrabs opt rolling (fat LTO)"
+            --notes-file "$STAGE/RELEASE-NOTES.md")
+          EDIT_ARGS=(--repo "$REPO" --target "$SHA"
+            --title "opencrabs opt rolling (fat LTO)"
+            --notes-file "$STAGE/RELEASE-NOTES.md")
+          if gh release view opt-latest --repo "$REPO" >/dev/null 2>&1; then
+            gh release view opt-latest --repo "$REPO" --json assets --jq '.assets[].name' \
+              | while IFS= read -r n; do
+                  [ -n "$n" ] || continue
+                  echo "publish: deleting clobbered asset $n from opt-latest"
+                  gh release delete-asset opt-latest "$n" --repo "$REPO" --yes >/dev/null
+                done
+            gh release upload opt-latest "${ASSETS[@]}" --repo "$REPO" --clobber
+            # #362 (fork-side lesson): --target is REQUIRED on the EDIT path too,
+            # or the release OBJECT's target_commitish freezes at the sha it was
+            # born at while the tag and assets move under it.
+            gh release edit opt-latest "${EDIT_ARGS[@]}"
+            gh api -X PATCH "repos/$REPO/git/refs/tags/opt-latest" \
+              -f sha="$SHA" -F force=true >/dev/null 2>&1 \
+              || echo "publish: opt-latest tag force-move skipped (assets are current)"
+          else
+            gh release create opt-latest "${CREATE_ARGS[@]}" "${ASSETS[@]}"
+          fi
+          echo "publish: opt-latest now carries opencrabs-opt-linux-amd64.tar.gz for sha $SHA"
+          echo "::notice::OPT-PUBLISHED sha=$SHA tags=opt-latest,opt-${SHA:0:7}"
