@@ -67,9 +67,18 @@ name: Ship optimised binary (Linux amd64, fat LTO)
 
 on:
   schedule:
-    # 20:00 UTC = 23:00 MSK (the quieter window on the fork's shared runner
-    # minutes; the fat-LTO build runs 68-136 min on a cold store).
-    - cron: '0 20 * * *'
+    # 16:00 UTC = 19:00 MSK (the quieter window on the fork's shared runner
+    # minutes). NOT 20:00 UTC: GitHub fires this repo's scheduled workflows
+    # 6-7 h LATE (measured over nine consecutive nights, 2026-12-17..25:
+    # cache-sweep.yml's `40 3 * * *` fired 09:35-11:07 UTC), so a 20:00 slot
+    # really starts ~02:00-03:00 UTC — AFTER the host deploy cron
+    # `opt-nightly-deploy` (04:00 MSK = 01:00 UTC) has already run, leaving
+    # every deploy a day behind its build. At 16:00 UTC the same delay lands
+    # ~22:00-23:00 UTC, and the run itself is short (measured 2026-12-25, run
+    # 51820935325: fat-LTO build 6m 41s, job wall 7m 49s, whole run 9m 12s),
+    # so it finishes ~2 h before that 01:00 UTC deploy and the same night's
+    # deploy picks it up.
+    - cron: '0 16 * * *'
   workflow_dispatch:
     inputs:
       source_ref:
@@ -80,8 +89,9 @@ on:
 
 # OWN concurrency group (per the brief), disjoint from ship-linux.yml's
 # `ship-linux-` prefix: a nightly opt build can neither displace nor be
-# displaced by a ship. `cancel-in-progress: false` because a fat-LTO compile is
-# 1-2 hours of work that must never be thrown away mid-flight.
+# displaced by a ship. `cancel-in-progress: false` because a fat-LTO compile
+# (measured 6m 41s, run 51820935325 on 2026-12-25) is real work that must never
+# be thrown away mid-flight.
 concurrency:
   group: opt-linux-${{ github.event_name == 'push' && 'push' || github.run_id }}
   cancel-in-progress: false
@@ -188,9 +198,10 @@ jobs:
   # NO `timeout-minutes:` ON THIS JOB — GitHub rejects it on a job that calls a
   # reusable workflow (`uses:` jobs accept only name/uses/with/secrets/needs/
   # if/strategy/concurrency/permissions). The build's wall is the CALLEE's:
-  # ci-shared.yml `linux-amd64: timeout-minutes: 240` (build step cap 180 for
-  # the release profile + resolve 2 + the skipped test legs), which is the 240
-  # named in the brief.
+  # ci-shared.yml `linux-amd64: timeout-minutes: 120` (build step cap 60 for
+  # the release profile + resolve 2 + test 45 = 107), which is the 120 named
+  # in the brief. Measured on the first real opt run (2026-12-25, run
+  # 51820935325): build 6m 41s, job wall 7m 49s.
   build:
     name: opt build
     needs: gate

@@ -235,30 +235,36 @@ jobs:
     # the host itself moves.
     runs-on: ubuntu-24.04
     # PROFILE-DEPENDENT (#426): ci = 90 (CHANGED NOTHING for ship-linux.yml's
-    # timings), release = 240. Before this the wall was a flat 90 sized for the
+    # timings), release = 120. Before this the wall was a flat 90 sized for the
     # ci-only sum (30+45+10=85; the 10 was the doctests step, removed 2026-12-25
     # — its 3 runnable doc examples are unit tests now). The SAME job now serves
     # two profiles, and the two branches are derived from their own declared
     # step caps:
     #   ci      : resolve 2 + build  30 + test 45 =  77 <=  90
-    #   release : resolve 2 + build 180 + test 45 = 227 <= 240
-    #             (test is SKIPPED on release by its own `if:`, so 2 + 180 = 182
+    #   release : resolve 2 + build  60 + test 45 = 107 <= 120
+    #             (test is SKIPPED on release by its own `if:`, so 2 + 60 = 62
     #             is what the release path can consume; the 45 is counted ANYWAY
     #             because the Gate 5 invariant sums every declared step cap with
     #             no exclusions — an if-guarded step still occupies the clock
     #             whenever its condition holds, so subtracting it is never safe.)
-    # 240 is a CEILING that still kills a hang: a fat-LTO build measured
-    # 68-136 min, so 227 of declared caps (182 of reachable work) fits under
-    # it with room for the 3-4x thin->fat step.
+    # 120 is a CEILING that still kills a hang: the release fat-LTO build
+    # MEASURED 6m 41s on its first real run (2026-12-25, run 51820935325, sha
+    # 0878bc2f5; the whole `linux-amd64` job wall was 7m 49s), so the 60m build
+    # cap is ~9x the measured build and 107 of declared caps (62 of reachable
+    # work) fits under 120 with room for a cold-store or busy-runner night.
+    # The 68-136 min estimate this block used to justify 240/180 with was
+    # WRONG by an order of magnitude: release fat-LTO is the SAME order as the
+    # thin `ci` build (6m 28s and 9m 42s the same day, ship runs 51846279728 /
+    # 51842852663), not the 4-8x a thin->fat step was assumed to cost.
     #
     # NOTE FOR THE GATE 5 INVARIANT BELOW (#426): the invariant used to parse
     # only an INTEGER value for `timeout-minutes:`, so a profile-dependent wall
     # was skipped silently and this job dropped out of the measurement (the
     # count fell 5 -> 4 with no message). It now resolves an EXPRESSION to the
     # LARGEST integer alternative — the worst case the job clock can see — so
-    # this job is measured as wall 240 against 2 + 180 + 45 = 227, and the
+    # this job is measured as wall 120 against 2 + 60 + 45 = 107, and the
     # guard got stricter, never looser. Both branches stay <= their wall:
-    # 77 <= 90 (ci) and 227 <= 240 (release).
+    # 77 <= 90 (ci) and 107 <= 120 (release).
     #
     # HISTORY, because this wall has now been wrong twice: it was set to 60 on
     # 2026-12-06 against a 30+15+10=55 sum, and `fd1a2c049b` raised the test cap
@@ -266,9 +272,11 @@ jobs:
     # "45 stays under the job's 60" — true of the step in isolation, false of
     # the 85 total then in force (30+45+10, i.e. with the doctests step that
     # was removed on 2026-12-25). The invariant was written twenty lines above
-    # the number that broke it. Any future change to a step cap MUST re-read
-    # this block.
-    timeout-minutes: ${{ inputs.profile == 'release' && 240 || 90 }}
+    # the number that broke it. Then on 2026-12-25 the 68-136 min estimate was
+    # disproved by the first real opt build (6m 41s, run 51820935325), so the
+    # release caps were retuned: build step 180 -> 60 and this wall 240 -> 120.
+    # Any future change to a step cap MUST re-read this block.
+    timeout-minutes: ${{ inputs.profile == 'release' && 120 || 90 }}
     steps:
       - name: Sync from origin
         uses: actions/checkout@v5
@@ -534,11 +542,13 @@ jobs:
         #
         # PROFILE-DEPENDENT (#426): `ci` keeps its 30m cap unchanged (the
         # shipped lane's numbers are untouched). `release` is the same tree at
-        # fat LTO + 1 codegen unit — a thin-to-fat step measured 3-4x (fat
-        # builds observed 68-136 min), so its cap is 180m and the job wall is
-        # 240m. The Gate 5 invariant reads an expression as its LARGEST
-        # alternative, so it sums this as 180: 2 + 180 + 45 + 10 = 237 <= 240.
-        timeout-minutes: ${{ steps.cargo_profile.outputs.profile == 'release' && 180 || 30 }}
+        # fat LTO + 1 codegen unit, and it MEASURED 6m 41s on its first real run
+        # (2026-12-25, run 51820935325, sha 0878bc2f5; job wall 7m 49s) — the
+        # same order as the thin ci build, NOT the 68-136 min this comment used
+        # to claim. So its cap is 60m (~9x the measured build) and the job wall
+        # is 120m. The Gate 5 invariant reads an expression as its LARGEST
+        # alternative, so it sums this as 60: 2 + 60 + 45 = 107 <= 120.
+        timeout-minutes: ${{ steps.cargo_profile.outputs.profile == 'release' && 60 || 30 }}
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold -C target-cpu=x86-64-v3"
@@ -922,7 +932,7 @@ jobs:
           # A 4-space `timeout-minutes:` is the JOB wall; an 8-space one is a STEP cap.
           # THE VALUE MAY BE AN EXPRESSION (#426): a profile-dependent
           # timeout-minutes expression (a ternary choosing between a per-profile
-          # integer, e.g. 'profile == release' ? 240 : 90 — written without the
+          # integer, e.g. 'profile == release' ? 120 : 90 — written without the
           # double-brace form so GitHub's expression scanner does not try to
           # evaluate this comment inside a run block) is read as the LARGEST
           # integer alternative — the worst case the job clock can see. Before
