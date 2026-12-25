@@ -131,7 +131,7 @@ fn entries_without_a_spill_path_carry_no_dangling_separator() {
     clean_rows_for_llm(&mut rows, false);
 
     let out = &rows[1].content;
-    assert!(
+    assert_eq!(
         entry_lines(out),
         vec!["- bash → ok", "- bash → ok"],
         "no `p`, so no `·`: {out}"
@@ -206,7 +206,7 @@ fn a_v1_ledger_gets_no_stub() {
 }
 
 #[test]
-fn a_row_that_was_only_a_ledger_keeps_the_stub_as_its_content() {
+fn a_row_that_was_only_a_ledger_leaves_an_empty_answer_and_a_note_row() {
     let ledger = ledger_of(r#"{"d":"bash","o":"ok"}"#, 1);
     let mut rows = vec![row("assistant", &ledger)];
 

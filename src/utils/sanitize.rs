@@ -988,7 +988,7 @@ pub fn strip_trailing_tool_index(text: &str) -> String {
         // Footer arm: one entry line above our own footer is enough.
         !run.is_empty()
     } else {
-        run.len() >= 2 && run.iter().any(|l| has_tool_index_outcome(l))
+        run.len() >= 2 && run.iter().copied().any(has_tool_index_outcome)
     };
     if !triggered {
         return text.to_string();
