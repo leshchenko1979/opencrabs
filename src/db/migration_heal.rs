@@ -21,6 +21,7 @@
 //! `heal_tool_executions_exit_code`, `heal_cron_deliver_mode`,
 //! `heal_notify_queue_history_text`, `heal_pending_tombstones_history_text`,
 //! `heal_sessions_parent_session_id`, `heal_messages_resolved_model`,
+//! `heal_messages_kind`,
 //! `heal_usage_ledger_resolved_model`,
 //! `heal_drop_usage_ledger_indexes`,
 //! `heal_feedback_ledger_type_created_index`) still run AFTER it, from
@@ -93,6 +94,14 @@
 //!   (#1034). The column holds the model id the backend actually served, which
 //!   the binary discarded at two sites; `messages.model` keeps the REQUESTED id
 //!   because that is the next turn's routing key.
+//! - `heal_messages_kind` (`messages.kind`, #1305) — **the column's ONLY
+//!   source, so there is no migration to overlap.** The same trade again: a new
+//!   `MIGRATION_SQL` index re-arms the pre-migration snapshot (#1034). The
+//!   column records what a row IS beyond its `role` — the human speaking, the
+//!   agent's answer, a compaction carrier, a harness notice, or a queued push —
+//!   which `role` cannot express because every synthetic row has to be stored
+//!   as `user` for the encoder. NULL means "written before the column"; a
+//!   reader resolves that with the legacy classifier, never by assuming human.
 //! - `heal_usage_ledger_resolved_model` (`usage_ledger.resolved_model`, #1046) —
 //!   **the column's ONLY source, so there is no migration to overlap.** Same
 //!   trade again. The ledger's `model` column holds the normalised REQUESTED id
@@ -838,6 +847,12 @@ pub(crate) fn heals_would_write(
     if has_table(conn, "sessions")? && !has_column(conn, "sessions", "parent_session_id")? {
         return Ok(true);
     }
+    // #1305 — `messages.kind` is a heal-only column, so the same shape applies:
+    // the databases the heal exists for are exactly the ones this predicate
+    // names, and they get their pre-write snapshot.
+    if has_table(conn, "messages")? && !has_column(conn, "messages", "kind")? {
+        return Ok(true);
+    }
     // NOT asked about `messages_fts` (#855), and that is a decision rather than
     // an omission. The predicate decides whether to spend a pre-migration
     // `VACUUM INTO`, which is 331 s / 1.31 GB on the ops profile (#1034) — and
@@ -1017,6 +1032,35 @@ pub(crate) fn heal_messages_resolved_model(conn: &rusqlite::Connection) -> rusql
         "Added messages.resolved_model (#1046): the served model id now has its own column \
          beside the requested one."
     );
+    Ok(true)
+}
+
+/// Add `messages.kind` when it is absent (#1305).
+///
+/// Supplied by a heal rather than a migration entry, for the reason
+/// [`heal_sessions_parent_session_id`] spells out: a new `MIGRATION_SQL` index
+/// raises `MIGRATION_COUNT` and re-arms the pre-migration `VACUUM INTO` on
+/// every profile (#1034).
+///
+/// The column says what a row IS beyond its `role`: `role` has to stay `user`
+/// for every synthetic row because a mid-array `system` row 400s on Anthropic
+/// and is dropped by Gemini, so `role` cannot tell a human turn from a nudge.
+/// `kind` can, and it is a fact the writer records — not a derivation, and not
+/// something a reader infers from the content's first bytes.
+///
+/// Historical rows read NULL and there is no backfill: the label was never
+/// recorded, and guessing it at heal time would bake one build's content sniff
+/// permanently into the table. A reader that meets NULL falls back to the
+/// legacy classifier, which is a deletion target once every row is labelled.
+///
+/// The table itself is older, so a missing `messages` is not this function's
+/// job.
+pub(crate) fn heal_messages_kind(conn: &rusqlite::Connection) -> rusqlite::Result<bool> {
+    if !has_table(conn, "messages")? || has_column(conn, "messages", "kind")? {
+        return Ok(false);
+    }
+    conn.execute_batch("ALTER TABLE messages ADD COLUMN kind TEXT;")?;
+    tracing::info!("Added messages.kind (#1305): a row now records what it is beyond its role.");
     Ok(true)
 }
 

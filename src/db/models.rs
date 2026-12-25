@@ -243,6 +243,71 @@ impl Session {
     }
 }
 
+// ─── MessageKind ─────────────────────────────────────────────────────────────
+
+/// What a `messages` row *is*, beyond its `role` (#1305).
+///
+/// `role` says how the encoder must carry the row — a mid-array `system` row
+/// 400s on Anthropic and is dropped by Gemini, so every synthetic row has to
+/// stay `user`. It cannot say whether the human typed it. This can.
+///
+/// Five variants, and no more: no `Author`, no `Envelope`, no nested payload.
+/// The storage form is [`Self::as_str`], the `messages.kind` column text; the
+/// column is nullable and historical rows read `NULL`, which is why the legacy
+/// classifier exists as a fallback rather than as a second source of truth.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MessageKind {
+    /// The human speaking, including voice/photo frames.
+    Human,
+    /// The agent's own final answer.
+    Agent,
+    /// Compaction marker banner / summary carrier.
+    Compaction,
+    /// Harness notice, nudge, continuation, time marker.
+    Scaffold,
+    /// Queued cross-session push.
+    Push,
+}
+
+impl MessageKind {
+    /// Stable lowercase storage text — the `messages.kind` column value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MessageKind::Human => "human",
+            MessageKind::Agent => "agent",
+            MessageKind::Compaction => "compaction",
+            MessageKind::Scaffold => "scaffold",
+            MessageKind::Push => "push",
+        }
+    }
+
+    /// Inverse of [`Self::as_str`]. `None` for a `NULL` or unrecognised value —
+    /// the caller then falls through to the legacy classifier.
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s {
+            "human" => Some(MessageKind::Human),
+            "agent" => Some(MessageKind::Agent),
+            "compaction" => Some(MessageKind::Compaction),
+            "scaffold" => Some(MessageKind::Scaffold),
+            "push" => Some(MessageKind::Push),
+            _ => None,
+        }
+    }
+
+    /// The one convenience predicate. Consumers test the variant they care
+    /// about; this is the only predicate added, so a caller cannot quietly
+    /// invent a sixth reading of the column.
+    pub fn is_human(self) -> bool {
+        matches!(self, MessageKind::Human)
+    }
+}
+
+impl std::fmt::Display for MessageKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 // ─── Message ─────────────────────────────────────────────────────────────────
 
 /// Message model
@@ -287,6 +352,15 @@ pub struct Message {
     /// message, when it reported one. `None` for historical rows and for
     /// user rows. Never replaces the session's requested model pair.
     pub resolved_model: Option<String>,
+    /// What this row *is*, beyond its `role` (#1305) — the storage text of a
+    /// [`MessageKind`] (`"human"`, `"compaction"`, ...).
+    ///
+    /// `None` on every row written before the column existed, and on any row
+    /// whose writer did not know: a reader resolves that with the legacy
+    /// classifier, never by guessing `Human`. The column is a fact the writer
+    /// records, not a derivation — `role` alone cannot express it, because
+    /// every synthetic row has to be stored as `user`.
+    pub kind: Option<String>,
 }
 
 impl Message {
@@ -307,6 +381,9 @@ impl Message {
             // `.ok()` so rows from before the column existed still load.
             duration_secs: row.get("duration_secs").ok().flatten(),
             resolved_model: row.get("resolved_model").ok().flatten(),
+            // `.ok()` for the same reason as `duration_secs`: a row from a
+            // schema that predates the column still loads, as `None`.
+            kind: row.get("kind").ok().flatten(),
         })
     }
 
@@ -327,7 +404,92 @@ impl Message {
             thinking: None,
             duration_secs: None,
             resolved_model: None,
+            kind: None,
         }
+    }
+
+    /// A row of `kind`, with the column text recorded.
+    ///
+    /// The kind is a REQUIRED argument on purpose: a constructor that
+    /// defaulted it would let a new synthetic row ship unlabelled, which
+    /// is the state the column exists to end. Use [`Self::new`] only for a
+    /// genuinely unclassified row (tests, and the shape that predates the
+    /// column) — its `kind` stays `None` and a reader must fall back to the
+    /// legacy classifier for it.
+    pub fn with_kind(
+        session_id: Uuid,
+        role: String,
+        content: String,
+        sequence: i32,
+        kind: MessageKind,
+    ) -> Self {
+        let mut msg = Self::new(session_id, role, content, sequence);
+        msg.kind = Some(kind.as_str().to_string());
+        msg
+    }
+
+    /// The human speaking.
+    pub fn human(session_id: Uuid, content: String, sequence: i32) -> Self {
+        Self::with_kind(
+            session_id,
+            "user".to_string(),
+            content,
+            sequence,
+            MessageKind::Human,
+        )
+    }
+
+    /// The agent's own final answer. The row is created at turn start and
+    /// updated in place, so `content` is empty here.
+    pub fn agent(session_id: Uuid, sequence: i32) -> Self {
+        Self::with_kind(
+            session_id,
+            "assistant".to_string(),
+            String::new(),
+            sequence,
+            MessageKind::Agent,
+        )
+    }
+
+    /// A compaction marker / summary carrier. Always stored as `user` — a
+    /// mid-array `system` row is rejected by Anthropic and dropped by Gemini.
+    pub fn compaction(session_id: Uuid, content: String, sequence: i32) -> Self {
+        Self::with_kind(
+            session_id,
+            "user".to_string(),
+            content,
+            sequence,
+            MessageKind::Compaction,
+        )
+    }
+
+    /// A harness notice, nudge, continuation or time marker. Always `user`
+    /// for the same encoding reason as [`Self::compaction`].
+    pub fn scaffold(session_id: Uuid, content: String, sequence: i32) -> Self {
+        Self::with_kind(
+            session_id,
+            "user".to_string(),
+            content,
+            sequence,
+            MessageKind::Scaffold,
+        )
+    }
+
+    /// A queued cross-session push. Always `user`, same reason.
+    pub fn push(session_id: Uuid, content: String, sequence: i32) -> Self {
+        Self::with_kind(
+            session_id,
+            "user".to_string(),
+            content,
+            sequence,
+            MessageKind::Push,
+        )
+    }
+
+    /// The kind this row declares, if it declares one and the text is one we
+    /// know. `None` means "ask the legacy classifier" — never "human".
+    pub fn kind_enum(&self) -> Option<MessageKind> {
+        self.kind.as_deref().and_then(MessageKind::from_str)
     }
 }
 

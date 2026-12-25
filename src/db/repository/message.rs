@@ -370,8 +370,8 @@ impl MessageRepository {
                 "INSERT INTO messages (id, session_id, role, content, sequence,
                                          created_at, token_count, cost, input_tokens,
                                          cache_creation_tokens, cache_read_tokens, thinking,
-                                         duration_secs, resolved_model)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                                         duration_secs, resolved_model, kind)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                 params![
                     m.id.to_string(),
                     m.session_id.to_string(),
@@ -387,6 +387,7 @@ impl MessageRepository {
                     m.thinking,
                     m.duration_secs,
                     m.resolved_model,
+                    m.kind,
                 ],
             )?;
 
@@ -415,8 +416,8 @@ impl MessageRepository {
                 "UPDATE messages
                      SET content = ?1, token_count = ?2, cost = ?3, input_tokens = ?4,
                          cache_creation_tokens = ?5, cache_read_tokens = ?6, thinking = ?7,
-                         duration_secs = ?8, resolved_model = ?9
-                     WHERE id = ?10",
+                         duration_secs = ?8, resolved_model = ?9, kind = ?10
+                     WHERE id = ?11",
                 params![
                     m.content,
                     m.token_count,
@@ -427,6 +428,7 @@ impl MessageRepository {
                     m.thinking,
                     m.duration_secs,
                     m.resolved_model,
+                    m.kind,
                     m.id.to_string()
                 ],
             )
