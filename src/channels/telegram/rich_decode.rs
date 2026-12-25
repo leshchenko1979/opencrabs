@@ -309,6 +309,39 @@ fn rich_text(v: &Value) -> String {
     }
 }
 
+/// Recover the quoted excerpt of a quote chosen from a RICH message
+/// (`TextQuote.rich_texts`, Bot API 10.4, 2026-11-09: `text` "may be empty
+/// if the quote was chosen from a rich message"). `rich_texts` is an Array
+/// of RichText. In the official Message object `quote` is a TOP-LEVEL field
+/// beside `reply_to_message`, not inside it; the nested location is accepted
+/// as a fallback anyway so a payload shaped that way still decodes.
+///
+/// Each array member is one quotable text of the rich message (the TextQuote
+/// `position` docs define positions over the plain texts "separated by line
+/// feeds"), so members are joined with `\n`; a nested array INSIDE one member
+/// stays an inline run list, which `rich_text` concatenates.
+///
+/// Returns `None` when the field is absent or renders to nothing, so the
+/// caller keeps whatever its typed model produced and nothing is fabricated.
+pub(crate) fn decode_quote_rich_texts(raw: &Value) -> Option<String> {
+    let quote = raw
+        .get("quote")
+        .or_else(|| raw.get("reply_to_message").and_then(|m| m.get("quote")))?;
+    let texts = quote.get("rich_texts")?.as_array()?;
+    let rendered = texts
+        .iter()
+        .map(rich_text)
+        .filter(|s| !s.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let trimmed = rendered.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 /// Extract table rows as a 2D grid: official `cells: [[cell, ...], ...]` or
 /// legacy `rows[].cells[]`. Returns None when neither shape is present.
 fn table_rows(b: &Value) -> Option<Vec<Vec<&Value>>> {
