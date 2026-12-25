@@ -17,16 +17,19 @@ use serde_json::json;
 
 #[test]
 fn rich_quote_recovers_excerpt_when_typed_text_is_empty() {
-    // Field shape from the incident: empty `text`, populated `rich_texts`
-    // (a bare string run plus a bold-wrapped run).
+    // Field shape from the incident: empty `text`, populated `rich_texts`.
+    // Per `ReplyParameters.quote_rich_texts` each array element is a
+    // SEPARATE quoted text of the rich message (paragraph, heading, table
+    // cell, ...), and inline runs live in a NESTED array inside one element
+    // (RichText is "a String, an Array of RichText, or a typed object").
     let raw = json!({
         "message_id": 500,
         "message_thread_id": 7,
         "quote": {
             "text": "",
             "rich_texts": [
-                "Smoke passed — ",
-                { "type": "bold", "text": "all 12 checks green" }
+                ["Smoke passed — ", { "type": "bold", "text": "all 12 checks green" }],
+                "second quoted paragraph"
             ],
             "position": 0,
             "is_manual": true
@@ -34,7 +37,7 @@ fn rich_quote_recovers_excerpt_when_typed_text_is_empty() {
     });
     assert_eq!(
         decode_quote_rich_texts(&raw).as_deref(),
-        Some("Smoke passed — all 12 checks green")
+        Some("Smoke passed — all 12 checks green\nsecond quoted paragraph")
     );
 }
 
