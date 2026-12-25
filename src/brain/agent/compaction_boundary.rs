@@ -115,6 +115,20 @@ pub fn classify_row(message: &Message) -> Option<MarkerKind> {
     if message.role != "user" {
         return None;
     }
+    // #1305: a recorded kind is the WRITER's own statement, so trust it before
+    // reading a byte of text — but only for the negative verdict. `MessageKind`
+    // is coarser than `MarkerKind` (one `Compaction` value covers restart,
+    // delta and suspended), so a `Compaction` row is still read to say WHICH
+    // marker it is. Every other recorded kind returns `None` outright, and that
+    // is the case that pays: it stops a human or agent row from being
+    // string-scanned for a banner on every reload.
+    match message.kind_enum() {
+        Some(MessageKind::Compaction) => {}
+        Some(_) => return None,
+        // Pre-column row, or a writer that did not know: the text is all there
+        // is to read.
+        None => {}
+    }
     classify_user_marker(&message.content)
 }
 
@@ -342,6 +356,41 @@ mod tests {
         assert!(!is_reload_boundary(&row("user", &suspended)));
         // An assistant echo is not a marker however exactly it quotes one (#175).
         assert!(!is_reload_boundary(&row("assistant", &restart)));
+    }
+
+    /// #1305: a recorded kind short-circuits the text read. The negative half is
+    /// what pays — a human or agent row is no longer string-scanned for a
+    /// banner on every reload — while a recorded `Compaction` still has to be
+    /// read, because one `MessageKind` covers three `MarkerKind`s.
+    #[test]
+    fn a_recorded_kind_short_circuits_the_banner_read() {
+        let restart = format!("{COMPACTION_MARKER_PREFIX} — The conversation was compacted.");
+
+        // A human row whose text LOOKS like a banner: the column wins, and the
+        // row is not a marker.
+        let mut human = row("user", &restart);
+        human.kind = Some(MessageKind::Human.as_str().to_string());
+        assert_eq!(classify_row(&human), None);
+        assert!(!is_reload_boundary(&human));
+
+        // Same for an agent row.
+        let mut agent = row("user", &restart);
+        agent.kind = Some(MessageKind::Agent.as_str().to_string());
+        assert_eq!(classify_row(&agent), None);
+
+        // A recorded compaction row IS read, so the variant still resolves.
+        let mut compaction = row("user", &restart);
+        compaction.kind = Some(MessageKind::Compaction.as_str().to_string());
+        assert!(is_reload_boundary(&compaction));
+
+        // A pre-column row (NULL kind) keeps the text path unchanged.
+        let legacy = row("user", &restart);
+        assert!(is_reload_boundary(&legacy));
+
+        // An unreadable column value falls back rather than inventing a kind.
+        let mut bogus = row("user", &restart);
+        bogus.kind = Some("not-a-kind".to_string());
+        assert!(is_reload_boundary(&bogus));
     }
 
     #[test]
