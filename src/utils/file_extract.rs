@@ -378,6 +378,15 @@ pub fn process_file_with_vision(
         return extract_zip_contents(bytes, filename, config);
     }
 
+    // ── Compressed archives ──
+    // tar / gzip / xz / zstd (and bzip2 where the binary exists) are unpacked
+    // through the host's CLI tools, never a new crate (#1306); 7z and rar have
+    // no binary on any host and come back as a message naming the tool that
+    // would read them. The document itself is persisted before we get here.
+    if let Some(kind) = crate::utils::archive_cli::archive_kind(effective, filename) {
+        return extract_cli_archive(kind, bytes, filename, config);
+    }
+
     // ── Excel spreadsheets ──
     if matches!(
         effective,
@@ -662,6 +671,92 @@ pub fn classify_file(bytes: &[u8], mime: &str, filename: &str) -> FileContent {
     ))
 }
 
+/// Render one archived member into the text the agent sees.
+///
+/// Shared by the ZIP arm and the CLI-unpacked arm so a member is treated
+/// identically whichever container it came out of. A nested archive is skipped
+/// with a note instead of recursed into: unpacking nested containers has no
+/// depth bound, and a zip-of-a-zip would otherwise re-enter this pipeline.
+fn archive_entry_text(name: &str, bytes: &[u8], config: &Config) -> String {
+    let entry_mime = mime_from_ext(name);
+    if crate::utils::archive_cli::is_archive_like(entry_mime, name) {
+        return format!("[{name} — nested archive skipped]");
+    }
+
+    match process_file_with_vision(bytes, entry_mime, name, config) {
+        FileContent::Text(t) => t,
+        FileContent::Image(path) => format!("<<IMG:{}>>", path.display()),
+        FileContent::Video(path) => format!("<<VID:{}>>", path.display()),
+        FileContent::PdfPages { paths, label } => {
+            // Same reasoning as the `inject_file_content` PdfPages branch:
+            // list page paths as plain text so the agent calls
+            // `analyze_image` per page on demand, instead of base64-inlining
+            // every page upfront and busting provider body limits.
+            let path_list: String = paths
+                .iter()
+                .enumerate()
+                .map(|(i, p)| format!("- Page {}: {}", i + 1, p.display()))
+                .collect::<Vec<_>>()
+                .join("\n");
+            format!("[{label} from archive] Call `analyze_image` per page as needed:\n{path_list}")
+        }
+        FileContent::Unsupported(msg) => msg,
+    }
+}
+
+/// Unpack a compressed archive through the host CLI and classify its members.
+///
+/// `extract` has already applied the guards (fresh temp dir, timeout with a
+/// process-group kill, streamed decompressed-size ceiling, regular-files-only
+/// walk, unsafe member names refused). This function only renders the result.
+fn extract_cli_archive(
+    kind: crate::utils::archive_cli::ArchiveKind,
+    bytes: &[u8],
+    archive_name: &str,
+    config: &Config,
+) -> FileContent {
+    use crate::utils::archive_cli::ArchiveEntry;
+
+    let label = kind.label();
+    let entries = match crate::utils::archive_cli::extract(kind, archive_name, bytes) {
+        Ok(e) => e,
+        Err(reason) => {
+            return FileContent::Unsupported(format!(
+                "[{label} archive: {archive_name} — {reason}]"
+            ));
+        }
+    };
+
+    let mut parts: Vec<String> = Vec::new();
+    let mut file_count = 0usize;
+    for entry in entries {
+        match entry {
+            ArchiveEntry::File { name, bytes } => {
+                file_count += 1;
+                parts.push(archive_entry_text(&name, &bytes, config));
+            }
+            ArchiveEntry::Note(note) => parts.push(note),
+        }
+    }
+
+    if parts.is_empty() {
+        return FileContent::Unsupported(format!(
+            "[{label} archive: {archive_name} — empty or no processable files]"
+        ));
+    }
+
+    let combined = if file_count == 1 && parts.len() == 1 {
+        parts.into_iter().next().unwrap()
+    } else {
+        format!(
+            "[{label} archive: {archive_name} — {file_count} files]\n\n{}",
+            parts.join("\n\n---\n\n")
+        )
+    };
+
+    FileContent::Text(combined)
+}
+
 /// Extract and process files from a ZIP archive.
 ///
 /// For each entry in the archive:
@@ -724,37 +819,9 @@ fn extract_zip_contents(bytes: &[u8], archive_name: &str, config: &Config) -> Fi
             continue;
         }
 
-        let entry_mime = mime_from_ext(&name);
-        let content = process_file_with_vision(&buf, entry_mime, &name, config);
-
-        match content {
-            FileContent::Text(t) => parts.push(t),
-            FileContent::Image(path) => {
-                parts.push(format!("<<IMG:{}>>", path.display()));
-            }
-            FileContent::Video(path) => {
-                parts.push(format!("<<VID:{}>>", path.display()));
-            }
-            FileContent::PdfPages { paths, label } => {
-                // Same reasoning as the `inject_file_content`
-                // PdfPages branch: list page paths as plain text so
-                // the agent calls `analyze_image` per page on
-                // demand, instead of base64-inlining every page
-                // upfront and busting provider body limits.
-                let path_list: String = paths
-                    .iter()
-                    .enumerate()
-                    .map(|(i, p)| format!("- Page {}: {}", i + 1, p.display()))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                parts.push(format!(
-                    "[{label} from zip] Call `analyze_image` per page as needed:\n{path_list}"
-                ));
-            }
-            FileContent::Unsupported(msg) => {
-                parts.push(msg);
-            }
-        }
+        // Same renderer the CLI-unpacked arm uses, so a member is treated
+        // identically whichever container it came out of.
+        parts.push(archive_entry_text(&name, &buf, config));
 
         // Safety cap: stop after 50 files
         if parts.len() >= 50 {
