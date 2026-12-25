@@ -154,6 +154,7 @@ mod augment {
                 name: "read_file".into(),
                 input: serde_json::json!({ "path": input_path }),
             }],
+            kind: None,
         }
     }
 
@@ -165,6 +166,7 @@ mod augment {
                 content: body.into(),
                 is_error: None,
             }],
+            kind: None,
         }
     }
 

@@ -3727,6 +3727,7 @@ mod tests {
                     name: "bash".to_string(),
                     input: serde_json::json!({ "command": "ls" }),
                 }],
+                kind: None,
             },
             Message {
                 role: Role::User,
@@ -3735,6 +3736,7 @@ mod tests {
                     content: "x".repeat(2_000),
                     is_error: None,
                 }],
+                kind: None,
             },
         ]
         .into_iter()

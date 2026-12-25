@@ -35,6 +35,7 @@ fn tool_result(id: &str, body: &str) -> Message {
             content: body.into(),
             is_error: None,
         }],
+        kind: None,
     }
 }
 
@@ -174,6 +175,7 @@ async fn consolidation_offload_keeps_error_results_in_live_tail() {
                 content: body.clone(),
                 is_error: Some(true),
             }],
+            kind: None,
         });
     }
     let before = c.token_count;

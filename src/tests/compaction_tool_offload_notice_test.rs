@@ -30,6 +30,7 @@ fn user_tool(id: &str, body: &str) -> Message {
             content: body.to_string(),
             is_error: None,
         }],
+        kind: None,
     }
 }
 

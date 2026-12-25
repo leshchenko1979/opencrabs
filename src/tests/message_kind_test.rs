@@ -30,10 +30,10 @@
 //!    `[SYSTEM:` is indistinguishable from a harness notice at the row level, so
 //!    the classifier reads it as scaffolding — the column is what ends that.
 //!
-//! The wire is untouched by construction — `db::models::Message` is not what an
-//! encoder sees (`brain::provider::Message` is, and it has no `kind`) — and
-//! `the_serialized_request_body_carries_no_kind` asserts the serialized request body
-//! rather than trusting that argument.
+//! The wire is untouched by construction — `brain::provider::Message` carries the
+//! kind only as a `#[serde(skip)]` field, so it never serializes even when it is
+//! populated — and `the_serialized_request_body_carries_no_kind` asserts the
+//! serialized request body rather than trusting that argument.
 
 use std::sync::Arc;
 
@@ -794,9 +794,10 @@ impl Provider for CaptureProvider {
 ///
 /// The assertion is on the SERIALIZED body, not on a mapping: Anthropic
 /// forwards `request.messages` verbatim (`anthropic.rs:251`), so what matters
-/// is the bytes a provider would receive. `brain::provider::Message` has no
-/// `kind` field at all, which is why the column cannot leak into it — and this
-/// test fails if a future change gives it one.
+/// is the bytes a provider would receive. `brain::provider::Message` does carry
+/// the kind (`pub kind: Option<MessageKind>`) so the in-memory marker readers can
+/// answer from the column — but it is `#[serde(skip)]`, which is exactly what
+/// this test pins: the field exists and STILL cannot leak into the request body.
 #[tokio::test]
 async fn the_serialized_request_body_carries_no_kind() {
     let (_db, message_service, session_service) = setup().await;
@@ -888,9 +889,240 @@ async fn the_serialized_request_body_carries_no_kind() {
         1
     );
 
-    // The provider message type itself has no slot for a kind: the seam is
-    // absent, not merely unused.
+    // The provider message type carries the kind only behind `#[serde(skip)]`:
+    // the seam exists for the in-memory readers, and it still cannot serialize.
     let provider_message = ProviderMessage::user("typed");
     let serialized = serde_json::to_string(&provider_message).unwrap();
     assert!(!serialized.contains("kind"), "{serialized}");
+
+    // Same message, now stamped by the loader from a real `messages.kind` row:
+    // the recorded kind is in the field and STILL absent from the body.
+    let stamped = ProviderMessage::user("typed").with_kind(MessageKind::CompactionRestart);
+    let serialized = serde_json::to_string(&stamped).unwrap();
+    assert!(
+        !serialized.contains("kind"),
+        "a stamped provider message must still serialize without `kind`: {serialized}"
+    );
+    // And the stamp survives the JSON round-trip as `None`: a deserialized
+    // message has no recorded kind, so it falls back to the text read.
+    let round_tripped: ProviderMessage = serde_json::from_str(&serialized).unwrap();
+    assert!(
+        round_tripped.kind.is_none(),
+        "a deserialized provider message must read `kind: None`"
+    );
+}
+
+// ─── #1308 step 3: the in-memory readers answer from the field ───────────────
+//
+// `provider::Message` now carries the `messages.kind` it was recorded with, so
+// the two in-memory marker questions — `AgentContext::is_compaction_marker_msg`
+// and `retire_superseded_marker_obligations` — answer from the field when it is
+// known and only read the banner bytes when it is `None`. The tests below pin
+// the precedence and both fallback arms.
+
+/// A marker whose banner says RESTART and whose recorded kind says DELTA. The
+/// field must win: the kind is what the writer declared, and a reader that
+/// re-read the banner would disagree with the row it came from.
+#[test]
+fn a_recorded_kind_wins_over_a_banner_that_says_something_else() {
+    let restart_shaped = format!("{COMPACTION_MARKER_PREFIX} — summary of the work");
+    let mut context = AgentContext::new(Uuid::new_v4(), 200_000);
+    // kind: None — the text read is the only evidence, so this IS a marker.
+    context.add_message(ProviderMessage::user(restart_shaped.clone()));
+    assert!(
+        AgentContext::is_compaction_marker_msg(&context.messages[0]),
+        "a None-kinded restart banner must still read as a marker (legacy fallback)"
+    );
+
+    // Now the same bytes recorded as a non-marker kind. A human typing a line
+    // that opens with the marker prefix is NOT a compaction marker, and the
+    // column is what says so.
+    context.add_message(ProviderMessage::user(restart_shaped).with_kind(MessageKind::Human));
+    assert!(
+        !AgentContext::is_compaction_marker_msg(&context.messages[1]),
+        "a recorded Human kind must not be string-scanned as a compaction marker"
+    );
+    assert_eq!(
+        context.marker_indices(),
+        vec![0],
+        "only the unrecorded one is a marker"
+    );
+}
+
+/// Every compaction kind is a marker; every other kind is not, whatever the
+/// bytes say. This is the whole claim of the field, enumerated.
+#[test]
+fn only_the_compaction_kinds_answer_as_markers() {
+    let banner = format!("{COMPACTION_MARKER_PREFIX} — summary");
+    let cases = [
+        (MessageKind::CompactionRestart, true),
+        (MessageKind::CompactionDelta, true),
+        (MessageKind::CompactionSuspended, true),
+        (MessageKind::Human, false),
+        (MessageKind::Agent, false),
+        (MessageKind::Scaffold, false),
+        (MessageKind::Push, false),
+    ];
+    for (kind, expected) in cases {
+        // Text is deliberately banner-shaped in every arm, so a reader that
+        // ignored the field would answer `true` seven times.
+        let message = ProviderMessage::user(banner.clone()).with_kind(kind);
+        assert_eq!(
+            AgentContext::is_compaction_marker_msg(&message),
+            expected,
+            "recorded kind {kind:?}"
+        );
+    }
+}
+
+/// The retirement reader applies the same rule: a suspended pass is not a
+/// newer summary, and the recorded kind is what says so.
+#[test]
+fn a_recorded_suspended_kind_is_skipped_without_reading_the_banner() {
+    let mut context = AgentContext::new(Uuid::new_v4(), 200_000);
+    // Oldest: a real restart marker with an OPEN obligation.
+    context.compact_with_verbatim_tail(
+        "## 0. IMMEDIATE TASK\n**Obligation status: OPEN**\nCONTINUE THIS TASK: x.\n".to_string(),
+        0,
+    );
+    // Newest: marked Suspended, but its banner is a RESTART banner — a reader
+    // that read the text would treat it as the newest summary and retire the
+    // restart above it.
+    let restart_banner = format!("{COMPACTION_MARKER_PREFIX} — a summary-shaped banner");
+    context.add_message(
+        ProviderMessage::user(restart_banner).with_kind(MessageKind::CompactionSuspended),
+    );
+
+    let rewritten =
+        crate::brain::agent::service::context::retire_superseded_marker_obligations(&mut context);
+    assert_eq!(
+        rewritten, 0,
+        "a Suspended marker is not a newer summary, so nothing may be retired"
+    );
+    assert!(
+        marker_text(&context.messages[0])
+            .to_lowercase()
+            .contains("obligation status: open"),
+        "the restart marker's live obligation was stripped"
+    );
+}
+
+/// The text of a message, for the assertions that care about the document.
+fn marker_text(message: &ProviderMessage) -> String {
+    message
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// `kind: None` keeps yesterday's behaviour: the banner is read.
+#[test]
+fn a_none_kind_falls_back_to_the_banner_text() {
+    let suspended_banner = "[CONTEXT COMPACTION SUSPENDED — Nothing was summarised.]";
+    let restart_banner = format!("{COMPACTION_MARKER_PREFIX} — summary");
+
+    assert!(AgentContext::is_compaction_marker_msg(
+        &ProviderMessage::user(suspended_banner)
+    ));
+    assert!(AgentContext::is_compaction_marker_msg(
+        &ProviderMessage::user(restart_banner)
+    ));
+    assert!(!AgentContext::is_compaction_marker_msg(
+        &ProviderMessage::user("just a human question")
+    ));
+    // A non-user message is never a marker, whatever it carries.
+    assert!(!AgentContext::is_compaction_marker_msg(
+        &ProviderMessage::assistant("typed").with_kind(MessageKind::CompactionRestart)
+    ));
+}
+
+/// The markers the in-memory writers build carry the kind they are, so the two
+/// readers never have to re-read the banner the writer just composed.
+#[test]
+fn in_memory_marker_writers_record_their_kind() {
+    let mut context = AgentContext::new(Uuid::new_v4(), 200_000);
+    context.add_message(ProviderMessage::user("first task"));
+    context.compact_with_verbatim_tail("summary".to_string(), 0);
+    let restart = context
+        .messages
+        .iter()
+        .find(|m| AgentContext::is_compaction_marker_msg(m))
+        .expect("the compaction marker disappeared");
+    assert_eq!(
+        restart.kind,
+        Some(MessageKind::CompactionRestart),
+        "a full-window swap restarts the window"
+    );
+
+    context.add_message(ProviderMessage::user("second task"));
+    context.compact_with_delta_summary("delta summary".to_string());
+    let last = context
+        .messages
+        .iter()
+        .rev()
+        .find(|m| AgentContext::is_compaction_marker_msg(m))
+        .expect("the delta marker disappeared");
+    assert_eq!(
+        last.kind,
+        Some(MessageKind::CompactionDelta),
+        "a delta segment extends the window"
+    );
+
+    // Consolidation replaces every segment with one fresh boundary.
+    context.consolidate_segments("consolidated".to_string());
+    let consolidated = context
+        .messages
+        .iter()
+        .find(|m| AgentContext::is_compaction_marker_msg(m))
+        .expect("the consolidated marker disappeared");
+    assert_eq!(
+        consolidated.kind,
+        Some(MessageKind::CompactionRestart),
+        "consolidation writes a restart, not an extension"
+    );
+}
+
+/// A reloaded row carries its column into the provider message, so the two
+/// in-memory readers and the DB loader answer from the same evidence.
+#[tokio::test]
+async fn a_loaded_row_carries_its_kind_into_the_context() {
+    let (_db, message_service, session_service) = setup().await;
+    let session = session_service
+        .create_session(Some("Loaded kind".to_string()))
+        .await
+        .unwrap();
+    message_service
+        .create_message(
+            session.id,
+            MessageKind::CompactionDelta,
+            format!("{COMPACTION_MARKER_PREFIX} — delta segment"),
+        )
+        .await
+        .unwrap();
+    message_service
+        .create_message(session.id, MessageKind::Human, "typed".to_string())
+        .await
+        .unwrap();
+
+    let rows = message_service
+        .list_messages_for_session(session.id)
+        .await
+        .unwrap();
+    let context = AgentContext::from_db_messages(session.id, rows, 200_000);
+    assert_eq!(
+        context.messages[0].kind,
+        Some(MessageKind::CompactionDelta),
+        "the loader must carry the recorded kind into the provider message"
+    );
+    assert_eq!(context.messages[1].kind, Some(MessageKind::Human));
+    assert_eq!(
+        context.marker_indices(),
+        vec![0],
+        "the column, not the text, decides which loaded rows are markers"
+    );
 }

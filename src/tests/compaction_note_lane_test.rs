@@ -82,6 +82,7 @@ async fn live_background_work_block_lists_running_shells_and_pending_tools() {
                 name: "bash".into(),
                 input: serde_json::json!({ "command": "sleep 60" }),
             }],
+            kind: None,
         },
         Message::user("waiting on sleep"),
     ];

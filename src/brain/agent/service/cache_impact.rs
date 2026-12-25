@@ -251,6 +251,7 @@ mod tests {
             content: vec![ContentBlock::Text {
                 text: text.to_string(),
             }],
+            kind: None,
         }
     }
 

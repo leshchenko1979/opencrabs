@@ -46,6 +46,7 @@ fn openai_base_drops_thinking_so_second_iteration_prefix_matches_no_thinking_fix
             content: "ok".into(),
             is_error: None,
         }],
+        kind: None,
     };
 
     let mut with_drop = assistant_with_thinking_and_tool();

@@ -146,6 +146,7 @@ fn spawn_side_context(session_id: Uuid) -> AgentContext {
             content: "42".to_string(),
             is_error: None,
         }],
+        kind: None,
     });
     c
 }

@@ -672,20 +672,27 @@ fn collapse_blank_runs(text: &str) -> String {
 /// Returns how many markers were rewritten.
 pub(crate) fn retire_superseded_marker_obligations(context: &mut AgentContext) -> usize {
     use crate::brain::agent::compaction_boundary::{MarkerKind, classify_user_marker};
+    use crate::db::models::MessageKind;
 
     let summarised: Vec<usize> = context
         .marker_indices()
         .into_iter()
         .filter(|&i| {
-            context.messages[i]
-                .content
-                .first()
-                .is_some_and(|block| match block {
-                    ContentBlock::Text { text } => {
-                        classify_user_marker(text) != Some(MarkerKind::Suspended)
-                    }
-                    _ => false,
-                })
+            let msg = &context.messages[i];
+            // #1308: a recorded kind answers the whole question — a
+            // `CompactionSuspended` row is a declined pass, everything else
+            // that reached here is a summarising marker. Only `kind: None` (a
+            // row from before the column, or a message nobody recorded) still
+            // reads its banner.
+            if let Some(kind) = msg.kind {
+                return kind != MessageKind::CompactionSuspended;
+            }
+            msg.content.first().is_some_and(|block| match block {
+                ContentBlock::Text { text } => {
+                    classify_user_marker(text) != Some(MarkerKind::Suspended)
+                }
+                _ => false,
+            })
         })
         .collect();
     let Some((_newest, superseded)) = summarised.split_last() else {

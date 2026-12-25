@@ -74,6 +74,7 @@ mod tests {
                 thinking: "old".repeat(400),
                 signature: None,
             }],
+            kind: None,
         });
         ctx.add_message(Message {
             role: Role::Assistant,
@@ -88,6 +89,7 @@ mod tests {
                     input: serde_json::json!({}),
                 },
             ],
+            kind: None,
         });
         drop_thinking_from_completed_assistant_turns(&mut ctx);
         assert!(

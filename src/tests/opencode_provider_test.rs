@@ -53,6 +53,7 @@ fn simple_request(model: &str, prompt: &str) -> LLMRequest {
             content: vec![ContentBlock::Text {
                 text: prompt.to_string(),
             }],
+            kind: None,
         }],
     )
 }
@@ -593,16 +594,19 @@ async fn e2e_opencode_multi_turn() {
                 content: vec![ContentBlock::Text {
                     text: "Remember this: the secret code is CRAB42. Just acknowledge.".to_string(),
                 }],
+                kind: None,
             },
             Message {
                 role: Role::Assistant,
                 content: resp1.content,
+                kind: None,
             },
             Message {
                 role: Role::User,
                 content: vec![ContentBlock::Text {
                     text: "What was the secret code? Reply with just the code.".to_string(),
                 }],
+                kind: None,
             },
         ],
         system: Some("You are a helpful assistant with good memory.".to_string()),

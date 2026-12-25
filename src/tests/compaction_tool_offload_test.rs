@@ -31,6 +31,7 @@ fn user_tool_result(id: &str, body: &str) -> Message {
             content: body.to_string(),
             is_error: None,
         }],
+        kind: None,
     }
 }
 
@@ -57,6 +58,7 @@ async fn offload_skips_errors() {
                 content: body.clone(),
                 is_error: Some(true),
             }],
+            kind: None,
         });
     }
     let before = ctx.token_count;

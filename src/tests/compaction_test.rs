@@ -88,6 +88,7 @@ mod compaction_e2e {
                     name: "bash".into(),
                     input: serde_json::json!({"command": "cargo build"}),
                 }],
+                kind: None,
             },
             Message {
                 role: crate::brain::provider::Role::User,
@@ -96,6 +97,7 @@ mod compaction_e2e {
                     content: "Build succeeded".into(),
                     is_error: None,
                 }],
+                kind: None,
             },
             Message::assistant("Build complete, deploying now"),
         ];

@@ -148,6 +148,7 @@ pub(crate) fn assistant_reasoning_stub(reasoning: Option<&str>) -> Option<Messag
                 thinking: r.to_string(),
                 signature: None,
             }],
+            kind: None,
         }),
         _ => None,
     }

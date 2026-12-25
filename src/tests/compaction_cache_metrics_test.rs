@@ -33,6 +33,7 @@ fn text_msg(role: Role, text: &str) -> Message {
         content: vec![ContentBlock::Text {
             text: text.to_string(),
         }],
+        kind: None,
     }
 }
 

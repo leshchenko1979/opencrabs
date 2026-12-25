@@ -25,6 +25,16 @@ pub struct Message {
     pub role: Role,
     /// Content blocks of the message
     pub content: Vec<ContentBlock>,
+    /// The `messages.kind` this message was loaded from or written as, when
+    /// known (#1308).
+    ///
+    /// Never reaches the wire: `#[serde(skip)]` keeps it out of the request
+    /// body a provider sees, and a deserialized message reads `None`. `None`
+    /// means "nobody recorded it" — the two in-memory marker readers then fall
+    /// back to the banner bytes exactly as they did before the column existed.
+    /// A reader that finds `Some` answers from the column and never sniffs.
+    #[serde(skip)]
+    pub kind: Option<crate::db::models::MessageKind>,
 }
 
 impl Message {
@@ -33,6 +43,7 @@ impl Message {
         Self {
             role: Role::User,
             content: vec![ContentBlock::Text { text: text.into() }],
+            kind: None,
         }
     }
 
@@ -41,6 +52,7 @@ impl Message {
         Self {
             role: Role::Assistant,
             content: vec![ContentBlock::Text { text: text.into() }],
+            kind: None,
         }
     }
 
@@ -49,7 +61,18 @@ impl Message {
         Self {
             role: Role::System,
             content: vec![ContentBlock::Text { text: text.into() }],
+            kind: None,
         }
+    }
+
+    /// Stamp this message with the `messages.kind` it is recorded as (#1308).
+    ///
+    /// For the in-memory builders that know what they just built — the
+    /// compaction markers — so a reader can answer from the field instead of
+    /// re-reading the banner. Does not affect serialization.
+    pub fn with_kind(mut self, kind: crate::db::models::MessageKind) -> Self {
+        self.kind = Some(kind);
+        self
     }
 }
 

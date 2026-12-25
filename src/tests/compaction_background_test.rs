@@ -39,6 +39,7 @@ fn tool_use(id: &str) -> Message {
             name: "bash".into(),
             input: serde_json::json!({ "command": "ls" }),
         }],
+        kind: None,
     }
 }
 
@@ -50,6 +51,7 @@ fn tool_result(id: &str, body: &str) -> Message {
             content: body.into(),
             is_error: None,
         }],
+        kind: None,
     }
 }
 

@@ -84,6 +84,7 @@ fn test_reasoning_echo_summary_in_payload_build() {
                     content: "file1.txt\nfile2.txt".to_string(),
                     is_error: None,
                 }],
+                kind: None,
             },
         ],
     );

@@ -175,6 +175,7 @@ fn assistant_with_tool_call_and_thinking(thinking: Option<&str>) -> Message {
     Message {
         role: Role::Assistant,
         content,
+        kind: None,
     }
 }
 

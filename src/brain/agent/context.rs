@@ -6,7 +6,7 @@
 use crate::brain::agent::service::compaction::MIN_TAIL_MESSAGES;
 use crate::brain::provider::{ContentBlock, Message, Role};
 use crate::brain::tokenizer;
-use crate::db::models::Message as DbMessage;
+use crate::db::models::{Message as DbMessage, MessageKind};
 use std::path::PathBuf;
 use uuid::Uuid;
 
@@ -181,7 +181,11 @@ impl AgentContext {
                 });
             }
 
-            let message = Message { role, content };
+            let message = Message {
+                role,
+                content,
+                kind: db_msg.kind_enum(),
+            };
 
             context.add_message(message);
         }
@@ -730,9 +734,22 @@ impl AgentContext {
     /// [`boundary_start_index`](crate::brain::agent::compaction_boundary::boundary_start_index).
     /// Both read the same classifier (#987), so the two paths cannot disagree
     /// about which rows are markers.
+    ///
+    /// A message loaded from a row (or written as a marker in memory) carries
+    /// the `messages.kind` it was recorded with, and that answers the whole
+    /// question (#1308): a `Compaction*` kind is a marker, every other recorded
+    /// kind is not, and the banner bytes are never read. Only `kind: None` — a
+    /// row from before the column, or a message nobody recorded — falls back to
+    /// the text read it has always done.
     pub(crate) fn is_compaction_marker_msg(m: &Message) -> bool {
-        m.role == Role::User
-            && matches!(m.content.first(), Some(ContentBlock::Text { text })
+        if m.role != Role::User {
+            return false;
+        }
+        if let Some(kind) = m.kind {
+            return crate::brain::agent::compaction_boundary::MarkerKind::from_recorded_kind(kind)
+                .is_some();
+        }
+        matches!(m.content.first(), Some(ContentBlock::Text { text })
                 if crate::brain::agent::compaction_boundary::classify_user_marker(text).is_some())
     }
 
@@ -775,6 +792,11 @@ impl AgentContext {
             content: vec![ContentBlock::Text {
                 text: marker_text.clone(),
             }],
+            // #1308: the marker is recorded with the kind its banner declares,
+            // so the in-memory field and the persisted row
+            // (`tool_loop::apply_compaction_continuation`, which classifies the
+            // same bytes) cannot name different markers.
+            kind: marker_recorded_kind(banner),
         };
         self.messages.push(summary_msg);
         self.recount_tokens_after_compaction();
@@ -809,6 +831,10 @@ impl AgentContext {
             content: vec![ContentBlock::Text {
                 text: marker_text.clone(),
             }],
+            // #1308: consolidation REPLACES every frozen segment with one fresh
+            // boundary, so this banner classifies as a restart — recorded here
+            // rather than left for a reader to re-derive.
+            kind: marker_recorded_kind(banner),
         };
         self.messages.push(summary_msg);
         self.messages.extend(tail);
@@ -831,6 +857,11 @@ impl AgentContext {
             content: vec![ContentBlock::Text {
                 text: marker.to_string(),
             }],
+            // #1308: a segment marker EXTENDS the window — delta, never a
+            // restart, which is why a reload must not anchor here. The text is
+            // the caller's, so the kind is read off it once, here, instead of
+            // on every later marker question.
+            kind: marker_recorded_kind(marker),
         });
         self.recount_tokens_after_compaction();
         self.provider_token_anchor = None;
@@ -964,7 +995,9 @@ impl AgentContext {
         self.drop_leading_orphan_tool_results();
 
         let marker = marker_text(FULL_WINDOW_MARKER_BANNER, summary);
-        let marker_msg = Message::user(marker.clone());
+        // #1308: a head cut opens a fresh boundary, and the writer says so
+        // instead of making the reader re-read the banner.
+        let marker_msg = Message::user(marker.clone()).with_kind(MessageKind::CompactionRestart);
         self.token_count += self.estimate_message_tokens(&marker_msg);
         self.messages.insert(0, marker_msg);
         (marker, count)
@@ -1044,6 +1077,9 @@ impl AgentContext {
             content: vec![ContentBlock::Text {
                 text: marker_text.clone(),
             }],
+            // #1308: a full-window swap restarts the window; the banner says so
+            // too, and this is the same reading of it, recorded once.
+            kind: marker_recorded_kind(banner),
         };
         self.messages.push(summary_msg);
 
@@ -1112,6 +1148,19 @@ impl AgentContext {
 /// The canonical compaction-marker prefix. Every marker row — DB or
 /// in-memory — starts with this (the #175 anchored-prefix invariant).
 pub(crate) const COMPACTION_MARKER_PREFIX: &str = "[CONTEXT COMPACTION";
+
+/// The `messages.kind` a marker's banner declares (#1308).
+///
+/// ONE reading of the banner, used when a marker message is BUILT in memory, so
+/// the recorded kind is decided at construction and every later marker question
+/// (`AgentContext::is_compaction_marker_msg`,
+/// `retire_superseded_marker_obligations`) answers from the field without
+/// re-reading the text. A banner that classifies as no marker at all yields
+/// `None` — the message then falls back to the text read like a pre-column row,
+/// which is the honest answer for a marker nobody could classify.
+fn marker_recorded_kind(text: &str) -> Option<MessageKind> {
+    crate::brain::agent::compaction_boundary::classify_user_marker(text).map(|k| k.recorded_kind())
+}
 
 /// Assemble a marker row: the banner, then the body (#994).
 ///
@@ -1346,6 +1395,7 @@ mod tests {
                 name: "bash".to_string(),
                 input: serde_json::json!({ "command": "ls" }),
             }],
+            kind: None,
         });
         context.add_message(Message {
             role: Role::User,
@@ -1354,6 +1404,7 @@ mod tests {
                 content: "ok".to_string(),
                 is_error: None,
             }],
+            kind: None,
         });
         context.add_message(text_msg(1));
         context.add_message(text_msg(2));

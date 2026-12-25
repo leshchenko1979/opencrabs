@@ -9049,6 +9049,7 @@ impl AgentService {
             let mut assistant_msg = Message {
                 role: crate::brain::provider::Role::Assistant,
                 content: clean_content,
+                kind: None,
             };
             if !keep_thinking_through_turn {
                 super::thinking_trim::strip_thinking_from_assistant_message(&mut assistant_msg);
@@ -9116,6 +9117,7 @@ impl AgentService {
             let tool_result_msg = Message {
                 role: crate::brain::provider::Role::User,
                 content: tool_results,
+                kind: None,
             };
             context.add_message(tool_result_msg);
 

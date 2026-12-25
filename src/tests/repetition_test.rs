@@ -14,6 +14,7 @@ fn tool_use(id: &str, name: &str, arg: &str) -> Message {
             name: name.to_string(),
             input: json!({ "command": arg }),
         }],
+        kind: None,
     }
 }
 
@@ -25,6 +26,7 @@ fn tool_result(id: &str) -> Message {
             content: "connection refused".to_string(),
             is_error: Some(true),
         }],
+        kind: None,
     }
 }
 
