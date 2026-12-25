@@ -32,7 +32,7 @@ name: Ship optimised binary (Linux amd64, fat LTO)
 # or `forge build` appears in this file.
 #
 # NO TEST VERDICT HERE: `rust-tests` in ci-shared.yml is `mode == 'gate'` only,
-# and the `Run tests` / `Doctests` steps in `linux-amd64` are gated to
+# and the `Run tests` step in `linux-amd64` is gated to
 # `profile == 'ci'`, so a `mode: build, profile: release` call compiles and
 # smokes the binary but runs no suite. That is deliberate (owner order): the
 # SAME sha already carries the thin-profile verdict from ship-linux.yml.
@@ -182,8 +182,8 @@ jobs:
   # flags. `mode: build` = the `linux-amd64` family (order gates + build +
   # smoke), `profile: release` = `forge build --profile release` (fat LTO,
   # codegen-units=1) into `target/release/opencrabs`, artifact
-  # `opencrabs-linux-amd64-<features>-release`, and the ci-only test/doctest
-  # steps skipped.
+  # `opencrabs-linux-amd64-<features>-release`, and the ci-only test steps
+  # skipped.
   #
   # NO `timeout-minutes:` ON THIS JOB — GitHub rejects it on a job that calls a
   # reusable workflow (`uses:` jobs accept only name/uses/with/secrets/needs/
