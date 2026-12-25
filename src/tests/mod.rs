@@ -1090,6 +1090,7 @@ pub mod telegram_newest_msg_id_test;
 pub mod telegram_options_reclaim_test;
 pub mod telegram_outbound_dedup_test;
 pub mod telegram_poll_receipt_test;
+pub mod telegram_quote_rich_texts_test;
 pub mod telegram_raw_update_parse_test;
 pub mod telegram_reaction_map_test;
 pub mod telegram_resume_ctx_parity_test;

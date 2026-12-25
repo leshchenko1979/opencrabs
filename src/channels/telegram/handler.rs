@@ -2478,6 +2478,34 @@ pub(crate) async fn handle_message(
     let reply_context = if let Some(reply) = msg.reply_to_message() {
         let mut full_text = reply.text().or(reply.caption()).unwrap_or("").to_string();
         let quote_text = msg.quote().map(|q| q.text.as_str()).unwrap_or("");
+        // Bot API 10.4 (2026-11-09) added `TextQuote.rich_texts`: a quote
+        // chosen from a RICH message (sendRichMessage) arrives with an EMPTY
+        // `text` and the excerpt in `rich_texts`. teloxide-core 0.13.0 is the
+        // newest release (2025-07-11) and predates the field, so its
+        // `TextQuote` models only text/entities/position/is_manual and the
+        // typed parse silently drops `rich_texts`. Recover the excerpt from
+        // the raw payload the raw-aware listener (#354) stashed before the
+        // typed parse could lose it; the stash is keyed by THIS message's
+        // (chat_id, message_id). Consuming the entry here is safe — its only
+        // other consumer (inbound_media) takes it on the no-typed-content
+        // path, which a text reply never reaches. A miss (e.g. the 128-entry
+        // stash evicted it) just keeps the typed text.
+        let recovered_quote = if msg.quote().is_some() && quote_text.trim().is_empty() {
+            let raw = super::raw_updates::take_raw_message(msg.chat.id.0, msg.id.0);
+            let recovered = raw
+                .as_ref()
+                .and_then(super::rich_decode::decode_quote_rich_texts);
+            if let Some(excerpt) = recovered.as_ref() {
+                tracing::info!(
+                    "Telegram reply context: recovered quote.rich_texts from raw payload ({} chars)",
+                    excerpt.chars().count()
+                );
+            }
+            recovered
+        } else {
+            None
+        };
+        let quote_text: &str = recovered_quote.as_deref().unwrap_or(quote_text);
         // #548: in a forum topic EVERY ordinary message carries the
         // topic-creation service message as its reply target, so this branch
         // runs on messages that are not replies at all. Computed once here
@@ -2506,10 +2534,14 @@ pub(crate) async fn handle_message(
             .unwrap_or_else(|| "unknown".to_string());
         // Bug #225 / #234: messages sent via sendRichMessage (Bot API 10.1)
         // arrive with empty text()/caption() in teloxide's reply_to_message
-        // model, and current Telegram clients can't quote rich messages, so
-        // both `full_text` and `quote_text` are empty when a user replies to
-        // a rich bot message. Recover the bot's text so the agent still sees
-        // what it said. The source differs by chat type:
+        // model. Telegram clients CAN now quote an excerpt of a rich message
+        // (Bot API 10.4, 2026-11-09 added TextQuote.rich_texts), but
+        // teloxide-core 0.13.0 — still the newest release — does not model
+        // that field, so `text` arrives empty and only the recovery above
+        // (from the raw payload) can surface the excerpt. `full_text` from a
+        // rich reply target is still empty either way. Recover the bot's
+        // text so the agent still sees what it said. The source differs by
+        // chat type:
         //   - Groups: bot replies are persisted to channel_messages (#225).
         //   - DMs: bot replies live in the session `messages` table, not
         //     channel_messages, so recover the last assistant message there.
