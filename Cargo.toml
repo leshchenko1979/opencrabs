@@ -256,6 +256,12 @@ tempfile = "3.25"
 tokio-test = "0.4"
 tower = { version = "0.5", features = ["util"] }
 mockito = "1.7"
+# SPIKE ONLY (dev-dependency, never shipped, never on the production path):
+# can tgbot 0.49.0 deserialize our real Telegram update stream without
+# silently losing an update? See src/tests/tgbot_spike_test.rs and
+# projects/opencrabs-dev/spike-tgbot-049-verdict.md. Drop this line — and the
+# test module — when the spike is closed; nothing in src/ imports it.
+tgbot = "0.49.0"
 # teloxide-core is still on reqwest 0.12 while our own dependency is on 0.13
 # (#1345, #1346). `Bot::with_client` takes teloxide's `reqwest::Client`, so a
 # test that builds one needs that exact version: this alias resolves to the
