@@ -6,7 +6,7 @@
 //! this, the progress bar bleeds into the UI.
 //!
 //! Usage:
-//! ```ignore
+//! ```text
 //! let _guard = fd_suppress::suppress_stdio();
 //! call_library_that_prints_to_stderr();
 //! // guard drops here, fds restored

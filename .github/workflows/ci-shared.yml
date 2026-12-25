@@ -236,18 +236,19 @@ jobs:
     runs-on: ubuntu-24.04
     # PROFILE-DEPENDENT (#426): ci = 90 (CHANGED NOTHING for ship-linux.yml's
     # timings), release = 240. Before this the wall was a flat 90 sized for the
-    # ci-only sum (30+45+10=85). The SAME job now serves two profiles, and the
-    # two branches are derived from their own declared step caps:
-    #   ci      : resolve 2 + build  30 + test 45 + doctest 10 =  87 <=  90
-    #   release : resolve 2 + build 180 + test 45 + doctest 10 = 237 <= 240
-    #             (test and doctest are SKIPPED on release by their own
-    #             `if:`, so 2 + 180 = 182 is what the release path can consume;
-    #             the 45 and 10 are counted ANYWAY because the Gate 5 invariant
-    #             sums every declared step cap with no exclusions — an
-    #             if-guarded step still occupies the clock whenever its
-    #             condition holds, so subtracting it is never safe.)
+    # ci-only sum (30+45+10=85; the 10 was the doctests step, removed 2026-12-25
+    # — its 3 runnable doc examples are unit tests now). The SAME job now serves
+    # two profiles, and the two branches are derived from their own declared
+    # step caps:
+    #   ci      : resolve 2 + build  30 + test 45 =  77 <=  90
+    #   release : resolve 2 + build 180 + test 45 = 227 <= 240
+    #             (test is SKIPPED on release by its own `if:`, so 2 + 180 = 182
+    #             is what the release path can consume; the 45 is counted ANYWAY
+    #             because the Gate 5 invariant sums every declared step cap with
+    #             no exclusions — an if-guarded step still occupies the clock
+    #             whenever its condition holds, so subtracting it is never safe.)
     # 240 is a CEILING that still kills a hang: a fat-LTO build measured
-    # 68-136 min, so 237 of declared caps (182 of reachable work) fits under
+    # 68-136 min, so 227 of declared caps (182 of reachable work) fits under
     # it with room for the 3-4x thin->fat step.
     #
     # NOTE FOR THE GATE 5 INVARIANT BELOW (#426): the invariant used to parse
@@ -255,16 +256,18 @@ jobs:
     # was skipped silently and this job dropped out of the measurement (the
     # count fell 5 -> 4 with no message). It now resolves an EXPRESSION to the
     # LARGEST integer alternative — the worst case the job clock can see — so
-    # this job is measured as wall 240 against 2 + 180 + 45 + 10 = 237, and the
+    # this job is measured as wall 240 against 2 + 180 + 45 = 227, and the
     # guard got stricter, never looser. Both branches stay <= their wall:
-    # 87 <= 90 (ci) and 237 <= 240 (release).
+    # 77 <= 90 (ci) and 227 <= 240 (release).
     #
     # HISTORY, because this wall has now been wrong twice: it was set to 60 on
     # 2026-12-06 against a 30+15+10=55 sum, and `fd1a2c049b` raised the test cap
     # 15 -> 45 the same day WITHOUT re-checking the sum. Its own comment read
     # "45 stays under the job's 60" — true of the step in isolation, false of
-    # the 85 total. The invariant was written twenty lines above the number
-    # that broke it. Any future change to a step cap MUST re-read this block.
+    # the 85 total then in force (30+45+10, i.e. with the doctests step that
+    # was removed on 2026-12-25). The invariant was written twenty lines above
+    # the number that broke it. Any future change to a step cap MUST re-read
+    # this block.
     timeout-minutes: ${{ inputs.profile == 'release' && 240 || 90 }}
     steps:
       - name: Sync from origin
@@ -526,8 +529,8 @@ jobs:
         # Sized against THIS step, never the job wall: six consecutive green
         # LLVM runs measured 7.0/8.5/18.8/9.4/15.8/7.2 min (max 18.8m). Forge
         # measured 665 s (11.1m) on the same tree, so 30m stays ~1.6x the worst
-        # LLVM run and ~2.7x the forge run. Lowered from 35 so build+test+doctest
-        # caps (30+45+10=85) fit inside the job cap.
+        # LLVM run and ~2.7x the forge run. Lowered from 35 so build+test
+        # caps (30+45=75) fit inside the job cap.
         #
         # PROFILE-DEPENDENT (#426): `ci` keeps its 30m cap unchanged (the
         # shipped lane's numbers are untouched). `release` is the same tree at
@@ -607,8 +610,11 @@ jobs:
         # `target/` this job just produced.
         #
         # `--fast` is forge's own runner (each test in its own process, many at
-        # a time) — the same execution model as nextest. Doctests are NOT run
-        # by it; a separate step below covers them.
+        # a time) — the same execution model as nextest. The doctests step that
+        # used to cover rustdoc's separate compile was removed 2026-12-25: the
+        # crate's 3 runnable doc examples were migrated to unit tests
+        # (`src/tests/write_secret_key_test.rs` + `compaction_manifest_tests.rs`),
+        # and the rest are `text` blocks rustdoc never compiles.
         #
         # TIMEOUT SEMANTICS, verified against forge's CLI docs and its source
         # (crates/forge-tool/src/test_runner.rs): `--timeout SECS` is a HARD
@@ -620,7 +626,7 @@ jobs:
         # 15 -> 45 (run 47663700916 postmortem): the healthy step ran 15m08s
         # green — eight seconds under the old kill line; any cache-miss run
         # would have killed a green step. 45 is under the 90m job wall, but
-        # note the sum (30+45+10=85) is what the wall must clear, not this
+        # note the sum (30+45=75) is what the wall must clear, not this
         # step alone — that distinction is what factory#338 fixed.
         timeout-minutes: 45
         env:
@@ -654,74 +660,6 @@ jobs:
           RC=${PIPESTATUS[0]}
           FALLBACKS=$(grep -c 'forge: warning:' /tmp/forge-test.log || true)
           echo "FORGE_TEST_FALLBACKS=$FALLBACKS" >> "$GITHUB_ENV"
-          exit "$RC"
-
-      - name: Doctests (forge; the fast runner does not run them)
-        # SKIPPED for a non-`ci` profile for the same reason as the test leg
-        # above (#426): the optimised build ships no test verdict, and doctests
-        # would recompile the `ci` profile this step never built.
-        if: ${{ steps.cargo_profile.outputs.profile == 'ci' }}
-        # `forge test --fast` runs libtest binaries only, exactly as nextest
-        # does; rustdoc compiles doctests separately. Without this step the
-        # executable doc examples silently stop being tested. Runs only when the
-        # suite above is green (GitHub's default `success()` condition).
-        timeout-minutes: 10
-        env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold -C target-cpu=x86-64-v3"
-          FORGE_LTO: "0"
-          # Doc tests count for --no-llvm-fallback too (docs/cli.md): a doctest
-          # whose rustdocflags select another backend fails loudly rather than
-          # measuring LLVM.
-          FORGE_NO_LLVM_FALLBACK: "1"
-          RUSTUP_TOOLCHAIN: "1.100.1"
-          FEATURES: ${{ inputs.features }}
-        run: |
-          set -o pipefail
-          T0=$(date +%s)
-          forge test --locked --profile ci --no-default-features --features "$FEATURES" --doc 2>&1 | tee /tmp/forge-doctest.log
-          RC=${PIPESTATUS[0]}
-          T1=$(date +%s)
-          # DOCTEST ACCOUNTING (2026-12-06). Measured 300 s here against 11 s in
-          # the trunk gate for the IDENTICAL command, env and tree — a 27x gap
-          # that no flag difference explains, so one of the two was doing less
-          # work. Job logs are unreadable from outside this repo (HTTP 404), so
-          # the discriminator goes in the RUN SUMMARY where the next landing can
-          # read it without log access. A doctest leg that reports zero results
-          # is VACUOUS, not fast; a 300 s leg with results is a real compile.
-          DOCTEST_RESULTS=$(grep -Ec '^(test result|running [0-9]+ tests)' /tmp/forge-doctest.log || true)
-          DOCTEST_BYTES=$(wc -c < /tmp/forge-doctest.log || true)
-          # DOCTEST_RESULTS counts LINES, not tests: a vacuous run prints
-          # "running 0 tests" + "test result: ok. 0 passed" and scores 2, exactly
-          # like a real run of 42 -- measured live on 2026-12-08, both scored 2.
-          # So the counts are summed here. DOCTEST_RAN is the vacuity signal: 0
-          # means rustdoc compiled no doc examples at all. IGNORED and FAILED
-          # are broken out because RAN=6 PASSED=3 alone cannot say whether the
-          # other 3 failed or were skipped (```ignore / ```no_run); with RC=0
-          # they were ignored, but the next reader should not have to infer it.
-          # DOCTEST_BYTES separates an empty log (0) from a vacuous one (~135).
-          DOCTEST_RAN=$(grep -Eo '^running [0-9]+ tests' /tmp/forge-doctest.log | grep -Eo '[0-9]+' | awk '{s+=$1} END{print s+0}' || true)
-          DOCTEST_PASSED=$(grep -Eo 'test result: [A-Za-z]+\. [0-9]+ passed' /tmp/forge-doctest.log | grep -Eo '[0-9]+ passed' | grep -Eo '[0-9]+' | awk '{s+=$1} END{print s+0}' || true)
-          DOCTEST_IGNORED=$(grep -Eo 'test result: [A-Za-z]+\. [0-9]+ passed; [0-9]+ failed; [0-9]+ ignored' /tmp/forge-doctest.log | grep -Eo '[0-9]+ ignored' | grep -Eo '[0-9]+' | awk '{s+=$1} END{print s+0}' || true)
-          DOCTEST_FAILED=$(grep -Eo 'test result: [A-Za-z]+\. [0-9]+ passed; [0-9]+ failed' /tmp/forge-doctest.log | grep -Eo '[0-9]+ failed' | grep -Eo '[0-9]+' | awk '{s+=$1} END{print s+0}' || true)
-          {
-            echo "### Doctests (forge)"
-            echo ""
-            echo "| metric | value |"
-            echo "|---|---|"
-            echo "| wall | $((T1-T0)) s |"
-            echo "| result/running lines | $DOCTEST_RESULTS |"
-            echo "| doctests run | $DOCTEST_RAN |"
-            echo "| doctests passed | $DOCTEST_PASSED |"
-            echo "| doctests ignored | $DOCTEST_IGNORED |"
-            echo "| doctests failed | $DOCTEST_FAILED |"
-            echo "| log bytes | $DOCTEST_BYTES |"
-          } >> "$GITHUB_STEP_SUMMARY"
-          # The numbers must reach a READER, not just the UI: `$GITHUB_STEP_SUMMARY`
-          # is absent from the REST run object (no `summary_url` key) and
-          # `gh run view --log` is 404 on this repo, so an `::notice::`
-          # annotation is the only surface the API returns (check-runs/<id>/annotations).
-          echo "::notice::DOCTEST_WALL=$((T1-T0)) DOCTEST_RESULTS=$DOCTEST_RESULTS DOCTEST_RAN=$DOCTEST_RAN DOCTEST_PASSED=$DOCTEST_PASSED DOCTEST_IGNORED=$DOCTEST_IGNORED DOCTEST_FAILED=$DOCTEST_FAILED DOCTEST_BYTES=$DOCTEST_BYTES"
           exit "$RC"
 
       # No `strip` step here: `[profile.ci]` inherits `[profile.release]`, whose
@@ -941,8 +879,8 @@ jobs:
         # clock for its full cap on the path where it does NOT error, and an
         # `if:`-guarded step still occupies it whenever the condition holds, so neither
         # is safe to subtract. This is also the definition the invariant is stated with
-        # at this file's `linux-amd64` wall comment ("build 30 + test 15 + doctest 10 =
-        # 55 min of declared step caps"): it sums the steps unconditionally, so the
+        # at this file's `linux-amd64` wall comment ("resolve 2 + build 30 + test 45
+        # = 77"): it sums the steps unconditionally, so the
         # guard measures the same quantity the prose claims to.
         #
         # PER-JOB PAIRING, NEVER A FLAT FILE-WIDE MAX. Each job's wall is compared
@@ -1595,8 +1533,9 @@ jobs:
   # it to a schedule: gating the only verdict deletes the verdict.
   #
   # DOCTESTS: `forge test --fast` runs libtest binaries only and NEVER runs
-  # doctests, so the `Doctests` step below closes that gap explicitly — not by
-  # another job, because anything this job does not run, nothing runs.
+  # doctests. That gap is closed by UNIT TESTS now: the crate's 3 runnable doc
+  # examples were migrated on 2026-12-25 (the `Doctests` step that used to cover
+  # them is gone), so `--doc` is no longer part of this verdict at all.
   #
   # Deliberately NO sccache: RUSTC_WRAPPER=sccache on a test leg is the
   # 2026-09-17 SIGTERM storm (3/3 killed vs 0/5-0/6 without). Removed from the
@@ -1605,12 +1544,13 @@ jobs:
     if: ${{ inputs.mode == 'gate' && !inputs.fix && !inputs.lockregen && !inputs.lockupdate && !inputs.fast }}
     name: Rust tests (blocking verdict)
     runs-on: ubuntu-latest
-    # 60, NOT 45 (2026-11-20). The two step ceilings alone are 40 (nextest) +
-    # 15 (doctests) = 55, before ~2 min of setup and the envelope probes. A 45
-    # job cap therefore guaranteed that any run reaching its own step timeouts
-    # lost the DOCTEST leg to a job-cap cancel — which archives an empty log, so
-    # the loss was invisible (#331). The step timeouts stay the primary guard;
-    # the job cap is now only the backstop above their sum.
+    # 60, NOT 45 (2026-11-20). The step ceiling alone is 40 (nextest), before
+    # ~2 min of setup and the envelope probes. A 45 job cap therefore guaranteed
+    # that any run reaching its own step timeout lost a leg to a job-cap cancel —
+    # which archives an empty log, so the loss was invisible (#331). The step
+    # timeout stays the primary guard; the job cap is now only the backstop above
+    # it. (When this note was written the sum was 40 + 15 for the doctests step,
+    # removed 2026-12-25 — see `linux-amd64`'s wall comment.)
     timeout-minutes: 60
     # These tuning variables are step-scoped on both cargo invocations below.
     # rust-cache hashes job-level CARGO_* values into its key; keeping them out
@@ -1688,7 +1628,7 @@ jobs:
           toolchain: 1.100.1
           # No `components:` here, unlike the linux-amd64 and lint jobs: this job
           # runs neither rustfmt nor clippy, so installing them is pure setup
-          # cost. The forge test runner and doctests need only the compiler.
+          # cost. The forge test runner needs only the compiler.
 
       - uses: swatinem/rust-cache@v2
         with:
@@ -2324,73 +2264,6 @@ jobs:
           echo "--- cache sizes ---"
           du -sh target 2>/dev/null || true
           echo "===== DIAG post-test END ====="
-
-      - name: Doctests (forge --fast does not run them)
-        # nextest runs libtest binaries only; rustdoc compiles doctests separately.
-        # Without this step the executable doc examples silently stop being tested.
-        # It runs only when the suite above is GREEN (GitHub's default `success()`
-        # condition) — a red suite skips it. "Run separately" in this file's header
-        # means "not inside nextest", never "unconditionally".
-        timeout-minutes: 15
-        env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold -C target-cpu=x86-64-v3"
-          # $GITHUB_ENV from the resolve step (one resolution per job).
-          CARGO_PROFILE_CI_STRIP: "false"
-          CARGO_BUILD_JOBS: "3"
-          FORGE_LTO: "0"
-          FORGE_NO_LLVM_FALLBACK: "1"
-          RUSTUP_TOOLCHAIN: "1.100.1"
-        run: |
-          set -o pipefail
-          T0=$(date +%s)
-          forge test --locked --profile ci \
-            --no-default-features --features "$FEATURES" --doc 2>&1 | tee /tmp/forge-doctest.log
-          RC=${PIPESTATUS[0]}
-          T1=$(date +%s)
-          # DOCTEST ACCOUNTING (2026-12-08). Same three numbers the linux-amd64
-          # leg reports, so the two legs are finally comparable: the carrier
-          # leg measures ~300 s for this command while this PR lane measures
-          # ~13 s. Job logs are unreadable from outside this repo (HTTP 404),
-          # so the discriminator goes in the RUN SUMMARY where the next landing
-          # can read it without log access. A doctest leg that reports zero
-          # results is VACUOUS, not fast; a 300 s leg with results is a real
-          # compile. Keeping this identical to the carrier block is deliberate:
-          # differing probes would not be comparable.
-          DOCTEST_RESULTS=$(grep -Ec '^(test result|running [0-9]+ tests)' /tmp/forge-doctest.log || true)
-          DOCTEST_BYTES=$(wc -c < /tmp/forge-doctest.log || true)
-          # DOCTEST_RESULTS counts LINES, not tests: a vacuous run prints
-          # "running 0 tests" + "test result: ok. 0 passed" and scores 2, exactly
-          # like a real run of 42 -- measured live on 2026-12-08, both scored 2.
-          # So the counts are summed here. DOCTEST_RAN is the vacuity signal: 0
-          # means rustdoc compiled no doc examples at all. IGNORED and FAILED
-          # are broken out because RAN=6 PASSED=3 alone cannot say whether the
-          # other 3 failed or were skipped (```ignore / ```no_run); with RC=0
-          # they were ignored, but the next reader should not have to infer it.
-          # DOCTEST_BYTES separates an empty log (0) from a vacuous one (~135).
-          DOCTEST_RAN=$(grep -Eo '^running [0-9]+ tests' /tmp/forge-doctest.log | grep -Eo '[0-9]+' | awk '{s+=$1} END{print s+0}' || true)
-          DOCTEST_PASSED=$(grep -Eo 'test result: [A-Za-z]+\. [0-9]+ passed' /tmp/forge-doctest.log | grep -Eo '[0-9]+ passed' | grep -Eo '[0-9]+' | awk '{s+=$1} END{print s+0}' || true)
-          DOCTEST_IGNORED=$(grep -Eo 'test result: [A-Za-z]+\. [0-9]+ passed; [0-9]+ failed; [0-9]+ ignored' /tmp/forge-doctest.log | grep -Eo '[0-9]+ ignored' | grep -Eo '[0-9]+' | awk '{s+=$1} END{print s+0}' || true)
-          DOCTEST_FAILED=$(grep -Eo 'test result: [A-Za-z]+\. [0-9]+ passed; [0-9]+ failed' /tmp/forge-doctest.log | grep -Eo '[0-9]+ failed' | grep -Eo '[0-9]+' | awk '{s+=$1} END{print s+0}' || true)
-          {
-            echo "### Doctests (forge --fast does not run them)"
-            echo ""
-            echo "| metric | value |"
-            echo "|---|---|"
-            echo "| wall | $((T1-T0)) s |"
-            echo "| result/running lines | $DOCTEST_RESULTS |"
-            echo "| doctests run | $DOCTEST_RAN |"
-            echo "| doctests passed | $DOCTEST_PASSED |"
-            echo "| doctests ignored | $DOCTEST_IGNORED |"
-            echo "| doctests failed | $DOCTEST_FAILED |"
-            echo "| log bytes | $DOCTEST_BYTES |"
-          } >> "$GITHUB_STEP_SUMMARY"
-          # The numbers must reach a READER, not just the UI: `$GITHUB_STEP_SUMMARY`
-          # is absent from the REST run object (no `summary_url` key) and
-          # `gh run view --log` is 404 on this repo, so an `::notice::`
-          # annotation is the only surface the API returns (check-runs/<id>/annotations).
-          echo "::notice::DOCTEST_WALL=$((T1-T0)) DOCTEST_RESULTS=$DOCTEST_RESULTS DOCTEST_RAN=$DOCTEST_RAN DOCTEST_PASSED=$DOCTEST_PASSED DOCTEST_IGNORED=$DOCTEST_IGNORED DOCTEST_FAILED=$DOCTEST_FAILED DOCTEST_BYTES=$DOCTEST_BYTES"
-          exit "$RC"
 
       # NO JUNIT UPLOAD (deleted 2026-11-22): nothing ever downloaded it — 157
       # artifacts on record, zero download-artifact steps in the repo, zero

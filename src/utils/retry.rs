@@ -240,7 +240,7 @@ impl RetryConfig {
 /// Generic retry function that works with any retryable error type
 ///
 /// # Example
-/// ```ignore
+/// ```text
 /// let config = RetryConfig::api();
 /// let result = retry(|| async { make_api_call().await }, &config).await;
 /// ```

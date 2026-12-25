@@ -452,7 +452,7 @@ pub(crate) fn is_rtk_supported(token: &str) -> bool {
 /// then falling back to PATH.
 ///
 /// # Example
-/// ```rust,ignore
+/// ```text
 /// use opencrabs::rtk::rewrite_command;
 ///
 /// let result = rewrite_command("git status");

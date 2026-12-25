@@ -44,7 +44,7 @@ pub type ReloadNotify = Arc<dyn Fn(String) + Send + Sync>;
 /// Debounces rapid file-save events (300 ms window) before reloading.
 ///
 /// # Example
-/// ```ignore
+/// ```text
 /// config_watcher::spawn(vec![
 ///     Arc::new(move |cfg| {
 ///         let state = telegram_state.clone();

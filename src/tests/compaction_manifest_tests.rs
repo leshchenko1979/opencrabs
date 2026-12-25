@@ -108,6 +108,10 @@ fn test_parse_skill_spec() {
             Some("fleet-directives.md".to_string())
         )
     );
+    assert_eq!(
+        crate::brain::skills::parse_skill_spec("  /opencrabs-dev/editor.md  "),
+        ("opencrabs-dev".to_string(), Some("editor.md".to_string()))
+    );
 }
 
 #[test]

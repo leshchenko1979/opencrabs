@@ -725,23 +725,8 @@ fn file_mtime_secs(path: &Path) -> Option<u64> {
 /// Handles leading slash on the slug (`/foo` or `/foo/bar.md`), trims whitespace,
 /// and normalizes the slug with [`normalize_skill_slug`].
 ///
-/// ```
-/// # use opencrabs::brain::skills::parse_skill_spec;
-/// assert_eq!(parse_skill_spec("opencrabs-dev"), ("opencrabs-dev".to_string(), None));
-/// assert_eq!(parse_skill_spec("/opencrabs-dev"), ("opencrabs-dev".to_string(), None));
-/// assert_eq!(
-///     parse_skill_spec("opencrabs-dev/editor.md"),
-///     ("opencrabs-dev".to_string(), Some("editor.md".to_string()))
-/// );
-/// assert_eq!(
-///     parse_skill_spec("/opencrabs-dev/fleet-directives.md"),
-///     ("opencrabs-dev".to_string(), Some("fleet-directives.md".to_string()))
-/// );
-/// assert_eq!(
-///     parse_skill_spec("  /opencrabs-dev/editor.md  "),
-///     ("opencrabs-dev".to_string(), Some("editor.md".to_string()))
-/// );
-/// ```
+/// The cases are pinned by `test_parse_skill_spec` in
+/// `src/tests/compaction_manifest_tests.rs`.
 pub fn parse_skill_spec(raw: &str) -> (String, Option<String>) {
     let trimmed = raw.trim();
     let without_leading_slash = trimmed.strip_prefix('/').unwrap_or(trimmed);
@@ -775,13 +760,7 @@ pub fn parse_skill_spec(raw: &str) -> (String, Option<String>) {
 /// lowercasing — slugs are already lowercase by the standard, and folding case
 /// would silently merge two distinct skills.
 ///
-/// ```
-/// # use opencrabs::brain::skills::normalize_skill_slug;
-/// assert_eq!(normalize_skill_slug("opencrabs-dev"), "opencrabs-dev");
-/// assert_eq!(normalize_skill_slug("/opencrabs-dev"), "opencrabs-dev");
-/// assert_eq!(normalize_skill_slug("  /opencrabs-dev  "), "opencrabs-dev");
-/// assert_eq!(normalize_skill_slug("//x"), "/x");
-/// ```
+/// The cases are pinned by `src/tests/compaction_skill_slug_test.rs`.
 pub fn normalize_skill_slug(raw: &str) -> String {
     let trimmed = raw.trim();
     trimmed.strip_prefix('/').unwrap_or(trimmed).to_string()

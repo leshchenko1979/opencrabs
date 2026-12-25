@@ -336,14 +336,13 @@ pub fn custom_provider_key(name: &str) -> String {
 }
 
 /// # Example
-/// ```no_run
-/// # fn main() -> anyhow::Result<()> {
+/// ```text
 /// use opencrabs::config::write_secret_key;
 /// write_secret_key("channels.telegram", "token", "123456:ABC...")?;
 /// // results in keys.toml: [channels.telegram] token = "123456:ABC..."
-/// # Ok(())
-/// # }
 /// ```
+///
+/// This example is pinned by `src/tests/write_secret_key_test.rs`.
 pub fn write_secret_key(section: &str, key: &str, value: &str) -> Result<()> {
     use toml_edit::DocumentMut;
 
