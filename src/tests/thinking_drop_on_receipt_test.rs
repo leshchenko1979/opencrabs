@@ -28,6 +28,7 @@ fn assistant_with_thinking_and_tool() -> Message {
                 input: serde_json::json!({"command": "true"}),
             },
         ],
+        kind: None,
     }
 }
 
@@ -65,6 +66,7 @@ fn openai_base_drops_thinking_so_second_iteration_prefix_matches_no_thinking_fix
                 input: serde_json::json!({"command": "true"}),
             },
         ],
+        kind: None,
     };
     let baseline_prefix = iteration_request_prefix(&[user, baseline_assistant, tool_result]);
 

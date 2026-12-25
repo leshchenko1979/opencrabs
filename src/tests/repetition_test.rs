@@ -104,6 +104,7 @@ fn rounds_with_real_text_are_never_collapsed() {
                 input: json!({ "command": "curl x" }),
             },
         ],
+        kind: None,
     };
     let msgs = vec![
         round_with_text("a"),

@@ -76,6 +76,7 @@ fn test_reasoning_echo_summary_in_payload_build() {
                         input: serde_json::json!({"command": "ls"}),
                     },
                 ],
+                kind: None,
             },
             Message {
                 role: Role::User,

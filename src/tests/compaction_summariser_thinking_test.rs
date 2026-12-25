@@ -18,6 +18,7 @@ fn summariser_input_has_no_thinking_blocks() {
                     text: "result".into(),
                 },
             ],
+            kind: None,
         },
     ];
     let stripped = strip_thinking_for_summariser(messages);

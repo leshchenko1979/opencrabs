@@ -166,6 +166,9 @@ impl AgentContext {
             // Without this, Moonshot kimi 400s on any resumed turn because
             // the required `reasoning_content` field is missing.
             let mut content: Vec<ContentBlock> = Vec::new();
+            // #1308: read the recorded kind BEFORE `db_msg.content` is moved
+            // into the text block below — `kind_enum` only borrows `db_msg`.
+            let kind = db_msg.kind_enum();
             if role == Role::Assistant
                 && has_thinking
                 && let Some(thinking) = db_msg.thinking.as_deref()
@@ -184,7 +187,7 @@ impl AgentContext {
             let message = Message {
                 role,
                 content,
-                kind: db_msg.kind_enum(),
+                kind,
             };
 
             context.add_message(message);

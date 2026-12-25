@@ -22,6 +22,7 @@ fn assistant_tool_call_with_thinking() -> Message {
                 input: serde_json::json!({"command": "echo hi"}),
             },
         ],
+        kind: None,
     }
 }
 
@@ -37,6 +38,7 @@ fn assistant_text_with_thinking() -> Message {
                 text: "Here is the answer.".to_string(),
             },
         ],
+        kind: None,
     }
 }
 

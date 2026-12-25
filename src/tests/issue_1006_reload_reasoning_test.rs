@@ -76,6 +76,7 @@ fn assistant_tool_call_with_thinking(thinking: &str) -> Message {
                 input: serde_json::json!({"command": "echo hi"}),
             },
         ],
+        kind: None,
     }
 }
 

@@ -138,6 +138,7 @@ fn spawn_side_context(session_id: Uuid) -> AgentContext {
                 input: serde_json::json!({"command": "ls | wc -l"}),
             },
         ],
+        kind: None,
     });
     c.add_message(Message {
         role: Role::User,
