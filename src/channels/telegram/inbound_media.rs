@@ -495,9 +495,34 @@ pub(crate) async fn ingest_message_text(
             }
         };
 
-        use crate::utils::{inject_file_content, process_file_with_vision};
+        use crate::utils::{FileContent, inject_file_content, process_file_with_vision};
         let content = process_file_with_vision(&bytes, mime, fname, cfg);
-        let result = inject_file_content(&content).0;
+        // #1306: an unsupported document used to be downloaded, announced and
+        // then dropped with no way back. One line carrying the Telegram
+        // file_id keeps it recoverable via getFile instead of a resend.
+        if let FileContent::Unsupported(_) = &content {
+            tracing::info!(
+                "Telegram: unsupported document — name={} mime={} bytes={} file_id={} \
+                 (recoverable via getFile)",
+                fname,
+                mime,
+                bytes.len(),
+                doc.file.id
+            );
+        }
+        // #1306: persist BEFORE classification. The DM path never reaches the
+        // group-only `if !is_dm { store_channel_msg(...) }` block in
+        // handler.rs, so the bytes lived only as long as this scope. Groups
+        // already persist there; persisting here too would store twice.
+        let stored = if is_dm {
+            crate::channels::persist_channel_attachment("telegram", fname, &bytes)
+        } else {
+            None
+        };
+        let mut result = inject_file_content(&content).0;
+        if let Some(p) = stored {
+            result.push_str(&format!("\n\n[file: {}]", p.display()));
+        }
         let result = prepend_caption(caption, result);
         (result, false)
     } else {
