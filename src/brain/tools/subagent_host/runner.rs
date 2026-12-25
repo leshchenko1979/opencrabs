@@ -64,6 +64,7 @@ impl ChildRunner for AgentService {
                 // the recorded grant instead of on the main registry, where a
                 // `read_only` child would come back writable.
                 crate::brain::agent::PendingOrigin::SubAgent,
+                None,
             )
             .await?;
         Ok(ChildTurnOutcome {

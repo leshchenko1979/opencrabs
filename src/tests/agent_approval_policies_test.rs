@@ -374,6 +374,7 @@ async fn test_override_callback_beats_auto_approve_policy() {
             "acp",
             None,
             None,
+            None,
         )
         .await
         .unwrap();

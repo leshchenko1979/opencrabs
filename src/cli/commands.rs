@@ -859,7 +859,7 @@ pub(crate) async fn cmd_run(
         .send_message_with_tools_and_callback(
             session.id, prompt, None, None,
             None, // no stdin prompt for single-shot run; auto_approve_tools gates it
-            progress, "cli", None, None,
+            progress, "cli", None, None, None,
         )
         .await?;
 
@@ -1247,6 +1247,7 @@ pub(crate) async fn cmd_agent_interactive(
                 approval,
                 Some(crate::cli::headless_callbacks::cli_progress_callback()),
                 "cli",
+                None,
                 None,
                 None,
             )

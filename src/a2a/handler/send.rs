@@ -186,6 +186,7 @@ async fn process_task(
             "a2a",
             None,
             None,
+            None,
         )
         .await;
 

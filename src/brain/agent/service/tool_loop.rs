@@ -1249,6 +1249,10 @@ impl AgentService {
         channel_chat_id: Option<&str>,
         channel_thread_id: Option<&str>,
         track_origin: Option<PendingOrigin>,
+        // #1305: the kind the CALLER knows the turn's own user row to be
+        // (cron's harness envelope is `Scaffold`). `None` leaves the stored
+        // text to decide.
+        known_kind: Option<MessageKind>,
     ) -> Result<AgentResponse> {
         // #1085: ONE TURN PER SESSION, for the whole turn.
         //
@@ -1384,6 +1388,7 @@ impl AgentService {
                     approval_callback.clone(),
                     has_progress_override,
                     progress_callback.clone(),
+                    known_kind,
                 )
                 .await;
 
@@ -1601,6 +1606,7 @@ impl AgentService {
         approval_callback: Option<ApprovalCallback>,
         has_progress_override: bool,
         progress_callback: Option<ProgressCallback>,
+        known_kind: Option<MessageKind>,
     ) -> Result<AgentResponse> {
         // #1776 seam 3: a fresh turn invalidates the claude-task turn
         // markers. Notifications arriving this turn for tasks NOT started
@@ -2235,10 +2241,12 @@ impl AgentService {
             history_text_override.as_deref(),
         ) {
             let safe_message = crate::utils::sanitize::redact_secrets(raw_for_db);
-            let kind = crate::brain::agent::compaction_boundary::user_row_kind(
-                &safe_message,
-                history_text_override.is_some(),
-            );
+            let kind = known_kind.unwrap_or_else(|| {
+                crate::brain::agent::compaction_boundary::user_row_kind(
+                    &safe_message,
+                    history_text_override.is_some(),
+                )
+            });
             let _user_db_msg = message_service
                 .create_message(session_id, kind, safe_message)
                 .await
@@ -5925,13 +5933,16 @@ impl AgentService {
                     let injected = Message::user(queued_msg.context_text.clone());
                     context.add_message(injected);
                     let queued_row = queued_msg.history_or_display().to_string();
-                    // #1305: same rule as the turn's own user row — the stored
-                    // text decides, except a durable record, which is a push
-                    // whose `[System:` frame the model saw and the row did not.
-                    let queued_kind = crate::brain::agent::compaction_boundary::user_row_kind(
-                        &queued_row,
-                        queued_msg.history_text.is_some(),
-                    );
+                    // #1305: a producer that KNOWS its origin records it; only
+                    // an unknown origin falls back to reading the stored text
+                    // (a durable record is still a push — its `[System:` frame
+                    // was seen by the model, not in the row).
+                    let queued_kind = queued_msg.origin.row_kind().unwrap_or_else(|| {
+                        crate::brain::agent::compaction_boundary::user_row_kind(
+                            &queued_row,
+                            queued_msg.history_text.is_some(),
+                        )
+                    });
                     if let Err(e) = message_service
                         .create_message(session_id, queued_kind, queued_row)
                         .await
@@ -9438,13 +9449,17 @@ impl AgentService {
                 context.add_message(injected);
 
                 // Save to database so conversation history stays consistent.
-                // #1305: the stored text decides, except a durable record — a push
-                // whose `[System:` frame the model saw and the row did not.
+                // #1305: a producer that KNOWS its origin records it; only an
+                // unknown origin falls back to reading the stored text (a
+                // durable record is still a push — its `[System:` frame was
+                // seen by the model, not in the row).
                 let queued_row = queued_msg.history_or_display().to_string();
-                let queued_kind = crate::brain::agent::compaction_boundary::user_row_kind(
-                    &queued_row,
-                    queued_msg.history_text.is_some(),
-                );
+                let queued_kind = queued_msg.origin.row_kind().unwrap_or_else(|| {
+                    crate::brain::agent::compaction_boundary::user_row_kind(
+                        &queued_row,
+                        queued_msg.history_text.is_some(),
+                    )
+                });
                 if let Err(e) = message_service
                     .create_message(session_id, queued_kind, queued_row)
                     .await

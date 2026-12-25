@@ -348,6 +348,7 @@ async fn tracked_user_recovery_is_tracked() {
         "tui",
         None,
         None,
+        None,
     )
     .await
     .unwrap();
@@ -472,6 +473,7 @@ async fn a_subagent_turn_is_tracked_with_subagent_origin() {
         None,
         None,
         crate::brain::agent::PendingOrigin::SubAgent,
+        None,
     )
     .await
     .unwrap();

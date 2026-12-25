@@ -1864,6 +1864,7 @@ async fn cmd_chat_inner(
                                             &channel,
                                             channel_chat_id.as_deref(),
                                             None,
+                                            None,
                                         )
                                         .await
                                     {

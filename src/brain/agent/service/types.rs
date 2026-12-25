@@ -443,6 +443,20 @@ impl PushOrigin {
             PushOrigin::Other => "system",
         }
     }
+
+    /// The row kind this producer knows first-hand, if any.
+    ///
+    /// `None` means "let the stored text decide" — a human ingress must stay
+    /// `Human`, so the classifier is still the authority there.
+    pub fn row_kind(&self) -> Option<crate::db::models::MessageKind> {
+        use crate::db::models::MessageKind;
+        match self {
+            PushOrigin::BackgroundTask | PushOrigin::SessionNotify | PushOrigin::SubAgent => {
+                Some(MessageKind::Push)
+            }
+            PushOrigin::Recovery | PushOrigin::Ingress | PushOrigin::Other => None,
+        }
+    }
 }
 
 /// Typed receipt payload for a background-task completion push (#15).

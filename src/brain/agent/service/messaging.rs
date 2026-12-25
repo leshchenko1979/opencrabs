@@ -232,6 +232,7 @@ impl AgentService {
             None,
             None,
             Some(PendingOrigin::User),
+            None,
         )
         .await
     }
@@ -250,6 +251,10 @@ impl AgentService {
     ///
     /// Tracks the turn as [`PendingOrigin::User`]; callers that are not user
     /// turns use [`send_message_with_tools_and_callback_tracked`] (#1150).
+    ///
+    /// `known_kind` (#1305): the kind the caller knows the turn's own user row
+    /// to be — cron's harness envelope is `Scaffold`. `None` leaves the stored
+    /// text to decide.
     #[allow(clippy::too_many_arguments)]
     pub async fn send_message_with_tools_and_callback(
         &self,
@@ -262,6 +267,7 @@ impl AgentService {
         channel: &str,
         channel_chat_id: Option<&str>,
         channel_thread_id: Option<&str>,
+        known_kind: Option<MessageKind>,
     ) -> Result<AgentResponse> {
         self.send_message_with_tools_and_callback_tracked(
             session_id,
@@ -274,6 +280,7 @@ impl AgentService {
             channel_chat_id,
             channel_thread_id,
             PendingOrigin::User,
+            known_kind,
         )
         .await
     }
@@ -297,6 +304,7 @@ impl AgentService {
         channel_chat_id: Option<&str>,
         channel_thread_id: Option<&str>,
         origin: PendingOrigin,
+        known_kind: Option<MessageKind>,
     ) -> Result<AgentResponse> {
         self.run_tool_loop(
             session_id,
@@ -311,6 +319,7 @@ impl AgentService {
             channel_chat_id,
             channel_thread_id,
             Some(origin),
+            known_kind,
         )
         .await
     }
@@ -345,6 +354,7 @@ impl AgentService {
             override_progress_callback,
             channel,
             channel_chat_id,
+            None,
             None,
             None,
         )
@@ -393,6 +403,7 @@ impl AgentService {
             channel_chat_id,
             channel_thread_id,
             Some(PendingOrigin::System),
+            None,
         )
         .await
     }
@@ -435,6 +446,7 @@ impl AgentService {
             channel_chat_id,
             channel_thread_id,
             Some(PendingOrigin::User),
+            None,
         )
         .await
     }

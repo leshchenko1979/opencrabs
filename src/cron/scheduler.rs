@@ -797,6 +797,10 @@ async fn execute_job(
             "cron",
             None,
             None,
+            // #1305: the cron envelope is harness chrome authored by the
+            // scheduler, so the turn's row is a `Scaffold` — not a `Push`
+            // (that is the queued cross-session push).
+            Some(crate::db::models::MessageKind::Scaffold),
         ),
     )
     .await;

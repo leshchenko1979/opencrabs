@@ -1209,6 +1209,7 @@ pub(crate) async fn resume_session_inner(
                     "telegram",
                     Some(&chat_id_str),
                     thread_id_opt,
+                    None,
                 )
                 .await
         }
