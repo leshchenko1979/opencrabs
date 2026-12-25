@@ -425,6 +425,8 @@ pub enum PushOrigin {
     SubAgent,
     /// Startup crash-recovery replaying an interrupted turn.
     Recovery,
+    /// A daemon-authored notice about a restart — never the human.
+    RecoveryNotice,
     /// A user message queued mid-turn (ingress or reaction path).
     Ingress,
     /// Anything else — safe default, never renders a push echo.
@@ -439,6 +441,7 @@ impl PushOrigin {
             PushOrigin::SessionNotify => "session",
             PushOrigin::SubAgent => "subagent",
             PushOrigin::Recovery => "system",
+            PushOrigin::RecoveryNotice => "system",
             PushOrigin::BackgroundTask => "task",
             PushOrigin::Other => "system",
         }
@@ -454,6 +457,7 @@ impl PushOrigin {
             PushOrigin::BackgroundTask | PushOrigin::SessionNotify | PushOrigin::SubAgent => {
                 Some(MessageKind::Push)
             }
+            PushOrigin::RecoveryNotice => Some(MessageKind::Scaffold),
             PushOrigin::Recovery | PushOrigin::Ingress | PushOrigin::Other => None,
         }
     }

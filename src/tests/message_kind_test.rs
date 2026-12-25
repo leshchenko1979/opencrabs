@@ -39,6 +39,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
+use crate::brain::agent::PushOrigin;
 use crate::brain::agent::compaction_boundary::{
     kind_of_legacy, kind_of_legacy_parts, kind_or_legacy, user_row_kind,
 };
@@ -440,6 +441,24 @@ fn the_writer_records_what_the_reader_would_classify() {
             "the parts and row forms must agree on {text}"
         );
     }
+}
+
+/// A producer that KNOWS what it wrote records it (#1305): a daemon-authored
+/// notice about a restart is Scaffold, never the human — while a plain
+/// `Recovery` (the `pending_requests` replay) may be a genuine queued human
+/// turn, so it must keep falling through to the text classifier.
+#[test]
+fn a_restart_notice_records_scaffold_and_a_replay_still_defers() {
+    assert_eq!(
+        PushOrigin::RecoveryNotice.row_kind(),
+        Some(MessageKind::Scaffold),
+        "a daemon-authored restart notice is harness chrome"
+    );
+    assert_eq!(
+        PushOrigin::Recovery.row_kind(),
+        None,
+        "a recovery replay may be a queued human turn — the text decides"
+    );
 }
 
 /// `kind_or_legacy` prefers the recorded column and falls back only when the

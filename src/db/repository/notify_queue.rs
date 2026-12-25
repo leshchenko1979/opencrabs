@@ -43,6 +43,7 @@ fn origin_as_db_str(origin: PushOrigin) -> &'static str {
         PushOrigin::SessionNotify => "session_notify",
         PushOrigin::SubAgent => "sub_agent",
         PushOrigin::Recovery => "recovery",
+        PushOrigin::RecoveryNotice => "recovery_notice",
         PushOrigin::Ingress => "ingress",
         PushOrigin::Other => "other",
     }
@@ -54,6 +55,7 @@ fn origin_from_db_str(value: &str) -> PushOrigin {
         "session_notify" => PushOrigin::SessionNotify,
         "sub_agent" => PushOrigin::SubAgent,
         "recovery" => PushOrigin::Recovery,
+        "recovery_notice" => PushOrigin::RecoveryNotice,
         "ingress" => PushOrigin::Ingress,
         _ => PushOrigin::Other,
     }

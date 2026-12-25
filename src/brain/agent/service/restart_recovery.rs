@@ -934,7 +934,7 @@ pub(crate) fn interrupted_message(row: &crate::db::BackgroundTaskRow) -> QueuedU
     QueuedUserMessage {
         context_text,
         display_text: format!("⚠️ Background task interrupted by restart: {}", row.label),
-        origin: PushOrigin::Recovery,
+        origin: PushOrigin::RecoveryNotice,
         bg_meta: None,
         history_text: None,
     }
@@ -1020,7 +1020,7 @@ fn restart_kill_message(
             "⚠️ Background task stopped by the daemon restart ({name}): {}",
             row.label
         ),
-        origin: PushOrigin::Recovery,
+        origin: PushOrigin::RecoveryNotice,
         bg_meta: None,
         history_text: None,
     })
@@ -1066,7 +1066,7 @@ fn unknown_outcome_message(row: &crate::db::BackgroundTaskRow) -> QueuedUserMess
             "⚠️ Background task outcome unknown after restart: {}",
             row.label
         ),
-        origin: PushOrigin::Recovery,
+        origin: PushOrigin::RecoveryNotice,
         bg_meta: None,
         history_text: None,
     }
@@ -1867,7 +1867,7 @@ pub(crate) fn subagent_interrupted_message(
             "⚠️ Sub-agent interrupted by a restart — context preserved, `tell` continues it: {}",
             status.label
         ),
-        origin: PushOrigin::Recovery,
+        origin: PushOrigin::RecoveryNotice,
         bg_meta: None,
         history_text: None,
     }
