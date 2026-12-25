@@ -251,18 +251,35 @@ impl Session {
 /// 400s on Anthropic and is dropped by Gemini, so every synthetic row has to
 /// stay `user`. It cannot say whether the human typed it. This can.
 ///
-/// Five variants, and no more: no `Author`, no `Envelope`, no nested payload.
+/// Seven variants, and no more: no `Author`, no `Envelope`, no nested payload.
 /// The storage form is [`Self::as_str`], the `messages.kind` column text; the
 /// column is nullable and historical rows read `NULL`, which is why the legacy
 /// classifier exists as a fallback rather than as a second source of truth.
+///
+/// The three `Compaction*` variants are the three kinds of compaction marker
+/// ([`MarkerKind`]: restart, delta segment, suspended), so a recorded
+/// compaction kind answers WHICH marker the row is without reading its text
+/// (#1308). One `Compaction` value could not: a reader had to fall back to the
+/// banner bytes to tell a restart from a delta segment or a declined pass.
+///
+/// [`MarkerKind`]: crate::brain::agent::compaction_boundary::MarkerKind
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MessageKind {
     /// The human speaking, including voice/photo frames.
     Human,
     /// The agent's own final answer.
     Agent,
-    /// Compaction marker banner / summary carrier.
-    Compaction,
+    /// A compaction marker that RESTARTS the window: the full-window summary,
+    /// the hard truncation, the consolidation, and every full-window writer
+    /// (RSI cycle seal, cron boundary). A reload may anchor here.
+    CompactionRestart,
+    /// A compaction DELTA SEGMENT: a frozen block appended to the window an
+    /// earlier restart opened. A reload must NOT anchor here — it extends.
+    CompactionDelta,
+    /// A compaction the harness DECLINED to perform (loop guard, non-reducing
+    /// brake, floor above the gate). Nothing was summarised, so the history
+    /// above it is still live context and a reload must not anchor here.
+    CompactionSuspended,
     /// Harness notice, nudge, continuation, time marker.
     Scaffold,
     /// Queued cross-session push.
@@ -275,7 +292,9 @@ impl MessageKind {
         match self {
             MessageKind::Human => "human",
             MessageKind::Agent => "agent",
-            MessageKind::Compaction => "compaction",
+            MessageKind::CompactionRestart => "compaction_restart",
+            MessageKind::CompactionDelta => "compaction_delta",
+            MessageKind::CompactionSuspended => "compaction_suspended",
             MessageKind::Scaffold => "scaffold",
             MessageKind::Push => "push",
         }
@@ -287,12 +306,20 @@ impl MessageKind {
     /// `from_str` and not a `FromStr` impl: the only caller is
     /// `Option::and_then` on a nullable column, where an unreadable value is a
     /// `None` to fall back from rather than an error to propagate.
+    ///
+    /// The pre-#1308 `"compaction"` value is deliberately NOT here: one value
+    /// covered all three marker kinds, so no answer it could give is the
+    /// right one. It reads as `None`, i.e. "ask the legacy classifier", which
+    /// reads the banner and names the exact kind — the honest resolution for a
+    /// row written before the column could say which marker it was.
     #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Option<Self> {
         match s {
             "human" => Some(MessageKind::Human),
             "agent" => Some(MessageKind::Agent),
-            "compaction" => Some(MessageKind::Compaction),
+            "compaction_restart" => Some(MessageKind::CompactionRestart),
+            "compaction_delta" => Some(MessageKind::CompactionDelta),
+            "compaction_suspended" => Some(MessageKind::CompactionSuspended),
             "scaffold" => Some(MessageKind::Scaffold),
             "push" => Some(MessageKind::Push),
             _ => None,
@@ -318,7 +345,9 @@ impl MessageKind {
     pub fn storage_role(self) -> &'static str {
         match self {
             MessageKind::Human
-            | MessageKind::Compaction
+            | MessageKind::CompactionRestart
+            | MessageKind::CompactionDelta
+            | MessageKind::CompactionSuspended
             | MessageKind::Scaffold
             | MessageKind::Push => "user",
             MessageKind::Agent => "assistant",
@@ -377,7 +406,7 @@ pub struct Message {
     /// user rows. Never replaces the session's requested model pair.
     pub resolved_model: Option<String>,
     /// What this row *is*, beyond its `role` (#1305) — the storage text of a
-    /// [`MessageKind`] (`"human"`, `"compaction"`, ...).
+    /// [`MessageKind`] (`"human"`, `"compaction_restart"`, ...).
     ///
     /// `None` on every row written before the column existed, and on any row
     /// whose writer did not know: a reader resolves that with the legacy
@@ -481,14 +510,38 @@ impl Message {
         Self::of_kind(session_id, String::new(), sequence, MessageKind::Agent)
     }
 
-    /// A compaction marker / summary carrier. Always stored as `user` — a
-    /// mid-array `system` row is rejected by Anthropic and dropped by Gemini.
-    pub fn compaction(session_id: Uuid, content: String, sequence: i32) -> Self {
-        Self::of_kind(session_id, content, sequence, MessageKind::Compaction)
+    /// A compaction marker that restarts the window (full-window summary,
+    /// hard truncation, consolidation, /clear, RSI seal, cron boundary).
+    /// Always stored as `user` — a mid-array `system` row is rejected by
+    /// Anthropic and dropped by Gemini.
+    pub fn compaction_restart(session_id: Uuid, content: String, sequence: i32) -> Self {
+        Self::of_kind(
+            session_id,
+            content,
+            sequence,
+            MessageKind::CompactionRestart,
+        )
+    }
+
+    /// A compaction delta segment: a frozen block appended to the window an
+    /// earlier restart opened. Always `user`, same reason.
+    pub fn compaction_delta(session_id: Uuid, content: String, sequence: i32) -> Self {
+        Self::of_kind(session_id, content, sequence, MessageKind::CompactionDelta)
+    }
+
+    /// A compaction the harness declined to perform — nothing was summarised.
+    /// Always `user`, same reason.
+    pub fn compaction_suspended(session_id: Uuid, content: String, sequence: i32) -> Self {
+        Self::of_kind(
+            session_id,
+            content,
+            sequence,
+            MessageKind::CompactionSuspended,
+        )
     }
 
     /// A harness notice, nudge, continuation or time marker. Always `user`
-    /// for the same encoding reason as [`Self::compaction`].
+    /// for the same encoding reason as [`Self::compaction_restart`].
     pub fn scaffold(session_id: Uuid, content: String, sequence: i32) -> Self {
         Self::of_kind(session_id, content, sequence, MessageKind::Scaffold)
     }

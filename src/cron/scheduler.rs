@@ -891,7 +891,7 @@ async fn execute_job(
     if let Err(e) = message_svc
         .create_message(
             session_id,
-            crate::db::models::MessageKind::Compaction,
+            crate::db::models::MessageKind::CompactionRestart,
             "[CONTEXT COMPACTION — Cron job execution boundary]".to_string(),
         )
         .await

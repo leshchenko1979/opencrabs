@@ -1025,8 +1025,27 @@ impl AgentService {
         self.tool_use_hint_windows.reset(session_id);
 
         let marker_content = outcome.marker(marker_suffix);
+        // #1308: the row records WHICH marker it is, read off the exact text
+        // this writer just built — the same classifier the reload path uses, so
+        // the column cannot disagree with the banner (`CompactionOutcome`
+        // carries no scope, and the applied marker decides a delta segment).
+        let marker_kind =
+            match crate::brain::agent::compaction_boundary::classify_user_marker(&marker_content) {
+                Some(marker) => marker.recorded_kind(),
+                // Every `CompactionOutcome::marker` arm starts with the marker
+                // prefix, so this cannot happen; record it loudly rather than
+                // dropping a row on a guess.
+                None => {
+                    tracing::error!(
+                        "compaction marker text did not classify as a marker; recording it as a \
+                     restart: {:.80}",
+                        marker_content
+                    );
+                    MessageKind::CompactionRestart
+                }
+            };
         message_service
-            .create_message(session_id, MessageKind::Compaction, marker_content.clone())
+            .create_message(session_id, marker_kind, marker_content.clone())
             .await
             .map_err(AgentError::db)?;
 

@@ -80,6 +80,32 @@ impl MarkerKind {
             Self::Suspended => "suspended",
         }
     }
+
+    /// The recorded `messages.kind` value for this marker kind (#1308).
+    ///
+    /// The inverse of [`Self::from_recorded_kind`]: a writer stamps the row it
+    /// persists with the marker kind it just built, so a reader never has to
+    /// re-read a banner to learn which marker a row is.
+    pub fn recorded_kind(self) -> MessageKind {
+        match self {
+            Self::Restart => MessageKind::CompactionRestart,
+            Self::DeltaSegment => MessageKind::CompactionDelta,
+            Self::Suspended => MessageKind::CompactionSuspended,
+        }
+    }
+
+    /// The marker kind a recorded `MessageKind` declares, or `None` for any
+    /// kind that is not a compaction marker.
+    pub fn from_recorded_kind(kind: MessageKind) -> Option<Self> {
+        match kind {
+            MessageKind::CompactionRestart => Some(Self::Restart),
+            MessageKind::CompactionDelta => Some(Self::DeltaSegment),
+            MessageKind::CompactionSuspended => Some(Self::Suspended),
+            MessageKind::Human | MessageKind::Agent | MessageKind::Scaffold | MessageKind::Push => {
+                None
+            }
+        }
+    }
 }
 
 /// Classify a row's content as a compaction marker, or `None` if it is not one.
@@ -111,24 +137,27 @@ pub fn classify_user_marker(content: &str) -> Option<MarkerKind> {
 /// Role lives here so every reader of a `messages` row asks the same question
 /// of the same bytes: the SQL loader (which also filters on `role` in the query,
 /// for the index), the in-memory trim and the LLM-row cleaner.
+///
+/// # A recorded kind answers the whole question (#1308)
+///
+/// The three compaction kinds are as fine-grained as [`MarkerKind`] itself, so
+/// a recorded `CompactionRestart` / `CompactionDelta` / `CompactionSuspended`
+/// row is answered from the column alone: the text is NEVER read, and a
+/// compaction row whose content says something else (or is empty) still reads
+/// as the marker its writer declared. Every other recorded kind is `None` — a
+/// human or agent row is not string-scanned for a banner on every reload.
+///
+/// Only the `None` arm — a row that predates the column, or whose writer did
+/// not know — falls back to [`classify_user_marker`] over the text.
 pub fn classify_row(message: &Message) -> Option<MarkerKind> {
     if message.role != "user" {
         return None;
     }
-    // #1305: a recorded kind is the WRITER's own statement, so trust it before
-    // reading a byte of text — but only for the negative verdict. `MessageKind`
-    // is coarser than `MarkerKind` (one `Compaction` value covers restart,
-    // delta and suspended), so a `Compaction` row is still read to say WHICH
-    // marker it is. Every other recorded kind returns `None` outright, and that
-    // is the case that pays: it stops a human or agent row from being
-    // string-scanned for a banner on every reload.
-    match message.kind_enum() {
-        Some(MessageKind::Compaction) => {}
-        Some(_) => return None,
-        // Pre-column row, or a writer that did not know: the text is all there
-        // is to read.
-        None => {}
+    if let Some(kind) = message.kind_enum() {
+        return MarkerKind::from_recorded_kind(kind);
     }
+    // Pre-column row, or a writer that did not know: the text is all there is
+    // to read.
     classify_user_marker(&message.content)
 }
 
@@ -144,7 +173,8 @@ pub fn is_reload_boundary(message: &Message) -> bool {
 ///
 /// **THIS IS THE ONLY CONTENT SNIFF LEFT, AND IT EXISTS TO BE DELETED.**
 /// Every row a compiled funnel writes carries `kind` (`Message::human`,
-/// `::agent`, `::compaction`, `::scaffold`, `::push`); this function serves the
+/// `::agent`, `::compaction_restart` / `::compaction_delta` /
+/// `::compaction_suspended`, `::scaffold`, `::push`); this function serves the
 /// rows that predate the column and nothing else. Once one release has cleared
 /// the retention window of NULL rows, it goes away — which is why it lives
 /// beside [`classify_row`] rather than behind a new abstraction.
@@ -170,8 +200,10 @@ pub fn is_reload_boundary(message: &Message) -> bool {
 /// - `system` → `Scaffold` — the four pre-existing `system` rows are
 ///   plan-discard markers, i.e. harness notices (they stayed `system` on
 ///   purpose; see `utils/plan_mode.rs`).
-/// - a `user` row carrying the compaction banner → `Compaction`. Read through
-///   [`classify_user_marker`], so this cannot disagree with the boundary rule.
+/// - a `user` row carrying the compaction banner → the `Compaction*` variant
+///   the banner names (`CompactionRestart` / `CompactionDelta` /
+///   `CompactionSuspended`). Read through [`classify_user_marker`], so this
+///   cannot disagree with the boundary rule.
 /// - a `user` row opening `[System:` / `[SYSTEM:` (after the busy-lane frame
 ///   is stripped) or a `[session-notify` header → `Scaffold` / `Push`.
 ///
@@ -216,8 +248,8 @@ pub fn kind_of_legacy_parts(role: &str, content: &str) -> Option<MessageKind> {
             if text.starts_with("[session-notify") {
                 return Some(MessageKind::Push);
             }
-            if classify_user_marker(text).is_some() {
-                return Some(MessageKind::Compaction);
+            if let Some(marker) = classify_user_marker(text) {
+                return Some(marker.recorded_kind());
             }
             if text.starts_with("[System:") || text.starts_with("[SYSTEM:") {
                 return Some(MessageKind::Scaffold);
@@ -358,10 +390,10 @@ mod tests {
         assert!(!is_reload_boundary(&row("assistant", &restart)));
     }
 
-    /// #1305: a recorded kind short-circuits the text read. The negative half is
-    /// what pays — a human or agent row is no longer string-scanned for a
-    /// banner on every reload — while a recorded `Compaction` still has to be
-    /// read, because one `MessageKind` covers three `MarkerKind`s.
+    /// #1308: a recorded compaction kind answers the WHOLE question — the
+    /// text is never read. Every other recorded kind short-circuits to `None`,
+    /// so a human or agent row is no longer string-scanned for a banner on
+    /// every reload.
     #[test]
     fn a_recorded_kind_short_circuits_the_banner_read() {
         let restart = format!("{COMPACTION_MARKER_PREFIX} — The conversation was compacted.");
@@ -378,10 +410,23 @@ mod tests {
         agent.kind = Some(MessageKind::Agent.as_str().to_string());
         assert_eq!(classify_row(&agent), None);
 
-        // A recorded compaction row IS read, so the variant still resolves.
+        // A recorded compaction kind resolves from the column alone.
         let mut compaction = row("user", &restart);
-        compaction.kind = Some(MessageKind::Compaction.as_str().to_string());
+        compaction.kind = Some(MessageKind::CompactionRestart.as_str().to_string());
         assert!(is_reload_boundary(&compaction));
+
+        // A delta segment names its own kind even with a RESTART-shaped text:
+        // the column decides, and the row is not a reload boundary.
+        let mut delta = row("user", &restart);
+        delta.kind = Some(MessageKind::CompactionDelta.as_str().to_string());
+        assert_eq!(classify_row(&delta), Some(MarkerKind::DeltaSegment));
+        assert!(!is_reload_boundary(&delta));
+
+        // A suspended marker resolves to `Suspended` from the column too.
+        let mut suspended = row("user", &restart);
+        suspended.kind = Some(MessageKind::CompactionSuspended.as_str().to_string());
+        assert_eq!(classify_row(&suspended), Some(MarkerKind::Suspended));
+        assert!(!is_reload_boundary(&suspended));
 
         // A pre-column row (NULL kind) keeps the text path unchanged.
         let legacy = row("user", &restart);

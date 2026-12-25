@@ -62,7 +62,7 @@ pub(crate) async fn retire_superseded_marker_rows(
     message_service: &MessageService,
 ) -> Result<usize, AgentError> {
     use crate::brain::agent::compaction_boundary::{
-        MarkerKind, boundary_start_index, classify_user_marker,
+        MarkerKind, boundary_start_index, classify_row,
     };
 
     let rows = message_service
@@ -80,7 +80,7 @@ pub(crate) async fn retire_superseded_marker_rows(
         .skip(window_start)
         .filter(|(_, r)| {
             matches!(
-                classify_user_marker(&r.content),
+                classify_row(r),
                 Some(MarkerKind::Restart | MarkerKind::DeltaSegment)
             )
         })

@@ -105,7 +105,7 @@ impl AgentService {
         MessageService::new(self.context.clone())
             .create_message(
                 session_id,
-                MessageKind::Compaction,
+                MessageKind::CompactionRestart,
                 clear_marker(session_title.as_deref()),
             )
             .await
