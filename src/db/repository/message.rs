@@ -98,29 +98,54 @@ fn scan_boundary(
     role: &str,
     marker_prefix: &str,
 ) -> rusqlite::Result<Option<BoundaryMeta>> {
-    use crate::brain::agent::compaction_boundary::classify_user_marker;
+    use crate::brain::agent::compaction_boundary::{MarkerKind, classify_user_marker};
+    use crate::db::models::MessageKind;
 
-    // Candidates only: anchored prefix, oldest-first, head projected so a
-    // marker's summary body is never read.
+    // Candidates: an anchored prefix OR a recorded compaction kind. The kind
+    // arm is #1308 — a row written since the column exists declares which
+    // marker it is, so it is a candidate without reading a byte of its text;
+    // the prefix arm still carries every pre-column row (including the
+    // pre-#1308 `"compaction"` value, which decodes to nothing and must keep
+    // being read as a banner). Head is projected so a marker's summary body is
+    // never read for the rows that still need the text.
     let mut stmt = conn.prepare_cached(
-        "SELECT rowid, id, substr(content, 1, 80) AS head FROM messages \
-         WHERE session_id = ?1 AND role = ?2 AND instr(content, ?3) = 1 \
+        "SELECT rowid, id, substr(content, 1, 80) AS head, kind FROM messages \
+         WHERE session_id = ?1 AND role = ?2 \
+           AND (instr(content, ?3) = 1 OR kind IN (?4, ?5, ?6)) \
          ORDER BY rowid ASC",
     )?;
-    let candidates = stmt.query_map(params![sid, role, marker_prefix], |r| {
-        Ok((
-            r.get::<_, i64>("rowid")?,
-            crate::db::models::uuid_col(r, "id")?,
-            r.get::<_, String>("head")?,
-        ))
-    })?;
+    let candidates = stmt.query_map(
+        params![
+            sid,
+            role,
+            marker_prefix,
+            MessageKind::CompactionRestart.as_str(),
+            MessageKind::CompactionDelta.as_str(),
+            MessageKind::CompactionSuspended.as_str(),
+        ],
+        |r| {
+            let kind: Option<String> = r.get("kind")?;
+            Ok((
+                r.get::<_, i64>("rowid")?,
+                crate::db::models::uuid_col(r, "id")?,
+                r.get::<_, String>("head")?,
+                kind.as_deref().and_then(MessageKind::from_str),
+            ))
+        },
+    )?;
 
     // Last restart wins: `rposition` over an ascending walk, so a later row
     // always replaces an earlier one.
     let mut boundary: Option<BoundaryMeta> = None;
     for candidate in candidates {
-        let (rowid, message_id, head) = candidate?;
-        if classify_user_marker(&head) == Some(MarkerKind::Restart) {
+        let (rowid, message_id, head, recorded) = candidate?;
+        // The same rule `classify_row` applies in memory: a recorded kind is
+        // the answer, and only a row that nobody labelled is read as text.
+        let marker = match recorded {
+            Some(kind) => MarkerKind::from_recorded_kind(kind),
+            None => classify_user_marker(&head),
+        };
+        if marker == Some(MarkerKind::Restart) {
             boundary = Some(BoundaryMeta {
                 message_id,
                 rowid,

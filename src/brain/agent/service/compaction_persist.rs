@@ -134,13 +134,15 @@ pub(crate) async fn repersist_context_tail_after_marker(
         if crate::brain::agent::service::context_rows::is_tool_index_note(&content) {
             continue;
         }
-        // #1305: the kind is READ OFF THE SAME BYTES a later reader would
-        // classify, through the one legacy classifier — so the column can
-        // never disagree with the fallback about this row. A tool-result
-        // carrier is outside the kind population: the block that decides that
-        // is here in the provider message, not in the flattened row, so the
-        // row is written with NULL `kind` and readers keep their block-shape
-        // test.
+        // #1308: the in-memory message carries the kind it was loaded from or
+        // written as, so the re-persisted row keeps that answer instead of
+        // re-deriving it from the text. Only a message nobody labelled falls
+        // back to the legacy classifier — and then through the ONE
+        // implementation a later reader would use, so the column can never
+        // disagree with it. A tool-result carrier is outside the kind
+        // population: the block that decides that is here in the provider
+        // message, not in the flattened row, so the row is written with NULL
+        // `kind` and readers keep their block-shape test.
         let is_tool_result = msg
             .content
             .iter()
@@ -151,9 +153,10 @@ pub(crate) async fn repersist_context_tail_after_marker(
                 .await
                 .map_err(AgentError::db)?;
         } else {
-            let kind =
+            let kind = msg.kind.unwrap_or_else(|| {
                 crate::brain::agent::compaction_boundary::kind_of_legacy_parts(role, &content)
-                    .unwrap_or(crate::db::models::MessageKind::Human);
+                    .unwrap_or(crate::db::models::MessageKind::Human)
+            });
             message_service
                 .create_message_with_role(session_id, kind, role, content)
                 .await

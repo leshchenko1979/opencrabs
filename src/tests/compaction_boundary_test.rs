@@ -303,3 +303,79 @@ fn every_marker_kind_agrees_between_the_two_halves_of_the_rule() {
         );
     }
 }
+
+/// #1308 — a row that DECLARES its kind is a boundary candidate without the
+/// SQL prefix arm, and its declared kind is the answer.
+///
+/// This is the SQL half of the `classify_row` rule: the loader must find a
+/// recorded marker whose text no longer carries the banner at all, and must
+/// ignore a recorded non-marker that DOES carry it. Without the kind arm in
+/// the `WHERE` clause, a recorded restart with a rewritten body is invisible
+/// to the load path while `messages_from_last_compaction` still cuts there —
+/// the exact drift `assert_forms_agree` exists to catch.
+#[tokio::test]
+async fn a_recorded_kind_reaches_the_sql_boundary_without_the_banner() {
+    use crate::db::models::MessageKind;
+
+    let db = Database::connect_in_memory().await.unwrap();
+    db.run_migrations().await.unwrap();
+    let pool = db.pool().clone();
+    let session = SessionService::new(ServiceContext::new(pool.clone()))
+        .create_session(Some("recorded kind boundary".to_string()))
+        .await
+        .unwrap();
+    let repo = MessageRepository::new(pool.clone());
+
+    // A restart row whose content carries no banner: only the column says it.
+    let restart_text = "summary of the whole window, banner stripped by hand";
+    // A human row that opens with the banner: only the column says it is not.
+    let quoted = format!("{COMPACTION_MARKER_PREFIX} — quoted by the user");
+    let rows: [(MessageKind, &str); 3] = [
+        (MessageKind::Human, "before the boundary"),
+        (MessageKind::CompactionRestart, restart_text),
+        (MessageKind::Human, quoted.as_str()),
+    ];
+    let mut ids = Vec::new();
+    for (i, (kind, content)) in rows.iter().enumerate() {
+        let id = Uuid::new_v4();
+        repo.create(&Message {
+            id,
+            session_id: session.id,
+            role: "user".to_string(),
+            content: (*content).to_string(),
+            sequence: (i + 1) as i32,
+            created_at: Utc::now(),
+            token_count: None,
+            cost: None,
+            input_tokens: None,
+            cache_creation_tokens: None,
+            cache_read_tokens: None,
+            thinking: None,
+            duration_secs: None,
+            resolved_model: None,
+            kind: Some(kind.as_str().to_string()),
+        })
+        .await
+        .unwrap();
+        ids.push(id);
+    }
+
+    assert_forms_agree(&pool, session.id).await;
+
+    let loaded = window(&pool, session.id).await;
+    let boundary = loaded.boundary.expect("the recorded restart must anchor");
+    assert_eq!(
+        boundary.message_id, ids[1],
+        "the recorded CompactionRestart row must be the boundary — the SQL \
+         prefix arm cannot see it and the recorded Human row must not win"
+    );
+    assert_eq!(
+        loaded
+            .messages
+            .iter()
+            .map(|m| m.sequence)
+            .collect::<Vec<_>>(),
+        vec![2, 3],
+        "the window must start at the recorded restart"
+    );
+}
