@@ -1,4 +1,4 @@
-//! Tests for recovering a quoted excerpt of a RICH message (#1310).
+//! Tests for recovering a quoted excerpt of a RICH message (#1307).
 //!
 //! Bot API 10.4 (2026-11-09) added `TextQuote.rich_texts`: a quote chosen
 //! from a rich message arrives with an EMPTY `text` and the excerpt in
