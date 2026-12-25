@@ -316,10 +316,12 @@ fn rich_text(v: &Value) -> String {
 /// beside `reply_to_message`, not inside it; the nested location is accepted
 /// as a fallback anyway so a payload shaped that way still decodes.
 ///
-/// Each array member is one quotable text of the rich message (the TextQuote
-/// `position` docs define positions over the plain texts "separated by line
-/// feeds"), so members are joined with `\n`; a nested array INSIDE one member
-/// stays an inline run list, which `rich_text` concatenates.
+/// Each array member is one SEPARATE quoted text of the rich message — the
+/// mirror-side `ReplyParameters.quote_rich_texts` requires "one element for
+/// each quoted text of the message in the order of their appearance", and
+/// the TextQuote `position` docs define positions over the plain texts
+/// "separated by line feeds" — so members are joined with `\n`. Inline runs
+/// within one quoted text are a NESTED array, which `rich_text` concatenates.
 ///
 /// Returns `None` when the field is absent or renders to nothing, so the
 /// caller keeps whatever its typed model produced and nothing is fabricated.
