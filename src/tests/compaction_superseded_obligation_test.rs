@@ -331,11 +331,19 @@ async fn the_retired_obligation_is_written_through_to_the_rows() {
         .unwrap();
 
     messages
-        .create_message(session.id, "user".to_string(), open_marker())
+        .create_message(
+            session.id,
+            crate::db::models::MessageKind::Compaction,
+            open_marker(),
+        )
         .await
         .unwrap();
     messages
-        .create_message(session.id, "user".to_string(), delta_marker())
+        .create_message(
+            session.id,
+            crate::db::models::MessageKind::Compaction,
+            delta_marker(),
+        )
         .await
         .unwrap();
 

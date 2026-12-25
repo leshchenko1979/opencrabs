@@ -33,6 +33,7 @@ fn row(role: &str, content: &str, thinking: Option<&str>) -> DbMessage {
         thinking: thinking.map(String::from),
         duration_secs: None,
         resolved_model: None,
+        kind: None,
     }
 }
 

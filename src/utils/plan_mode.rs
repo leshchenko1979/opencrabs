@@ -343,7 +343,7 @@ async fn record_discard_in_history(
             .to_string(),
     };
     if let Err(e) = MessageService::new(svc.clone())
-        .create_message(session_id, "system".to_string(), content)
+        .create_system_scaffold(session_id, content)
         .await
     {
         tracing::warn!("Failed to record the plan discard in session history: {e}");

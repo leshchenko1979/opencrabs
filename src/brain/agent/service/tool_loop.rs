@@ -10,6 +10,7 @@ use crate::brain::agent::context::AgentContext;
 use crate::brain::agent::error::{AgentError, Result};
 use crate::brain::provider::{ContentBlock, LLMRequest, LLMResponse, Message, Role};
 use crate::brain::tools::ToolExecutionContext;
+use crate::db::models::MessageKind;
 use crate::services::{MessageService, SessionService};
 use serde_json::Value;
 use std::sync::Arc;
@@ -1025,7 +1026,7 @@ impl AgentService {
 
         let marker_content = outcome.marker(marker_suffix);
         message_service
-            .create_message(session_id, "user".to_string(), marker_content.clone())
+            .create_message(session_id, MessageKind::Compaction, marker_content.clone())
             .await
             .map_err(AgentError::db)?;
 
@@ -1145,7 +1146,7 @@ impl AgentService {
         let cont_text = self.continuation_prompt(session_id, kind, &shed).await;
         if persist {
             message_service
-                .create_message(session_id, "user".to_string(), cont_text.clone())
+                .create_message(session_id, MessageKind::Scaffold, cont_text.clone())
                 .await
                 .map_err(AgentError::db)?;
         }
@@ -2234,8 +2235,12 @@ impl AgentService {
             history_text_override.as_deref(),
         ) {
             let safe_message = crate::utils::sanitize::redact_secrets(raw_for_db);
+            let kind = crate::brain::agent::compaction_boundary::user_row_kind(
+                &safe_message,
+                history_text_override.is_some(),
+            );
             let _user_db_msg = message_service
-                .create_message(session_id, "user".to_string(), safe_message)
+                .create_message(session_id, kind, safe_message)
                 .await
                 .map_err(AgentError::db)?;
         }
@@ -2243,7 +2248,7 @@ impl AgentService {
         // Create assistant message placeholder NOW for real-time persistence.
         // We'll append content as we go and update with final tokens at the end.
         let mut assistant_db_msg = message_service
-            .create_message(session_id, "assistant".to_string(), String::new())
+            .create_message(session_id, MessageKind::Agent, String::new())
             .await
             .map_err(AgentError::db)?;
 
@@ -5919,12 +5924,16 @@ impl AgentService {
                     }
                     let injected = Message::user(queued_msg.context_text.clone());
                     context.add_message(injected);
+                    let queued_row = queued_msg.history_or_display().to_string();
+                    // #1305: same rule as the turn's own user row — the stored
+                    // text decides, except a durable record, which is a push
+                    // whose `[System:` frame the model saw and the row did not.
+                    let queued_kind = crate::brain::agent::compaction_boundary::user_row_kind(
+                        &queued_row,
+                        queued_msg.history_text.is_some(),
+                    );
                     if let Err(e) = message_service
-                        .create_message(
-                            session_id,
-                            "user".to_string(),
-                            queued_msg.history_or_display().to_string(),
-                        )
+                        .create_message(session_id, queued_kind, queued_row)
                         .await
                     {
                         tracing::error!("Failed to persist queued user message: {e}");
@@ -5935,7 +5944,7 @@ impl AgentService {
                     // placeholder (created before the user message), causing
                     // the reply to appear ABOVE the user's message in the DB.
                     assistant_db_msg = message_service
-                        .create_message(session_id, "assistant".to_string(), String::new())
+                        .create_message(session_id, MessageKind::Agent, String::new())
                         .await
                         .map_err(AgentError::db)?;
                     // Retarget the CLI live persister at the fresh row so
@@ -9428,13 +9437,16 @@ impl AgentService {
                 let injected = Message::user(queued_msg.context_text.clone());
                 context.add_message(injected);
 
-                // Save to database so conversation history stays consistent
+                // Save to database so conversation history stays consistent.
+                // #1305: the stored text decides, except a durable record — a push
+                // whose `[System:` frame the model saw and the row did not.
+                let queued_row = queued_msg.history_or_display().to_string();
+                let queued_kind = crate::brain::agent::compaction_boundary::user_row_kind(
+                    &queued_row,
+                    queued_msg.history_text.is_some(),
+                );
                 if let Err(e) = message_service
-                    .create_message(
-                        session_id,
-                        "user".to_string(),
-                        queued_msg.history_or_display().to_string(),
-                    )
+                    .create_message(session_id, queued_kind, queued_row)
                     .await
                 {
                     tracing::error!("Failed to persist queued user message: {e}");
@@ -9442,7 +9454,7 @@ impl AgentService {
                 // Create a NEW assistant placeholder so the next response
                 // gets a sequence number AFTER the queued user message.
                 assistant_db_msg = message_service
-                    .create_message(session_id, "assistant".to_string(), String::new())
+                    .create_message(session_id, MessageKind::Agent, String::new())
                     .await
                     .map_err(AgentError::db)?;
             }

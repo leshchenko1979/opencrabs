@@ -812,11 +812,19 @@ async fn session_delete_cascades_messages() {
         .await
         .unwrap();
     msg_svc
-        .create_message(session.id, "user".to_string(), "hello".to_string())
+        .create_message(
+            session.id,
+            crate::db::models::MessageKind::Human,
+            "hello".to_string(),
+        )
         .await
         .unwrap();
     msg_svc
-        .create_message(session.id, "assistant".to_string(), "hi back".to_string())
+        .create_message(
+            session.id,
+            crate::db::models::MessageKind::Agent,
+            "hi back".to_string(),
+        )
         .await
         .unwrap();
 

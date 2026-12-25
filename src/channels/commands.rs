@@ -7,6 +7,7 @@ use uuid::Uuid;
 
 use crate::brain::agent::AgentService;
 use crate::config::Config;
+use crate::db::models::MessageKind;
 use crate::db::repository::SessionListOptions;
 use crate::services::SessionService;
 
@@ -833,13 +834,13 @@ async fn persist_command_to_history(
 ) {
     let msg_svc = crate::services::MessageService::new(agent.context().clone());
     if let Err(e) = msg_svc
-        .create_message(session_id, "user".to_string(), command.to_string())
+        .create_message(session_id, MessageKind::Human, command.to_string())
         .await
     {
         tracing::warn!("Failed to persist channel command to history: {}", e);
     }
     if let Err(e) = msg_svc
-        .create_message(session_id, "assistant".to_string(), response.to_string())
+        .create_message(session_id, MessageKind::Agent, response.to_string())
         .await
     {
         tracing::warn!(
@@ -2320,7 +2321,7 @@ pub async fn switch_model(
         // Persist change message to session history so the agent knows
         let msg_svc = crate::services::MessageService::new(agent.context().clone());
         if let Err(e) = msg_svc
-            .create_message(sid, "user".to_string(), change_msg.clone())
+            .create_message(sid, MessageKind::Scaffold, change_msg.clone())
             .await
         {
             tracing::warn!("Failed to persist model-change message: {}", e);
@@ -2621,10 +2622,7 @@ pub async fn run_attach_channel(args: &str, session_id: Uuid, agent: &AgentServi
             .collect::<Vec<_>>()
             .join("\n");
         let msg_svc = crate::services::MessageService::new(agent.context().clone());
-        if let Err(e) = msg_svc
-            .create_message(session_id, "system".to_string(), content)
-            .await
-        {
+        if let Err(e) = msg_svc.create_system_scaffold(session_id, content).await {
             tracing::warn!("/attach: failed to persist attachment marker: {e}");
             lines.push("⚠️ could not record the attachment in session history".to_string());
         }

@@ -2,7 +2,7 @@
 //!
 //! Provides business logic for message management operations.
 
-use crate::db::{models::Message, repository::MessageRepository};
+use crate::db::{models::Message, models::MessageKind, repository::MessageRepository};
 use crate::services::ServiceContext;
 use anyhow::{Context, Result};
 use chrono::Utc;
@@ -41,11 +41,86 @@ impl MessageService {
         Self { context }
     }
 
-    /// Create a new message
+    /// Create a new message.
+    ///
+    /// The KIND is the argument and the `role` is derived from it
+    /// ([`MessageKind::storage_role`]) — deliberately, not for brevity. `role`
+    /// is an encoding constraint that every synthetic row has to satisfy
+    /// (`user`, because a mid-array `system` row 400s on Anthropic and is
+    /// dropped by Gemini) while `kind` is what the row IS. Two arguments would
+    /// let a caller pass `kind = Human` on an `assistant` row, which is exactly
+    /// the confusion the column exists to end.
+    ///
+    /// A new writer therefore cannot omit a kind: there is no default, and no
+    /// `role`-only overload to fall back on.
     pub async fn create_message(
         &self,
         session_id: Uuid,
-        role: String,
+        kind: MessageKind,
+        content: String,
+    ) -> Result<Message> {
+        self.create_message_as(session_id, Some(kind), kind.storage_role(), content)
+            .await
+    }
+
+    /// A row from a writer that persists a text whose kind is KNOWN only as
+    /// "what the legacy classifier says" — the re-persisted context tail
+    /// (`compaction_persist::repersist_context_tail_after_marker`), which walks
+    /// in-memory provider messages and therefore has the same bytes a reader
+    /// would classify.
+    ///
+    /// The role is passed through unchanged rather than derived from the kind:
+    /// that writer reproduces the tail's own roles, and `system` rows exist
+    /// there. `kind` is still required — this is not a default, it is the
+    /// classifier's answer recorded as the column value.
+    pub async fn create_message_with_role(
+        &self,
+        session_id: Uuid,
+        kind: MessageKind,
+        role: &str,
+        content: String,
+    ) -> Result<Message> {
+        self.create_message_as(session_id, Some(kind), role, content)
+            .await
+    }
+
+    /// The escape hatch for the two writers that deliberately persist
+    /// `role = "system"`: the plan-discard marker (`utils/plan_mode.rs`) and the
+    /// `/attach` marker (`channels/commands.rs`). Both were `system` rows before
+    /// the `kind` column existed and a reader selects on that role, so the
+    /// storage role is preserved verbatim while the kind still has to be named.
+    pub async fn create_system_scaffold(
+        &self,
+        session_id: Uuid,
+        content: String,
+    ) -> Result<Message> {
+        self.create_message_as(session_id, Some(MessageKind::Scaffold), "system", content)
+            .await
+    }
+
+    /// A row that is OUTSIDE the kind population: a tool-result carrier.
+    ///
+    /// It is `role = user` with the tool output as its text, so no row-level
+    /// kind can describe it and the legacy classifier cannot see the block that
+    /// would — the block lives in the provider message the writer read, not in
+    /// the row. Its `kind` therefore stays NULL, which is exactly what a
+    /// pre-column row reads, and every reader keeps the block-shape test it
+    /// already had (#1305 design: the population boundary is stated, not
+    /// implied).
+    pub async fn create_tool_result_row(
+        &self,
+        session_id: Uuid,
+        content: String,
+    ) -> Result<Message> {
+        self.create_message_as(session_id, None, "user", content)
+            .await
+    }
+
+    async fn create_message_as(
+        &self,
+        session_id: Uuid,
+        kind: Option<MessageKind>,
+        role: &str,
         content: String,
     ) -> Result<Message> {
         let repo = MessageRepository::new(self.context.pool());
@@ -53,21 +128,12 @@ impl MessageService {
         // Get the next sequence number for this session
         let sequence = self.get_next_sequence(session_id).await?;
 
-        let message = Message {
-            id: Uuid::new_v4(),
-            session_id,
-            role,
-            content,
-            sequence,
-            created_at: Utc::now(),
-            token_count: None,
-            cost: None,
-            input_tokens: None,
-            cache_creation_tokens: None,
-            cache_read_tokens: None,
-            thinking: None,
-            duration_secs: None,
-            resolved_model: None,
+        let message = match kind {
+            Some(kind) => Message::with_kind(session_id, role.to_string(), content, sequence, kind),
+            // NULL `kind` is reserved for a row the population cannot describe
+            // (see `create_tool_result_row`) — the same state a historical row
+            // reads, so a reader has one fallback for both.
+            None => Message::new(session_id, role.to_string(), content, sequence),
         };
 
         repo.create(&message)

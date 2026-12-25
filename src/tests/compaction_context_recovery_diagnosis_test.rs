@@ -41,6 +41,7 @@ async fn seed(rows: &[(&str, &str, i32)]) -> (crate::db::Pool, Uuid) {
             thinking: None,
             duration_secs: None,
             resolved_model: None,
+            kind: None,
         })
         .await
         .unwrap();
@@ -104,13 +105,17 @@ async fn compaction_tail_must_not_drop_newer_rows_after_sequence_reuse() {
     let svc = MessageService::new(ServiceContext::new(pool.clone()));
     let excluded = 328usize;
     for i in 0..excluded {
-        svc.create_message(session_id, "user".to_string(), format!("newer message {i}"))
-            .await
-            .unwrap();
+        svc.create_message(
+            session_id,
+            crate::db::models::MessageKind::Human,
+            format!("newer message {i}"),
+        )
+        .await
+        .unwrap();
     }
     svc.create_message(
         session_id,
-        "user".to_string(),
+        crate::db::models::MessageKind::Compaction,
         format!(
             "{COMPACTION_MARKER_PREFIX} — The conversation was automatically compacted.\n\nAfter reuse."
         ),
@@ -119,7 +124,7 @@ async fn compaction_tail_must_not_drop_newer_rows_after_sequence_reuse() {
     .unwrap();
     svc.create_message(
         session_id,
-        "assistant".to_string(),
+        crate::db::models::MessageKind::Agent,
         "must stay visible".to_string(),
     )
     .await
@@ -179,6 +184,7 @@ fn full_marker_quoting_sentinel_in_body_remains_the_boundary() {
             thinking: None,
             duration_secs: None,
             resolved_model: None,
+            kind: None,
         },
         Message {
             id: Uuid::new_v4(),
@@ -197,6 +203,7 @@ fn full_marker_quoting_sentinel_in_body_remains_the_boundary() {
             thinking: None,
             duration_secs: None,
             resolved_model: None,
+            kind: None,
         },
         Message {
             id: Uuid::new_v4(),
@@ -213,6 +220,7 @@ fn full_marker_quoting_sentinel_in_body_remains_the_boundary() {
             thinking: None,
             duration_secs: None,
             resolved_model: None,
+            kind: None,
         },
         Message {
             id: Uuid::new_v4(),
@@ -229,6 +237,7 @@ fn full_marker_quoting_sentinel_in_body_remains_the_boundary() {
             thinking: None,
             duration_secs: None,
             resolved_model: None,
+            kind: None,
         },
     ];
 

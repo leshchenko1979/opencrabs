@@ -1,6 +1,7 @@
 use super::builder::AgentService;
 use super::types::*;
 use crate::brain::agent::error::{AgentError, Result};
+use crate::db::models::MessageKind;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -86,7 +87,7 @@ impl AgentService {
 
         // Save assistant response to database
         let assistant_db_msg = message_service
-            .create_message(session_id, "assistant".to_string(), assistant_text.clone())
+            .create_message(session_id, MessageKind::Agent, assistant_text.clone())
             .await
             .map_err(AgentError::db)?;
 

@@ -120,6 +120,7 @@ fn assistant_row(content: &str) -> DbMessage {
         thinking: None,
         duration_secs: None,
         resolved_model: None,
+        kind: None,
     }
 }
 

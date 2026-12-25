@@ -51,6 +51,7 @@ fn db_row(content: String) -> crate::db::models::Message {
         thinking: None,
         duration_secs: None,
         resolved_model: None,
+        kind: None,
     }
 }
 

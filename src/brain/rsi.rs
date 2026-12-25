@@ -1170,7 +1170,7 @@ async fn run_rsi_agent_cycle(
     message_service
         .create_message(
             session.id,
-            "user".to_string(),
+            crate::db::models::MessageKind::Compaction,
             "[CONTEXT COMPACTION — RSI cycles are stateless by design. Prior cycles \
              are sealed; durable state lives in rsi/improvements.md, rsi/digest.md \
              and the feedback ledger. Start fresh from the feedback data.]"

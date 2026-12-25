@@ -97,13 +97,17 @@ async fn clearing_appends_the_marker_and_the_loader_cuts_there() {
         .await
         .unwrap();
     messages
-        .create_message(session.id, "user".to_string(), "first question".to_string())
+        .create_message(
+            session.id,
+            crate::db::models::MessageKind::Human,
+            "first question".to_string(),
+        )
         .await
         .unwrap();
     messages
         .create_message(
             session.id,
-            "assistant".to_string(),
+            crate::db::models::MessageKind::Agent,
             "first answer".to_string(),
         )
         .await

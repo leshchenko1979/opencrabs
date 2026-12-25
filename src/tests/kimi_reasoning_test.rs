@@ -39,6 +39,7 @@ fn assistant_db_row(content: &str, thinking: Option<&str>) -> DbMessage {
         thinking: thinking.map(String::from),
         duration_secs: None,
         resolved_model: None,
+        kind: None,
     }
 }
 
@@ -129,6 +130,7 @@ fn from_db_messages_skips_thinking_on_user_rows() {
         thinking: Some("leaked reasoning".to_string()),
         duration_secs: None,
         resolved_model: None,
+        kind: None,
     };
     let ctx = AgentContext::from_db_messages(session_id, vec![row], 200_000);
     assert_eq!(ctx.messages.len(), 1);

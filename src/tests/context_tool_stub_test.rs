@@ -33,6 +33,7 @@ fn row(role: &str, content: &str) -> DbMessage {
         thinking: None,
         duration_secs: None,
         resolved_model: None,
+        kind: None,
     }
 }
 

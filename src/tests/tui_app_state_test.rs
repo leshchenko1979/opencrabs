@@ -19,6 +19,7 @@ fn test_display_message_from_db_message() {
         thinking: None,
         duration_secs: None,
         resolved_model: None,
+        kind: None,
     };
 
     let display_msg: DisplayMessage = msg.into();
@@ -44,6 +45,7 @@ fn test_display_message_thinking_from_db() {
         thinking: Some("I need to analyze this carefully...".to_string()),
         duration_secs: None,
         resolved_model: None,
+        kind: None,
     };
 
     let display_msg: DisplayMessage = msg.into();

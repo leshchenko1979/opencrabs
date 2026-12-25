@@ -1229,12 +1229,21 @@ impl AgentService {
         // history records the compact form; the full text was context-only.
         // #1024: `history_text` outranks the display tag — it is the same
         // slot, carrying a durable record instead of a one-line label.
+        // The persisted text decides the kind, through the same helper the
+        // tool loop calls (#1305 step 1). This path has no kind argument yet:
+        // the channel — the layer that knows whether it handed over the human's
+        // own words or a `[System: …]` tag — does not thread one down here, so
+        // the row is classified exactly as a later reader would classify a
+        // legacy row, and a `history_text` durable record is a `Push` (the
+        // model saw a frame the row does not carry).
+        let carries_durable_record = history_text.is_some();
+        let persisted_text = history_text.or(display_text).unwrap_or(user_message);
+        let kind = crate::brain::agent::compaction_boundary::user_row_kind(
+            &persisted_text,
+            carries_durable_record,
+        );
         message_service
-            .create_message(
-                session_id,
-                "user".to_string(),
-                history_text.or(display_text).unwrap_or(user_message),
-            )
+            .create_message(session_id, kind, persisted_text)
             .await
             .map_err(AgentError::db)?;
 

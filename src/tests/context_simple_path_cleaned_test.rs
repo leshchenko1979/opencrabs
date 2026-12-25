@@ -141,11 +141,19 @@ async fn send_message_does_not_replay_persisted_reasoning() {
     let message_service = MessageService::new(context.clone());
     let persisted = persisted_reasoning_row();
     message_service
-        .create_message(session.id, "user".to_string(), "run the suite".to_string())
+        .create_message(
+            session.id,
+            crate::db::models::MessageKind::Human,
+            "run the suite".to_string(),
+        )
         .await
         .unwrap();
     message_service
-        .create_message(session.id, "assistant".to_string(), persisted.clone())
+        .create_message(
+            session.id,
+            crate::db::models::MessageKind::Agent,
+            persisted.clone(),
+        )
         .await
         .unwrap();
 

@@ -172,6 +172,7 @@ fn db_row(
         thinking: thinking.map(str::to_string),
         duration_secs: None,
         resolved_model: None,
+        kind: None,
     }
 }
 

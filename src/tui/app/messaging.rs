@@ -3547,7 +3547,11 @@ impl App {
                 }
                 match self
                     .message_service
-                    .create_message(session_id, "assistant".to_string(), full.clone())
+                    .create_message(
+                        session_id,
+                        crate::db::models::MessageKind::Agent,
+                        full.clone(),
+                    )
                     .await
                 {
                     Ok(_) => {

@@ -74,6 +74,7 @@ impl CountingSummariser {
             id: "offload-notice-test".to_string(),
             model: request.model,
             resolved_model: None,
+            kind: None,
             content: vec![ContentBlock::Text {
                 text: "**Obligation status: OPEN**\n\n\
                        ## 1. Summary\n\n\

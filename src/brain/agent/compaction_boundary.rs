@@ -46,7 +46,8 @@
 //! [`AgentContext`]: crate::brain::agent::context::AgentContext
 
 use crate::brain::agent::context::{COMPACTION_MARKER_PREFIX, SEGMENT_SENTINEL};
-use crate::db::models::Message;
+use crate::brain::agent::service::notify_queue::{BUSY_LANE_WRAPPER, strip_busy_wrapper};
+use crate::db::models::{Message, MessageKind};
 
 /// The loop guard's marker banner. `CompactionOutcome::LoopGuard` and
 /// `CompactionOutcome::NonReducingBrake` both open with it, and neither
@@ -125,6 +126,125 @@ pub fn is_reload_boundary(message: &Message) -> bool {
     classify_row(message) == Some(MarkerKind::Restart)
 }
 
+/// Classify a row written BEFORE the `messages.kind` column existed (#1305).
+///
+/// **THIS IS THE ONLY CONTENT SNIFF LEFT, AND IT EXISTS TO BE DELETED.**
+/// Every row a compiled funnel writes carries `kind` (`Message::human`,
+/// `::agent`, `::compaction`, `::scaffold`, `::push`); this function serves the
+/// rows that predate the column and nothing else. Once one release has cleared
+/// the retention window of NULL rows, it goes away — which is why it lives
+/// beside [`classify_row`] rather than behind a new abstraction.
+///
+/// # `None` is not "human"
+///
+/// The return is `Option` because its hardest caller is `user_row_text`
+/// (`service/notify_queue.rs`), whose `None` arm means *write no row at all*:
+/// a closed enum has no slot for that, and collapsing it into a variant would
+/// invert the meaning. `None` here therefore means "this row is not in the
+/// kind population" — the caller keeps whatever structural test it already
+/// had (tool-result rows are classified by BLOCK SHAPE, not by row, because a
+/// row carries only flattened text).
+///
+/// `Human` is a positive claim, never a default: a `user` row that is not a
+/// marker, a `[System:` notice or a queued push is the human's own words, and
+/// that is what makes the classifier safe to fall back on.
+///
+/// # The four readings
+///
+/// - `assistant` → `Agent` — the agent's delivered answer; role is enough,
+///   an assistant row is never a marker or a notice.
+/// - `system` → `Scaffold` — the four pre-existing `system` rows are
+///   plan-discard markers, i.e. harness notices (they stayed `system` on
+///   purpose; see `utils/plan_mode.rs`).
+/// - a `user` row carrying the compaction banner → `Compaction`. Read through
+///   [`classify_user_marker`], so this cannot disagree with the boundary rule.
+/// - a `user` row opening `[System:` / `[SYSTEM:` (after the busy-lane frame
+///   is stripped) or a `[session-notify` header → `Scaffold` / `Push`.
+///
+/// The busy-lane frame is stripped FIRST: it sits in FRONT of the `[System:`
+/// marker, so a framed push reads as a fresh user instruction without this.
+/// A row that STARTS with the frame is itself a push, whatever follows it —
+/// the frame is applied only when a push lands on a busy lane.
+///
+/// # What this cannot know
+///
+/// A human whose own text OPENS with the literal `[System:` / `[SYSTEM:` is
+/// indistinguishable from a harness notice at the row level — one flattened
+/// string, and the prefix is all there is to read. This classifier therefore
+/// over-reaches on that one shape, which is a cost of the fallback and not of
+/// the column: a writer knows what it wrote, so a row labelled at write time
+/// carries the answer, and the sniff is only for rows that predate the column.
+///
+/// Anything else is the human's own text: `Some(Human)`.
+pub fn kind_of_legacy(message: &Message) -> Option<MessageKind> {
+    kind_of_legacy_parts(&message.role, &message.content)
+}
+
+/// The same reading as [`kind_of_legacy`], for a writer that holds a role and a
+/// text but not a row yet — a provider message carries `Role` + blocks, and the
+/// text it is about to persist is a flattened `String`.
+///
+/// Kept as the ONE implementation so a writer and a legacy reader can never
+/// disagree about the same bytes: this is what makes the column a fact worth
+/// recording rather than a second opinion.
+pub fn kind_of_legacy_parts(role: &str, content: &str) -> Option<MessageKind> {
+    match role {
+        "assistant" => Some(MessageKind::Agent),
+        "system" => Some(MessageKind::Scaffold),
+        "user" => {
+            // Order matters. The wrapper is a push frame, so it outranks
+            // everything it could be framing; a compaction banner outranks
+            // `[System:` because the banner itself starts with `[`.
+            if content.starts_with(BUSY_LANE_WRAPPER) {
+                return Some(MessageKind::Push);
+            }
+            let text = strip_busy_wrapper(content);
+            if text.starts_with("[session-notify") {
+                return Some(MessageKind::Push);
+            }
+            if classify_user_marker(text).is_some() {
+                return Some(MessageKind::Compaction);
+            }
+            if text.starts_with("[System:") || text.starts_with("[SYSTEM:") {
+                return Some(MessageKind::Scaffold);
+            }
+            Some(MessageKind::Human)
+        }
+        // A role nobody writes. Not a kind this classifier can invent.
+        _ => None,
+    }
+}
+
+/// The kind of the turn's own `user` row, as the WRITER should record it.
+///
+/// Two facts the writer holds and a later reader does not:
+///
+/// - A `history_text` durable record (#1024) is harness chrome the push rule
+///   persists INSTEAD of the `[System:` frame, so the stored text opens with
+///   the record's own wording (`🤖 sub-agent finished: …`) and reads as plain
+///   text. The frame is what the model saw, so the row is a `Push`.
+/// - Otherwise the text IS what the reader will see, so the column records the
+///   one classifier's reading of it rather than a second opinion.
+///
+/// `Human` is the fallback because the legacy classifier's `None` means "no
+/// role I know", which cannot happen for a row this funnel wrote.
+pub fn user_row_kind(persisted: &str, carries_durable_record: bool) -> MessageKind {
+    if carries_durable_record {
+        return MessageKind::Push;
+    }
+    kind_of_legacy_parts("user", persisted).unwrap_or(MessageKind::Human)
+}
+
+/// The kind this row declares, or what a legacy row was, or `None`.
+///
+/// The one entry point a reader should use: the recorded column first, the
+/// legacy classifier only when the row predates it. `None` means the row is
+/// outside the kind population (the caller keeps its structural test) — never
+/// that it is the human speaking.
+pub fn kind_or_legacy(message: &Message) -> Option<MessageKind> {
+    message.kind_enum().or_else(|| kind_of_legacy(message))
+}
+
 /// Index of the row a rowid-ordered history should start at, if it has a
 /// boundary at all.
 ///
@@ -183,6 +303,7 @@ mod tests {
             thinking: None,
             duration_secs: None,
             resolved_model: None,
+            kind: None,
         }
     }
 

@@ -18,6 +18,7 @@ use uuid::Uuid;
 
 use super::builder::AgentService;
 use crate::brain::agent::error::{AgentError, Result};
+use crate::db::models::MessageKind;
 use crate::services::{MessageService, SessionService};
 
 /// Prefix the context loader and the TUI reload both key on. Must start
@@ -104,7 +105,7 @@ impl AgentService {
         MessageService::new(self.context.clone())
             .create_message(
                 session_id,
-                "user".to_string(),
+                MessageKind::Compaction,
                 clear_marker(session_title.as_deref()),
             )
             .await

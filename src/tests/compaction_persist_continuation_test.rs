@@ -106,6 +106,7 @@ fn restart_replay_carries_marker_and_stamped_continuation() {
         thinking: None,
         duration_secs: None,
         resolved_model: None,
+        kind: None,
     };
 
     let all = vec![

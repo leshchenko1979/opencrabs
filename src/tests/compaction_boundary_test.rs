@@ -58,6 +58,7 @@ async fn seed(rows: &[(&str, &str, i32)]) -> (crate::db::Pool, Uuid, Vec<Uuid>) 
             thinking: None,
             duration_secs: None,
             resolved_model: None,
+            kind: None,
         })
         .await
         .unwrap();

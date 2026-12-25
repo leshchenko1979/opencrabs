@@ -25,7 +25,11 @@ async fn test_create_message() {
         .unwrap();
 
     let message = message_service
-        .create_message(session.id, "user".to_string(), "Hello".to_string())
+        .create_message(
+            session.id,
+            crate::db::models::MessageKind::Human,
+            "Hello".to_string(),
+        )
         .await
         .unwrap();
 
@@ -44,7 +48,11 @@ async fn test_get_message() {
         .unwrap();
 
     let created = message_service
-        .create_message(session.id, "user".to_string(), "Test".to_string())
+        .create_message(
+            session.id,
+            crate::db::models::MessageKind::Human,
+            "Test".to_string(),
+        )
         .await
         .unwrap();
 
@@ -62,11 +70,19 @@ async fn test_list_messages_for_session() {
         .unwrap();
 
     message_service
-        .create_message(session.id, "user".to_string(), "Message 1".to_string())
+        .create_message(
+            session.id,
+            crate::db::models::MessageKind::Human,
+            "Message 1".to_string(),
+        )
         .await
         .unwrap();
     message_service
-        .create_message(session.id, "assistant".to_string(), "Message 2".to_string())
+        .create_message(
+            session.id,
+            crate::db::models::MessageKind::Agent,
+            "Message 2".to_string(),
+        )
         .await
         .unwrap();
 
@@ -88,7 +104,11 @@ async fn test_update_message_usage() {
         .unwrap();
 
     let message = message_service
-        .create_message(session.id, "user".to_string(), "Test".to_string())
+        .create_message(
+            session.id,
+            crate::db::models::MessageKind::Human,
+            "Test".to_string(),
+        )
         .await
         .unwrap();
 
@@ -121,7 +141,11 @@ async fn test_delete_message() {
         .unwrap();
 
     let message = message_service
-        .create_message(session.id, "user".to_string(), "Test".to_string())
+        .create_message(
+            session.id,
+            crate::db::models::MessageKind::Human,
+            "Test".to_string(),
+        )
         .await
         .unwrap();
 
@@ -140,11 +164,19 @@ async fn test_delete_messages_for_session() {
         .unwrap();
 
     message_service
-        .create_message(session.id, "user".to_string(), "Message 1".to_string())
+        .create_message(
+            session.id,
+            crate::db::models::MessageKind::Human,
+            "Message 1".to_string(),
+        )
         .await
         .unwrap();
     message_service
-        .create_message(session.id, "assistant".to_string(), "Message 2".to_string())
+        .create_message(
+            session.id,
+            crate::db::models::MessageKind::Agent,
+            "Message 2".to_string(),
+        )
         .await
         .unwrap();
 
@@ -169,11 +201,19 @@ async fn test_count_messages_in_session() {
         .unwrap();
 
     message_service
-        .create_message(session.id, "user".to_string(), "Message 1".to_string())
+        .create_message(
+            session.id,
+            crate::db::models::MessageKind::Human,
+            "Message 1".to_string(),
+        )
         .await
         .unwrap();
     message_service
-        .create_message(session.id, "assistant".to_string(), "Message 2".to_string())
+        .create_message(
+            session.id,
+            crate::db::models::MessageKind::Agent,
+            "Message 2".to_string(),
+        )
         .await
         .unwrap();
 
@@ -193,11 +233,19 @@ async fn test_get_last_message() {
         .unwrap();
 
     message_service
-        .create_message(session.id, "user".to_string(), "First".to_string())
+        .create_message(
+            session.id,
+            crate::db::models::MessageKind::Human,
+            "First".to_string(),
+        )
         .await
         .unwrap();
     let last = message_service
-        .create_message(session.id, "assistant".to_string(), "Last".to_string())
+        .create_message(
+            session.id,
+            crate::db::models::MessageKind::Agent,
+            "Last".to_string(),
+        )
         .await
         .unwrap();
 
@@ -215,19 +263,27 @@ async fn test_get_messages_by_role() {
         .unwrap();
 
     message_service
-        .create_message(session.id, "user".to_string(), "User 1".to_string())
+        .create_message(
+            session.id,
+            crate::db::models::MessageKind::Human,
+            "User 1".to_string(),
+        )
         .await
         .unwrap();
     message_service
         .create_message(
             session.id,
-            "assistant".to_string(),
+            crate::db::models::MessageKind::Agent,
             "Assistant 1".to_string(),
         )
         .await
         .unwrap();
     message_service
-        .create_message(session.id, "user".to_string(), "User 2".to_string())
+        .create_message(
+            session.id,
+            crate::db::models::MessageKind::Human,
+            "User 2".to_string(),
+        )
         .await
         .unwrap();
 
@@ -253,7 +309,11 @@ async fn test_calculate_totals() {
         .unwrap();
 
     let msg1 = message_service
-        .create_message(session.id, "user".to_string(), "Message 1".to_string())
+        .create_message(
+            session.id,
+            crate::db::models::MessageKind::Human,
+            "Message 1".to_string(),
+        )
         .await
         .unwrap();
     message_service
@@ -269,7 +329,11 @@ async fn test_calculate_totals() {
         .unwrap();
 
     let msg2 = message_service
-        .create_message(session.id, "assistant".to_string(), "Message 2".to_string())
+        .create_message(
+            session.id,
+            crate::db::models::MessageKind::Agent,
+            "Message 2".to_string(),
+        )
         .await
         .unwrap();
     message_service

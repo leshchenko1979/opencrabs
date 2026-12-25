@@ -283,6 +283,11 @@ impl MessageKind {
 
     /// Inverse of [`Self::as_str`]. `None` for a `NULL` or unrecognised value —
     /// the caller then falls through to the legacy classifier.
+    ///
+    /// `from_str` and not a `FromStr` impl: the only caller is
+    /// `Option::and_then` on a nullable column, where an unreadable value is a
+    /// `None` to fall back from rather than an error to propagate.
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Option<Self> {
         match s {
             "human" => Some(MessageKind::Human),
@@ -299,6 +304,25 @@ impl MessageKind {
     /// invent a sixth reading of the column.
     pub fn is_human(self) -> bool {
         matches!(self, MessageKind::Human)
+    }
+
+    /// The `messages.role` this kind is stored under.
+    ///
+    /// Derived, never passed in: `role` is an ENCODING constraint (a
+    /// mid-array `system` row 400s on Anthropic and is dropped by Gemini, so
+    /// every synthetic row has to be `user`) and `kind` is what the row IS.
+    /// Letting a writer supply both would let them contradict each other —
+    /// `kind = Human` on an `assistant` row — which is the hole this column
+    /// exists to close. The two writers that deliberately keep `role =
+    /// "system"` go through `MessageService::create_system_scaffold`.
+    pub fn storage_role(self) -> &'static str {
+        match self {
+            MessageKind::Human
+            | MessageKind::Compaction
+            | MessageKind::Scaffold
+            | MessageKind::Push => "user",
+            MessageKind::Agent => "assistant",
+        }
     }
 }
 
@@ -428,62 +452,50 @@ impl Message {
         msg
     }
 
-    /// The human speaking.
-    pub fn human(session_id: Uuid, content: String, sequence: i32) -> Self {
+    /// A row of `kind` whose `role` is DERIVED from it — the form the write
+    /// funnel uses, so a writer cannot pair a kind with a contradictory role.
+    ///
+    /// `role` is an encoding constraint (a mid-array `system` row 400s on
+    /// Anthropic and is dropped by Gemini, so every synthetic row has to be
+    /// `user`) and `kind` is what the row IS. A writer that supplied both could
+    /// contradict itself — `kind = Human` on an `assistant` row — which is the
+    /// hole this column exists to close.
+    pub fn of_kind(session_id: Uuid, content: String, sequence: i32, kind: MessageKind) -> Self {
         Self::with_kind(
             session_id,
-            "user".to_string(),
+            kind.storage_role().to_string(),
             content,
             sequence,
-            MessageKind::Human,
+            kind,
         )
+    }
+
+    /// The human speaking.
+    pub fn human(session_id: Uuid, content: String, sequence: i32) -> Self {
+        Self::of_kind(session_id, content, sequence, MessageKind::Human)
     }
 
     /// The agent's own final answer. The row is created at turn start and
     /// updated in place, so `content` is empty here.
     pub fn agent(session_id: Uuid, sequence: i32) -> Self {
-        Self::with_kind(
-            session_id,
-            "assistant".to_string(),
-            String::new(),
-            sequence,
-            MessageKind::Agent,
-        )
+        Self::of_kind(session_id, String::new(), sequence, MessageKind::Agent)
     }
 
     /// A compaction marker / summary carrier. Always stored as `user` — a
     /// mid-array `system` row is rejected by Anthropic and dropped by Gemini.
     pub fn compaction(session_id: Uuid, content: String, sequence: i32) -> Self {
-        Self::with_kind(
-            session_id,
-            "user".to_string(),
-            content,
-            sequence,
-            MessageKind::Compaction,
-        )
+        Self::of_kind(session_id, content, sequence, MessageKind::Compaction)
     }
 
     /// A harness notice, nudge, continuation or time marker. Always `user`
     /// for the same encoding reason as [`Self::compaction`].
     pub fn scaffold(session_id: Uuid, content: String, sequence: i32) -> Self {
-        Self::with_kind(
-            session_id,
-            "user".to_string(),
-            content,
-            sequence,
-            MessageKind::Scaffold,
-        )
+        Self::of_kind(session_id, content, sequence, MessageKind::Scaffold)
     }
 
     /// A queued cross-session push. Always `user`, same reason.
     pub fn push(session_id: Uuid, content: String, sequence: i32) -> Self {
-        Self::with_kind(
-            session_id,
-            "user".to_string(),
-            content,
-            sequence,
-            MessageKind::Push,
-        )
+        Self::of_kind(session_id, content, sequence, MessageKind::Push)
     }
 
     /// The kind this row declares, if it declares one and the text is one we
