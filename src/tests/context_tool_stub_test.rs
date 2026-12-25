@@ -4,15 +4,17 @@
 //! which took the only in-context record of what a row's tools did along
 //! with the payload (#1522): a reloaded session knew the assistant had
 //! answered, not that it had run anything. `clean_rows_for_llm` now leaves a
-//! plain-text index of those calls — description, success, spill path — in
-//! place of the ledger. Never ledger syntax, never JSON, never the `o`
-//! payload: the echo-prevention behind `0c0bf4126` needs the artifact itself
-//! to stay gone.
+//! plain-text index of those calls — description, success, spill path — as a
+//! SEPARATE synthetic user-role note row right after the assistant row it
+//! describes (#1304). Never in the assistant's own content, never ledger
+//! syntax, never JSON, never the `o` payload: the echo-prevention behind
+//! `0c0bf4126` needs the artifact itself to stay gone, and the index must not
+//! read as the assistant's own prior voice.
 
 use chrono::Utc;
 use uuid::Uuid;
 
-use crate::brain::agent::service::context_rows::clean_rows_for_llm;
+use crate::brain::agent::service::context_rows::{clean_rows_for_llm, is_tool_index_note};
 use crate::db::models::Message as DbMessage;
 
 fn row(role: &str, content: &str) -> DbMessage {
@@ -66,37 +68,57 @@ fn twelve_calls_render_eight_entry_lines_and_one_closing_line() {
     clean_rows_for_llm(&mut rows, false);
 
     let out = &rows[0].content;
+    let note = &rows[1].content;
+    assert_eq!(rows.len(), 2, "the index is its own row, not a suffix");
+    assert_eq!(rows[1].role, "user", "the index rides a user-role note");
+    assert!(is_tool_index_note(note), "and is marked by the sentinel");
     assert!(
         out.starts_with("Turn-1 visible answer."),
         "the answer survives the clean: {out}"
     );
-    assert_eq!(
-        entry_lines(out).len(),
-        8,
-        "at most 8 entry lines out of 12 calls: {out}"
+    assert!(
+        !out.contains("→") && !out.contains("- bash"),
+        "the assistant row carries no index line: {out}"
     );
-    let stub: Vec<&str> = out.lines().skip_while(|l| !l.starts_with("- ")).collect();
-    assert_eq!(stub.len(), 9, "8 entry lines plus 1 closing line: {out}");
+    assert_eq!(
+        entry_lines(note).len(),
+        8,
+        "at most 8 entry lines out of 12 calls: {note}"
+    );
+    let stub: Vec<&str> = note.lines().skip_while(|l| !l.starts_with("- ")).collect();
+    assert_eq!(stub.len(), 9, "8 entry lines plus 1 closing line: {note}");
+    assert!(
+        !note.contains("tools-v2"),
+        "the note itself never quotes ledger syntax: {note}"
+    );
     assert!(
         stub[8].contains("listed 8 of 12 calls"),
-        "the closing line accounts for what it left out: {out}"
+        "the closing line accounts for what it left out: {note}"
     );
     assert!(
-        out.contains(&format!(
+        note.contains(&format!(
             "- bash: cargo test --all-features → failed · {SPILL_PATH}"
         )),
-        "entry line names the call, its outcome and the spill file: {out}"
+        "entry line names the call, its outcome and the spill file: {note}"
     );
     assert!(
-        out.contains("spill files are temporary"),
-        "and warns the spill may be gone: {out}"
+        note.contains("spill files are temporary"),
+        "and warns the spill may be gone: {note}"
     );
     // Nothing of the ledger, its JSON, or the payload survives.
-    assert!(!out.contains("<!--"), "no comment syntax: {out}");
+    assert!(
+        !out.contains("<!--"),
+        "no comment syntax in the answer row: {out}"
+    );
     assert!(!out.contains("\"o\":"), "no ledger JSON: {out}");
+    assert!(!note.contains("\"o\":"), "no ledger JSON: {note}");
     assert!(
         !out.contains("running 8300 tests"),
         "the tool output itself must not come back: {out}"
+    );
+    assert!(
+        !note.contains("running 8300 tests"),
+        "the tool output itself must not come back: {note}"
     );
     assert!(!out.contains("tools-v2"), "no ledger syntax: {out}");
 }
@@ -108,8 +130,8 @@ fn entries_without_a_spill_path_carry_no_dangling_separator() {
 
     clean_rows_for_llm(&mut rows, false);
 
-    let out = &rows[0].content;
-    assert_eq!(
+    let out = &rows[1].content;
+    assert!(
         entry_lines(out),
         vec!["- bash → ok", "- bash → ok"],
         "no `p`, so no `·`: {out}"
@@ -190,14 +212,30 @@ fn a_row_that_was_only_a_ledger_keeps_the_stub_as_its_content() {
 
     clean_rows_for_llm(&mut rows, false);
 
-    let out = &rows[0].content;
+    assert_eq!(rows.len(), 2, "the index is a separate note row");
+    assert_eq!(rows[0].role, "assistant");
     assert!(
-        out.starts_with("- bash → ok"),
-        "the stub is the whole content, with no leading blank line: {out:?}"
+        rows[0].content.trim().is_empty(),
+        "the ledger-only assistant row has nothing left to say: {:?}",
+        rows[0].content
+    );
+    let out = &rows[1].content;
+    assert!(
+        out.starts_with(crate::brain::agent::service::context_rows::TOOL_INDEX_SENTINEL),
+        "the note opens with the sentinel: {out:?}"
+    );
+    assert!(
+        out.contains("- bash → ok"),
+        "and carries the stub entry: {out:?}"
+    );
+    assert_eq!(
+        out.lines().filter(|l| l.starts_with("- ")).count(),
+        1,
+        "one entry line: {out:?}"
     );
     assert_eq!(
         out.lines().count(),
-        2,
-        "one entry line and the closing line: {out:?}"
+        3,
+        "sentinel line, one entry line and the closing line: {out:?}"
     );
 }

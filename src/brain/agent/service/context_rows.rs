@@ -14,6 +14,16 @@
 //! reasoning as conversation, about five times the real text (#1522).
 //! Cleaning touches the in-memory copy only. Rows are appended to, never
 //! rewritten from this copy, so TUI replay keeps its ledgers.
+//!
+//! The plain-text tool-call index that stands in for a stripped ledger is
+//! emitted as a SEPARATE synthetic user-role row, never appended to the
+//! assistant row that carried the ledger (#1304). In the assistant's own
+//! content the model read the index as its own prior voice and continued the
+//! format, shipping `- bash: … → ok|failed` lines to the user as the tail of
+//! its answer (session row 73428, 37,815 chars, cut mid-command by the
+//! repetition detector). A user-role note is context, not the assistant's
+//! words, so there is nothing to continue; the note also carries
+//! [`TOOL_INDEX_SENTINEL`] so no persistence path writes it back.
 
 use crate::brain::agent::compaction_boundary::classify_row;
 use crate::brain::agent::service::AgentService;
@@ -24,6 +34,28 @@ use crate::db::models::Message as DbMessage;
 /// after the ledger that carried their output was stripped (#1300); past a
 /// handful of lines that index stops being worth its tokens.
 const TOOL_STUB_MAX_ENTRIES: usize = 8;
+
+/// Leading marker of the synthetic user-role row that carries a stripped
+/// row's tool-call index (#1304).
+///
+/// The index is context, not anybody's words: it rides a `user` row opened
+/// with this sentinel so (a) the model cannot read it as its own prior voice
+/// and continue the `- … → ok` format, and (b) every persistence path can
+/// recognise it and refuse to write a synthetic note back to the database
+/// ([`is_tool_index_note`]). Outbound sanitising also removes the marker line
+/// itself if it ever leaks into delivered text.
+pub(crate) const TOOL_INDEX_SENTINEL: &str =
+    "<!-- tool-index: synthetic context note, not the user -->\n";
+
+/// True for the synthetic tool-index note row [#1304].
+///
+/// The persisted rows never carry this marker — it is minted by
+/// [`clean_rows_for_llm`] on the in-memory copy — so a row that starts with it
+/// is a note that must never be persisted back (e.g. by
+/// `repersist_context_tail_after_marker` on a no-summary truncation).
+pub(crate) fn is_tool_index_note(content: &str) -> bool {
+    content.starts_with(TOOL_INDEX_SENTINEL)
+}
 
 /// Prefix of a stub entry line, so the caller can count them back out for
 /// the observation log without re-parsing the stub.
@@ -87,18 +119,25 @@ fn tool_stub_for(content: &str) -> Option<String> {
 /// anchors on it (#767).
 ///
 /// The ledger never survives the sweep, but a reloaded assistant row still
-/// says which tools it ran: [`tool_stub_for`] leaves a plain-text call index
-/// where the ledger was (#1300).
+/// says which tools it ran: [`tool_stub_for`] renders a plain-text call index
+/// (#1300), and that index is INSERTED as a separate synthetic user-role row
+/// immediately after the assistant row — never appended to the assistant's own
+/// content (#1304). Appended there, the model read the index as its own prior
+/// words and continued `- … → ok` lines as the tail of its answer.
 ///
 /// With `preserve_thinking`, an assistant row's reasoning is hoisted into
 /// its `thinking` column so the encoder can return it as `reasoning_content`
 /// for the models that require it (#654). Without it, the reasoning is
 /// dropped with its markers: a CLI provider must never receive another
 /// model's chain of thought as prompt text.
-pub(crate) fn clean_rows_for_llm(rows: &mut [DbMessage], preserve_thinking: bool) {
+pub(crate) fn clean_rows_for_llm(rows: &mut Vec<DbMessage>, preserve_thinking: bool) {
     let mut stub_rows = 0usize;
     let mut stub_entries = 0usize;
-    for msg in rows.iter_mut() {
+    // Index loop: the tool-call index is a NEW row inserted after the row it
+    // describes, so the vector grows under this walk.
+    let mut i = 0usize;
+    while i < rows.len() {
+        let msg = &mut rows[i];
         // #1172: phantom-blocked sections must never re-enter LLM context
         // (#86). Strip them before the generic artifact sweep, which would
         // only remove their markers and leave the narration standing.
@@ -118,6 +157,7 @@ pub(crate) fn clean_rows_for_llm(rows: &mut [DbMessage], preserve_thinking: bool
                 }
             }
         }
+        let mut index_note: Option<DbMessage> = None;
         if msg.content.contains("<!--") {
             // A ledger is only ever written to an ASSISTANT row; a quoted one
             // in a user row is history text, not a record of that row's calls.
@@ -126,25 +166,25 @@ pub(crate) fn clean_rows_for_llm(rows: &mut [DbMessage], preserve_thinking: bool
             } else {
                 None
             };
-            let mut cleaned = crate::utils::sanitize::strip_llm_artifacts(&msg.content);
+            let cleaned = crate::utils::sanitize::strip_llm_artifacts(&msg.content);
             if let Some(stub) = stub {
                 stub_rows += 1;
                 stub_entries += stub
                     .lines()
                     .filter(|line| line.starts_with(STUB_ENTRY_PREFIX))
                     .count();
-                // A row that was nothing but a ledger keeps the stub as its
-                // whole content instead of a leading blank line, and a row
-                // whose ledger sat at the end drops the gap the strip left
-                // behind — exactly one blank line separates answer and stub.
-                let keep = cleaned.trim_end().len();
-                if keep == 0 {
-                    cleaned = stub;
-                } else {
-                    cleaned.truncate(keep);
-                    cleaned.push_str("\n\n");
-                    cleaned.push_str(&stub);
-                }
+                // #1304: the index is its own user-role note row, not a
+                // suffix of the assistant's answer. In the assistant's voice
+                // the model continued the `- … → ok` format and shipped it to
+                // the user as the tail of its reply. `DbMessage::new` is the
+                // same shape `MessageService::create_message` builds for a
+                // marker row (fresh id, `Utc::now()`, `None` usage columns).
+                index_note = Some(DbMessage::new(
+                    msg.session_id,
+                    "user".to_string(),
+                    format!("{TOOL_INDEX_SENTINEL}{stub}"),
+                    msg.sequence,
+                ));
             }
             msg.content = cleaned;
         }
@@ -169,13 +209,19 @@ pub(crate) fn clean_rows_for_llm(rows: &mut [DbMessage], preserve_thinking: bool
         if !is_marker {
             AgentService::strip_compaction_banner(&mut msg.content);
         }
+        if let Some(note) = index_note {
+            rows.insert(i + 1, note);
+            // Skip the note we just inserted; the row it describes is done.
+            i += 1;
+        }
+        i += 1;
     }
     if stub_rows > 0 {
         tracing::debug!(
             target: "tool_stub",
             rows = stub_rows,
             entries = stub_entries,
-            "tool-output stub appended"
+            "tool-output index emitted as a separate user-role note"
         );
     }
 }

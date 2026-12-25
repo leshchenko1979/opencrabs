@@ -430,6 +430,7 @@ pub mod intermediate_text_strip_guard_test;
 pub mod issue_1006_reload_reasoning_test;
 pub mod issue_1264_reasoning_drop_test;
 pub mod issue_1290_tools_v2_media_scan_test;
+pub mod issue_1304_tool_index_echo_test;
 pub mod log_reader_test;
 pub mod log_viewer_test;
 pub mod logger_lock_recovery_test;

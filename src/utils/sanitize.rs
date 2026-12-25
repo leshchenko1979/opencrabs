@@ -902,10 +902,127 @@ pub fn strip_phantom_blocked(content: &str) -> String {
     result
 }
 
+/// Footer prefix of the tool-call index line (`clean_rows_for_llm` emits it
+/// as the last line of the synthetic note).
+const TOOL_INDEX_FOOTER_PREFIX: &str = "[tool outputs omitted from this message";
+
+/// A line of the plain-text tool-call index: `- <description> → ok|failed`
+/// (optionally ` · <spill path>`).
+fn is_tool_index_entry_line(line: &str) -> bool {
+    line.trim_end().starts_with("- ")
+}
+
+/// Whether an index entry names a tool outcome — the literal ` → ok` or
+/// ` → failed` the index writes (note the space before the arrow).
+fn has_tool_index_outcome(line: &str) -> bool {
+    line.contains(" → ok") || line.contains(" → failed")
+}
+
+/// Remove the `TOOL_INDEX_SENTINEL` comment (and the line it sat on when it
+/// was alone) from outbound text (#1304).
+fn strip_tool_index_sentinel(text: &str) -> String {
+    let marker = crate::brain::agent::service::context_rows::TOOL_INDEX_SENTINEL.trim_end();
+    let mut out: Vec<String> = Vec::new();
+    for line in text.split('\n') {
+        if line.contains(marker) {
+            let rest = line.replace(marker, "");
+            if rest.trim().is_empty() {
+                continue;
+            }
+            out.push(rest);
+            continue;
+        }
+        out.push(line.to_string());
+    }
+    out.join("\n")
+}
+
+/// Strip a TRAILING tool-call index block from text that is about to be
+/// delivered to a user (#1304).
+///
+/// The index `clean_rows_for_llm` emits for a reloaded row (one line per tool
+/// call, `- <d> → ok|failed[ · <spill path>]`, plus a `[tool outputs omitted
+/// from this message …]` footer) lived in an assistant row, and the model
+/// read it as its own prior voice and continued the format — a Telegram
+/// delivery ended with seven `- bash: … → failed|ok` lines, the last cut off
+/// mid-command. This guard is the outbound half: even if the artifact is
+/// echoed, it must not reach delivery.
+///
+/// The trigger is FOOTER-OPTIONAL, because the reproduced incident has no
+/// footer:
+/// - take the trailing run of lines at the END of the text while each starts
+///   with `- ` (after trimming trailing whitespace);
+/// - that run must hold at least 2 lines, and at least one of them must carry
+///   the literal ` → ok` or ` → failed`;
+/// - when the last line is the footer `[tool outputs omitted from this
+///   message`, a SINGLE entry line above it is enough.
+///
+/// On a trigger the whole trailing run goes, plus the footer and any
+/// footer-prefixed line immediately above the run, and the blank separator
+/// the cut leaves is collapsed. Nothing mid-text is ever touched: prose
+/// containing `→`, an ordinary bullet list with no outcome arrow, a lone
+/// `- item → done` with no run and no footer, and a mid-text `- a → ok`
+/// followed by more prose all survive byte-identical.
+pub fn strip_trailing_tool_index(text: &str) -> String {
+    let trimmed = text.trim_end();
+    if trimmed.is_empty() {
+        return text.to_string();
+    }
+    let lines: Vec<&str> = trimmed.split('\n').collect();
+    let mut end = lines.len();
+    let mut has_trailing_footer = false;
+    if lines[end - 1]
+        .trim_end()
+        .starts_with(TOOL_INDEX_FOOTER_PREFIX)
+    {
+        has_trailing_footer = true;
+        end -= 1;
+    }
+    // Run of `- ` entry lines immediately above the footer (or at the end).
+    let mut start = end;
+    while start > 0 && is_tool_index_entry_line(lines[start - 1]) {
+        start -= 1;
+    }
+    let run = &lines[start..end];
+    let triggered = if has_trailing_footer {
+        // Footer arm: one entry line above our own footer is enough.
+        !run.is_empty()
+    } else {
+        run.len() >= 2 && run.iter().any(|l| has_tool_index_outcome(l))
+    };
+    if !triggered {
+        return text.to_string();
+    }
+    // Also drop a footer-prefixed line sitting immediately above the run —
+    // the last NON-EMPTY line before it — together with any blank lines
+    // between the two.
+    let mut cut = start;
+    {
+        let mut probe = cut;
+        while probe > 0 && lines[probe - 1].trim().is_empty() {
+            probe -= 1;
+        }
+        if probe > 0
+            && lines[probe - 1]
+                .trim_end()
+                .starts_with(TOOL_INDEX_FOOTER_PREFIX)
+        {
+            cut = probe - 1;
+        }
+    }
+    lines[..cut].join("\n").trim_end().to_string()
+}
+
 pub fn strip_llm_artifacts(text: &str) -> String {
     use crate::brain::agent::service::AgentService;
 
     let mut result = text.to_string();
+    // #1304: the synthetic tool-index sentinel is ours, not the model's. Drop
+    // it before the generic comment sweep, which would only remove the
+    // `<!-- … -->` wrapper and leave its prose standing.
+    if result.contains("<!-- tool-index:") {
+        result = strip_tool_index_sentinel(&result);
+    }
     // Raw ANSI escapes FIRST (#1719): a single ESC byte in model/tool output
     // means whatever follows is terminal grammar, not prose. Structured
     // styling happens in widgets; inline escapes are always garbage here and
@@ -997,6 +1114,11 @@ pub fn strip_llm_artifacts(text: &str) -> String {
     {
         result = AgentService::strip_xml_tool_calls(&result);
     }
+    // #1304: a trailing tool-call index block — the model echoing the
+    // `- <call> → ok|failed` ledger the reload stub renders — must not be
+    // delivered as the tail of an answer. Footer-optional; see
+    // [`strip_trailing_tool_index`] for the exact predicate.
+    result = strip_trailing_tool_index(&result);
     result
 }
 

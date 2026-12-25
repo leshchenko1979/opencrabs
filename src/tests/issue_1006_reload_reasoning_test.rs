@@ -78,7 +78,7 @@ fn assistant_tool_call_with_thinking(thinking: &str) -> Message {
     }
 }
 
-fn apply_reload_clean(rows: &mut [DbMessage], base_url: &str, model: &str) {
+fn apply_reload_clean(rows: &mut Vec<DbMessage>, base_url: &str, model: &str) {
     let hoist = hoist_thinking_on_db_reload(Some(base_url), model);
     clean_rows_for_llm(rows, hoist);
 }
