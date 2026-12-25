@@ -999,8 +999,16 @@ impl AgentContext {
 
         let marker = marker_text(FULL_WINDOW_MARKER_BANNER, summary);
         // #1308: a head cut opens a fresh boundary, and the writer says so
-        // instead of making the reader re-read the banner.
-        let marker_msg = Message::user(marker.clone()).with_kind(MessageKind::CompactionRestart);
+        // instead of making the reader re-read the banner. The banner goes
+        // through the same `marker_recorded_kind` every other writer uses, so
+        // there is one reading of it and no second hardcoded kind to drift. A
+        // banner that classifies as no marker stamps nothing, and the message
+        // falls back to the text read exactly like a pre-column row.
+        let marker_msg = Message::user(marker.clone());
+        let marker_msg = match marker_recorded_kind(FULL_WINDOW_MARKER_BANNER) {
+            Some(kind) => marker_msg.with_kind(kind),
+            None => marker_msg,
+        };
         self.token_count += self.estimate_message_tokens(&marker_msg);
         self.messages.insert(0, marker_msg);
         (marker, count)
