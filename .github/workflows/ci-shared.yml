@@ -808,20 +808,64 @@ jobs:
           # WHAT RAN, not what the profile DECLARES (factory#431). The old text
           # asserted `[profile.release] declares lto=fat` while FORGE_LTO=0 had
           # turned whole-program mode off — a shipped asset claiming an LTO it
-          # never had. Every line below is now read from the build: FORGE_LTO as
-          # the build step exported it, the `*.forge-lto` module count it
-          # measured, and the binary's own byte size.
-          if [ "$PROFILE" = "release" ]; then
-            LTO_NOTE="forge whole-program LTO ON (the release profile's lto=fat maps to FORGE_LTO=1; rustc itself is told nothing)"
-            LINKER="rust-lld (forge-injected)"
-            CGU=1
-          else
-            LTO_NOTE="forge whole-program LTO OFF (FORGE_LTO=0 overrides the profile's lto setting; rustc is told nothing either way, so no LTO of any kind runs)"
-            LINKER="clang -fuse-ld=mold"
-            CGU=16
-          fi
+          # never had. The two PROOF lines below are measured: FORGE_LTO_RAN as
+          # the build step exported it, FORGE_WHOLE_PROGRAM_MODULES as the
+          # counter it ran, and the binary's own byte size.
+          #
+          # THREE FIELDS WERE STILL REPEATING THE PROFILE'S NAME BACK AS IF IT
+          # WERE AN OBSERVATION (factory#432). Each now carries its own
+          # instrument or says outright that it is a declaration:
+          #   lto note  -> derived from FORGE_LTO_RAN (what the build step
+          #                exported), never from $PROFILE. A profile name cannot
+          #                prove which LTO ran; that is the exact defect #431 hit.
+          #   linker    -> MEASURED from the built binary. Both linkers this
+          #                pipeline has used stamp themselves into the ELF
+          #                .comment section (LLD since llvm-project D26487 writes
+          #                "Linker: LLD <version>"; mold writes "mold <version>
+          #                (compatible with GNU ld)"), and strip=true does NOT
+          #                remove .comment — verified on the box's own stripped
+          #                binary, whose .comment reads "mold 2.30.0 (compatible
+          #                with GNU ld)". Read back with `readelf -p .comment`,
+          #                which ships in binutils on the ubuntu-24.04 runner.
+          #   codegen   -> DECLARED, and labelled so. Stable rustc prints no
+          #                effective codegen-units value anywhere (no -vV field,
+          #                nothing in the ELF, nothing in cargo metadata) and
+          #                overrides it internally when LTO runs, so the number
+          #                below is read out of Cargo.toml [profile.<name>] and
+          #                labelled a declaration in the same style as target_cpu.
           TARGET_DIR="target/$PROFILE"
-          BIN_BYTES=$(stat -c %s "$TARGET_DIR/opencrabs" 2>/dev/null || echo unknown)
+          BIN="$TARGET_DIR/opencrabs"
+          BIN_BYTES=$(stat -c %s "$BIN" 2>/dev/null || echo unknown)
+
+          # LTO NOTE — from the exported flag, never from the profile name.
+          case "${FORGE_LTO_RAN:-unset}" in
+            1) LTO_NOTE="the build step exported FORGE_LTO=1 — forge whole-program mode; rustc itself is told nothing" ;;
+            0) LTO_NOTE="the build step exported FORGE_LTO=0, which overrides the profile's lto setting; rustc is told nothing either way, so no LTO of any kind ran" ;;
+            *) LTO_NOTE="FORGE_LTO_RAN was unset — this step cannot say whether whole-program LTO ran, and the measured module count is the only evidence" ;;
+          esac
+
+          # LINKER — MEASURED from the built binary, not asserted from the profile.
+          if command -v readelf >/dev/null 2>&1 && [ -f "$BIN" ]; then
+            STAMP=$(readelf -p .comment "$BIN" 2>/dev/null \
+              | sed -n 's/^  *\[ *[0-9a-f]*\]  *//p' \
+              | grep -Eiv '^rustc version|^GCC:' \
+              | grep -Ei 'lld|mold|gold|gnu ld' | head -1 || true)
+            if [ -n "$STAMP" ]; then
+              LINKER="$STAMP (measured: the linker's own stamp in the built binary's .comment section, read offline with readelf -p .comment)"
+            else
+              LINKER="unmeasured — readelf -p .comment found no linker stamp in the built binary's .comment section"
+            fi
+          else
+            LINKER="unmeasured — readelf is unavailable on this runner, or $BIN is missing"
+          fi
+
+          # CODEGEN UNITS — the profile's DECLARATION, read out of Cargo.toml.
+          CGU=$(awk -v p="$PROFILE" '
+            /^\[/ { h=$0; gsub(/^\[|\].*$/,"",h); ins=(h=="profile." p); next }
+            ins && /^[[:space:]]*codegen-units[[:space:]]*=/ {
+              v=$0; sub(/^[^=]*=[[:space:]]*/,"",v); gsub(/[^0-9]/,"",v); print v; exit }
+          ' Cargo.toml 2>/dev/null || true)
+          [ -n "$CGU" ] || CGU="unset"
           {
             echo "source_repository=${{ inputs.source_repository }}"
             echo "source_ref=${{ inputs.source_ref }}"
@@ -830,7 +874,7 @@ jobs:
             echo "codegen_backend=forge"
             echo "forge_lto=${FORGE_LTO_RAN:-unset} (measured by the build step; $LTO_NOTE)"
             echo "whole_program_lto_modules=${FORGE_WHOLE_PROGRAM_MODULES:-unset} (count of *.forge-lto under $TARGET_DIR; 0 on ci, >0 on release — this is the proof, not the profile)"
-            echo "codegen_units=$CGU"
+            echo "codegen_units=$CGU (DECLARED: read from Cargo.toml [profile.$PROFILE] codegen-units; stable rustc prints no effective value — LTO overrides it internally, so this is the profile's declaration, not a measurement)"
             echo "linker=$LINKER"
             echo "binary_bytes=$BIN_BYTES"
             echo "target_cpu=x86-64-v3 (AVX2 required at load; pre-Haswell hosts must build from source, #1302)"
