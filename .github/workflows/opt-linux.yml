@@ -38,6 +38,13 @@ name: Ship optimised binary (Linux amd64, fat LTO)
 # inputs.publish` because the `inputs` context is EMPTY on `schedule`: the input
 # can veto a publish, never be required to allow one.
 #
+# The SAME `publish` input also drives `skip_order_gates` on the `build` call
+# (factory#432): `github.event_name == 'workflow_dispatch' && !inputs.publish`,
+# so a `publish=false` measurement dispatch SKIPS ci-shared.yml's `order-gates`
+# job — Gate 3 CONTAINMENT requires `source_ref` to be an ancestor of main, and
+# a BRANCH sha never is (run 51909248294 died there). The two expressions are
+# mirror images of one boolean, so no run can both skip the gates and publish.
+#
 # ---------------------------------------------------------------------------
 # WHY A SEPARATE WORKFLOW AND NOT A `profile` INPUT ON THE SHIP CARRIER
 # ---------------------------------------------------------------------------
@@ -258,6 +265,21 @@ jobs:
       # Derived on the runner from Cargo.toml + committed fork-cycle, exactly as
       # the ship carrier does it.
       fork_version: derive
+      # MEASUREMENT ONLY (factory#432): skip the callee's `order-gates` job —
+      # Gate 3 CONTAINMENT refuses any sha that is not an ancestor of main, and
+      # a BRANCH sha never is, so a `publish: false` measurement dispatch used to
+      # die there (run 51909248294: "GATE CONTAINMENT FAIL ... not contained in
+      # main tip"). TRUE ONLY on a dispatch that is NOT publishing:
+      #   * dispatch, publish=false -> true  -> gates skipped, build runs
+      #   * dispatch, publish=true  -> false -> gates run (publishing path)
+      #   * schedule                -> false -> gates run (inputs context empty)
+      # The publish job below is gated on the SAME `publish` input with the
+      # mirror-image expression, so a run can never BOTH skip the gates and
+      # publish: that would require `inputs.publish` to be false and true at
+      # once. The containment gate on the publishing path is therefore kept BY
+      # CONSTRUCTION, never by a test (the negative branch is deliberately not
+      # dispatched: a wrong expression would publish a branch to opt-latest).
+      skip_order_gates: ${{ github.event_name == 'workflow_dispatch' && !inputs.publish }}
       # The ONE difference from the ship carrier.
       profile: release
 

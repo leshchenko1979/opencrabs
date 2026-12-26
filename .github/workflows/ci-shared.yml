@@ -55,6 +55,18 @@ name: CI shared body (build + gate)
 # LRU. The compile legs already restore a target dir; sccache was a thinner
 # cache over the same work.
 #
+# `skip_order_gates` (factory#432) IS A MEASUREMENT-ONLY ESCAPE, NOT A DOOR: the
+# `order-gates` job carries Gate 1 SHAPE, Gate 2 EXISTENCE, Gate 3 CONTAINMENT
+# (source_ref must be an ancestor of main) and Gate 4 SIGNATURE; `true` skips
+# all four so a dispatch may build a BRANCH sha (never an ancestor of main —
+# run 51909248294 died at Gate 3). Its only caller that can set it is
+# opt-linux.yml, from `github.event_name == 'workflow_dispatch' &&
+# !inputs.publish`, which is false on `schedule` and on any `publish: true`
+# dispatch — the same boolean gates opt's publish job in the mirror direction.
+# ship-linux.yml never passes the key, so every shipping build keeps the gates;
+# the reverse (gates skipped AND publish) is unreachable by construction, which
+# is why the negative branch is never dispatched live.
+#
 # Job names travel VERBATIM into `run_built_sha` / `oc-ship-audit` matching; each
 # caller pins a short `name:` token (ship / gate) so its own name can never be
 # the first decodable 40-hex match.
@@ -163,6 +175,24 @@ on:
         required: false
         type: string
         default: 'ci'
+      # MEASUREMENT ONLY (factory#432). Default FALSE, and it MUST be false
+      # whenever the artifact is PUBLISHED. `true` skips the `order-gates` job
+      # and therefore Gate 1 SHAPE, Gate 2 EXISTENCE, Gate 3 CONTAINMENT
+      # (source_ref must be an ancestor of main) and Gate 4 SIGNATURE. It exists
+      # so a MEASUREMENT dispatch (`opt-linux.yml`, `publish: false`) can build
+      # a BRANCH sha: a branch tip is never an ancestor of main, so Gate 3
+      # refused every such run (measured 2026-12-26, run 51909248294: "GATE
+      # CONTAINMENT FAIL ... not contained in main tip"). The publishing path
+      # keeps the gates BY CONSTRUCTION — ship-linux.yml never passes this key
+      # (default false), and opt-linux.yml passes it from
+      # `github.event_name == 'workflow_dispatch' && !inputs.publish`, which is
+      # false on `schedule` (the `inputs` context is EMPTY there) and false on
+      # any dispatch with `publish: true`.
+      skip_order_gates:
+        description: "MEASUREMENT ONLY (#432) — true skips the order-gates job (containment/signature) so a dispatch may build a branch sha. MUST be false whenever the artifact is published."
+        required: false
+        default: false
+        type: boolean
 
 env:
   CARGO_TERM_COLOR: always
@@ -211,7 +241,12 @@ jobs:
   # `oc-ship-audit`'s `contains($sha) and not contains("ORDER gates")`
   # predicate stays satisfied.
   order-gates:
-    if: ${{ inputs.mode == 'build' }}
+    # SKIPPABLE only for a measurement dispatch (factory#432): `skip_order_gates`
+    # is true ONLY from opt-linux.yml's `workflow_dispatch && !inputs.publish`
+    # (and false on `schedule`, where the `inputs` context is empty). A branch
+    # sha is never an ancestor of main, so Gate 3 CONTAINMENT refused every
+    # branch measurement (run 51909248294). Publishing paths keep the gates.
+    if: ${{ inputs.mode == 'build' && !inputs.skip_order_gates }}
     name: Order gates (${{ inputs.source_ref }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -247,7 +282,20 @@ jobs:
   # keeps the `v0-rust-build-…` key, so the rename orphans no warm entry (the
   # one it owns is 801 MB; inventory 2026-11-22: 10 entries / 9744 MB of 10240).
   linux-amd64:
-    if: ${{ inputs.mode == 'build' }}
+    # `!cancelled()` IS REQUIRED (a STATUS function, which drops the implicit
+    # `success()`): GitHub — "Using jobs in a workflow", jobs.<job_id>.needs:
+    # "If a job fails or is skipped, all jobs that need it are skipped unless
+    # the jobs use a conditional expression that causes the job to continue".
+    # A bare `inputs.mode == 'build'` would therefore be skipped whenever
+    # `order-gates` is skipped — i.e. on the measurement path this exists for.
+    # NOT `always()`: the expressions reference warns to avoid `always` "for
+    # any task that could suffer a critical failure, for example: getting
+    # sources" (this job checks out and compiles), and names `!cancelled()` as
+    # the recommended alternative — true after success OR failure, false once
+    # the run is cancelled. The two allowed results are named explicitly, so a
+    # RED order-gates still skips the build (unchanged) and a skipped
+    # order-gates (`skip_order_gates: true`, measurement only) runs it.
+    if: ${{ !cancelled() && inputs.mode == 'build' && (needs.order-gates.result == 'success' || needs.order-gates.result == 'skipped') }}
     needs: order-gates
     name: Linux amd64 (${{ inputs.source_ref }}, ${{ inputs.features }})
     # PINNED, never `ubuntu-latest`. This artifact RUNS on the ops host
