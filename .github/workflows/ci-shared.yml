@@ -413,7 +413,8 @@ jobs:
         # the store-cache key so a new release starts a new lineage.
         run: |
           set -o pipefail
-          curl -fsSL https://raw.githubusercontent.com/0xtlt/forge/main/install.sh | sh -s --
+          # retry: raw.githubusercontent.com returned 503 three times in 24h (gate run 51851506424 2026-12-25, ship run 51917796309 2026-12-26) and set -o pipefail turns one 5xx into a red trunk
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 https://raw.githubusercontent.com/0xtlt/forge/main/install.sh | sh -s --
           echo "$HOME/.forge/bin" >> "$GITHUB_PATH"
           export PATH="$HOME/.forge/bin:$PATH"
           forge --version
@@ -1899,7 +1900,8 @@ jobs:
         # the store-cache key so a new release starts a new lineage.
         run: |
           set -o pipefail
-          curl -fsSL https://raw.githubusercontent.com/0xtlt/forge/main/install.sh | sh -s --
+          # retry: raw.githubusercontent.com returned 503 three times in 24h (gate run 51851506424 2026-12-25, ship run 51917796309 2026-12-26) and set -o pipefail turns one 5xx into a red trunk
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 https://raw.githubusercontent.com/0xtlt/forge/main/install.sh | sh -s --
           echo "$HOME/.forge/bin" >> "$GITHUB_PATH"
           export PATH="$HOME/.forge/bin:$PATH"
           forge --version
