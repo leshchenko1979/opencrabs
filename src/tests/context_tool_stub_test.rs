@@ -123,12 +123,16 @@ fn twelve_calls_render_eight_entry_lines_and_one_closing_line() {
     );
     assert!(
         note.contains("running 8300 tests"),
-        "but a truncated body of it does, so a later turn can skip the call: {note}"
+        "but the body of it does, so a later turn can skip the call: {note}"
     );
     assert!(
-        !note.contains("test result: ok"),
-        "truncated, not whole — the tail of the body must be gone: {note}"
+        !note
+            .lines()
+            .any(|l| !l.starts_with("- ") && l.contains("running 8300 tests")),
+        "and it rides the entry's own line, never a line of its own: {note}"
     );
+    // This fixture's body is 36 chars — under `TOOL_STUB_OUTPUT_CHARS`, so it is
+    // carried whole BY DESIGN; truncation is exercised by the 500-char test.
     assert!(!out.contains("tools-v2"), "no ledger syntax: {out}");
 }
 

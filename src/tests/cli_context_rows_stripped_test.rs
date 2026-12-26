@@ -86,7 +86,7 @@ fn ledgers_and_reasoning_are_dropped_without_a_thinking_hoist() {
     );
     assert!(
         text.contains("running 8300 tests"),
-        "but a truncated body survives, so a later turn can skip the call: {text}"
+        "but the body survives on the entry line, so a later turn can skip the call: {text}"
     );
     assert!(
         rows[0].thinking.is_none(),
