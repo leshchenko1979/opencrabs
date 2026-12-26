@@ -106,17 +106,39 @@ name: Ship optimised binary (Linux amd64, fat LTO)
 
 on:
   schedule:
-    # 16:00 UTC = 19:00 MSK (the quieter window on the fork's shared runner
-    # minutes). NOT 20:00 UTC: GitHub fires this repo's scheduled workflows
-    # 6-7 h LATE (measured over nine consecutive nights, 2026-12-17..25:
-    # cache-sweep.yml's `40 3 * * *` fired 09:35-11:07 UTC), so a 20:00 slot
-    # really starts ~02:00-03:00 UTC — AFTER the host deploy cron
-    # `opt-nightly-deploy` (04:00 MSK = 01:00 UTC) has already run, leaving
-    # every deploy a day behind its build. At 16:00 UTC the same delay lands
-    # ~22:00-23:00 UTC, and the run itself is short (measured 2026-12-25, run
-    # 51820935325: fat-LTO build 6m 41s, job wall 7m 49s, whole run 9m 12s),
-    # so it finishes ~2 h before that 01:00 UTC deploy and the same night's
-    # deploy picks it up.
+    # BACKSTOP ONLY — the host triggers this build since factory#433.
+    # The host cron `opt-nightly-dispatch` (03:00 MSK = 00:00 UTC) runs
+    # /root/.opencrabs/profiles/ops/state/opt-dispatch.sh, which calls
+    # `gh workflow run opt-linux.yml --repo leshchenko1979/opencrabs --ref main
+    # -f source_ref=<main tip sha>`. A workflow_dispatch starts in SECONDS
+    # (measured 2026-12-26: dispatch 06:38:51Z, first job 06:38:55Z) and a
+    # publishing run walls ~12m 54s (run 51910376524, created 06:38:51Z,
+    # updated 06:51:45Z), so the build is done long before the host deploy cron
+    # `opt-nightly-deploy` (04:00 MSK = 01:00 UTC) installs opt-latest. (First
+    # real opt run, 2026-12-25, run 51820935325: fat-LTO build 6m 41s, job wall
+    # 7m 49s, whole run 9m 12s.)
+    #
+    # WHY THIS `schedule` ENTRY IS NO LONGER THE TRIGGER: GitHub's `schedule`
+    # queue on this account fires scheduled workflows 5.9 to 20.1 hours LATE,
+    # and the lag DRIFTS — it is not a fixed delay that can be aimed at a slot.
+    # Measured: this repo's cache-sweep.yml `40 3 * * *` fired 09:35-11:07 UTC
+    # across nine consecutive nights 2026-12-17..25; tgproxy, redevest-ru and
+    # pageplate nightlies lag the same; a control repo on another account
+    # (astral-sh/ruff) fired +39 s. The old rationale for the 16:00 UTC slot —
+    # that a deterministic lag would land the run before the 01:00 UTC deploy
+    # — rested on that disproved figure and is retired.
+    #
+    # So this entry is kept ONLY as a BACKSTOP for a night the host cron failed.
+    # A backstop run is HARMLESS: the `gate` job's step
+    # `Dedupe: skip iff opt-latest already records this exact sha`
+    # (`id: dedupe`) compares the resolved sha against the sha `opt-latest`
+    # records and sets build=false on exact equality, so if the host already
+    # published that sha the backstop exits GREEN with
+    # `OPT-SKIP sha=<sha> (already built)` and spends zero build minutes.
+    #
+    # The cron expression stays 16:00 UTC = 19:00 MSK (the quieter window on the
+    # fork's shared runner minutes) — unchanged, as a backstop's slot and no
+    # longer as a timing claim.
     - cron: '0 16 * * *'
   workflow_dispatch:
     inputs:
