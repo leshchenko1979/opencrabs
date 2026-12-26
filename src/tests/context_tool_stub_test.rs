@@ -1,15 +1,19 @@
-//! The tool-call stub that survives the reload strip (#1300).
+//! The tool-call stub that survives the reload strip (#1300, #1310).
 //!
 //! `strip_llm_artifacts` deletes a `<!-- tools-v2: [json] -->` ledger whole,
 //! which took the only in-context record of what a row's tools did along
 //! with the payload (#1522): a reloaded session knew the assistant had
 //! answered, not that it had run anything. `clean_rows_for_llm` now leaves a
-//! plain-text index of those calls — description, success, spill path — as a
-//! SEPARATE synthetic user-role note row right after the assistant row it
-//! describes (#1304). Never in the assistant's own content, never ledger
-//! syntax, never JSON, never the `o` payload: the echo-prevention behind
-//! `0c0bf4126` needs the artifact itself to stay gone, and the index must not
-//! read as the assistant's own prior voice.
+//! plain-text index of those calls — description, success, spill path, and a
+//! TRUNCATED output (#1310) — as a SEPARATE synthetic user-role note row right
+//! after the assistant row it describes (#1304). Never in the assistant's own
+//! content, never ledger syntax, never JSON, never the full `o` payload: the
+//! echo-prevention behind `0c0bf4126` needs the artifact itself to stay gone,
+//! and the index must not read as the assistant's own prior voice.
+//!
+//! Truncation is what makes the index worth its tokens: dropping `o` entirely
+//! left 89% of calls with nothing recoverable (no `p`, no body), so the next
+//! turn re-ran them to learn what a previous one had already found.
 
 use chrono::Utc;
 use uuid::Uuid;
@@ -118,8 +122,12 @@ fn twelve_calls_render_eight_entry_lines_and_one_closing_line() {
         "the tool output itself must not come back: {out}"
     );
     assert!(
-        !note.contains("running 8300 tests"),
-        "the tool output itself must not come back: {note}"
+        note.contains("running 8300 tests"),
+        "but a truncated body of it does, so a later turn can skip the call: {note}"
+    );
+    assert!(
+        !note.contains("test result: ok"),
+        "truncated, not whole — the tail of the body must be gone: {note}"
     );
     assert!(!out.contains("tools-v2"), "no ledger syntax: {out}");
 }
@@ -134,10 +142,39 @@ fn entries_without_a_spill_path_carry_no_dangling_separator() {
     let out = &rows[1].content;
     assert_eq!(
         entry_lines(out),
-        vec!["- bash → ok", "- bash → ok"],
-        "no `p`, so no `·`: {out}"
+        vec!["- bash → ok :: ok", "- bash → ok :: ok"],
+        "no `p`, so no `·`; the body is truncated onto the entry line: {out}"
     );
     assert!(!out.contains('·'), "no dangling separator: {out}");
+}
+
+#[test]
+fn a_long_description_and_a_long_body_are_truncated_not_dropped() {
+    let long_desc = "a".repeat(300);
+    let long_body = "b".repeat(500);
+    let entry = format!(r#"{{"d":"{long_desc}","s":true,"o":"{long_body}"}}"#);
+    let mut rows = vec![row(
+        "assistant",
+        &format!("Done.\n\n{}", ledger_of(&entry, 1)),
+    )];
+
+    clean_rows_for_llm(&mut rows, false);
+
+    let out = &rows[1].content;
+    let entry_line = entry_lines(out)[0];
+    assert!(
+        entry_line.starts_with(&format!("- {}… → ok", "a".repeat(100))),
+        "the description is cut to its cap and marked: {entry_line}"
+    );
+    assert!(
+        entry_line.ends_with(&format!(" :: {}…", "b".repeat(160))),
+        "the body is cut to its cap and marked: {entry_line}"
+    );
+    assert!(
+        entry_line.chars().count() < 300,
+        "so one entry cannot cost kilobytes: {} chars",
+        entry_line.chars().count()
+    );
 }
 
 #[test]
@@ -161,15 +198,17 @@ fn a_user_row_quoting_a_ledger_gets_no_stub() {
 
     clean_rows_for_llm(&mut rows, false);
 
-    let out = &rows[0].content;
-    assert!(
-        !out.contains("tool outputs omitted"),
-        "ledgers are written to assistant rows only: {out}"
-    );
-    assert!(
-        !out.contains("cargo test --all-features"),
-        "a quoted ledger is history text, not a call list: {out}"
-    );
+    {
+        let out = &rows[0].content;
+        assert!(
+            !out.contains("tool outputs truncated"),
+            "ledgers are written to assistant rows only: {out}"
+        );
+        assert!(
+            !out.contains("cargo test --all-features"),
+            "a quoted ledger is history text, not a call list: {out}"
+        );
+    }
 }
 
 #[test]
@@ -183,7 +222,7 @@ fn a_mid_line_quoted_opener_gets_no_stub() {
 
     let out = &rows[0].content;
     assert!(
-        !out.contains("tool outputs omitted"),
+        !out.contains("tool outputs truncated"),
         "a quoted opener mid-sentence is text, not a ledger: {out}"
     );
     assert!(
@@ -200,7 +239,7 @@ fn a_v1_ledger_gets_no_stub() {
 
     let out = &rows[0].content;
     assert!(
-        !out.contains("tool outputs omitted"),
+        !out.contains("tool outputs truncated"),
         "the stub reads v2 ledgers only: {out}"
     );
     assert!(out.contains("Done."), "the answer survives: {out}");

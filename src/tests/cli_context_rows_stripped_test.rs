@@ -82,11 +82,11 @@ fn ledgers_and_reasoning_are_dropped_without_a_thinking_hoist() {
     );
     assert!(
         !text.contains("\"o\":"),
-        "the ledger's JSON, and with it the payload, is gone: {text}"
+        "the ledger's JSON is gone: {text}"
     );
     assert!(
-        !text.contains("running 8300 tests"),
-        "the tool output itself must not reach the provider: {text}"
+        text.contains("running 8300 tests"),
+        "but a truncated body survives, so a later turn can skip the call: {text}"
     );
     assert!(
         rows[0].thinking.is_none(),
