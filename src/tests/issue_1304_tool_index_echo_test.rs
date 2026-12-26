@@ -109,8 +109,7 @@ fn the_tool_index_is_a_separate_user_note_not_the_assistants_own_text() {
         note.content
     );
     assert!(
-        note.content
-            .contains("[tool outputs omitted from this message"),
+        note.content.contains("[tool outputs truncated to"),
         "the note carries its closing line: {}",
         note.content
     );
@@ -199,7 +198,7 @@ fn a_mid_text_outcome_line_followed_by_prose_survives() {
 fn footer_present_with_a_single_entry_line_is_dropped() {
     let answer = "Answer only.";
     let text = format!(
-        "{answer}\n\n- bash: ls → ok\n[tool outputs omitted from this message — listed 1 of 1 calls; spill files are temporary and may have been pruned, so re-run a call whose path is gone]"
+        "{answer}\n\n- bash: ls → ok\n[tool outputs truncated to 160 chars — listed 1 of 1 calls; spill files are temporary and may have been pruned, so re-run a call whose path is gone]"
     );
     assert_eq!(strip_trailing_tool_index(&text), answer);
 }

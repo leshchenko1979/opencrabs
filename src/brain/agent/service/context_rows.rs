@@ -35,6 +35,26 @@ use crate::db::models::Message as DbMessage;
 /// handful of lines that index stops being worth its tokens.
 const TOOL_STUB_MAX_ENTRIES: usize = 8;
 
+/// How much of an entry's output `o` the stub renders, in chars.
+///
+/// #1310: the index used to drop `o` entirely, which left 89% of calls with
+/// nothing recoverable — only 11% carried a spill path `p`, so nine calls in
+/// ten vanished with their output and the next turn re-fetched to learn what a
+/// previous one had already found. The body is truncated rather than omitted:
+/// enough of it to recognise the answer (a path, a count, the first line of a
+/// file) and stop, without paying for the whole payload.
+const TOOL_STUB_OUTPUT_CHARS: usize = 160;
+
+/// How much of an entry's description `d` the stub renders, in chars.
+///
+/// The description is the whole command line the tool was called with, and it
+/// measured 60%+ of the stub (mean 240 chars per entry over the 31 rows in a
+/// live window). Paying for a truncated body without bounding the header would
+/// have taken the note from +16% of the request to roughly +35%; at this cap
+/// the two changes are near cost-neutral against the pre-#1310 note, and the
+/// chars that survive are the ones a later turn can act on.
+const TOOL_STUB_DESC_CHARS: usize = 100;
+
 /// Leading marker of the synthetic user-role row that carries a stripped
 /// row's tool-call index (#1304).
 ///
@@ -67,9 +87,11 @@ const STUB_ENTRY_PREFIX: &str = "- ";
 /// `strip_llm_artifacts` deletes the ledger whole (#1522), which took the
 /// only in-context record of *what the row did* with it; the full output
 /// still lives in the spill file the ledger's `p` names. This renders the
-/// call list — description, success, spill path — and never the output `o`,
-/// and never in ledger syntax: the echo-prevention behind `0c0bf4126` needs
-/// the artifact itself to stay gone.
+/// call list — description, success, spill path — plus a TRUNCATED `o`, never
+/// the full payload (#1310): the point of the index is that a later turn can
+/// recognise what a call returned without re-running it, which the call name
+/// alone never told it. Always plain text, never ledger syntax: the
+/// echo-prevention behind `0c0bf4126` needs the artifact itself to stay gone.
 fn tool_stub_for(content: &str) -> Option<String> {
     let mut lines: Vec<String> = Vec::new();
     let mut total = 0usize;
@@ -89,10 +111,22 @@ fn tool_stub_for(content: &str) -> Option<String> {
                 } else {
                     "failed"
                 };
-                let line = match entry["p"].as_str() {
-                    Some(p) => format!("{STUB_ENTRY_PREFIX}{d} → {status} · {p}"),
-                    None => format!("{STUB_ENTRY_PREFIX}{d} → {status}"),
+                let call =
+                    truncate_oneline(d, TOOL_STUB_DESC_CHARS).unwrap_or_else(|| "?".to_string());
+                let mut line = match entry["p"].as_str() {
+                    Some(p) => format!("{STUB_ENTRY_PREFIX}{call} → {status} · {p}"),
+                    None => format!("{STUB_ENTRY_PREFIX}{call} → {status}"),
                 };
+                // #1310: what the call RETURNED, truncated, on the entry's own
+                // line — a separate line at column zero would read as tool text
+                // to the outbound guard behind `strip_trailing_tool_index`,
+                // which walks the run of `- ` lines above its footer.
+                if let Some(preview) =
+                    truncate_oneline(entry["o"].as_str().unwrap_or(""), TOOL_STUB_OUTPUT_CHARS)
+                {
+                    line.push_str(" :: ");
+                    line.push_str(&preview);
+                }
                 lines.push(line);
             }
         }
@@ -103,10 +137,31 @@ fn tool_stub_for(content: &str) -> Option<String> {
     }
     let listed = lines.len();
     lines.push(format!(
-        "[tool outputs omitted from this message — listed {listed} of {total} calls; \
-         spill files are temporary and may have been pruned, so re-run a call whose path is gone]"
+        "[tool outputs truncated to {TOOL_STUB_OUTPUT_CHARS} chars — listed {listed} of \
+         {total} calls; spill files are temporary and may have been pruned, so re-run a \
+         call whose path is gone]"
     ));
     Some(lines.join("\n"))
+}
+
+/// One line of `text`, cut to `cap` chars with an ellipsis when it was longer,
+/// or `None` when nothing is left after collapsing whitespace.
+///
+/// Collapsed onto one line first: a multi-line value would put arbitrary tool
+/// text at column zero of the note, where it is indistinguishable from a `- `
+/// entry line to every reader that counts them (the guard behind
+/// `strip_trailing_tool_index` included).
+fn truncate_oneline(text: &str, cap: usize) -> Option<String> {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.is_empty() {
+        return None;
+    }
+    if flat.chars().count() <= cap {
+        return Some(flat);
+    }
+    let mut cut: String = flat.chars().take(cap).collect();
+    cut.push('…');
+    Some(cut)
 }
 
 /// Strip replay ledgers, reasoning markers, phantom-blocked sections and the

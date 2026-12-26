@@ -904,10 +904,10 @@ pub fn strip_phantom_blocked(content: &str) -> String {
 
 /// Footer prefix of the tool-call index line (`clean_rows_for_llm` emits it
 /// as the last line of the synthetic note).
-const TOOL_INDEX_FOOTER_PREFIX: &str = "[tool outputs omitted from this message";
+const TOOL_INDEX_FOOTER_PREFIX: &str = "[tool outputs truncated to ";
 
 /// A line of the plain-text tool-call index: `- <description> → ok|failed`
-/// (optionally ` · <spill path>`).
+/// (optionally ` · <spill path>` and ` :: <truncated output>`).
 fn is_tool_index_entry_line(line: &str) -> bool {
     line.trim_end().starts_with("- ")
 }
