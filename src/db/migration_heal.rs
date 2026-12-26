@@ -21,7 +21,7 @@
 //! `heal_tool_executions_exit_code`, `heal_cron_deliver_mode`,
 //! `heal_notify_queue_history_text`, `heal_pending_tombstones_history_text`,
 //! `heal_sessions_parent_session_id`, `heal_messages_resolved_model`,
-//! `heal_messages_kind`,
+//! `heal_messages_kind`, `heal_messages_kind_backfill`,
 //! `heal_usage_ledger_resolved_model`,
 //! `heal_drop_usage_ledger_indexes`,
 //! `heal_feedback_ledger_type_created_index`) still run AFTER it, from
@@ -102,6 +102,17 @@
 //!   which `role` cannot express because every synthetic row has to be stored
 //!   as `user` for the encoder. NULL means "written before the column"; a
 //!   reader resolves that with the legacy classifier, never by assuming human.
+//! - `heal_messages_kind_backfill` (`messages.kind`, #1308 step 4) — **the
+//!   one-time write-down of what every reader already computes.** A row that
+//!   predates the column reads as its legacy classifier's answer on every
+//!   reload; this heal moves that computation from read time to write time,
+//!   once, so the sniff it stands in for can be deleted. Behaviour-neutral by
+//!   construction: the value stamped IS `kind_of_legacy_parts(role, content)`.
+//!   Guarded by a per-database state file so it never re-scans, and
+//!   deliberately absent from [`heals_would_write`] — a data backfill in the
+//!   post-migration pass arms no snapshot, and a "some row is NULL" predicate
+//!   there would re-arm a full `VACUUM INTO` on every pre-backfill boot
+//!   (#1034).
 //! - `heal_usage_ledger_resolved_model` (`usage_ledger.resolved_model`, #1046) —
 //!   **the column's ONLY source, so there is no migration to overlap.** Same
 //!   trade again. The ledger's `model` column holds the normalised REQUESTED id
@@ -1062,6 +1073,170 @@ pub(crate) fn heal_messages_kind(conn: &rusqlite::Connection) -> rusqlite::Resul
     conn.execute_batch("ALTER TABLE messages ADD COLUMN kind TEXT;")?;
     tracing::info!("Added messages.kind (#1305): a row now records what it is beyond its role.");
     Ok(true)
+}
+
+/// Suffix of the per-database state file that records a clean (`kind`) backfill
+/// pass (#1308, step 4).
+///
+/// Appended to the database path through
+/// [`crate::db::migration_snapshot::sidecar_path`], so it sits beside
+/// `opencrabs.db` the way SQLite's own `-wal` does. Its presence — the file is
+/// EMPTY — is the only thing it asserts: the one-time pass ran to completion
+/// against this database and must never scan again.
+pub(crate) const KIND_BACKFILL_DONE_SUFFIX: &str = "-kind-backfill-done";
+
+/// How many rows [`heal_messages_kind_backfill`] classifies per write
+/// transaction.
+///
+/// 5,000 rows is ~80 MB of `content` on the measured ops profile (1.26 GiB over
+/// 79,596 rows), so one chunk bounds the write set of a 1.45 GB database while
+/// a 28,856-row pass is still 6 transactions rather than 28,856.
+const KIND_BACKFILL_CHUNK_ROWS: usize = 5_000;
+
+/// One-time backfill of `messages.kind` for the rows that predate the column
+/// (#1308, step 4).
+///
+/// # Why this is not a guess
+///
+/// [`crate::brain::agent::compaction_boundary::kind_of_legacy_parts`] is a pure
+/// function of `(role, content)`, and it is what every reader runs today for a
+/// `kind IS NULL` row. This pass calls that very function and stores its
+/// answer, so the column can never disagree with the fallback it replaces: the
+/// backfill is behaviour-neutral by construction. It is also the sniff's last
+/// live caller, which is why the deletion (step 4) is gated on this having run
+/// on a profile.
+///
+/// # Why a row loop and not one `UPDATE`
+///
+/// The classifier's arms are load-bearing in a way a `CASE` re-typed in SQL
+/// would not keep: the busy-lane frame outranks everything it frames, the
+/// suspended banner outranks the general compaction prefix, `[session-notify`
+/// outranks the `human` default, and the frame strip REPEATS (rows written
+/// before the framing was excluded from the durable text can carry two or
+/// more). Re-deriving that order in a second dialect buys nothing and risks a
+/// silent divergence on exactly the rows nobody looks at. Measured on a copy of
+/// the 1.45 GB ops database: 30.7 s for this loop against 29.7 s for the single
+/// statement — both well inside the 60 s boot budget, so the faithful mirror
+/// wins.
+///
+/// # Idempotence, and the state file
+///
+/// The `UPDATE` carries `WHERE kind IS NULL`, so an interrupted pass resumes
+/// where it stopped and a re-run stamps nothing twice. A COMPLETED pass writes
+/// the empty [`KIND_BACKFILL_DONE_SUFFIX`] state file beside the database, and
+/// every later boot early-outs on it — which is also the only thing keeping a
+/// tool-result carrier (whose `kind` is deliberately `NULL`, because the block
+/// that decides that lives in the provider message and not in the row) from
+/// being labelled by a later scan.
+///
+/// # What it is NOT in
+///
+/// Deliberately absent from [`heals_would_write`]: that probe arms the
+/// pre-migration `VACUUM INTO`, which the #1034 measurement put at 331 s for a
+/// 1.31 GB profile. Adding a "some row is NULL" predicate there would arm it on
+/// every pre-backfill boot while protecting nothing a re-run of this pass cannot
+/// redo — the pass rewrites data the old binary reads identically.
+///
+/// Returns `true` when it stamped at least one row.
+pub(crate) fn heal_messages_kind_backfill(conn: &rusqlite::Connection) -> rusqlite::Result<bool> {
+    if !has_table(conn, "messages")? || !has_column(conn, "messages", "kind")? {
+        return Ok(false);
+    }
+
+    // No backing file (a `:memory:` database) means no place to record that the
+    // one-time pass happened, so it is not a pass at all: a database that only
+    // ever exists for one test has no pre-column history to reconcile.
+    let db_file = match crate::db::migration_snapshot::backing_file(conn) {
+        Ok(Some(file)) => file,
+        Ok(None) => return Ok(false),
+        Err(e) => {
+            tracing::debug!(
+                "Skipping the messages.kind backfill: could not resolve the database file: {e}"
+            );
+            return Ok(false);
+        }
+    };
+    let state = crate::db::migration_snapshot::sidecar_path(
+        std::path::Path::new(&db_file),
+        KIND_BACKFILL_DONE_SUFFIX,
+    );
+    if state.exists() {
+        return Ok(false);
+    }
+
+    let mut last_rowid: i64 = 0;
+    let mut stamped: u64 = 0;
+
+    loop {
+        let batch: Vec<(i64, String, String)> = {
+            let mut stmt = conn.prepare(
+                "SELECT rowid, role, content FROM messages \
+                  WHERE kind IS NULL AND rowid > ?1 ORDER BY rowid LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(
+                rusqlite::params![last_rowid, KIND_BACKFILL_CHUNK_ROWS as i64],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        if batch.is_empty() {
+            break;
+        }
+        let short = batch.len() < KIND_BACKFILL_CHUNK_ROWS;
+        last_rowid = batch[batch.len() - 1].0;
+
+        // One transaction per chunk, so a killed boot leaves a prefix stamped
+        // and the next boot resumes at the first `kind IS NULL` row. A `?`
+        // inside the block drops the transaction, which rolls the chunk back.
+        let tx = conn.unchecked_transaction()?;
+        let written = {
+            let mut update = tx.prepare_cached(
+                "UPDATE messages SET kind = ?1 WHERE rowid = ?2 AND kind IS NULL",
+            )?;
+            let mut n = 0u64;
+            for (rowid, role, content) in &batch {
+                // A role the classifier cannot name stamps NOTHING: `None` here
+                // means "outside the kind population", never "human".
+                let Some(kind) =
+                    crate::brain::agent::compaction_boundary::kind_of_legacy_parts(role, content)
+                else {
+                    continue;
+                };
+                n += update.execute(rusqlite::params![kind.as_str(), rowid])? as u64;
+            }
+            n
+        };
+        tx.commit()?;
+        stamped += written;
+
+        if short {
+            break;
+        }
+    }
+
+    // Only a CLEAN pass records itself, so a run interrupted mid-way re-scans
+    // what is left instead of being taken for complete.
+    if let Err(e) = std::fs::write(&state, b"") {
+        tracing::warn!(
+            "Stamped {stamped} messages.kind row(s) but could not record the one-time pass at \
+             {}: {e}. The next boot will scan again for `kind IS NULL` rows.",
+            state.display()
+        );
+    }
+    if stamped > 0 {
+        tracing::info!(
+            "Backfilled messages.kind on {stamped} pre-column row(s) (#1308): each row now \
+             carries the answer the legacy classifier gave it, so the sniff is no longer read \
+             for it."
+        );
+    }
+    Ok(stamped > 0)
 }
 
 /// Create `pending_followups.stale_at` when it is absent (#1175).

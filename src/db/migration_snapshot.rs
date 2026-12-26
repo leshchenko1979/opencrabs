@@ -77,7 +77,11 @@ pub fn snapshot_dir() -> PathBuf {
 /// the filename column comes back EMPTY, same as for a plain `:memory:`. The
 /// `is_file()` gate is defence in depth for builds whose SQLite reports the
 /// memory-db name there instead, and costs one stat.
-fn backing_file(conn: &Connection) -> Result<Option<String>> {
+///
+/// `pub(crate)` because [`super::migration_heal::heal_messages_kind_backfill`]
+/// resolves its per-database state file the same way this module resolves its
+/// own sidecars (#1308): one notion of "the file this connection is backed by".
+pub(crate) fn backing_file(conn: &Connection) -> Result<Option<String>> {
     let file: String = conn
         .query_row("PRAGMA database_list", [], |r| r.get(2))
         .context("read PRAGMA database_list")?;
@@ -525,7 +529,10 @@ fn held_by_another_process(_path: &Path) -> bool {
 }
 
 /// `path` with a SQLite sidecar suffix appended, as SQLite itself spells it.
-fn sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
+///
+/// Shared with [`super::migration_heal::heal_messages_kind_backfill`], whose
+/// `-kind-backfill-done` state file sits beside the database the same way.
+pub(crate) fn sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
     let mut s = db_path.as_os_str().to_os_string();
     s.push(suffix);
     PathBuf::from(s)

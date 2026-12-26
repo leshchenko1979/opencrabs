@@ -1126,3 +1126,225 @@ async fn a_loaded_row_carries_its_kind_into_the_context() {
         "the column, not the text, decides which loaded rows are markers"
     );
 }
+
+// ─── 4. the one-time backfill (#1308, step 4) ────────────────────────────────
+
+/// Every classifier arm, as the `(role, content)` pair a pre-column row could
+/// carry. One fixture, so the backfill and the classifier it stands in for are
+/// pinned to the SAME answer row by row — the two must be checked against each
+/// other before the sniff is deleted, or there is no oracle left.
+fn backfill_fixture() -> Vec<(&'static str, String)> {
+    let restart = format!("{COMPACTION_MARKER_PREFIX} — The conversation was compacted.");
+    let delta = format!(
+        "{COMPACTION_MARKER_PREFIX} — {} only the tail",
+        crate::brain::agent::context::SEGMENT_SENTINEL
+    );
+    let suspended = format!(
+        "{} — Nothing was summarised.",
+        crate::brain::agent::compaction_boundary::SUSPENDED_MARKER_PREFIX
+    );
+    vec![
+        // role decides on its own, before any text is read
+        ("assistant", "the answer".to_string()),
+        ("assistant", restart.clone()),
+        ("system", "plan discarded".to_string()),
+        // the busy-lane wrapper outranks everything it frames
+        (
+            "user",
+            format!("{BUSY_LANE_WRAPPER}[System: sub-agent result] done."),
+        ),
+        (
+            "user",
+            format!("{BUSY_LANE_WRAPPER}{BUSY_LANE_WRAPPER}[System: x] y"),
+        ),
+        // …and because the strip repeats, a framed notify header is a push too
+        (
+            "user",
+            format!("{BUSY_LANE_WRAPPER}[session-notify from=cli:x] hi"),
+        ),
+        ("user", "[session-notify from=cli:x] hi".to_string()),
+        // the suspended banner outranks the general compaction prefix
+        ("user", suspended),
+        ("user", delta),
+        ("user", restart),
+        // `[System:` in either casing, and a human who only MENTIONS it
+        ("user", "[System: reaction added]".to_string()),
+        ("user", "[SYSTEM: Compact context now.]".to_string()),
+        ("user", "why does it say [System: here?".to_string()),
+        ("user", "run the suite".to_string()),
+        // a role nobody writes: the classifier says None, so NOTHING is stamped
+        ("tool", "output".to_string()),
+    ]
+}
+
+/// The backfill stamps every pre-column row with exactly what
+/// `kind_of_legacy_parts` answers for it, records a state file, and never stamps
+/// again — so a tool-result carrier written afterwards (NULL `kind`,
+/// deliberately: the block that decides that lives in the provider message and
+/// not in the row) keeps its NULL.
+///
+/// A FILE-backed database on purpose: the state file sits beside the database
+/// file, and a `:memory:` database has nowhere to put it (which is why the heal
+/// skips one).
+#[tokio::test]
+async fn the_backfill_stamps_every_arm_once_and_never_touches_a_carrier() {
+    use crate::config::profile::with_home_override_async;
+    use crate::db::migration_heal::KIND_BACKFILL_DONE_SUFFIX;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join(".opencrabs");
+    std::fs::create_dir_all(&home).unwrap();
+    let db_path = home.join("opencrabs.db");
+    let state = db_path.with_file_name(format!(
+        "{}{}",
+        db_path.file_name().unwrap().to_string_lossy(),
+        KIND_BACKFILL_DONE_SUFFIX
+    ));
+
+    let fixture = backfill_fixture();
+    let expected: Vec<Option<MessageKind>> = fixture
+        .iter()
+        .map(|(role, content)| kind_of_legacy_parts(role, content))
+        .collect();
+    assert_eq!(
+        expected.last().copied().flatten(),
+        None,
+        "fixture: the unknown-role arm must classify as None, or the NULL-count \
+         assertion below proves nothing"
+    );
+
+    let db = with_home_override_async(home.clone(), async {
+        let db = Database::connect(&db_path).await.unwrap();
+        db.run_migrations().await.unwrap();
+        db
+    })
+    .await;
+
+    // `run_migrations` on a fresh database already ran the pass — over zero
+    // rows, since every row a compiled build writes carries a kind — and left
+    // its marker behind. The state this heal exists for is the other one: rows
+    // that arrived BEFORE the pass, carrying NULL. So the marker comes off and
+    // the rows go in, exactly as a pre-column profile looks.
+    let _ = std::fs::remove_file(&state);
+    assert!(
+        !state.exists(),
+        "fixture: the state file must be gone before the pass under test"
+    );
+
+    let session_repo = SessionRepository::new(db.pool().clone());
+    let message_repo = MessageRepository::new(db.pool().clone());
+    let session = Session::new(
+        Some("Backfill".to_string()),
+        Some("model".to_string()),
+        None,
+    );
+    session_repo.create(&session).await.unwrap();
+    for (i, (role, content)) in fixture.iter().enumerate() {
+        // `Message::new` is the pre-column constructor: it stamps NO kind.
+        let row = Message::new(session.id, role.to_string(), content.clone(), i as i32 + 1);
+        message_repo.create(&row).await.unwrap();
+    }
+
+    // First pass: everything the classifier can name is stamped.
+    let stamped = db
+        .pool()
+        .get()
+        .await
+        .unwrap()
+        .interact(|conn| crate::db::migration_heal::heal_messages_kind_backfill(conn))
+        .await
+        .unwrap()
+        .unwrap();
+    let nameable = expected.iter().filter(|k| k.is_some()).count();
+    assert!(
+        stamped,
+        "the first pass must report that it stamped the {nameable} nameable row(s)"
+    );
+    let null_left: i64 = db
+        .pool()
+        .get()
+        .await
+        .unwrap()
+        .interact(|conn| {
+            conn.query_row(
+                "SELECT count(*) FROM messages WHERE kind IS NULL",
+                [],
+                |r| r.get(0),
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        null_left as usize,
+        fixture.len() - nameable,
+        "only the rows the classifier cannot name may stay NULL"
+    );
+
+    // Row-by-row agreement with the classifier whose place this takes.
+    let rows: Vec<(String, String, Option<String>)> = db
+        .pool()
+        .get()
+        .await
+        .unwrap()
+        .interact(|conn| {
+            let mut stmt =
+                conn.prepare("SELECT role, content, kind FROM messages ORDER BY rowid")?;
+            let out = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok::<_, rusqlite::Error>(out)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rows.len(), fixture.len());
+    for ((role, content), (db_role, db_content, db_kind)) in fixture.iter().zip(rows.iter()) {
+        assert_eq!(db_role.as_str(), *role);
+        assert_eq!(db_content.as_str(), content.as_str());
+        let want = kind_of_legacy_parts(role, content).map(|k| k.as_str().to_string());
+        assert_eq!(
+            db_kind, &want,
+            "the backfill and kind_of_legacy_parts must agree on {role}: {content:?}"
+        );
+    }
+
+    // The state file is written only after a clean pass, beside the database.
+    assert!(
+        state.exists(),
+        "a clean pass must record itself at {}",
+        state.display()
+    );
+    assert_eq!(
+        std::fs::metadata(&state).unwrap().len(),
+        0,
+        "the marker is empty — its presence is the whole assertion"
+    );
+
+    // A tool-result carrier written AFTER the pass keeps NULL, and a second pass
+    // stamps nothing: the marker short-circuits it before it can mislabel a row
+    // whose NULL is a block-shape fact rather than a missing label.
+    let carrier = Message::new(
+        session.id,
+        "user".to_string(),
+        "tool output that looks like a human typed it".to_string(),
+        2_000,
+    );
+    message_repo.create(&carrier).await.unwrap();
+    let again = db
+        .pool()
+        .get()
+        .await
+        .unwrap()
+        .interact(|conn| crate::db::migration_heal::heal_messages_kind_backfill(conn))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!again, "a second pass must stamp nothing");
+    let carrier_after = message_repo.find_by_id(carrier.id).await.unwrap().unwrap();
+    assert_eq!(
+        carrier_after.kind, None,
+        "a tool-result carrier's NULL kind must survive: it is outside the kind \
+         population, and a re-running scan would label it by accident"
+    );
+}
