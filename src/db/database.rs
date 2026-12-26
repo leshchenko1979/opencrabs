@@ -1264,6 +1264,26 @@ impl Database {
                              next boot will resume the pass."
                         ),
                     }
+                    // #1308 step 4, the second half: the rows the backfill cannot
+                    // see. `kind = 'compaction'` is the pre-granular spelling —
+                    // ONE value for all three marker kinds, deliberately absent
+                    // from `MessageKind::from_str`, so those rows fall through
+                    // to the text sniff exactly like a NULL row does. Folding
+                    // them to their granular kind leaves no live population the
+                    // sniff is read for, which is what lets it be deleted.
+                    //
+                    // Non-fatal for the same reason as the backfill above: the
+                    // pass is idempotent, records itself only on a clean finish,
+                    // and a reader can still derive the marker from the banner.
+                    match crate::db::migration_heal::heal_messages_kind_granular(conn) {
+                        Ok(_) => {}
+                        Err(e) => tracing::warn!(
+                            "Could not fold the pre-granular `compaction` messages.kind rows \
+                             (#1308): {e}. Rows still carrying the coarse value keep falling \
+                             back to the legacy classifier, and the next boot will resume the \
+                             pass."
+                        ),
+                    }
                     crate::db::migration_heal::heal_pending_followups_stale_at(conn)?;
                     crate::db::migration_heal::heal_usage_ledger_resolved_model(conn)?;
                     // #1097: the mirror image — drop what the reverted

@@ -1348,3 +1348,187 @@ async fn the_backfill_stamps_every_arm_once_and_never_touches_a_carrier() {
          population, and a re-running scan would label it by accident"
     );
 }
+
+/// The pre-granular `kind = 'compaction'` rows are folded into the granular
+/// spelling by their OWN text, once, and the state file
+/// `-kind-granular-done` records the pass.
+///
+/// Three populations share this database and must be told apart:
+///
+/// - a COARSE row (`kind = 'compaction'`, the pre-#1308 spelling that
+///   `MessageKind::from_str` deliberately refuses) is rewritten to the kind
+///   `kind_of_legacy_parts` answers for its own bytes;
+/// - an ALREADY-GRANULAR row (`compaction_restart`) is not in this pass's
+///   population at all and keeps both its kind and its text;
+/// - a TOOL-RESULT CARRIER (`kind IS NULL`) is outside the population too and
+///   must still be NULL afterwards — the fold never promotes a NULL.
+///
+/// The coarse delta row is the classifier-follows-text leg: the fold does not
+/// assume "coarse means restart", it asks the classifier.
+///
+/// A FILE-backed database on purpose: the state file sits beside the database
+/// file, and a `:memory:` database has nowhere to put it (which is why the heal
+/// skips one).
+#[tokio::test]
+async fn the_granular_fold_rewrites_only_the_coarse_compaction_rows() {
+    use crate::config::profile::with_home_override_async;
+    use crate::db::migration_heal::KIND_GRANULAR_DONE_SUFFIX;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join(".opencrabs");
+    std::fs::create_dir_all(&home).unwrap();
+    let db_path = home.join("opencrabs.db");
+    // The state file this pass records itself with, beside the database:
+    // `opencrabs.db-kind-granular-done`.
+    let state = db_path.with_file_name(format!(
+        "{}{}",
+        db_path.file_name().unwrap().to_string_lossy(),
+        KIND_GRANULAR_DONE_SUFFIX
+    ));
+
+    let db = with_home_override_async(home.clone(), async {
+        let db = Database::connect(&db_path).await.unwrap();
+        db.run_migrations().await.unwrap();
+        db
+    })
+    .await;
+
+    let session_repo = SessionRepository::new(db.pool().clone());
+    let message_repo = MessageRepository::new(db.pool().clone());
+    let session = Session::new(
+        Some("Granular fold".to_string()),
+        Some("model".to_string()),
+        None,
+    );
+    session_repo.create(&session).await.unwrap();
+
+    // Exactly the shape the 66 measured ops rows carry: a `user` row opening
+    // the cron-boundary banner, stored under the coarse pre-#1308 value.
+    let coarse_restart_text = format!(
+        "{COMPACTION_MARKER_PREFIX} — Cron job execution boundary] the window above was \
+         compacted."
+    );
+    let mut coarse_restart = Message::new(
+        session.id,
+        "user".to_string(),
+        coarse_restart_text.clone(),
+        1,
+    );
+    coarse_restart.kind = Some("compaction".to_string());
+    message_repo.create(&coarse_restart).await.unwrap();
+
+    // A coarse DELTA row: the fold must follow the classifier, not assume that
+    // the coarse value always means a restart.
+    let coarse_delta_text = format!(
+        "{COMPACTION_MARKER_PREFIX} — {} only the tail",
+        crate::brain::agent::context::SEGMENT_SENTINEL
+    );
+    let mut coarse_delta = Message::new(session.id, "user".to_string(), coarse_delta_text, 2);
+    coarse_delta.kind = Some("compaction".to_string());
+    message_repo.create(&coarse_delta).await.unwrap();
+
+    // A coarse row in a role the classifier cannot name keeps its coarse value:
+    // NULL would claim it is outside the kind population, which it is not.
+    let mut coarse_unknown = Message::new(session.id, "tool".to_string(), "output".to_string(), 3);
+    coarse_unknown.kind = Some("compaction".to_string());
+    message_repo.create(&coarse_unknown).await.unwrap();
+
+    // Already granular: not this pass's population.
+    let mut already = Message::new(
+        session.id,
+        "user".to_string(),
+        format!("{COMPACTION_MARKER_PREFIX} — the conversation was compacted."),
+        4,
+    );
+    already.kind = Some(MessageKind::CompactionRestart.as_str().to_string());
+    message_repo.create(&already).await.unwrap();
+
+    // A tool-result carrier: deliberately NULL, and must stay NULL.
+    let carrier = Message::new(
+        session.id,
+        "user".to_string(),
+        "tool output that looks like a human typed it".to_string(),
+        5,
+    );
+    message_repo.create(&carrier).await.unwrap();
+
+    let _ = std::fs::remove_file(&state);
+    assert!(
+        !state.exists(),
+        "fixture: the state file must be gone before the pass under test"
+    );
+
+    let folded = db
+        .pool()
+        .get()
+        .await
+        .unwrap()
+        .interact(|conn| crate::db::migration_heal::heal_messages_kind_granular(conn))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        folded,
+        "the first pass must report that it folded the coarse rows"
+    );
+
+    // What the row reads back as, after the fold.
+    async fn kind_of(repo: &MessageRepository, id: Uuid) -> Option<String> {
+        repo.find_by_id(id).await.unwrap().unwrap().kind
+    }
+    assert_eq!(
+        kind_of(&message_repo, coarse_restart.id).await,
+        Some(MessageKind::CompactionRestart.as_str().to_string()),
+        "the coarse cron-boundary row must become the kind its banner names"
+    );
+    assert_eq!(
+        kind_of(&message_repo, coarse_delta.id).await,
+        Some(MessageKind::CompactionDelta.as_str().to_string()),
+        "a coarse DELTA row follows the classifier, not an assumption that coarse means restart"
+    );
+    assert_eq!(
+        kind_of(&message_repo, coarse_unknown.id).await,
+        Some("compaction".to_string()),
+        "a coarse row the classifier cannot name keeps its value — it is never nulled"
+    );
+    assert_eq!(
+        kind_of(&message_repo, already.id).await,
+        Some(MessageKind::CompactionRestart.as_str().to_string()),
+        "an already-granular row is outside this pass's population and is untouched"
+    );
+    assert_eq!(
+        kind_of(&message_repo, carrier.id).await,
+        None,
+        "a tool-result carrier's NULL kind must survive the fold"
+    );
+
+    // A clean pass records itself at `opencrabs.db-kind-granular-done`.
+    assert!(
+        state.exists(),
+        "a clean pass must record itself at {}",
+        state.display()
+    );
+    assert_eq!(
+        std::fs::metadata(&state).unwrap().len(),
+        0,
+        "the marker is empty — its presence is the whole assertion"
+    );
+
+    // A second pass is a no-op: the state file short-circuits it, and it must
+    // report that it changed nothing.
+    let again = db
+        .pool()
+        .get()
+        .await
+        .unwrap()
+        .interact(|conn| crate::db::migration_heal::heal_messages_kind_granular(conn))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!again, "a second pass must fold nothing");
+    assert_eq!(
+        kind_of(&message_repo, coarse_unknown.id).await,
+        Some("compaction".to_string()),
+        "the second pass must not touch the row the first pass left alone"
+    );
+}

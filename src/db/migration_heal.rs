@@ -22,6 +22,7 @@
 //! `heal_notify_queue_history_text`, `heal_pending_tombstones_history_text`,
 //! `heal_sessions_parent_session_id`, `heal_messages_resolved_model`,
 //! `heal_messages_kind`, `heal_messages_kind_backfill`,
+//! `heal_messages_kind_granular`,
 //! `heal_usage_ledger_resolved_model`,
 //! `heal_drop_usage_ledger_indexes`,
 //! `heal_feedback_ledger_type_created_index`) still run AFTER it, from
@@ -113,6 +114,19 @@
 //!   post-migration pass arms no snapshot, and a "some row is NULL" predicate
 //!   there would re-arm a full `VACUUM INTO` on every pre-backfill boot
 //!   (#1034).
+//! - `heal_messages_kind_granular` (`messages.kind`, #1308 step 4) — **the
+//!   one-time fold of the pre-granular `compaction` spelling.** Before #1308
+//!   the column carried ONE value for every compaction marker
+//!   (`kind = 'compaction'`), and that value is deliberately absent from
+//!   `MessageKind::from_str`, so those rows fall through to the same text sniff
+//!   a `kind IS NULL` row does — and the backfill above cannot see them. This
+//!   pass rewrites each `compaction` row to the granular kind
+//!   `kind_of_legacy_parts(role, content)` answers for its text, so the sniff
+//!   has no live population left to serve. A row the classifier cannot name
+//!   keeps its coarse value rather than being nulled. State file
+//!   `-kind-granular-done` (distinct from the backfill's, so each pass can run
+//!   on a profile the other finished), and likewise deliberately absent from
+//!   [`heals_would_write`] (#1034).
 //! - `heal_usage_ledger_resolved_model` (`usage_ledger.resolved_model`, #1046) —
 //!   **the column's ONLY source, so there is no migration to overlap.** Same
 //!   trade again. The ledger's `model` column holds the normalised REQUESTED id
@@ -1237,6 +1251,345 @@ pub(crate) fn heal_messages_kind_backfill(conn: &rusqlite::Connection) -> rusqli
         );
     }
     Ok(stamped > 0)
+}
+
+/// Suffix of the per-database state file that records a clean `compaction`
+/// folding pass (#1308, step 4).
+///
+/// Appended to the database path through
+/// [`crate::db::migration_snapshot::sidecar_path`], so it sits beside
+/// `opencrabs.db` the way SQLite's own `-wal` does — and it is a SEPARATE file
+/// from [`KIND_BACKFILL_DONE_SUFFIX`]: the backfill reconciles rows that have
+/// no kind at all, this pass reconciles rows that have a kind the current
+/// vocabulary no longer spells, and each must be able to run on a profile the
+/// other has already finished. Its presence — the file is EMPTY — is the only
+/// thing it asserts: the one-time pass ran to completion against this database
+/// and must never scan again.
+pub(crate) const KIND_GRANULAR_DONE_SUFFIX: &str = "-kind-granular-done";
+
+/// How many rows [`heal_messages_kind_granular`] classifies per write
+/// transaction. Same bound and same reasoning as [`KIND_BACKFILL_CHUNK_ROWS`]:
+/// one chunk bounds the write set of a multi-GB profile, and the population
+/// here is tiny (66 rows on the ops profile), so this cap is a ceiling and not
+/// a plan.
+const KIND_GRANULAR_CHUNK_ROWS: usize = 5_000;
+
+/// One-time fold of the pre-#1308 coarse `compaction` kind into the granular
+/// `compaction_*` spelling (#1308, step 4).
+///
+/// # The rows this exists for
+///
+/// Before #1308 the column carried ONE value for every compaction marker:
+/// `compaction`. That value is deliberately absent from
+/// [`crate::db::models::MessageKind::from_str`] — one value covered all three
+/// marker kinds, so no answer it could give is the right one — which means
+/// those rows fall through to the text sniff exactly like a `NULL` row does.
+/// [`heal_messages_kind_backfill`] cannot see them (its predicate is `kind IS
+/// NULL`), so the sniff would keep a live population after the backfill and
+/// the deletion of the sniff would change how these rows read. This pass
+/// removes that population: it rewrites each `compaction` row to the granular
+/// spelling the classifier answers for its text.
+///
+/// # The classifier is the oracle, not an assumption
+///
+/// The measured population is all `user` rows opening
+/// `[CONTEXT COMPACTION — Cron job execution boundary]`, which
+/// [`crate::brain::agent::compaction_boundary::kind_of_legacy_parts`] calls
+/// `compaction_restart`. That is a fact about today's rows, not a rule this
+/// pass may assume: a row whose text says it is a delta segment, or a
+/// suspended pass, gets THAT answer. And a row the classifier cannot name — a
+/// role it knows nothing about — is left EXACTLY as it was (`compaction`),
+/// never nulled: nulling it would demote it from "a marker of unknown shape"
+/// to "a tool-result carrier", which is a different, wrong claim.
+///
+/// # Idempotence, and the state file
+///
+/// The `UPDATE` carries `WHERE kind = 'compaction'`, so a re-run of a chunk
+/// that already landed touches nothing, an interrupted pass resumes at the
+/// first coarse row, and a row folded to a granular value is never revisited.
+/// A COMPLETED pass writes the empty [`KIND_GRANULAR_DONE_SUFFIX`] state file
+/// beside the database and every later boot early-outs on it.
+///
+/// # What it is NOT in
+///
+/// Deliberately absent from [`heals_would_write`] for the same reason as the
+/// backfill: that probe arms the pre-migration `VACUUM INTO`, measured at 331 s
+/// for a 1.31 GB profile (#1034). A data heal in the post-migration pass needs
+/// no snapshot — the old binary reads a `compaction` row and a
+/// `compaction_restart` row identically, through the sniff this pass exists to
+/// retire.
+///
+/// Returns `true` when it folded at least one row.
+pub(crate) fn heal_messages_kind_granular(conn: &rusqlite::Connection) -> rusqlite::Result<bool> {
+    if !has_table(conn, "messages")? || !has_column(conn, "messages", "kind")? {
+        return Ok(false);
+    }
+
+    // As in the backfill: a database with no backing file has nowhere to put
+    // the state file, so it is not a pass — a `:memory:` database has no
+    // history to reconcile.
+    let db_file = match crate::db::migration_snapshot::backing_file(conn) {
+        Ok(Some(file)) => file,
+        Ok(None) => return Ok(false),
+        Err(e) => {
+            tracing::debug!(
+                "Skipping the messages.kind `compaction` fold: could not resolve the database \
+                 file: {e}"
+            );
+            return Ok(false);
+        }
+    };
+    let state = crate::db::migration_snapshot::sidecar_path(
+        std::path::Path::new(&db_file),
+        KIND_GRANULAR_DONE_SUFFIX,
+    );
+    if state.exists() {
+        return Ok(false);
+    }
+
+    let mut last_rowid: i64 = 0;
+    let mut folded: u64 = 0;
+
+    loop {
+        let batch: Vec<(i64, String, String)> = {
+            let mut stmt = conn.prepare(
+                "SELECT rowid, role, content FROM messages \
+                  WHERE kind = 'compaction' AND rowid > ?1 ORDER BY rowid LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(
+                rusqlite::params![last_rowid, KIND_GRANULAR_CHUNK_ROWS as i64],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        if batch.is_empty() {
+            break;
+        }
+        let short = batch.len() < KIND_GRANULAR_CHUNK_ROWS;
+        last_rowid = batch[batch.len() - 1].0;
+
+        // One transaction per chunk, as in the backfill: a killed boot leaves a
+        // prefix folded, and the next boot resumes at the first remaining
+        // coarse row.
+        let tx = conn.unchecked_transaction()?;
+        let written = {
+            let mut update = tx.prepare_cached(
+                "UPDATE messages SET kind = ?1 WHERE rowid = ?2 AND kind = 'compaction'",
+            )?;
+            let mut n = 0u64;
+            for (rowid, role, content) in &batch {
+                // A row the classifier cannot name KEEPS its coarse value: it
+                // is still a compaction marker as far as anyone knows, and a
+                // NULL would reclassify it as a tool-result carrier.
+                let Some(kind) =
+                    crate::brain::agent::compaction_boundary::kind_of_legacy_parts(role, content)
+                else {
+                    continue;
+                };
+                n += update.execute(rusqlite::params![kind.as_str(), rowid])? as u64;
+            }
+            n
+        };
+        tx.commit()?;
+        folded += written;
+
+        if short {
+            break;
+        }
+    }
+
+    // Only a CLEAN pass records itself, so an interrupted run re-scans what is
+    // left instead of being taken for complete.
+    if let Err(e) = std::fs::write(&state, b"") {
+        tracing::warn!(
+            "Folded {folded} coarse `compaction` messages.kind row(s) but could not record the \
+             one-time pass at {}: {e}. The next boot will scan again for `kind = \
+             'compaction'` rows.",
+            state.display()
+        );
+    }
+    if folded > 0 {
+        tracing::info!(
+            "Folded {folded} pre-granular `compaction` messages.kind row(s) into the granular \
+             spelling (#1308): each row now carries the answer the legacy classifier gave its \
+             text, so no reader has to sniff it."
+        );
+    }
+    Ok(folded > 0)
+}
+
+/// Suffix of the per-database state file that records a clean granular-fold
+/// pass over the pre-granular `compaction` kind (#1308, step 4).
+///
+/// A SEPARATE file from [`KIND_BACKFILL_DONE_SUFFIX`] on purpose: the two
+/// passes answer different questions (a row with no kind at all vs a row with a
+/// kind the current vocabulary no longer spells), and each must be able to run
+/// against a database the other already finished. Written empty through
+/// [`crate::db::migration_snapshot::sidecar_path`], so its presence alone
+/// records that the pass ran to completion and must never scan again.
+pub(crate) const KIND_GRANULAR_DONE_SUFFIX: &str = "-kind-granular-done";
+
+/// How many rows [`heal_messages_kind_granular`] classifies per write
+/// transaction. Same bound as [`KIND_BACKFILL_CHUNK_ROWS`]; the population here
+/// is tiny (66 rows on the ops profile), so this is a ceiling, not a plan.
+const KIND_GRANULAR_CHUNK_ROWS: usize = 5_000;
+
+/// One-time fold of the pre-granular `kind = 'compaction'` rows into the
+/// granular `compaction_restart` / `compaction_delta` /
+/// `compaction_suspended` spelling (#1308, step 4).
+///
+/// # Why these rows are a separate population
+///
+/// Before #1308 the column could only say that a row was *some* compaction
+/// marker: one value, `compaction`. That value is deliberately absent from
+/// [`crate::db::models::MessageKind::from_str`] — one value covered all three
+/// marker kinds, so no answer it could give is the right one — which means a
+/// coarse row falls through to the text sniff exactly like a `kind IS NULL`
+/// row. [`heal_messages_kind_backfill`] cannot see it (its predicate is
+/// `kind IS NULL`), so without this pass the sniff keeps a live caller-derived
+/// population forever and deleting it would silently change how those rows
+/// read.
+///
+/// # The classifier answers; nothing is assumed
+///
+/// Every row is classified by the SAME oracle the backfill uses
+/// ([`crate::brain::agent::compaction_boundary::kind_of_legacy_parts`]), so the
+/// two can never disagree. Today's 66 measured rows are all `user` rows opening
+/// `[CONTEXT COMPACTION — Cron job execution boundary]`, which that classifier
+/// calls `compaction_restart` — but that is a fact about today's data, not a
+/// rule this pass encodes: a coarse row whose text is a delta segment or a
+/// suspended pass is folded to THAT kind.
+///
+/// A row the classifier cannot name (a role nobody writes) is left exactly as
+/// it is — still `compaction`. It is NOT nulled: `NULL` means "a tool-result
+/// carrier or a row outside the kind population", which is a different claim,
+/// and making it would lose the one thing the row does assert.
+///
+/// # Idempotence, and the state file
+///
+/// The `UPDATE` carries `WHERE kind = 'compaction'`, so a resumed pass picks up
+/// at the first row still carrying the coarse value and a re-run of a chunk
+/// that already landed touches nothing. A COMPLETED pass writes the empty
+/// [`KIND_GRANULAR_DONE_SUFFIX`] state file beside the database; every later
+/// boot early-outs on it.
+///
+/// # What it is NOT in
+///
+/// Deliberately absent from [`heals_would_write`], for the same reason as the
+/// backfill: that probe arms the pre-migration `VACUUM INTO` (#1034 — 331 s on a
+/// 1.31 GB profile). A wrong label here is one a re-run of this pass repairs,
+/// and the old binary reads a `compaction_restart` row and a `compaction` row
+/// identically (it retains its own coarse reading), so no snapshot is owed.
+///
+/// Returns `true` when it folded at least one row.
+pub(crate) fn heal_messages_kind_granular(conn: &rusqlite::Connection) -> rusqlite::Result<bool> {
+    if !has_table(conn, "messages")? || !has_column(conn, "messages", "kind")? {
+        return Ok(false);
+    }
+
+    // No backing file (`:memory:`) means nowhere to record that the one-time
+    // pass happened, so it is not a pass at all — same reasoning as the
+    // backfill.
+    let db_file = match crate::db::migration_snapshot::backing_file(conn) {
+        Ok(Some(file)) => file,
+        Ok(None) => return Ok(false),
+        Err(e) => {
+            tracing::debug!(
+                "Skipping the pre-granular `compaction` fold: could not resolve the database \
+                 file: {e}"
+            );
+            return Ok(false);
+        }
+    };
+    let state = crate::db::migration_snapshot::sidecar_path(
+        std::path::Path::new(&db_file),
+        KIND_GRANULAR_DONE_SUFFIX,
+    );
+    if state.exists() {
+        return Ok(false);
+    }
+
+    let mut last_rowid: i64 = 0;
+    let mut folded: u64 = 0;
+
+    loop {
+        let batch: Vec<(i64, String, String)> = {
+            let mut stmt = conn.prepare(
+                "SELECT rowid, role, content FROM messages \
+                  WHERE kind = 'compaction' AND rowid > ?1 ORDER BY rowid LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(
+                rusqlite::params![last_rowid, KIND_GRANULAR_CHUNK_ROWS as i64],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        if batch.is_empty() {
+            break;
+        }
+        let short = batch.len() < KIND_GRANULAR_CHUNK_ROWS;
+        last_rowid = batch[batch.len() - 1].0;
+
+        // One transaction per chunk, so a killed boot leaves a prefix folded
+        // and the next boot resumes at the first coarse row. A `?` inside the
+        // block drops the transaction, which rolls the chunk back.
+        let tx = conn.unchecked_transaction()?;
+        let written = {
+            let mut update = tx.prepare_cached(
+                "UPDATE messages SET kind = ?1 WHERE rowid = ?2 AND kind = 'compaction'",
+            )?;
+            let mut n = 0u64;
+            for (rowid, role, content) in &batch {
+                // A row the classifier cannot name stays `compaction`: the
+                // coarse value still says "this is a compaction marker whose
+                // shape was never recorded", where NULL would say "not in the
+                // kind population at all".
+                let Some(kind) =
+                    crate::brain::agent::compaction_boundary::kind_of_legacy_parts(role, content)
+                else {
+                    continue;
+                };
+                n += update.execute(rusqlite::params![kind.as_str(), rowid])? as u64;
+            }
+            n
+        };
+        tx.commit()?;
+        folded += written;
+
+        if short {
+            break;
+        }
+    }
+
+    // Only a CLEAN pass records itself.
+    if let Err(e) = std::fs::write(&state, b"") {
+        tracing::warn!(
+            "Folded {folded} pre-granular `compaction` messages.kind row(s) but could not \
+             record the one-time pass at {}: {e}. The next boot will scan again for what is \
+             left.",
+            state.display()
+        );
+    }
+    if folded > 0 {
+        tracing::info!(
+            "Folded {folded} pre-granular `compaction` messages.kind row(s) into the granular \
+             kinds (#1308): each row now carries the answer the legacy classifier gave its text, \
+             so no reader has to sniff it."
+        );
+    }
+    Ok(folded > 0)
 }
 
 /// Create `pending_followups.stale_at` when it is absent (#1175).
