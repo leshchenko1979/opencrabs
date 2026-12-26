@@ -23,12 +23,13 @@
 //!    compile rather than persisting NULL. The one NULL-producing method is
 //!    `create_tool_result_row`, and it is pinned here as the population
 //!    boundary.
-//! 3. **The fallback agrees with the column.** `kind_of_legacy` is the only
-//!    content sniff left and it exists to be deleted; it must read a historical
-//!    row the same way the writers now label a new one. Its one residual cost is
-//!    stated rather than hidden: a human whose own text OPENS with the literal
-//!    `[SYSTEM:` is indistinguishable from a harness notice at the row level, so
-//!    the classifier reads it as scaffolding — the column is what ends that.
+//! 3. **The classifier is the writer's rule, not a reader's fallback.**
+//!    `kind_of_legacy_parts` reads a `(role, content)` pair into the kind a row
+//!    should carry: a writer calls it (through `user_row_kind`) to label a row
+//!    it is about to persist, and the two heals call it to label a row that
+//!    predates the column. No reader sniffs text any more — `classify_row`
+//!    answers from `messages.kind` alone, and a NULL kind is a tool-result
+//!    carrier, not a banner to read.
 //!
 //! The wire is untouched by construction — `brain::provider::Message` carries the
 //! kind only as a `#[serde(skip)]` field, so it never serializes even when it is
@@ -41,7 +42,7 @@ use async_trait::async_trait;
 
 use crate::brain::agent::PushOrigin;
 use crate::brain::agent::compaction_boundary::{
-    MarkerKind, classify_row, kind_of_legacy, kind_of_legacy_parts, kind_or_legacy, user_row_kind,
+    MarkerKind, classify_row, kind_of_legacy_parts, user_row_kind,
 };
 use crate::brain::agent::context::{AgentContext, COMPACTION_MARKER_PREFIX};
 use crate::brain::agent::service::AgentService;
@@ -294,11 +295,13 @@ fn every_constructor_sets_its_kind_and_its_storage_role() {
     assert_eq!(bare.kind_enum(), None);
 }
 
-// ─── 3. the fallback classifier ─────────────────────────────────────────────
+// ─── 3. the writer's classifier (the heals' oracle) ─────────────────────────
 
-/// The three banner shapes, composed from the same constants the writers use.
+/// The three banner shapes, composed from the same constants the writers use,
+/// classify into their granular kinds. `kind_of_legacy_parts` is the WRITER's
+/// rule and the heals' oracle — no reader calls it any more.
 #[test]
-fn a_legacy_compaction_banner_reads_as_compaction() {
+fn a_compaction_banner_labels_the_row_with_its_marker_kind() {
     let restart = format!("{COMPACTION_MARKER_PREFIX} — The conversation was compacted.");
     let delta = format!(
         "{COMPACTION_MARKER_PREFIX} — {} only the tail",
@@ -315,7 +318,7 @@ fn a_legacy_compaction_banner_reads_as_compaction() {
         (&suspended, MessageKind::CompactionSuspended),
     ] {
         assert_eq!(
-            kind_of_legacy(&unlabelled("user", banner)),
+            kind_of_legacy_parts("user", banner),
             Some(expected),
             "{banner}"
         );
@@ -324,16 +327,22 @@ fn a_legacy_compaction_banner_reads_as_compaction() {
     // Banner-shaped text in an ASSISTANT row is that row's answer, never a
     // marker — the boundary rule's role test applies to the kind too.
     assert_eq!(
-        kind_of_legacy(&unlabelled("assistant", &restart)),
+        kind_of_legacy_parts("assistant", &restart),
         Some(MessageKind::Agent)
     );
 
     // A human who quotes the banner mid-sentence is still human.
     let quoting = format!("please explain {restart}");
     assert_eq!(
-        kind_of_legacy(&unlabelled("user", &quoting)),
+        kind_of_legacy_parts("user", &quoting),
         Some(MessageKind::Human)
     );
+
+    // #1308 step 4: the READER no longer sniffs. An unlabelled row carrying the
+    // banner is a NULL kind — a tool-result carrier or a row outside the kind
+    // population — so `classify_row` answers `None` from the column alone. Only
+    // a writer's stamp (or a heal's) makes these bytes a marker.
+    assert_eq!(classify_row(&unlabelled("user", &restart)), None);
 }
 
 /// A queued push that landed on a busy lane reads as `Push`, NOT as a fresh
@@ -343,7 +352,7 @@ fn a_legacy_compaction_banner_reads_as_compaction() {
 fn the_busy_lane_frame_is_stripped_before_anything_else() {
     let framed = format!("{BUSY_LANE_WRAPPER}[System: sub-agent result] done.");
     assert_eq!(
-        kind_of_legacy(&unlabelled("user", &framed)),
+        kind_of_legacy_parts("user", &framed),
         Some(MessageKind::Push),
         "the frame outranks what it frames"
     );
@@ -352,13 +361,13 @@ fn the_busy_lane_frame_is_stripped_before_anything_else() {
     // durable text) are one push, not two.
     let stacked = format!("{BUSY_LANE_WRAPPER}{BUSY_LANE_WRAPPER}[System: x] y");
     assert_eq!(
-        kind_of_legacy(&unlabelled("user", &stacked)),
+        kind_of_legacy_parts("user", &stacked),
         Some(MessageKind::Push)
     );
 
     // The notify header is a push too, and it never carries the frame.
     assert_eq!(
-        kind_of_legacy(&unlabelled("user", "[session-notify from=cli:x] hi")),
+        kind_of_legacy_parts("user", "[session-notify from=cli:x] hi"),
         Some(MessageKind::Push)
     );
 }
@@ -375,53 +384,53 @@ fn the_busy_lane_frame_is_stripped_before_anything_else() {
 /// The residual cost is stated rather than hidden: a human whose OWN text
 /// begins with the literal `[SYSTEM:` is indistinguishable from that prompt AT
 /// THE ROW LEVEL — one flattened string, no other signal — so this classifier
-/// reads it as scaffolding. That is the boundary the column removes (a writer
-/// knows what it wrote); the fallback cannot, and says so in
-/// [`kind_of_legacy`]'s doc.
+/// reads it as scaffolding. A WRITER knows what it wrote and stamps the column,
+/// which is what ends that; the classifier has only the bytes and says so in
+/// [`kind_of_legacy_parts`]'s doc.
 #[test]
 fn system_notices_are_scaffold_and_role_decides_the_rest() {
     assert_eq!(
-        kind_of_legacy(&unlabelled("user", "[System: reaction added]")),
+        kind_of_legacy_parts("user", "[System: reaction added]"),
         Some(MessageKind::Scaffold)
     );
     assert_eq!(
-        kind_of_legacy(&unlabelled("user", "[SYSTEM: Compact context now.]")),
+        kind_of_legacy_parts("user", "[SYSTEM: Compact context now.]"),
         Some(MessageKind::Scaffold)
     );
     assert_eq!(
-        kind_of_legacy(&unlabelled("system", "plan discarded")),
+        kind_of_legacy_parts("system", "plan discarded"),
         Some(MessageKind::Scaffold),
         "the pre-existing `system` rows are harness notices"
     );
     assert_eq!(
-        kind_of_legacy(&unlabelled("assistant", "the answer")),
+        kind_of_legacy_parts("assistant", "the answer"),
         Some(MessageKind::Agent)
     );
 
     // Plain user text is a positive claim, not a default: it is the human.
     assert_eq!(
-        kind_of_legacy(&unlabelled("user", "run the suite")),
+        kind_of_legacy_parts("user", "run the suite"),
         Some(MessageKind::Human)
     );
 
     // The sniff is a PREFIX sniff on the ROW. A human who MENTIONS the marker
     // mid-sentence is still the human — the position is what decides.
     assert_eq!(
-        kind_of_legacy(&unlabelled("user", "why does it say [System: here?")),
+        kind_of_legacy_parts("user", "why does it say [System: here?"),
         Some(MessageKind::Human)
     );
 
     // A role nobody writes cannot be a kind this classifier invents — the
     // `None` arm is what `user_row_text` keys on to write NO row at all.
-    assert_eq!(kind_of_legacy(&unlabelled("tool", "output")), None);
+    assert_eq!(kind_of_legacy_parts("tool", "output"), None);
 }
 
-/// The writer's rule and the reader's rule are the same function, so the column
-/// can never record a second opinion: a durable `history_text` record IS a push
-/// (the model saw a `[System:` frame the row does not carry), and everything
-/// else is what a later reader would classify it as.
+/// The writer's rule and the classifier the heals use are the same function, so
+/// the column can never record a second opinion: a durable `history_text` record
+/// IS a push (the model saw a `[System:` frame the row does not carry), and
+/// everything else is what [`kind_of_legacy_parts`] answers for its bytes.
 #[test]
-fn the_writer_records_what_the_reader_would_classify() {
+fn the_writer_records_what_the_classifier_answers() {
     assert_eq!(
         user_row_kind("🤖 sub-agent finished: report body", true),
         MessageKind::Push,
@@ -441,9 +450,10 @@ fn the_writer_records_what_the_reader_would_classify() {
         MessageKind::Push
     );
 
-    // The row-less form and the row form are ONE implementation: for every
-    // shape above, wrapping the same bytes and role in a row must give the same
-    // answer, or a writer and a legacy reader could disagree about one text.
+    // The writer's entry point and the classifier are ONE implementation: for
+    // every shape above, the kind the writer stamps is exactly what the
+    // classifier answers for the same bytes — a writer and a heal can never
+    // disagree about one text.
     let banner = format!("{COMPACTION_MARKER_PREFIX} — x");
     let framed = format!("{BUSY_LANE_WRAPPER}[System: x]");
     let shapes: [&str; 5] = [
@@ -455,9 +465,9 @@ fn the_writer_records_what_the_reader_would_classify() {
     ];
     for text in shapes {
         assert_eq!(
-            kind_of_legacy_parts("user", text),
-            kind_of_legacy(&unlabelled("user", text)),
-            "the parts and row forms must agree on {text}"
+            user_row_kind(text, false),
+            kind_of_legacy_parts("user", text).expect("a `user` row always classifies"),
+            "the writer and the classifier must agree on {text}"
         );
     }
 }
@@ -480,30 +490,49 @@ fn a_restart_notice_records_scaffold_and_a_replay_still_defers() {
     );
 }
 
-/// `kind_or_legacy` prefers the recorded column and falls back only when the
-/// row predates it — and an UNREADABLE column value is a `None` to fall back
-/// from, not a read failure.
+/// The reader answers from the `messages.kind` column ALONE (#1308 step 4): the
+/// text is never read, and a row with no readable kind is `None`.
+///
+/// This replaces the pre-step-4 test that pinned `kind_or_legacy` — the column
+/// winning over a banner read, and falling back to it when the column was NULL
+/// or unreadable. Both fallbacks are gone: the heals (`heal_messages_kind_backfill`
+/// and `heal_messages_kind_granular`) stamped every row that could be named, so a
+/// NULL `kind` is a tool-result carrier and an unreadable value is a row no
+/// reader can classify.
 #[test]
-fn the_recorded_column_outranks_the_fallback() {
+fn the_recorded_column_is_the_only_answer() {
     let recorded = Message::compaction_restart(Uuid::new_v4(), "plain words".to_string(), 0);
     assert_eq!(
-        kind_or_legacy(&recorded),
-        Some(MessageKind::CompactionRestart)
+        recorded.kind_enum(),
+        Some(MessageKind::CompactionRestart),
+        "the column must survive the constructor"
     );
+    assert_eq!(classify_row(&recorded), Some(MarkerKind::Restart));
 
-    // Same bytes, no column: the fallback reads them as the human's own text.
-    assert_eq!(
-        kind_or_legacy(&unlabelled("user", "plain words")),
-        Some(MessageKind::Human)
+    // Same bytes, no column: a NULL kind is NOT text to sniff, so the row is
+    // not a marker — where the deleted fallback read it as the human's own text.
+    let bare = unlabelled("user", "plain words");
+    assert_eq!(bare.kind, None);
+    assert_eq!(classify_row(&bare), None);
+
+    // A banner-shaped row with NO column is not a marker either: this is the
+    // population `create_tool_result_row` writes, and its block shape — never
+    // its flattened text — decides what it is.
+    let carrier = unlabelled(
+        "user",
+        &format!("{COMPACTION_MARKER_PREFIX} — The conversation was compacted."),
     );
+    assert_eq!(classify_row(&carrier), None);
+    assert!(!crate::brain::agent::compaction_boundary::is_reload_boundary(&carrier));
 
     // A value from a build that knew a sixth kind (or a hand-edited row) reads
-    // as no column at all, so the reader degrades to the fallback instead of
-    // inventing a variant. `Message::compaction_restart` stores role `user`.
+    // as no column at all — the reader invents NO variant and does NOT degrade
+    // to the deleted text read. `Message::compaction_restart` stores role `user`,
+    // so the banner bytes are there and must be ignored.
     let mut unreadable = recorded.clone();
     unreadable.kind = Some("who-knows".to_string());
     assert_eq!(unreadable.kind_enum(), None);
-    assert_eq!(kind_or_legacy(&unreadable), Some(MessageKind::Human));
+    assert_eq!(classify_row(&unreadable), None);
 }
 
 /// #1308: the three compaction kinds are as fine-grained as `MarkerKind`, so a
@@ -512,8 +541,8 @@ fn the_recorded_column_outranks_the_fallback() {
 ///
 /// The proof is the DELIBERATELY unclassifiable content: plain words would
 /// classify as `None` (not a marker at all) and a restart banner would
-/// classify as `Restart`; the column alone says `DeltaSegment`. The NULL arm
-/// still reads the text, which is what keeps pre-column rows working.
+/// classify as `Restart`; the column alone says `DeltaSegment`. Step 4 removed
+/// the last text read, so a NULL kind is `None` — no banner is sniffed.
 #[test]
 fn a_recorded_compaction_kind_answers_without_reading_the_text() {
     // 1. Would NOT classify: plain prose, no banner prefix at all.
@@ -552,18 +581,27 @@ fn a_recorded_compaction_kind_answers_without_reading_the_text() {
     );
     assert_eq!(classify_row(&human), None);
 
-    // The NULL arm still reads the text — the pre-column path is unchanged.
+    // The NULL arm reads NOTHING: a row with no recorded kind is outside the
+    // kind population (a tool-result carrier), so even a restart banner in its
+    // text does not make it a marker — the deleted sniff was the only thing
+    // that ever read those bytes.
     prose.kind = None;
     restart_shaped.kind = None;
     assert_eq!(classify_row(&prose), None, "plain words are not a marker");
-    assert_eq!(classify_row(&restart_shaped), Some(MarkerKind::Restart));
+    assert_eq!(
+        classify_row(&restart_shaped),
+        None,
+        "a banner with no recorded kind is not a marker"
+    );
+    assert!(!crate::brain::agent::compaction_boundary::is_reload_boundary(&restart_shaped));
 
-    // And the pre-#1308 `"compaction"` text is NOT a variant: it falls through
-    // to the NULL-style text read, which names the exact marker from the
-    // banner instead of guessing one of the three.
+    // The pre-#1308 `"compaction"` spelling is not a variant, and it must NOT
+    // fall back to a text read: `from_str` returns `None`, so `kind_enum()`
+    // does too and the row is not a marker. `heal_messages_kind_granular` folds
+    // those rows into their granular spelling so no reader ever sees this one.
     human.kind = Some("compaction".to_string());
     assert_eq!(human.kind_enum(), None);
-    assert_eq!(classify_row(&human), Some(MarkerKind::Restart));
+    assert_eq!(classify_row(&human), None);
 }
 
 // ─── 4. the write funnel ────────────────────────────────────────────────────

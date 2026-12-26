@@ -33,7 +33,10 @@ fn row(role: &str, content: &str, thinking: Option<&str>) -> DbMessage {
         thinking: thinking.map(String::from),
         duration_secs: None,
         resolved_model: None,
-        kind: None,
+        // What a writer (or the heal) records for these bytes: since #1308 step 4
+        // the cleaner asks `classify_row`, which reads this column ALONE.
+        kind: crate::brain::agent::compaction_boundary::kind_of_legacy_parts(role, content)
+            .map(|k| k.as_str().to_string()),
     }
 }
 

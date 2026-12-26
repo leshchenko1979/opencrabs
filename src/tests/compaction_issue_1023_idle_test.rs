@@ -174,7 +174,11 @@ fn db_row(
         thinking: thinking.map(str::to_string),
         duration_secs: None,
         resolved_model: None,
-        kind: None,
+        // The kind a writer (or the heal) records for these bytes: since #1308
+        // step 4 the boundary is read from this column alone, so the restart
+        // marker below must carry `compaction_restart` to anchor.
+        kind: crate::brain::agent::compaction_boundary::kind_of_legacy_parts(role, content)
+            .map(|k| k.as_str().to_string()),
     }
 }
 

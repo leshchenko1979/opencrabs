@@ -136,13 +136,13 @@ pub(crate) async fn repersist_context_tail_after_marker(
         }
         // #1308: the in-memory message carries the kind it was loaded from or
         // written as, so the re-persisted row keeps that answer instead of
-        // re-deriving it from the text. Only a message nobody labelled falls
-        // back to the legacy classifier — and then through the ONE
-        // implementation a later reader would use, so the column can never
-        // disagree with it. A tool-result carrier is outside the kind
-        // population: the block that decides that is here in the provider
-        // message, not in the flattened row, so the row is written with NULL
-        // `kind` and readers keep their block-shape test.
+        // re-deriving it from the text. A message nobody labelled is stamped
+        // through `kind_of_legacy_parts` — the WRITER's rule since step 4, not
+        // a reader's fallback — so the column is always the reader's only
+        // answer. A tool-result carrier is outside the kind population: the
+        // block that decides that is here in the provider message, not in the
+        // flattened row, so the row is written with NULL `kind` and readers
+        // keep their block-shape test.
         let is_tool_result = msg
             .content
             .iter()

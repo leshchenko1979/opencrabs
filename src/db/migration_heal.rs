@@ -101,13 +101,14 @@
 //!   column records what a row IS beyond its `role` — the human speaking, the
 //!   agent's answer, a compaction carrier, a harness notice, or a queued push —
 //!   which `role` cannot express because every synthetic row has to be stored
-//!   as `user` for the encoder. NULL means "written before the column"; a
-//!   reader resolves that with the legacy classifier, never by assuming human.
+//!   as `user` for the encoder. NULL means "a tool-result carrier, or a row
+//!   written before the column" — a reader resolves that as NO marker, never by
+//!   assuming human and never by sniffing the text (#1308 step 4).
 //! - `heal_messages_kind_backfill` (`messages.kind`, #1308 step 4) — **the
-//!   one-time write-down of what every reader already computes.** A row that
-//!   predates the column reads as its legacy classifier's answer on every
+//!   one-time write-down of what every reader used to compute.** A row that
+//!   predates the column read as its legacy classifier's answer on every
 //!   reload; this heal moves that computation from read time to write time,
-//!   once, so the sniff it stands in for can be deleted. Behaviour-neutral by
+//!   once, so the sniff it stood in for could be deleted. Behaviour-neutral by
 //!   construction: the value stamped IS `kind_of_legacy_parts(role, content)`.
 //!   Guarded by a per-database state file so it never re-scans, and
 //!   deliberately absent from [`heals_would_write`] — a data backfill in the
@@ -118,11 +119,11 @@
 //!   one-time fold of the pre-granular `compaction` spelling.** Before #1308
 //!   the column carried ONE value for every compaction marker
 //!   (`kind = 'compaction'`), and that value is deliberately absent from
-//!   `MessageKind::from_str`, so those rows fall through to the same text sniff
-//!   a `kind IS NULL` row does — and the backfill above cannot see them. This
+//!   `MessageKind::from_str`, so those rows fell through to the same text sniff
+//!   a `kind IS NULL` row did — and the backfill above could not see them. This
 //!   pass rewrites each `compaction` row to the granular kind
-//!   `kind_of_legacy_parts(role, content)` answers for its text, so the sniff
-//!   has no live population left to serve. A row the classifier cannot name
+//!   `kind_of_legacy_parts(role, content)` answers for its text, so the deleted
+//!   sniff had no live population left to serve. A row the classifier cannot name
 //!   keeps its coarse value rather than being nulled. State file
 //!   `-kind-granular-done` (distinct from the backfill's, so each pass can run
 //!   on a profile the other finished), and likewise deliberately absent from
@@ -1073,10 +1074,11 @@ pub(crate) fn heal_messages_resolved_model(conn: &rusqlite::Connection) -> rusql
 /// `kind` can, and it is a fact the writer records — not a derivation, and not
 /// something a reader infers from the content's first bytes.
 ///
-/// Historical rows read NULL and there is no backfill: the label was never
-/// recorded, and guessing it at heal time would bake one build's content sniff
-/// permanently into the table. A reader that meets NULL falls back to the
-/// legacy classifier, which is a deletion target once every row is labelled.
+/// Historical rows read NULL at this point in the ladder; the label was never
+/// recorded. `heal_messages_kind_backfill` writes it down afterwards (#1308
+/// step 4), and since the sniff was deleted a NULL that is still left reads as
+/// no marker at all — which is right for the one NULL producer, the tool-result
+/// carrier.
 ///
 /// The table itself is older, so a missing `messages` is not this function's
 /// job.
@@ -1113,12 +1115,12 @@ const KIND_BACKFILL_CHUNK_ROWS: usize = 5_000;
 /// # Why this is not a guess
 ///
 /// [`crate::brain::agent::compaction_boundary::kind_of_legacy_parts`] is a pure
-/// function of `(role, content)`, and it is what every reader runs today for a
+/// function of `(role, content)`, and it is what every reader used to run for a
 /// `kind IS NULL` row. This pass calls that very function and stores its
-/// answer, so the column can never disagree with the fallback it replaces: the
-/// backfill is behaviour-neutral by construction. It is also the sniff's last
-/// live caller, which is why the deletion (step 4) is gated on this having run
-/// on a profile.
+/// answer, so the column can never disagree with the fallback it replaced: the
+/// backfill is behaviour-neutral by construction. It was the sniff's last live
+/// caller, which is why the deletion (step 4) was gated on this having run on a
+/// profile.
 ///
 /// # Why a row loop and not one `UPDATE`
 ///

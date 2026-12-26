@@ -5,8 +5,8 @@
 //! `MessageRepository::load_compaction_window` (as a query). Two readers of one
 //! rule still drift, so these tests pin them to the SAME answer over the same
 //! fixture — and since #987 both go through
-//! `compaction_boundary::boundary_start_index`, so a drift here means the SQL
-//! pre-filter and the Rust classifier have parted company.
+//! `compaction_boundary::classify_row`, so a drift here means the SQL `kind`
+//! predicate and the in-memory classifier have parted company.
 //!
 //! The fixture deliberately includes every row the predicate's history turned
 //! on: a delta-segment banner (extends the window, not a boundary), a summary
@@ -29,6 +29,11 @@ use uuid::Uuid;
 /// Seed a session with rows whose sequence numbers the caller sets explicitly,
 /// so tie behaviour is under the test's control rather than the writer's.
 /// Returns the ids in insertion order, so a test can name the boundary row.
+///
+/// The `kind` column is set to what the two heals leave for a pre-column row
+/// (`kind_of_legacy_parts`), because that is the state a reader meets in
+/// production: since #1308 step 4 the boundary is answered from the column
+/// ALONE and a NULL kind is a tool-result carrier, not a banner to sniff.
 async fn seed(rows: &[(&str, &str, i32)]) -> (crate::db::Pool, Uuid, Vec<Uuid>) {
     let db = Database::connect_in_memory().await.unwrap();
     db.run_migrations().await.unwrap();
@@ -58,7 +63,8 @@ async fn seed(rows: &[(&str, &str, i32)]) -> (crate::db::Pool, Uuid, Vec<Uuid>) 
             thinking: None,
             duration_secs: None,
             resolved_model: None,
-            kind: None,
+            kind: crate::brain::agent::compaction_boundary::kind_of_legacy_parts(role, content)
+                .map(|k| k.as_str().to_string()),
         })
         .await
         .unwrap();
@@ -271,37 +277,90 @@ async fn a_reused_sequence_before_the_boundary_is_not_swept_into_the_tail() {
     );
 }
 
-/// The SQL pre-filter (`instr(content, prefix) = 1`) and the Rust classifier
-/// must accept the same rows: a coarse `WHERE` NARROWER than the fine rule
-/// would hide a real boundary from the loader, and the two halves would be
-/// back to disagreeing.
-#[test]
-fn every_marker_kind_agrees_between_the_two_halves_of_the_rule() {
+/// The two halves of the rule agree BECAUSE the column is the bridge (#1308
+/// step 4): a writer stamps a row with what `kind_of_legacy_parts` answers, and
+/// the SQL query selects exactly the three compaction kinds. So every banner a
+/// writer calls a marker is a SQL candidate, and the round trip
+/// content → kind → `MarkerKind` gives `classify_user_marker`'s answer back.
+///
+/// Before step 4 this test compared the SQL `instr(content, prefix) = 1`
+/// pre-filter against the classifier; the prefix arm is gone, so the thing to
+/// pin is that the stamped column and the banner classifier cannot part company.
+#[tokio::test]
+async fn every_marker_its_writer_stamps_is_a_sql_candidate() {
     let restart =
         format!("{COMPACTION_MARKER_PREFIX} — The conversation was automatically compacted.");
     let delta = format!("{COMPACTION_MARKER_PREFIX} — {SEGMENT_SENTINEL} only the tail");
     let suspended = format!("{SUSPENDED_MARKER_PREFIX} — Nothing was summarised.");
-    let echo = format!("{COMPACTION_MARKER_PREFIX}] quoted by an assistant");
+    let quoting =
+        format!("{COMPACTION_MARKER_PREFIX}] recap: the banner reads \"{SEGMENT_SENTINEL}\"");
     let leading = format!(" see {COMPACTION_MARKER_PREFIX}] indented");
 
-    // The classifier's verdict, which is what the loader trusts.
-    assert_eq!(classify_user_marker(&restart), Some(MarkerKind::Restart));
-    assert_eq!(classify_user_marker(&delta), Some(MarkerKind::DeltaSegment));
-    assert_eq!(
-        classify_user_marker(&suspended),
-        Some(MarkerKind::Suspended)
-    );
-    assert_eq!(classify_user_marker(&echo), Some(MarkerKind::Restart));
-    assert_eq!(classify_user_marker(&leading), None);
+    // The banner classifier's verdict, which is what a WRITER labels a row with.
+    for (content, expected) in [
+        (&restart, MarkerKind::Restart),
+        (&delta, MarkerKind::DeltaSegment),
+        (&suspended, MarkerKind::Suspended),
+        (&quoting, MarkerKind::Restart),
+    ] {
+        assert_eq!(classify_user_marker(content), Some(expected), "{content}");
 
-    // Every classified row must survive the SQL pre-filter; the reverse is not
-    // required, because the classifier is the fine filter over a superset.
-    for content in [&restart, &delta, &suspended, &echo] {
-        assert!(
-            content.starts_with(COMPACTION_MARKER_PREFIX),
-            "a classified marker that the SQL pre-filter would drop: {content}"
+        // …and the kind the writer stamps for those bytes is a compaction kind,
+        // i.e. the SQL query's `kind IN (…)` selects the row.
+        let kind = crate::brain::agent::compaction_boundary::kind_of_legacy_parts("user", content)
+            .expect("a `user` row always classifies");
+        assert_eq!(
+            MarkerKind::from_recorded_kind(kind),
+            Some(expected),
+            "the stamped kind must resolve back to the same marker: {content}"
         );
     }
+
+    // A row whose text is NOT a banner is stamped Human, so the SQL query never
+    // offers it — the two halves agree on the negative too.
+    let kind = crate::brain::agent::compaction_boundary::kind_of_legacy_parts("user", &leading)
+        .expect("a `user` row always classifies");
+    assert_eq!(kind, crate::db::models::MessageKind::Human);
+    assert_eq!(classify_user_marker(&leading), None);
+    assert_eq!(MarkerKind::from_recorded_kind(kind), None);
+
+    // The SQL half, over the same shapes: a session seeded with the restart and
+    // then every NON-anchoring marker shape anchors on the restart row alone.
+    let (pool, session_id, ids) = seed(&[
+        ("user", "before the boundary", 1),
+        ("user", &restart, 2),
+        ("user", &delta, 3),
+        ("user", &suspended, 4),
+        ("user", &leading, 5),
+        ("assistant", "tail", 6),
+    ])
+    .await;
+    assert_forms_agree(&pool, session_id).await;
+    let loaded = window(&pool, session_id).await;
+    let boundary = loaded.boundary.expect("the stamped restart must anchor");
+    assert_eq!(
+        boundary.message_id, ids[1],
+        "only the stamped restart may anchor: a delta segment, a suspended \
+         marker and banner-shaped plain text are all non-boundaries"
+    );
+
+    // …and with no restart anywhere the loader must anchor on nothing, however
+    // marker-shaped the text: the column is the only arm left.
+    let (pool, session_id, ids) = seed(&[
+        ("user", "before", 1),
+        ("user", &delta, 2),
+        ("user", &suspended, 3),
+        ("user", &leading, 4),
+        ("assistant", "tail", 5),
+    ])
+    .await;
+    assert_forms_agree(&pool, session_id).await;
+    assert!(
+        window(&pool, session_id).await.boundary.is_none(),
+        "no restart anywhere: the loader must not anchor on a delta, a suspended \
+         row or banner-looking plain text"
+    );
+    assert_eq!(ids.len(), 5, "fixture: five rows, none a reload boundary");
 }
 
 /// #1308 — a row that DECLARES its kind is a boundary candidate without the
@@ -312,7 +371,8 @@ fn every_marker_kind_agrees_between_the_two_halves_of_the_rule() {
 /// ignore a recorded non-marker that DOES carry it. Without the kind arm in
 /// the `WHERE` clause, a recorded restart with a rewritten body is invisible
 /// to the load path while `messages_from_last_compaction` still cuts there —
-/// the exact drift `assert_forms_agree` exists to catch.
+/// the exact drift `assert_forms_agree` exists to catch. Since #1308 step 4 the
+/// column is the SQL predicate's ONLY arm, so this pins that arm directly.
 #[tokio::test]
 async fn a_recorded_kind_reaches_the_sql_boundary_without_the_banner() {
     use crate::db::models::MessageKind;
@@ -366,8 +426,8 @@ async fn a_recorded_kind_reaches_the_sql_boundary_without_the_banner() {
     let boundary = loaded.boundary.expect("the recorded restart must anchor");
     assert_eq!(
         boundary.message_id, ids[1],
-        "the recorded CompactionRestart row must be the boundary — the SQL \
-         prefix arm cannot see it and the recorded Human row must not win"
+        "the recorded CompactionRestart row must be the boundary — its content \
+         carries no banner and the recorded Human row must not win"
     );
     assert_eq!(
         loaded

@@ -106,7 +106,8 @@ fn restart_replay_carries_marker_and_stamped_continuation() {
         thinking: None,
         duration_secs: None,
         resolved_model: None,
-        kind: None,
+        kind: crate::brain::agent::compaction_boundary::kind_of_legacy_parts("user", content)
+            .map(|k| k.as_str().to_string()),
     };
 
     let all = vec![

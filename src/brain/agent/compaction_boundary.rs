@@ -12,12 +12,21 @@
 //!
 //! # What counts as a marker
 //!
-//! A marker is a `user` row whose content BEGINS with
-//! [`COMPACTION_MARKER_PREFIX`]. Anchoring at the row start (never `contains`)
-//! is #175: an assistant row echoing the banner, or a lane reading it out of a
-//! log, is not a marker. Audit over four live DBs: 1813 `user` marker rows, all
-//! 1813 starting with the prefix; 243 `assistant` rows containing it, none of
+//! A marker is a `user` row whose recorded `messages.kind` is one of the three
+//! compaction kinds (#1308). The column is the whole answer: a reader never
+//! reads the text to learn what a row is. The banner a writer composes is still
+//! what the column is DERIVED from at write time (`classify_user_marker`), so
+//! the two can never disagree.
+//!
+//! Role is checked first, and it is not cosmetic: an assistant row quoting a
+//! banner verbatim is the agent's answer, not a marker (#175). Audit over four
+//! live DBs: 1813 `user` marker rows, all 1813 starting with
+//! [`COMPACTION_MARKER_PREFIX`]; 243 `assistant` rows containing it, none of
 //! them a marker.
+//!
+//! A NULL `kind` is a tool-result carrier or a row outside the kind population,
+//! and it is not a marker — `classify_row` returns `None` without reading the
+//! content.
 //!
 //! # Which markers a reload may anchor on
 //!
@@ -147,8 +156,15 @@ pub fn classify_user_marker(content: &str) -> Option<MarkerKind> {
 /// as the marker its writer declared. Every other recorded kind is `None` — a
 /// human or agent row is not string-scanned for a banner on every reload.
 ///
-/// Only the `None` arm — a row that predates the column, or whose writer did
-/// not know — falls back to [`classify_user_marker`] over the text.
+/// # `None` for a NULL kind
+///
+/// A NULL `messages.kind` is a tool-result carrier or a row outside the kind
+/// population, and a carrier is not a marker: the row's block shape decides what
+/// it is, and its flattened text is not read for a banner. Nothing that carries
+/// a banner is left unlabelled — `heal_messages_kind_backfill` gave every
+/// nameable row its kind and `heal_messages_kind_granular` folded the pre-#1308
+/// coarse `compaction` spelling into the granular one. The only NULL producer
+/// left is `create_tool_result_row`.
 pub fn classify_row(message: &Message) -> Option<MarkerKind> {
     if message.role != "user" {
         return None;
@@ -156,9 +172,9 @@ pub fn classify_row(message: &Message) -> Option<MarkerKind> {
     if let Some(kind) = message.kind_enum() {
         return MarkerKind::from_recorded_kind(kind);
     }
-    // Pre-column row, or a writer that did not know: the text is all there is
-    // to read.
-    classify_user_marker(&message.content)
+    // NULL kind: a tool-result carrier, or a row outside the kind population.
+    // Not text to sniff — see the doc comment above.
+    None
 }
 
 /// Whether this row is a boundary a reload may anchor on.
@@ -169,70 +185,18 @@ pub fn is_reload_boundary(message: &Message) -> bool {
     classify_row(message) == Some(MarkerKind::Restart)
 }
 
-/// Classify a row written BEFORE the `messages.kind` column existed (#1305).
+/// The classifier that reads a role and a content into a [`MessageKind`] —
+/// the WRITER's rule and the heals' oracle, not a reader's fallback.
 ///
-/// **THIS IS THE ONLY CONTENT SNIFF LEFT, AND IT EXISTS TO BE DELETED.**
-/// Every row a compiled funnel writes carries `kind` (`Message::human`,
-/// `::agent`, `::compaction_restart` / `::compaction_delta` /
-/// `::compaction_suspended`, `::scaffold`, `::push`); this function serves the
-/// rows that predate the column and nothing else. Once one release has cleared
-/// the retention window of NULL rows, it goes away — which is why it lives
-/// beside [`classify_row`] rather than behind a new abstraction.
+/// `user_row_kind` labels a row the funnel is about to persist, and
+/// `heal_messages_kind_backfill` / `heal_messages_kind_granular` use it to give
+/// a row written before this classifier existed the kind a writer would have
+/// recorded. Kept as the ONE implementation so a writer, a heal and a reader
+/// can never disagree about the same bytes: this is what makes the column a
+/// fact worth recording rather than a second opinion.
 ///
-/// # `None` is not "human"
-///
-/// The return is `Option` because its hardest caller is `user_row_text`
-/// (`service/notify_queue.rs`), whose `None` arm means *write no row at all*:
-/// a closed enum has no slot for that, and collapsing it into a variant would
-/// invert the meaning. `None` here therefore means "this row is not in the
-/// kind population" — the caller keeps whatever structural test it already
-/// had (tool-result rows are classified by BLOCK SHAPE, not by row, because a
-/// row carries only flattened text).
-///
-/// `Human` is a positive claim, never a default: a `user` row that is not a
-/// marker, a `[System:` notice or a queued push is the human's own words, and
-/// that is what makes the classifier safe to fall back on.
-///
-/// # The four readings
-///
-/// - `assistant` → `Agent` — the agent's delivered answer; role is enough,
-///   an assistant row is never a marker or a notice.
-/// - `system` → `Scaffold` — the four pre-existing `system` rows are
-///   plan-discard markers, i.e. harness notices (they stayed `system` on
-///   purpose; see `utils/plan_mode.rs`).
-/// - a `user` row carrying the compaction banner → the `Compaction*` variant
-///   the banner names (`CompactionRestart` / `CompactionDelta` /
-///   `CompactionSuspended`). Read through [`classify_user_marker`], so this
-///   cannot disagree with the boundary rule.
-/// - a `user` row opening `[System:` / `[SYSTEM:` (after the busy-lane frame
-///   is stripped) or a `[session-notify` header → `Scaffold` / `Push`.
-///
-/// The busy-lane frame is stripped FIRST: it sits in FRONT of the `[System:`
-/// marker, so a framed push reads as a fresh user instruction without this.
-/// A row that STARTS with the frame is itself a push, whatever follows it —
-/// the frame is applied only when a push lands on a busy lane.
-///
-/// # What this cannot know
-///
-/// A human whose own text OPENS with the literal `[System:` / `[SYSTEM:` is
-/// indistinguishable from a harness notice at the row level — one flattened
-/// string, and the prefix is all there is to read. This classifier therefore
-/// over-reaches on that one shape, which is a cost of the fallback and not of
-/// the column: a writer knows what it wrote, so a row labelled at write time
-/// carries the answer, and the sniff is only for rows that predate the column.
-///
-/// Anything else is the human's own text: `Some(Human)`.
-pub fn kind_of_legacy(message: &Message) -> Option<MessageKind> {
-    kind_of_legacy_parts(&message.role, &message.content)
-}
-
-/// The same reading as [`kind_of_legacy`], for a writer that holds a role and a
-/// text but not a row yet — a provider message carries `Role` + blocks, and the
-/// text it is about to persist is a flattened `String`.
-///
-/// Kept as the ONE implementation so a writer and a legacy reader can never
-/// disagree about the same bytes: this is what makes the column a fact worth
-/// recording rather than a second opinion.
+/// It is NOT a read-path fallback: `classify_row` answers from the column alone
+/// and returns `None` for a NULL kind.
 pub fn kind_of_legacy_parts(role: &str, content: &str) -> Option<MessageKind> {
     match role {
         "assistant" => Some(MessageKind::Agent),
@@ -272,23 +236,13 @@ pub fn kind_of_legacy_parts(role: &str, content: &str) -> Option<MessageKind> {
 /// - Otherwise the text IS what the reader will see, so the column records the
 ///   one classifier's reading of it rather than a second opinion.
 ///
-/// `Human` is the fallback because the legacy classifier's `None` means "no
+/// `Human` is the fallback because `kind_of_legacy_parts`'s `None` means "no
 /// role I know", which cannot happen for a row this funnel wrote.
 pub fn user_row_kind(persisted: &str, carries_durable_record: bool) -> MessageKind {
     if carries_durable_record {
         return MessageKind::Push;
     }
     kind_of_legacy_parts("user", persisted).unwrap_or(MessageKind::Human)
-}
-
-/// The kind this row declares, or what a legacy row was, or `None`.
-///
-/// The one entry point a reader should use: the recorded column first, the
-/// legacy classifier only when the row predates it. `None` means the row is
-/// outside the kind population (the caller keeps its structural test) — never
-/// that it is the human speaking.
-pub fn kind_or_legacy(message: &Message) -> Option<MessageKind> {
-    message.kind_enum().or_else(|| kind_of_legacy(message))
 }
 
 /// Index of the row a rowid-ordered history should start at, if it has a
@@ -304,28 +258,24 @@ pub fn boundary_start_index(rows: &[Message]) -> Option<usize> {
     rows.iter().rposition(is_reload_boundary)
 }
 
-/// The marker vocabulary the SQL loader filters on.
+/// The role the SQL boundary query filters on.
 ///
-/// SQL answers only the coarse question — "rows that might be a marker" — and
-/// [`classify_user_marker`] decides the rest, so the boundary rule has exactly
-/// one definition instead of a `WHERE` clause and a Rust predicate that have to
-/// be kept in step by hand.
+/// The query answers from `messages.kind` alone (#1308), so the role is the only
+/// thing left for a caller to name: a `user` row whose recorded kind is
+/// [`MessageKind::CompactionRestart`] anchors a reload, and the boundary rule
+/// has exactly one definition instead of a `WHERE` clause and a Rust predicate
+/// that have to be kept in step by hand.
 #[derive(Debug, Clone, Copy)]
 pub struct BoundarySpec {
     /// Role a marker row must carry.
     pub role: &'static str,
-    /// Prefix a candidate row's content must begin with.
-    pub marker_prefix: &'static str,
 }
 
 impl BoundarySpec {
-    /// The compaction vocabulary: `user` rows opening with
-    /// [`COMPACTION_MARKER_PREFIX`].
+    /// The compaction vocabulary: `user` rows whose recorded kind is a
+    /// compaction marker.
     pub fn canonical() -> Self {
-        Self {
-            role: "user",
-            marker_prefix: COMPACTION_MARKER_PREFIX,
-        }
+        Self { role: "user" }
     }
 }
 
@@ -351,6 +301,14 @@ mod tests {
             resolved_model: None,
             kind: None,
         }
+    }
+
+    /// A row that carries the `messages.kind` its writer recorded — what every
+    /// funnel-written marker row looks like since #1308.
+    fn row_of(role: &str, content: &str, kind: MessageKind) -> Message {
+        let mut r = row(role, content);
+        r.kind = Some(kind.as_str().to_string());
+        r
     }
 
     /// The three banners are composed from the same constants the writers use,
@@ -383,11 +341,30 @@ mod tests {
         let delta = format!("{COMPACTION_MARKER_PREFIX} — {SEGMENT_SENTINEL} segment");
         let suspended = format!("{SUSPENDED_MARKER_PREFIX} — guard");
 
-        assert!(is_reload_boundary(&row("user", &restart)));
-        assert!(!is_reload_boundary(&row("user", &delta)));
-        assert!(!is_reload_boundary(&row("user", &suspended)));
-        // An assistant echo is not a marker however exactly it quotes one (#175).
-        assert!(!is_reload_boundary(&row("assistant", &restart)));
+        // The recorded kind is the answer, not the banner: a RESTART anchor
+        // keeps a reload, a delta segment and a suspended row do not.
+        assert!(is_reload_boundary(&row_of(
+            "user",
+            &restart,
+            MessageKind::CompactionRestart
+        )));
+        assert!(!is_reload_boundary(&row_of(
+            "user",
+            &delta,
+            MessageKind::CompactionDelta
+        )));
+        assert!(!is_reload_boundary(&row_of(
+            "user",
+            &suspended,
+            MessageKind::CompactionSuspended
+        )));
+        // An assistant echo is not a marker however exactly it quotes one (#175)
+        // — role is rejected before the column is read.
+        assert!(!is_reload_boundary(&row_of(
+            "assistant",
+            &restart,
+            MessageKind::CompactionRestart
+        )));
     }
 
     /// #1308: a recorded compaction kind answers the WHOLE question — the
@@ -428,14 +405,21 @@ mod tests {
         assert_eq!(classify_row(&suspended), Some(MarkerKind::Suspended));
         assert!(!is_reload_boundary(&suspended));
 
-        // A pre-column row (NULL kind) keeps the text path unchanged.
-        let legacy = row("user", &restart);
-        assert!(is_reload_boundary(&legacy));
+        // A NULL kind is a tool-result carrier / a row outside the kind
+        // population — NOT text to sniff, so a banner-shaped carrier is not a
+        // marker and does not anchor a reload.
+        let carrier = row("user", &restart);
+        assert_eq!(carrier.kind, None);
+        assert_eq!(classify_row(&carrier), None);
+        assert!(!is_reload_boundary(&carrier));
 
-        // An unreadable column value falls back rather than inventing a kind.
+        // An unreadable column value invents no kind either: it reads as no
+        // recorded kind at all, and the row is not a marker.
         let mut bogus = row("user", &restart);
         bogus.kind = Some("not-a-kind".to_string());
-        assert!(is_reload_boundary(&bogus));
+        assert_eq!(bogus.kind_enum(), None);
+        assert_eq!(classify_row(&bogus), None);
+        assert!(!is_reload_boundary(&bogus));
     }
 
     #[test]
@@ -443,15 +427,18 @@ mod tests {
         let restart = format!("{COMPACTION_MARKER_PREFIX} — first");
         let delta = format!("{COMPACTION_MARKER_PREFIX} — {SEGMENT_SENTINEL} segment");
         let rows = vec![
-            row("user", "history"),
-            row("user", &restart),
-            row("user", &delta),
-            row("assistant", "after segment"),
+            row_of("user", "history", MessageKind::Human),
+            row_of("user", &restart, MessageKind::CompactionRestart),
+            row_of("user", &delta, MessageKind::CompactionDelta),
+            row_of("assistant", "after segment", MessageKind::Agent),
         ];
         assert_eq!(boundary_start_index(&rows), Some(1));
 
         // No restart anywhere: the whole history is the window.
-        let no_restart = vec![row("user", "history"), row("user", &delta)];
+        let no_restart = vec![
+            row_of("user", "history", MessageKind::Human),
+            row_of("user", &delta, MessageKind::CompactionDelta),
+        ];
         assert_eq!(boundary_start_index(&no_restart), None);
     }
 }

@@ -35,7 +35,14 @@ fn text_of(msg: &Message) -> String {
 
 /// A DB stream row shaped like the real writers (#175: `user` role, content
 /// BEGINNING with the marker prefix).
+///
+/// The kind is stamped from `kind_of_legacy_parts`, which is what a writer (and
+/// the `messages.kind` heal) records for these bytes: since #1308 step 4 the
+/// boundary is answered from the column alone, so a row with a NULL kind is a
+/// tool-result carrier and no longer reads as a marker.
 fn db_row(content: String) -> crate::db::models::Message {
+    let kind = crate::brain::agent::compaction_boundary::kind_of_legacy_parts("user", &content)
+        .map(|k| k.as_str().to_string());
     crate::db::models::Message {
         id: uuid::Uuid::new_v4(),
         session_id: uuid::Uuid::nil(),
@@ -51,7 +58,7 @@ fn db_row(content: String) -> crate::db::models::Message {
         thinking: None,
         duration_secs: None,
         resolved_model: None,
-        kind: None,
+        kind,
     }
 }
 

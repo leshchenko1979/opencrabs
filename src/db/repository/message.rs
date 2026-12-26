@@ -80,45 +80,43 @@ pub struct MessageRepository {
 }
 
 /// The one definition of "which row anchors a reload": the largest `rowid`
-/// among the rows SQL offered as marker candidates whose head
-/// [`classify_user_marker`] calls a [`MarkerKind::Restart`].
+/// among the `role` rows whose recorded `messages.kind` is a
+/// [`MarkerKind::Restart`].
 ///
 /// Both [`MessageRepository::load_compaction_window`] (which needs the tail
 /// too) and [`MessageRepository::latest_boundary_rowid`] (which needs
 /// the anchor alone) go through this, so the window and the bare anchor cannot
-/// answer differently. SQL answers only the coarse question — rows whose
-/// content BEGINS with the marker prefix — and the classifier decides the
-/// rest, exactly as [`BoundarySpec`] documents.
+/// answer differently. The answer comes from the `kind` column alone (#1308):
+/// a row that carries a banner carries the kind its writer recorded, so no
+/// candidate's content is read — not even its head.
 ///
-/// [`classify_user_marker`]: crate::brain::agent::compaction_boundary::classify_user_marker
+/// A NULL `kind` is not a candidate: `create_tool_result_row` is the one NULL
+/// producer left, and a tool-result carrier is classified by its BLOCK SHAPE,
+/// never by its flattened text — exactly as [`classify_row`] answers `None`
+/// for it.
+///
+/// [`classify_row`]: crate::brain::agent::compaction_boundary::classify_row
 /// [`BoundarySpec`]: crate::brain::agent::compaction_boundary::BoundarySpec
 fn scan_boundary(
     conn: &rusqlite::Connection,
     sid: &str,
     role: &str,
-    marker_prefix: &str,
 ) -> rusqlite::Result<Option<BoundaryMeta>> {
-    use crate::brain::agent::compaction_boundary::{MarkerKind, classify_user_marker};
+    use crate::brain::agent::compaction_boundary::MarkerKind;
     use crate::db::models::MessageKind;
 
-    // Candidates: an anchored prefix OR a recorded compaction kind. The kind
-    // arm is #1308 — a row written since the column exists declares which
-    // marker it is, so it is a candidate without reading a byte of its text;
-    // the prefix arm still carries every pre-column row (including the
-    // pre-#1308 `"compaction"` value, which decodes to nothing and must keep
-    // being read as a banner). Head is projected so a marker's summary body is
-    // never read for the rows that still need the text.
+    // Candidates: a recorded compaction kind. The kind column is the whole
+    // answer — #1308 — so no content is projected and no banner is read: the
+    // query touches the row's metadata, not a summary body.
     let mut stmt = conn.prepare_cached(
-        "SELECT rowid, id, substr(content, 1, 80) AS head, kind FROM messages \
-         WHERE session_id = ?1 AND role = ?2 \
-           AND (instr(content, ?3) = 1 OR kind IN (?4, ?5, ?6)) \
+        "SELECT rowid, id, kind FROM messages \
+         WHERE session_id = ?1 AND role = ?2 AND kind IN (?3, ?4, ?5) \
          ORDER BY rowid ASC",
     )?;
     let candidates = stmt.query_map(
         params![
             sid,
             role,
-            marker_prefix,
             MessageKind::CompactionRestart.as_str(),
             MessageKind::CompactionDelta.as_str(),
             MessageKind::CompactionSuspended.as_str(),
@@ -128,7 +126,6 @@ fn scan_boundary(
             Ok((
                 r.get::<_, i64>("rowid")?,
                 crate::db::models::uuid_col(r, "id")?,
-                r.get::<_, String>("head")?,
                 kind.as_deref().and_then(MessageKind::from_str),
             ))
         },
@@ -138,13 +135,12 @@ fn scan_boundary(
     // always replaces an earlier one.
     let mut boundary: Option<BoundaryMeta> = None;
     for candidate in candidates {
-        let (rowid, message_id, head, recorded) = candidate?;
-        // The same rule `classify_row` applies in memory: a recorded kind is
-        // the answer, and only a row that nobody labelled is read as text.
-        let marker = match recorded {
-            Some(kind) => MarkerKind::from_recorded_kind(kind),
-            None => classify_user_marker(&head),
-        };
+        let (rowid, message_id, recorded) = candidate?;
+        // The same rule `classify_row` applies in memory: the recorded kind is
+        // the answer, and nothing else — the `WHERE` clause already narrowed
+        // the set to the three compaction kinds, so this is a total
+        // expression over what came back and no banner is read.
+        let marker = recorded.and_then(MarkerKind::from_recorded_kind);
         if marker == Some(MarkerKind::Restart) {
             boundary = Some(BoundaryMeta {
                 message_id,
@@ -249,8 +245,8 @@ impl MessageRepository {
     ///
     /// Deliberately lighter than [`Self::load_compaction_window`]: the spawn
     /// path runs this once per compaction and has no use for the tail, so it
-    /// reads only the marker candidates' heads. Same predicate, same query,
-    /// same classifier — both go through [`scan_boundary`], so "which row
+    /// reads only the marker candidates' metadata. Same predicate, same query,
+    /// same column — both go through [`scan_boundary`], so "which row
     /// anchors a reload" keeps exactly one definition.
     pub async fn latest_boundary_rowid(
         &self,
@@ -259,14 +255,13 @@ impl MessageRepository {
     ) -> Result<Option<i64>> {
         let sid = session_id.to_string();
         let role = spec.role.to_string();
-        let marker_prefix = spec.marker_prefix.to_string();
         let boundary = self
             .pool
             .get()
             .await
             .context("Failed to get connection")?
             .interact(move |conn| -> rusqlite::Result<Option<BoundaryMeta>> {
-                scan_boundary(conn, &sid, &role, &marker_prefix)
+                scan_boundary(conn, &sid, &role)
             })
             .await
             .map_err(interact_err)?
@@ -277,12 +272,12 @@ impl MessageRepository {
     /// Load a session's compaction window: the tail a reload may see, the
     /// session's total row count, and which row (if any) anchored the window.
     ///
-    /// One implementation of the boundary rule (#987). SQL answers only the
-    /// coarse question — "rows that could be a marker" — and
-    /// [`classify_user_marker`] decides the rest over a short projection of each
-    /// candidate's head, so the `WHERE` clause and the in-memory trim cannot
-    /// drift into two half-rules. Reading the tail of a 15,000-message session
-    /// still costs the tail, not the history (#854).
+    /// One implementation of the boundary rule (#987). The answer comes from
+    /// the `messages.kind` column alone (#1308): a row that carries a banner
+    /// carries the kind its writer recorded, so the `WHERE` clause and the
+    /// in-memory trim cannot drift into two half-rules and no candidate's
+    /// content is read. Reading the tail of a 15,000-message session still
+    /// costs the tail, not the history (#854).
     ///
     /// The boundary is the newest row that RESTARTS history — the largest
     /// `rowid` among restart markers. Delta segments extend the window their
@@ -297,11 +292,6 @@ impl MessageRepository {
     /// `sequence` smaller). [`Self::find_by_session`] is `ORDER BY rowid ASC`,
     /// so the in-memory trim agrees with this query row for row.
     ///
-    /// Only `substr(content, 1, 80)` is projected for the candidates: every
-    /// banner is decided well inside that window, and a marker row's body is a
-    /// whole summary this call has no use for.
-    ///
-    /// [`classify_user_marker`]: crate::brain::agent::compaction_boundary::classify_user_marker
     /// [`BoundarySpec`]: crate::brain::agent::compaction_boundary::BoundarySpec
     pub async fn load_compaction_window(
         &self,
@@ -310,7 +300,6 @@ impl MessageRepository {
     ) -> Result<CompactionWindow> {
         let sid = session_id.to_string();
         let role = spec.role.to_string();
-        let marker_prefix = spec.marker_prefix.to_string();
         let (boundary, rows, total) = self
             .pool
             .get()
@@ -322,7 +311,7 @@ impl MessageRepository {
             // ambiguous at the tail.
             .interact(
                 move |conn| -> rusqlite::Result<(Option<BoundaryMeta>, Vec<Message>, usize)> {
-                    let boundary = scan_boundary(conn, &sid, &role, &marker_prefix)?;
+                    let boundary = scan_boundary(conn, &sid, &role)?;
 
                     let total: i64 = conn
                         .prepare_cached("SELECT COUNT(*) FROM messages WHERE session_id = ?1")?

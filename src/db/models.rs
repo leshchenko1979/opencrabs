@@ -300,18 +300,22 @@ impl MessageKind {
         }
     }
 
-    /// Inverse of [`Self::as_str`]. `None` for a `NULL` or unrecognised value —
-    /// the caller then falls through to the legacy classifier.
+    /// Inverse of [`Self::as_str`]. `None` for a `NULL` or unrecognised value.
     ///
     /// `from_str` and not a `FromStr` impl: the only caller is
     /// `Option::and_then` on a nullable column, where an unreadable value is a
-    /// `None` to fall back from rather than an error to propagate.
+    /// `None` rather than an error to propagate.
+    ///
+    /// `None` is the whole answer since #1308 step 4: a reader that meets a
+    /// `NULL` (or unreadable) value classifies the row as nothing at all, never
+    /// as text to sniff — `classify_row` returns `None`, and the SQL boundary
+    /// scan does not select the row.
     ///
     /// The pre-#1308 `"compaction"` value is deliberately NOT here: one value
-    /// covered all three marker kinds, so no answer it could give is the
-    /// right one. It reads as `None`, i.e. "ask the legacy classifier", which
-    /// reads the banner and names the exact kind — the honest resolution for a
-    /// row written before the column could say which marker it was.
+    /// covered all three marker kinds, so no answer it could give is the right
+    /// one. `heal_messages_kind_granular` rewrites those rows to the granular
+    /// kind `kind_of_legacy_parts` reads from their text, so no reader has to
+    /// resolve the coarse value.
     #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Option<Self> {
         match s {
@@ -466,9 +470,9 @@ impl Message {
     /// The kind is a REQUIRED argument on purpose: a constructor that
     /// defaulted it would let a new synthetic row ship unlabelled, which
     /// is the state the column exists to end. Use [`Self::new`] only for a
-    /// genuinely unclassified row (tests, and the shape that predates the
-    /// column) — its `kind` stays `None` and a reader must fall back to the
-    /// legacy classifier for it.
+    /// genuinely unclassified row (a tool-result carrier, or a test fixture) —
+    /// its `kind` stays `None`, and a reader classifies it as NO marker rather
+    /// than falling back to a text sniff (#1308 step 4).
     pub fn with_kind(
         session_id: Uuid,
         role: String,
@@ -552,7 +556,8 @@ impl Message {
     }
 
     /// The kind this row declares, if it declares one and the text is one we
-    /// know. `None` means "ask the legacy classifier" — never "human".
+    /// know. `None` means "no recorded kind" — never "human", and never "read
+    /// the banner": nothing sniffs the text any more (#1308 step 4).
     pub fn kind_enum(&self) -> Option<MessageKind> {
         self.kind.as_deref().and_then(MessageKind::from_str)
     }

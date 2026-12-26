@@ -41,7 +41,8 @@ async fn seed(rows: &[(&str, &str, i32)]) -> (crate::db::Pool, Uuid) {
             thinking: None,
             duration_secs: None,
             resolved_model: None,
-            kind: None,
+            kind: crate::brain::agent::compaction_boundary::kind_of_legacy_parts(role, content)
+                .map(|k| k.as_str().to_string()),
         })
         .await
         .unwrap();
@@ -203,7 +204,13 @@ fn full_marker_quoting_sentinel_in_body_remains_the_boundary() {
             thinking: None,
             duration_secs: None,
             resolved_model: None,
-            kind: None,
+            // #1308 step 4: the boundary is answered from the column alone, so a
+            // row that is a marker carries the kind its writer recorded.
+            kind: Some(
+                crate::db::models::MessageKind::CompactionRestart
+                    .as_str()
+                    .to_string(),
+            ),
         },
         Message {
             id: Uuid::new_v4(),
@@ -220,7 +227,11 @@ fn full_marker_quoting_sentinel_in_body_remains_the_boundary() {
             thinking: None,
             duration_secs: None,
             resolved_model: None,
-            kind: None,
+            kind: Some(
+                crate::db::models::MessageKind::CompactionDelta
+                    .as_str()
+                    .to_string(),
+            ),
         },
         Message {
             id: Uuid::new_v4(),

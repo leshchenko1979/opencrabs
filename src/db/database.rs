@@ -1241,8 +1241,8 @@ impl Database {
                     // Immediately after the column heal, so a database that
                     // just gained the column is backfilled on the same boot:
                     // every post-column row was labelled at write time, so the
-                    // rows this stamps are exactly the pre-column ones whose
-                    // readers still fall back to the content sniff.
+                    // rows this stamps are exactly the pre-column ones that
+                    // still carry NULL.
                     //
                     // Measured on a copy of the ops profile (1.45 GB, 28,856
                     // rows to stamp, `VACUUM INTO` copy, SQLite 3.45.1):
@@ -1255,33 +1255,31 @@ impl Database {
                     // the remaining `kind IS NULL` rows for the next boot,
                     // since the pass is idempotent and records itself only on
                     // a clean finish. Boot must not die over a label a reader
-                    // can still derive.
+                    // can no longer derive from the text.
                     match crate::db::migration_heal::heal_messages_kind_backfill(conn) {
                         Ok(_) => {}
                         Err(e) => tracing::warn!(
                             "Could not backfill messages.kind (#1308): {e}. Rows still carrying \
-                             a NULL kind keep falling back to the legacy classifier, and the \
-                             next boot will resume the pass."
+                             a NULL kind keep reading as no marker until the next boot resumes \
+                             the pass."
                         ),
                     }
                     // #1308 step 4, the second half: the rows the backfill cannot
                     // see. `kind = 'compaction'` is the pre-granular spelling —
                     // ONE value for all three marker kinds, deliberately absent
-                    // from `MessageKind::from_str`, so those rows fall through
-                    // to the text sniff exactly like a NULL row does. Folding
-                    // them to their granular kind leaves no live population the
-                    // sniff is read for, which is what lets it be deleted.
+                    // from `MessageKind::from_str`, so those rows read as no
+                    // marker at all. Folding them to their granular kind leaves
+                    // no live population the deleted sniff ever served.
                     //
                     // Non-fatal for the same reason as the backfill above: the
-                    // pass is idempotent, records itself only on a clean finish,
-                    // and a reader can still derive the marker from the banner.
+                    // pass is idempotent and records itself only on a clean
+                    // finish.
                     match crate::db::migration_heal::heal_messages_kind_granular(conn) {
                         Ok(_) => {}
                         Err(e) => tracing::warn!(
                             "Could not fold the pre-granular `compaction` messages.kind rows \
                              (#1308): {e}. Rows still carrying the coarse value keep falling \
-                             back to the legacy classifier, and the next boot will resume the \
-                             pass."
+                             as no marker, and the next boot will resume the pass."
                         ),
                     }
                     crate::db::migration_heal::heal_pending_followups_stale_at(conn)?;
