@@ -1,10 +1,42 @@
 name: Ship optimised binary (Linux amd64, fat LTO)
 
-# THE NIGHTLY OPTIMISED TRACK (#426, factory#426). One extra nightly build of
-# the SAME tree with Cargo's `release` profile (fat LTO, 1 codegen unit)
-# instead of `ci` (thin LTO, 16 codegen units), published to its own release
-# assets so the host installer and the Miidas image have ONE durable download
-# path that does not touch the fork lane.
+# THE NIGHTLY OPTIMISED TRACK (#426, factory#426; LTO made real by factory#431).
+# One extra nightly build of the SAME tree with Cargo's `release` profile
+# (`lto = "fat"`, 1 codegen unit) instead of `ci` (16 codegen units), published
+# to its own release assets so the host installer and the Miidas image have ONE
+# durable download path that does not touch the fork lane.
+#
+# WHAT "FAT LTO" ACTUALLY MEANS HERE (factory#431, measured 2026-12-26).
+# Forge's docs (docs/architecture.md §Whole-program LTO) are explicit: a profile
+# carrying `lto = true | "fat" | "thin"` maps to FORGE_LTO=1 and **rustc itself
+# is told nothing**; `FORGE_LTO=0` OVERRIDES the profile and turns whole-program
+# mode off, still telling rustc nothing. So this file's old pair — Cargo.toml's
+# `lto = "fat"` plus `FORGE_LTO=0` in ci-shared — produced NO LTO AT ALL from
+# either backend, which is why the "fat LTO" tarball (37,390,522 B) was 0.34%
+# off the thin ci tarball (37,519,330 B) and why the "fat" build was FASTER
+# (6m41s vs 8m25s) — fat LTO is the slow one.
+# Since #431 the `release` profile exports FORGE_LTO=1 and leaves the linker
+# UNSET, so forge's whole-program mode runs and its bundled rust-lld links the
+# whole-program object; the ci lane keeps clang + mold + FORGE_LTO=0 unchanged.
+# The proof is counted, not asserted: the build step counts the
+# `lib<name>.forge-lto` sidecars whole-program mode writes (>0 on release, 0 on
+# ci) and that number is carried in `build-flags.txt` — which the publish job
+# below now COPIES from the artifact instead of writing a hardcoded `lto=fat`.
+# The workflow NAME and the release titles below still say "fat LTO": they are
+# labels, and the measured truth is in build-flags.txt (`forge_lto=1`,
+# `whole_program_lto_modules=<n>`).
+#
+# ---------------------------------------------------------------------------
+# WORKFLOW_DISPATCH `publish` INPUT (factory#431)
+# ---------------------------------------------------------------------------
+# `publish` (boolean, default true): false = build + report only, do NOT touch
+# `opt-latest` or `opt-<sha7>`. The publish job is gated on it so a MEASUREMENT
+# dispatch can compile the release profile, record the *.forge-lto module count
+# and the timings, and leave the live release alone — default+family+Miidas
+# installs read `opt-latest`, so a test dispatch used to be a live publish by
+# construction. The gate reads `github.event_name != 'workflow_dispatch' ||
+# inputs.publish` because the `inputs` context is EMPTY on `schedule`: the input
+# can veto a publish, never be required to allow one.
 #
 # ---------------------------------------------------------------------------
 # WHY A SEPARATE WORKFLOW AND NOT A `profile` INPUT ON THE SHIP CARRIER
@@ -86,6 +118,11 @@ on:
         required: false
         default: ''
         type: string
+      publish:
+        description: 'false = build + report only, do NOT touch opt-latest/opt-<sha7> (measurement runs)'
+        required: false
+        default: true
+        type: boolean
 
 # OWN concurrency group (per the brief), disjoint from ship-linux.yml's
 # `ship-linux-` prefix: a nightly opt build can neither displace nor be
@@ -182,7 +219,7 @@ jobs:
           fi
           echo "build=$BUILD" >> "$GITHUB_OUTPUT"
           if [ "$BUILD" = "true" ]; then
-            echo "OPT-BUILD sha=$SHA (profile=release, fat LTO)"
+            echo "OPT-BUILD sha=$SHA (profile=release, forge whole-program LTO: FORGE_LTO=1)"
           else
             echo "OPT-SKIP sha=$SHA (already built)"
           fi
@@ -190,10 +227,13 @@ jobs:
   # ------------------------------------------------------------------- BUILD --
   # THE SAME build body as the ship lane: a thin workflow_call, no duplicated
   # flags. `mode: build` = the `linux-amd64` family (order gates + build +
-  # smoke), `profile: release` = `forge build --profile release` (fat LTO,
-  # codegen-units=1) into `target/release/opencrabs`, artifact
+  # smoke), `profile: release` = `forge build --profile release` with forge's
+  # whole-program LTO ON (FORGE_LTO=1, linker unset so forge injects rust-lld)
+  # and 1 codegen unit, into `target/release/opencrabs`, artifact
   # `opencrabs-linux-amd64-<features>-release`, and the ci-only test steps
-  # skipped.
+  # skipped. Before #431 the same call ran with FORGE_LTO=0 and therefore with NO
+  # LTO at all; the `*.forge-lto` module count in build-flags.txt is what proves
+  # the difference on a given run.
   #
   # NO `timeout-minutes:` ON THIS JOB — GitHub rejects it on a job that calls a
   # reusable workflow (`uses:` jobs accept only name/uses/with/secrets/needs/
@@ -225,7 +265,11 @@ jobs:
   publish:
     name: opt publish (opt-latest + opt-<sha7>)
     needs: [gate, build]
-    if: ${{ needs.gate.outputs.build == 'true' }}
+    # `publish` is a dispatcher-only input (default true). On `schedule` the
+    # `inputs` context is EMPTY, so a bare `&& inputs.publish` would read falsy
+    # and the NIGHTLY WOULD NEVER PUBLISH — hence the explicit event check: the
+    # input can only VETO a publish, never be required to allow one.
+    if: ${{ needs.gate.outputs.build == 'true' && (github.event_name != 'workflow_dispatch' || inputs.publish) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     permissions:
@@ -264,11 +308,39 @@ jobs:
           tar -czf "$STAGE/opencrabs-opt-linux-amd64.tar.gz" -C "$STAGE" opencrabs
           # recorded identity: a plain 40-hex file, readable without a token
           printf '%s\n' "$SHA" > "$STAGE/SHA"
-          cat > "$STAGE/build-flags.txt" <<'FLAGS'
-          profile=release
-          lto=fat
-          codegen-units=1
-          FLAGS
+          # PROVENANCE IS DOWNLOADED, NEVER ASSERTED (factory#431). The artifact
+          # already carries the honest build-flags.txt the carrier's `Record
+          # build provenance` step wrote — which says forge_lto=1 and
+          # whole_program_lto_modules=<n>. The old heredoc here wrote a LITERAL
+          # `lto=fat` / `codegen-units=1` while DISCARDING that file, so the
+          # shipped asset asserted an LTO its artifact had never run. Copy the
+          # measured file as the base and append only the opt-specific identity.
+          FLAGS="$(find dl -maxdepth 2 -type f -name build-flags.txt | head -1)"
+          if [ -z "$FLAGS" ] || [ ! -s "$FLAGS" ]; then
+            echo "::error::no non-empty build-flags.txt in the downloaded artifact — refusing to publish unattributed flags (looked under dl/, maxdepth 2)"
+            find dl -type f | head -20
+            exit 1
+          fi
+          cp "$FLAGS" "$STAGE/build-flags.txt"
+          # Read the measured values OUT of the carrier's file: if they are absent
+          # the carrier did not measure them and this publish must not invent
+          # them.
+          WP_LTO="$(awk 'index($0,"forge_lto=")==1 { sub(/^forge_lto=/,""); print $1; exit }' "$STAGE/build-flags.txt")"
+          WP_MODS="$(awk 'index($0,"whole_program_lto_modules=")==1 { sub(/^whole_program_lto_modules=/,""); print $1; exit }' "$STAGE/build-flags.txt")"
+          if [ -z "$WP_LTO" ] || [ -z "$WP_MODS" ]; then
+            echo "::error::the downloaded build-flags.txt carries no forge_lto=/whole_program_lto_modules= line — refusing to publish an artifact with no LTO measurement"
+            cat "$STAGE/build-flags.txt"
+            exit 1
+          fi
+          # The build step already hard-fails on 0 modules for `release`; this is
+          # the publish-side half of the same rule, so an artifact can never ship
+          # carrying a measured zero behind a "fat LTO" release title.
+          if [ "$WP_MODS" = "0" ]; then
+            echo "::error::whole_program_lto_modules=0 in the artifact's own build-flags.txt — refusing to publish an opt artifact that ran no LTO"
+            cat "$STAGE/build-flags.txt"
+            exit 1
+          fi
+          echo "publish: measured provenance read from the artifact: forge_lto=$WP_LTO whole_program_lto_modules=$WP_MODS"
           {
             printf 'sha=%s\n' "$SHA"
             printf 'source_ref=%s\n' "$SHA"
@@ -278,11 +350,17 @@ jobs:
             printf 'workflow=%s\n' "$WORKFLOW"
             printf 'features=%s\n' "$FEATURES"
             printf 'artifact=opencrabs-opt-linux-amd64.tar.gz\n'
-            printf 'cargo_profile_block=[profile.release] (opt-level=3, lto=fat, codegen-units=1, strip=true, panic=unwind)\n'
+            # The same measured number the carrier already recorded, restated in
+            # the opt-side block so a reader taking the first OR the last match
+            # of the key gets the identical value.
+            printf 'whole_program_lto_modules=%s\n' "$WP_MODS"
           } >> "$STAGE/build-flags.txt"
           ( cd "$STAGE" && sha256sum opencrabs-opt-linux-amd64.tar.gz build-flags.txt SHA > SHA256SUMS )
+          # The notes quote the MEASURED numbers, not a claim about the profile.
           cat > "$STAGE/RELEASE-NOTES.md" <<NOTES
-          Optimised opencrabs build for Linux amd64 (cargo profile \`release\`: fat LTO, 1 codegen unit).
+          Optimised opencrabs build for Linux amd64 (cargo profile \`release\`).
+
+          Whole-program LTO as MEASURED in the build: \`forge_lto=$WP_LTO\`, \`whole_program_lto_modules=$WP_MODS\` (forge writes one \`lib<name>.forge-lto\` sidecar per library when its whole-program mode runs). See the attached \`build-flags.txt\` for the full record.
 
           sha=$SHA
           - run: $RUN_ID.$RUN_ATTEMPT ($WORKFLOW)
@@ -291,6 +369,8 @@ jobs:
 
           \`opt-latest\` is a ROLLING tag: its assets are replaced on every publish and the tag is force-moved. Verify the downloaded bytes against \`SHA256SUMS\` — never against the tag name.
           NOTES
+          echo "--- build-flags.txt ---"
+          cat "$STAGE/build-flags.txt"
           echo "--- SHA256SUMS ---"
           cat "$STAGE/SHA256SUMS"
 

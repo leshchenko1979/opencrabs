@@ -21,8 +21,34 @@ name: CI shared body (build + gate)
 # backend has nothing to accelerate, and Forge honours RUSTUP_TOOLCHAIN only for
 # a nightly or a matching plugin. Routing lint through forge needs FORGE_RUSTC.
 #
-# FORGE_LTO=0 on every forge step: mold + Forge's whole-program LTO is the one
-# known-broken cell (duplicate strong symbols).
+# WHOLE-PROGRAM LTO RUNS FOR THE `release` PROFILE ONLY (factory#431, owner order
+# 2026-12-26, arm 1). Forge's own docs (docs/architecture.md §Whole-program LTO)
+# give the two rows this file used to get wrong: a profile carrying
+# `lto = true | "fat" | "thin"` maps to FORGE_LTO=1 and **rustc itself is told
+# nothing**, while `FORGE_LTO=0` OVERRIDES the profile and turns whole-program
+# mode off — again telling rustc nothing. So `[profile.release] lto = "fat"` in
+# Cargo.toml PLUS the FORGE_LTO=0 every forge step carried meant NO LTO AT ALL,
+# from either backend. The note that justified that pair ("mold + Forge's
+# DEFAULT whole-program LTO is the one known-broken cell") was an assumption
+# nobody re-tested; the measurements say so: the "fat LTO" opt tarball is
+# 37,390,522 B against the thin ci tarball's 37,519,330 B (0.34% apart, and the
+# fat build was 6m41s against the thin build's 8m25s — fat LTO is the SLOW one,
+# so faster is backwards).
+#
+# WHAT EACH PROFILE DOES NOW, in one place: the `Build` step exports these
+# inside its own run block (a step-level `env:` beats $GITHUB_ENV, so they
+# cannot live at step level once they differ per profile):
+#   ci      : FORGE_LTO=0, LINKER=clang, RUSTFLAGS="-C link-arg=-fuse-ld=mold
+#             -C target-cpu=x86-64-v3" — BYTE-IDENTICAL to what shipped before.
+#   release : FORGE_LTO=1, the linker var UNSET (forge skips its linker injection
+#             whenever an explicit linker is configured — -Clinker, -fuse-ld=, -B,
+#             --ld-path — so leaving it unset is what lets forge's bundled
+#             rust-lld link the whole-program object), RUSTFLAGS="-C
+#             target-cpu=x86-64-v3".
+# The same step then PROVES which mode ran by counting the `lib<name>.forge-lto`
+# sidecars whole-program mode writes next to each rlib: >0 on release (0 is a
+# hard `::error::`), 0 on ci (that zero is the positive control — it is what
+# says the counter discriminates). Both numbers travel in `build-flags.txt`.
 #
 # NO SCCACHE (measured 2026-11-21): 2394 entries held 1194 MB of an 8801 MB
 # budget and 92.3% of them were zero bytes, evicting the rust-cache entries by
@@ -133,7 +159,7 @@ on:
       # `release`. See `Resolve cargo profile` in `linux-amd64` for the
       # blank-means-ci normalisation.
       profile:
-        description: 'Cargo profile to build with (ci = thin LTO, release = fat LTO).'
+        description: 'Cargo profile to build with (ci = FORGE_LTO=0, no LTO; release = forge whole-program LTO).'
         required: false
         type: string
         default: 'ci'
@@ -540,21 +566,24 @@ jobs:
         # LLVM run and ~2.7x the forge run. Lowered from 35 so build+test
         # caps (30+45=75) fit inside the job cap.
         #
-        # PROFILE-DEPENDENT (#426): `ci` keeps its 30m cap unchanged (the
-        # shipped lane's numbers are untouched). `release` is the same tree at
-        # fat LTO + 1 codegen unit, and it MEASURED 6m 41s on its first real run
-        # (2026-12-25, run 51820935325, sha 0878bc2f5; job wall 7m 49s) — the
-        # same order as the thin ci build, NOT the 68-136 min this comment used
-        # to claim. So its cap is 60m (~9x the measured build) and the job wall
-        # is 120m. The Gate 5 invariant reads an expression as its LARGEST
-        # alternative, so it sums this as 60: 2 + 60 + 45 = 107 <= 120.
+        # PROFILE-DEPENDENT (#426, #431): `ci` keeps its 30m cap unchanged (the
+        # shipped lane's numbers are untouched). `release` is the same tree with
+        # forge's whole-program LTO (FORGE_LTO=1) + 1 codegen unit; before #431
+        # no LTO ran at all on it (FORGE_LTO=0 overrode the profile) and it
+        # MEASURED 6m 41s on its first real run (2026-12-25, run 51820935325, sha
+        # 0878bc2f5; job wall 7m 49s). Whole-program mode is the real work, so
+        # that number is a FLOOR, not an expectation — the 60m cap stands, and
+        # the measurement run after #431 is what replaces this sentence with the
+        # true LTO build time. The Gate 5 invariant reads an expression as its
+        # LARGEST alternative, so it sums this as 60: 2 + 60 + 45 = 107 <= 120.
         timeout-minutes: ${{ steps.cargo_profile.outputs.profile == 'release' && 60 || 30 }}
         env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold -C target-cpu=x86-64-v3"
-          # mold + Forge's DEFAULT whole-program LTO is the ONE known-broken
-          # cell (duplicate strong symbols). LTO off, mold stays the linker.
-          FORGE_LTO: "0"
+          # PROFILE-DEPENDENT, so NOT here: the linker, RUSTFLAGS and FORGE_LTO
+          # are exported inside the run block below, because a step-level `env:`
+          # BEATS a value written to $GITHUB_ENV (the same trap the
+          # OPENCRABS_FORK_VERSION note below records) and these three now differ
+          # per profile. See the file header, whole-program LTO block.
+          #
           # LOUD, NOT SILENT (owner order 2026-12-17). Without this, a crate
           # forge cannot compile is handed to LLVM with a one-line
           # `forge: warning:` and the build still exits 0 — a green run that
@@ -586,6 +615,26 @@ jobs:
         run: |
           set -o pipefail
           [ -n "${PROFILE:-}" ] || { echo "::error::PROFILE is empty — the Resolve cargo profile step must run first"; exit 1; }
+          if [ "$PROFILE" = "release" ]; then
+            # forge's own whole-program LTO (owner order 2026-12-26, arm 1,
+            # factory#431). Unsetting the linker vars is the point: forge skips
+            # its linker injection whenever an explicit linker is configured
+            # (-Clinker, -Clinker-flavor, -fuse-ld=, -B, --ld-path, …), so
+            # leaving CARGO_TARGET_..._LINKER unset is what lets its bundled
+            # rust-lld link the whole-program object.
+            export FORGE_LTO=1
+            # Explicit unset (belt AND braces, factory#431): `unset` is what
+            # makes the "no explicit linker" precondition TRUE regardless of any
+            # env a future edit adds above this step.
+            unset CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER
+            export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C target-cpu=x86-64-v3"
+          else
+            # The shipped lane, byte-identical to what it was before #431.
+            export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang
+            export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold -C target-cpu=x86-64-v3"
+            export FORGE_LTO=0
+          fi
+          echo "forge build config: PROFILE=$PROFILE FORGE_LTO=$FORGE_LTO LINKER=${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER:-<unset: forge-injected>}"
           forge build --locked --profile "$PROFILE" --no-default-features --features "$FEATURES" 2>&1 | tee /tmp/forge-build.log
           RC=${PIPESTATUS[0]}
           # HOW MUCH ACTUALLY WENT THROUGH FORGE. One `forge: warning:` line per
@@ -593,15 +642,39 @@ jobs:
           # backend engages; this count is the per-build accounting of it.
           FALLBACKS=$(grep -c 'forge: warning:' /tmp/forge-build.log || true)
           echo "FORGE_FALLBACKS=$FALLBACKS" >> "$GITHUB_ENV"
+          echo "FORGE_LTO_RAN=$FORGE_LTO" >> "$GITHUB_ENV"
           {
             echo "### Forge build"
             echo ""
             echo "- \`forge: warning:\` (LLVM fallback) lines: **$FALLBACKS**"
-            echo "- backend: forge (FORGE_LTO=0, mold)"
+            if [ "$PROFILE" = "release" ]; then
+              echo "- backend: forge, whole-program LTO ON (FORGE_LTO=$FORGE_LTO), linker rust-lld (forge-injected)"
+            else
+              echo "- backend: forge, no LTO (FORGE_LTO=$FORGE_LTO), linker clang -fuse-ld=mold"
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
           if [ "$RC" -ne 0 ]; then
             echo "::error::forge build failed (rc=$RC)"
             exit "$RC"
+          fi
+          # MECHANICAL PROOF OF WHICH MODE RAN (factory#431). Whole-program mode
+          # writes one `lib<name>.forge-lto` sidecar per library next to its
+          # rlib (forge docs/architecture.md §Whole-program LTO); with
+          # FORGE_LTO=0 there are none. So this count is the instrument, and it
+          # is tested in BOTH directions: the ci lane has to read 0 (that zero
+          # is the positive control proving the counter discriminates) and the
+          # release lane has to read >0 (0 there is a hard failure — the
+          # profile claims lto=fat and the artifact would have none).
+          WG=$(find "target/$PROFILE" -name '*.forge-lto' -type f 2>/dev/null | wc -l | tr -d ' ')
+          echo "FORGE_WHOLE_PROGRAM_MODULES=$WG" >> "$GITHUB_ENV"
+          echo "- whole-program LTO modules (\`*.forge-lto\` under target/$PROFILE): **$WG**" >> "$GITHUB_STEP_SUMMARY"
+          echo "FORGE_WHOLE_PROGRAM_MODULES=$WG (FORGE_LTO=$FORGE_LTO, profile=$PROFILE)"
+          if [ "$PROFILE" = "release" ] && [ "$WG" -eq 0 ]; then
+            echo "::error::whole-program LTO did not run: 0 *.forge-lto modules under target/release (FORGE_LTO=$FORGE_LTO) — the release profile claims lto=fat and this artifact has none"
+            exit 1
+          fi
+          if [ "$PROFILE" != "release" ] && [ "$WG" -ne 0 ]; then
+            echo "::warning::FORGE_LTO=$FORGE_LTO on profile '$PROFILE' still produced $WG *.forge-lto modules — the counter may not be discriminating; inspect before trusting the release number"
           fi
 
       - name: Run tests (forge, shipped feature set, BLOCKING verdict)
@@ -684,25 +757,39 @@ jobs:
         env:
           PROFILE: ${{ steps.cargo_profile.outputs.profile }}
         run: |
+          # WHAT RAN, not what the profile DECLARES (factory#431). The old text
+          # asserted `[profile.release] declares lto=fat` while FORGE_LTO=0 had
+          # turned whole-program mode off — a shipped asset claiming an LTO it
+          # never had. Every line below is now read from the build: FORGE_LTO as
+          # the build step exported it, the `*.forge-lto` module count it
+          # measured, and the binary's own byte size.
           if [ "$PROFILE" = "release" ]; then
-            LTO_NOTE="[profile.release] declares lto=fat"
+            LTO_NOTE="forge whole-program LTO ON (the release profile's lto=fat maps to FORGE_LTO=1; rustc itself is told nothing)"
+            LINKER="rust-lld (forge-injected)"
             CGU=1
           else
-            LTO_NOTE="[profile.ci] still declares lto=thin"
+            LTO_NOTE="forge whole-program LTO OFF (FORGE_LTO=0 overrides the profile's lto setting; rustc is told nothing either way, so no LTO of any kind runs)"
+            LINKER="clang -fuse-ld=mold"
             CGU=16
           fi
+          TARGET_DIR="target/$PROFILE"
+          BIN_BYTES=$(stat -c %s "$TARGET_DIR/opencrabs" 2>/dev/null || echo unknown)
           {
             echo "source_repository=${{ inputs.source_repository }}"
             echo "source_ref=${{ inputs.source_ref }}"
             echo "features=${{ inputs.features }}"
             echo "cargo_profile=$PROFILE"
             echo "codegen_backend=forge"
-            echo "forge_lto=${FORGE_LTO:-unset} (0 = forge whole-program LTO OFF; $LTO_NOTE)"
+            echo "forge_lto=${FORGE_LTO_RAN:-unset} (measured by the build step; $LTO_NOTE)"
+            echo "whole_program_lto_modules=${FORGE_WHOLE_PROGRAM_MODULES:-unset} (count of *.forge-lto under $TARGET_DIR; 0 on ci, >0 on release — this is the proof, not the profile)"
             echo "codegen_units=$CGU"
-            echo "linker=clang -fuse-ld=mold"
+            echo "linker=$LINKER"
+            echo "binary_bytes=$BIN_BYTES"
             echo "target_cpu=x86-64-v3 (AVX2 required at load; pre-Haswell hosts must build from source, #1302)"
             rustc -vV | grep -E '^(host|release):'
           } > build-flags.txt
+          echo "--- build-flags.txt ---"
+          cat build-flags.txt
 
       # Loader check: 2 seconds, and it is the step that would have caught the
       # 2026-11-05 GLIBC_2.43 incident (documented at the toolchain pin above)
