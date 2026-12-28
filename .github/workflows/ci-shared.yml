@@ -40,9 +40,6 @@ name: CI shared body (build + gate)
 # cannot live at step level once they differ per profile):
 #   ci      : FORGE_LTO=0, LINKER=clang, RUSTFLAGS="-C link-arg=-fuse-ld=mold
 #             -C target-cpu=x86-64-v3" — BYTE-IDENTICAL to what shipped before.
-#             plus FORGE_TURBO=1 on the Build step's ci branch (factory#428
-#             arm A: FAST_NOOP + CGU_CACHE; the linker half is inert because the
-#             explicit -fuse-ld=mold flag suppresses FORGE_LINKER=auto).
 #   release : FORGE_LTO=1, the linker var UNSET (forge skips its linker injection
 #             whenever an explicit linker is configured — -Clinker, -fuse-ld=, -B,
 #             --ld-path — so leaving it unset is what lets forge's bundled
@@ -685,22 +682,8 @@ jobs:
             export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang
             export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold -C target-cpu=x86-64-v3"
             export FORGE_LTO=0
-            # v0.2.4 OPT-IN KNOBS (factory#428, arm A: TURBO only, ONE variable).
-            # FORGE_TURBO=1 enables FORGE_FAST_NOOP, FORGE_CGU_CACHE and
-            # FORGE_LINKER=auto. The linker half is INERT on this lane:
-            # forge skips its linker injection whenever an explicit linker is
-            # configured (-Clinker, -fuse-ld=, -B, --ld-path, ...) and this
-            # branch sets BOTH the clang linker var and -fuse-ld=mold, so what
-            # this arm actually tests is FAST_NOOP + CGU_CACHE. The release
-            # branch above leaves turbo OFF on purpose: there the linker vars
-            # are unset, so auto would engage and change the link path — that
-            # is arm B (a separate experiment with its own control), not this
-            # one. Cheap to toggle: forge excludes FORGE_TURBO from store keys
-            # and strips it from child cargo/rustc envs, so no cache lineage
-            # splits. Revert = delete this one line.
-            export FORGE_TURBO=1
           fi
-          echo "forge build config: PROFILE=$PROFILE FORGE_LTO=$FORGE_LTO FORGE_TURBO=${FORGE_TURBO:-<unset>} LINKER=${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER:-<unset: forge-injected>}"
+          echo "forge build config: PROFILE=$PROFILE FORGE_LTO=$FORGE_LTO LINKER=${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER:-<unset: forge-injected>}"
           forge build --locked --profile "$PROFILE" --no-default-features --features "$FEATURES" 2>&1 | tee /tmp/forge-build.log
           RC=${PIPESTATUS[0]}
           # HOW MUCH ACTUALLY WENT THROUGH FORGE. One `forge: warning:` line per
@@ -782,14 +765,6 @@ jobs:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=mold -C target-cpu=x86-64-v3"
           FORGE_LTO: "0"
-          # factory#428 arm A — the SAME knob the build step exports (the ci
-          # branch of its run block). Kept in this step too because the test
-          # leg compiles with `forge test --profile ci` and its env does NOT
-          # inherit the build step's exports: setting it in one place and not
-          # its twin is the drift this file has been bitten by before. Inert
-          # to the linker here as well — the RUSTFLAGS above carry
-          # -fuse-ld=mold, which suppresses FORGE_LINKER=auto.
-          FORGE_TURBO: "1"
           # Same loud-fallback contract as the build step: a test binary
           # compiled by LLVM is not a Forge verdict either.
           FORGE_NO_LLVM_FALLBACK: "1"
