@@ -680,14 +680,22 @@ fn done_branch_does_not_order_a_next_step_before_permitting_none() {
         .expect("the UNKNOWN branch must exist");
     let done_arm = &body[done_at..unknown_at];
     let permit_at = done_arm
-        .find("If nothing is owed")
+        .find("IF NOTHING IS OWED")
         .expect("the DONE branch must still permit an empty ledger");
     let order_at = done_arm
-        .find("name the NEXT actual work instead")
-        .expect("the DONE branch must still tell an owed case what to write");
+        .find("Only when something is genuinely still owed")
+        .expect("the DONE branch must still say what to write when work IS owed");
     assert!(
         permit_at < order_at,
         "the empty-ledger permission must come BEFORE the order, or it reads as an \
          exception to it: {done_arm}"
+    );
+    // The contradiction itself is named and banned: the stamp form that 36 of
+    // 187 stored DONE summaries carried (10 of them written after 8ebcd8511).
+    assert!(
+        done_arm.contains(
+            "NEVER write a `next:` that claims nothing is owed AND names an outbound act"
+        ),
+        "the DONE branch must name the contradiction it forbids: {done_arm}"
     );
 }
