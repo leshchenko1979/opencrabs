@@ -80,6 +80,23 @@ fn a_real_first_person_promise_still_fires() {
     }
 }
 
+/// The conditional damping is bounded by its sentence: a promise in the turn's
+/// own tail still fires even though the same text carries a `when` clause, and
+/// a governor in an EARLIER sentence governs nothing here.
+#[test]
+fn a_governor_outside_the_sentence_does_not_silence_a_real_promise() {
+    let text = "Let me execute the full flow now and only stop when I have the draft ready.";
+    assert!(
+        has_phantom_tool_intent_no_tools(text),
+        "the `when` sits AFTER the promise, in its own tail — not a governor"
+    );
+    let ru = "Если это упадёт, я посмотрю лог. А теперь я запускаю прогон тестов.";
+    assert!(
+        has_phantom_tool_intent_no_tools(ru),
+        "the `если` belongs to the previous sentence — it governs nothing in this one"
+    );
+}
+
 // ── Guard B: a backticked name inside a negation is not a claim ───────
 
 /// The argument for NOT calling `tell`, read as evidence of calling it.

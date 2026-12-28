@@ -723,6 +723,14 @@ fn matches_generic_intent(lower: &str) -> bool {
             return false;
         };
         re.captures_iter(lower).any(|caps| {
+            // A match governed by a conditional describes what a FUTURE event
+            // would trigger, not what this turn is about to do (#1312).
+            if caps
+                .get(0)
+                .is_some_and(|m| governed_by_condition(lower, m.start()))
+            {
+                return false;
+            }
             caps.get(1).is_some_and(|verb| {
                 let verb = verb.as_str();
                 // Two filters, same mechanism: the first says the captured
@@ -736,6 +744,46 @@ fn matches_generic_intent(lower: &str) -> bool {
             })
         })
     })
+}
+
+/// Single-word governors that open a contingency clause (#1312).
+///
+/// A first-person intent that sits AFTER one of these inside the SAME sentence
+/// reports a contingency, not this turn's action. Measured 2026-12-28 in
+/// session c0271c73: "…если их меньше четырёх при тишине 20+ минут, значит
+/// поток обрезало и я перезапущу по одной карточке за раз."
+///
+/// The governor must PRECEDE the match and stay inside its sentence, both
+/// deliberately: "Let me execute the full flow now and only stop when I have
+/// the draft ready" is a real promise whose `when` sits in the turn's own
+/// tail, and a subordinate clause in the NEXT sentence governs nothing here.
+const CONDITIONAL_GOVERNORS: &[&str] = &["если", "когда", "if", "when", "whenever", "unless"];
+
+/// Does a conditional governor open the sentence that contains `pos`?
+///
+/// `в случае` is the one two-word governor, so the pair is read from adjacent
+/// tokens rather than listed as a phrase — a phrase list would also match the
+/// words apart ("в этом случае").
+fn governed_by_condition(lower: &str, pos: usize) -> bool {
+    let sentence_start = lower[..pos]
+        .char_indices()
+        .rev()
+        .find(|(_, c)| matches!(c, '.' | '!' | '?' | '\n'))
+        .map_or(0, |(i, c)| i + c.len_utf8());
+    let mut prev = "";
+    for tok in lower[sentence_start..pos].split(|c: char| !c.is_alphanumeric()) {
+        if tok.is_empty() {
+            continue;
+        }
+        if CONDITIONAL_GOVERNORS.contains(&tok) {
+            return true;
+        }
+        if prev == "в" && tok == "случае" {
+            return true;
+        }
+        prev = tok;
+    }
+    false
 }
 
 /// Intent in any supported language, whether or not its verb was enumerated.
