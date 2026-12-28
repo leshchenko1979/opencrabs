@@ -282,8 +282,9 @@ pub fn mentions_registered_tool(text: &str, tool_names: &[String]) -> bool {
 /// * a marker immediately before it, across at most one determiner —
 ///   "setting up the plan", "running bash", "usando a ferramenta"
 /// * a tool noun immediately after it — "the plan tool"
-/// * backticked — "`plan`" is a name, not a word
-/// * slash-prefixed — "/plan" is an invocation
+/// * backticked — "`plan`" is a name, not a word, UNLESS the clause it sits
+///   in negates or forbids it (#1312)
+/// * slash-prefixed — "/plan" is an invocation, with the same negation carve-out
 ///
 /// The one-determiner limit is what separates a claim from an instruction:
 /// "run it in bash" puts `it in` between the marker and the name, so the name
@@ -291,24 +292,23 @@ pub fn mentions_registered_tool(text: &str, tool_names: &[String]) -> bool {
 /// determiners and tool nouns are read across `all_langs()`, never from a
 /// detected language: a model narrating in French inside an English session
 /// is the same phantom.
+///
+/// The marker frame is tested BEFORE the backtick/slash frame so the carve-out
+/// can never silence a genuine announcement: "not setting up the plan" is
+/// still a narration of doing it.
 fn bare_name_in_tool_context(lower: &str, start: usize, end: usize) -> bool {
     let before = &lower[..start];
-    // "`plan`" / "/plan" — the name is written as a name.
-    if matches!(before.chars().next_back(), Some('`') | Some('/')) {
-        return true;
-    }
-
     let after = lower[end..].trim_start();
     let next_word: String = after.chars().take_while(|c| c.is_alphanumeric()).collect();
     let words: Vec<String> = before
-        .split(|c: char| !c.is_alphanumeric() && c != '\'')
+        .split(|c: char| !c.is_alphanumeric() && c != '\'' && c != '’')
         .filter(|w| !w.is_empty())
         .rev()
         .take(3)
         .map(str::to_string)
         .collect();
 
-    phantom_lang::all_langs().iter().any(|lang| {
+    let framed = phantom_lang::all_langs().iter().any(|lang| {
         // "the plan tool"
         if !next_word.is_empty() && lang.tool_nouns.iter().any(|n| n == &next_word) {
             return true;
@@ -334,7 +334,90 @@ fn bare_name_in_tool_context(lower: &str, start: usize, end: usize) -> bool {
             .first()
             .is_some_and(|w| lang.tool_name_determiners.iter().any(|d| d == w))
             && is_marker(words.get(1), words.get(2))
-    })
+    });
+    if framed {
+        return true;
+    }
+
+    // "`plan`" / "/plan" — the name is written as a name — unless the clause
+    // negates or forbids it: then the text reports the OPPOSITE of use.
+    if matches!(before.chars().next_back(), Some('`') | Some('/')) {
+        return !negated_in_clause(lower, start, end);
+    }
+
+    false
+}
+
+/// Particles that invert a claim about the name in the same clause (#1312).
+///
+/// Read across every language for the same reason the marker lists are: a
+/// model narrating in one language inside another's session is the same
+/// phantom, so an English-only list would leave the Russian measured case
+/// untouched. `n't` is checked as a suffix because the tokenizer keeps the
+/// apostrophe inside the word (`doesn't` is one token).
+const NEGATION_PARTICLES: &[&str] = &[
+    "не", "ни", "нет", "без", "not", "never", "without", "pas", "nicht", "kein", "keine", "não",
+    "tidak", "bukan",
+];
+
+/// Is this token a negation ("не", "not", "doesn't")?
+fn is_negation_word(w: &str) -> bool {
+    let w = w.trim_matches(|c| c == '\'' || c == '’');
+    !w.is_empty() && (NEGATION_PARTICLES.contains(&w) || w.ends_with("n't") || w.ends_with("n’t"))
+}
+
+/// Is a token a determiner or article, for the `no <det> <name>` frame?
+fn is_determiner_candidate(w: &str) -> bool {
+    phantom_lang::all_langs()
+        .iter()
+        .any(|l| l.tool_name_determiners.iter().any(|d| d == w))
+}
+
+/// Is the name at `start..end` negated by the clause it sits in?
+///
+/// The window is the CLAUSE, never the whole text: a negation anywhere else
+/// ("не знаю, что было дальше") must not silence a real claim two sentences
+/// later. Sentence punctuation, a semicolon, a line break, a comma and a dash
+/// end a clause; a COLON deliberately does not, because the measured turn put
+/// its negation before one — "Не дёргаю его и не подгоняю: `tell` с «как дела»
+/// попадёт в середину генерации".
+fn negated_in_clause(text: &str, start: usize, end: usize) -> bool {
+    // Em dash and en dash are multi-byte, so the boundary comes from a char
+    // index rather than a byte offset plus one.
+    let clause_start = text[..start]
+        .char_indices()
+        .rev()
+        .find(|(_, c)| is_clause_separator(*c))
+        .map_or(0, |(i, c)| i + c.len_utf8());
+    let clause_end = text[end..]
+        .char_indices()
+        .find(|(_, c)| is_clause_separator(*c))
+        .map_or(text.len(), |(i, _)| end + i);
+    let clause = &text[clause_start..clause_end];
+    if clause
+        .split(|c: char| !c.is_alphanumeric() && c != '\'' && c != '’')
+        .any(is_negation_word)
+    {
+        return true;
+    }
+    // English "no" is a determiner as often as a negation: "`plan` returned
+    // no rows" claims the tool WAS used, so it counts only as an adjacent
+    // "no [det] `name`" frame.
+    let before = &text[clause_start..start];
+    let mut words = before
+        .split(|c: char| !c.is_alphanumeric() && c != '\'' && c != '’')
+        .filter(|w| !w.is_empty())
+        .rev();
+    match words.next() {
+        Some("no") => true,
+        Some(w) if is_determiner_candidate(w) => words.next() == Some("no"),
+        _ => false,
+    }
+}
+
+/// Clause boundary for [`negated_in_clause`]. Colon is absent on purpose.
+fn is_clause_separator(c: char) -> bool {
+    matches!(c, '.' | '!' | '?' | ';' | ',' | '\n' | '—' | '–')
 }
 
 /// High-stakes side-effect categories whose truthful use REQUIRES a tool call:
