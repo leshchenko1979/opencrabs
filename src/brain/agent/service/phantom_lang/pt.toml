@@ -402,6 +402,13 @@ intent_verb_exclusions = [
     "confirmar",
 ]
 
+# UNVERIFIED (#1312): the Russian list was measured against real narration
+# (2026-12-28, session c0271c73); this language's informational forms have NOT
+# been measured, so an empty list here is unmeasured, not clean. Do not add
+# forms by analogy — collect them from a real flagged turn first, and never a
+# future first-person of an action verb.
+past_tense_verb_exclusions = []
+
 
 # Context that turns a BARE tool name into a claim of tool usage (#1262).
 # Multi-word names (`load_brain_file`) are unmistakable on their own, but
