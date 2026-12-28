@@ -660,3 +660,34 @@ fn done_branch_permits_an_empty_ledger() {
         "the DONE branch must keep the #499 ban: {done_arm}"
     );
 }
+
+/// #1295, second pass: the DONE branch must not ORDER a next step before it
+/// permits none.
+///
+/// `8ebcd8511` added the empty-ledger permission but left the order in front of
+/// it — `Say so in one line and name the NEXT actual work instead.` An order
+/// followed by a permission reads as order-with-exception, and it kept
+/// producing summaries whose §8 named work: measured 2026-12-28, 10 offenders
+/// were written AFTER that commit landed on both profiles. The permission now
+/// comes FIRST and the order applies only once something is actually owed.
+#[test]
+fn done_branch_does_not_order_a_next_step_before_permitting_none() {
+    let prompts = crate::brain::agent::service::prompt_file::CompactionPrompts::compiled_default();
+    let body = prompts.raw_body();
+    let done_at = body.find("- DONE ").expect("the DONE branch must exist");
+    let unknown_at = body
+        .find("- UNKNOWN ")
+        .expect("the UNKNOWN branch must exist");
+    let done_arm = &body[done_at..unknown_at];
+    let permit_at = done_arm
+        .find("If nothing is owed")
+        .expect("the DONE branch must still permit an empty ledger");
+    let order_at = done_arm
+        .find("name the NEXT actual work instead")
+        .expect("the DONE branch must still tell an owed case what to write");
+    assert!(
+        permit_at < order_at,
+        "the empty-ledger permission must come BEFORE the order, or it reads as an \
+         exception to it: {done_arm}"
+    );
+}

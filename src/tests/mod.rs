@@ -248,6 +248,7 @@ pub mod compaction_consolidation_offload_test;
 mod compaction_context_recovery_diagnosis_test;
 pub mod compaction_degradation_test;
 pub mod compaction_disable_reasoning_wire_test;
+pub mod compaction_done_next_contradiction_test;
 pub mod compaction_fallback_chain_test;
 pub mod compaction_head_cut_test;
 pub mod compaction_issue_1023_idle_test;
