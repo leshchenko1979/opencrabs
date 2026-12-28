@@ -18,7 +18,7 @@
 //! opens with an outbound verb. Against both live stores it repaired 2 lines and
 //! left 11 alone — every spared one was waiting on the owner or on a worker.
 
-use crate::brain::agent::service::context::reconcile_done_next_stamp;
+use crate::brain::agent::stamp_repair::reconcile_done_next_stamp;
 
 const OFFENDER: &str =
     "PROGRESS: nothing landed · next: none — deliver the final SUMMARY / DELTA report.\n";

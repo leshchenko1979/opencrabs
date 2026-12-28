@@ -7,6 +7,7 @@ pub mod compaction_boundary;
 pub mod context;
 pub mod error;
 pub mod service;
+pub mod stamp_repair;
 
 // Re-exports
 pub use context::AgentContext;

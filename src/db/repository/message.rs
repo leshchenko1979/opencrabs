@@ -28,6 +28,7 @@
 //! reordering it.
 
 use crate::brain::agent::compaction_boundary::MarkerKind;
+use crate::brain::agent::stamp_repair::reconcile_done_next_stamp;
 use crate::db::Pool;
 use crate::db::database::interact_err;
 use crate::db::models::Message;
@@ -300,7 +301,7 @@ impl MessageRepository {
     ) -> Result<CompactionWindow> {
         let sid = session_id.to_string();
         let role = spec.role.to_string();
-        let (boundary, rows, total) = self
+        let (boundary, mut rows, total) = self
             .pool
             .get()
             .await
@@ -345,6 +346,27 @@ impl MessageRepository {
             .map_err(interact_err)?
             .context("Failed to load the compaction window")?;
 
+        // #1311: a stored marker must not be resumable in the self-cancelling
+        // shape the summariser used to write (`next: none — deliver the final
+        // report`). #1295 put the repair on the WRITE path only, so every
+        // marker already in the store was still read raw — and the incident it
+        // was filed for is a RESUME of a two-day-old marker, which never passes
+        // through an apply. Repaired here, at the one seam all three consumers
+        // (the channel turn, the tool loop, the group-history dedup) read
+        // through, so no consumer needs to know the rule.
+        //
+        // In memory only: the row on disk keeps its original bytes, so this is
+        // idempotent across reloads and a repair that turns out to be wrong
+        // cannot bake itself into the store.
+        let repaired = Self::repair_loaded_marker_stamps(&mut rows);
+        if repaired > 0 {
+            tracing::info!(
+                repaired_markers = repaired,
+                tail_rows = rows.len(),
+                "Compaction (#1311): repaired a self-cancelling next-stamp on a loaded marker"
+            );
+        }
+
         let window = CompactionWindow {
             messages: rows,
             total_rows: total,
@@ -374,6 +396,38 @@ impl MessageRepository {
         }
 
         Ok(window)
+    }
+
+    /// Repair the self-cancelling `next:` stamp on every MARKER row in a loaded
+    /// window (#1311, #1295).
+    ///
+    /// Only a marker is touched, and the test is [`classify_row`]'s — the same
+    /// column-driven predicate that decides what may anchor a reload — so a user
+    /// message that happens to contain a `PROGRESS:` line is never rewritten.
+    /// That matters: this pass runs on every load, and a repair that reached
+    /// ordinary conversation would edit the user's own words.
+    ///
+    /// In memory only: the row on disk keeps its original bytes. The document is
+    /// re-derived on every load, so a repair that turns out to be wrong cannot
+    /// bake itself into the store, and the pass is idempotent by construction —
+    /// the repaired line carries no `none —` prefix to match again.
+    ///
+    /// Returns how many rows changed, which is what the log line reports.
+    fn repair_loaded_marker_stamps(rows: &mut [Message]) -> usize {
+        use crate::brain::agent::compaction_boundary::classify_row;
+
+        let mut repaired = 0usize;
+        for row in rows.iter_mut() {
+            if classify_row(row).is_none() {
+                continue;
+            }
+            let fixed = reconcile_done_next_stamp(&row.content);
+            if fixed != row.content {
+                row.content = fixed;
+                repaired += 1;
+            }
+        }
+        repaired
     }
 
     /// Create a new message
