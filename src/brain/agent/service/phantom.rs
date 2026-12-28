@@ -725,9 +725,13 @@ fn matches_generic_intent(lower: &str) -> bool {
         re.captures_iter(lower).any(|caps| {
             caps.get(1).is_some_and(|verb| {
                 let verb = verb.as_str();
+                // Two filters, same mechanism: the first says the captured
+                // verb is speech rather than action, the second says it
+                // reports the past rather than promising the present (#1312).
                 !lang
                     .intent_verb_exclusions
                     .iter()
+                    .chain(lang.past_tense_verb_exclusions.iter())
                     .any(|excluded| excluded == verb)
             })
         })

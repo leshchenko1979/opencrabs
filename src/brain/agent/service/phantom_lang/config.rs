@@ -43,6 +43,21 @@ pub struct LangConfig {
     /// `let me know` addresses the user, `I'll be happy to` is not an action.
     #[serde(default)]
     pub intent_verb_exclusions: Vec<String>,
+    /// Tokens that, standing in the captured slot right after the first-person
+    /// frame (`я <token>`), mark the sentence as a report of what was already
+    /// done rather than a promise of present work: informational past-tense
+    /// forms ("я написал", "я взял") and the temporal adverbs that take the
+    /// same slot and push the real verb out of the capture ("я тогда не
+    /// вызывал" — the regex captures `тогда`, so no verb is examined at all).
+    ///
+    /// Mechanically the same filter as `intent_verb_exclusions`, kept separate
+    /// because the reason differs: that list is speech-versus-action, this one
+    /// is tense. Observed false positives only, never speculative entries —
+    /// and never a future first-person of an action verb, which is a real
+    /// promise. Empty in a language whose informational forms were never
+    /// measured: a zero there is unverified, not clean.
+    #[serde(default)]
+    pub past_tense_verb_exclusions: Vec<String>,
     /// Gerund-led plan announcement with NO imminence marker, sequenced
     /// with then / before — "Setting up the plan, then mapping every call
     /// site before touching anything." `work_announcement_re` enumerates

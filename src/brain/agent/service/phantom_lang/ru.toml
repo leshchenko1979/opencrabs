@@ -402,6 +402,30 @@ intent_verb_exclusions = [
     "подтвержу",
 ]
 
+# The same captured slot, but a REPORT of what was already done instead of a
+# promise of present work (#1312). Measured 2026-12-28 in session c0271c73:
+# "Поправка к тому, что я написал прошлым ходом: … `status` я тогда не
+# вызывал." The regex captures `написал`, `взял`, and — because `тогда` takes
+# the slot and pushes the verb out of the capture — `тогда`, so the temporal
+# adverbs belong here too. Excluding `тогда` cannot hide a real promise: the
+# regex captures only the token right after `я`, so any verb behind the adverb
+# was never examined in the first place.
+#
+# NEVER add a future first-person of an action verb here (`перезапущу`,
+# `проверю`, `запущу`): that is a real promise and is the thing the detector
+# exists to catch. Observed informational past forms only.
+past_tense_verb_exclusions = [
+    "написал",
+    "взял",
+    "тогда",
+    "вызывал",
+    "сказал",
+    "смотрел",
+    "проверил",
+    "видел",
+    "делал",
+]
+
 
 # Context that turns a BARE tool name into a claim of tool usage (#1262).
 # Multi-word names (`load_brain_file`) are unmistakable on their own, but
