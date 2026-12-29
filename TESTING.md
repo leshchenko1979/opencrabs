@@ -563,6 +563,7 @@ Born from two real incidents (#646, #1178): hard-coded fixture constants broke o
 | Tests — Recent Paths | 17 | `src/tests/recent_paths_test.rs` |
 | Tests — Redact Scope | 3 | `src/tests/redact_scope_test.rs` |
 | Tests — Rename Session | 7 | `src/tests/rename_session_test.rs` |
+| Tests — Repo Skills Tier | 13 | `src/tests/repo_skills_tier_test.rs` |
 | Tests — Repetition Error Message | 5 | `src/tests/repetition_error_message_test.rs` |
 | Tests — Repetition Fenced Code | 5 | `src/tests/repetition_fenced_code_test.rs` |
 | Tests — Repetition | 5 | `src/tests/repetition_test.rs` |

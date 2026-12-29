@@ -2031,7 +2031,9 @@ impl AgentService {
         let active_skills = self.active_skills_for_session(session_id);
         let mut skill_update_hints = Vec::new();
         if !active_skills.is_empty() {
-            let skills = crate::brain::skills::load_all_skills();
+            let skills = crate::brain::skills::load_all_skills_for_cwd(
+                &self.get_working_directory_for_session(session_id),
+            );
             // #179: selection lives in `active_skill_injection` (matching the
             // IDENTITY field, the bare slug) so the contract "a skill
             // registered in the documented `- <skill-slug>` form IS injected"
@@ -2125,7 +2127,9 @@ impl AgentService {
         // the leftover loads every skill from disk — a session with no
         // registered documents must not pay that.
         if crate::brain::tools::retained_docs::has_retained_set(session_id) {
-            let skills = crate::brain::skills::load_all_skills();
+            let skills = crate::brain::skills::load_all_skills_for_cwd(
+                &self.get_working_directory_for_session(session_id),
+            );
             let seen_aux = crate::brain::tools::seen_skills::aux_seen_for_session(session_id);
             let total =
                 crate::brain::skills::configured_retained_set_budget_tokens(context.max_tokens);

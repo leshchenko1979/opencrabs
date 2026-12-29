@@ -34,7 +34,10 @@
 //! 1. embedded built-in
 //! 2. shared tier — `~/.agents/skills/<name>/SKILL.md`
 //! 3. project overlay — `<profile>/projects/*/skills/<name>/SKILL.md`
-//! 4. user profile overlay — `<profile>/skills/<name>/SKILL.md`
+//! 4. repo tier — `<repo>/.agents/skills/<name>/SKILL.md`, read ONLY by the
+//!    cwd-aware [`load_all_skills_for_cwd`]; the nearest ancestor of the cwd
+//!    wins over a farther one
+//! 5. user profile overlay — `<profile>/skills/<name>/SKILL.md`
 //!
 //! A broken skill in any on-disk tier is skipped with a warning rather than
 //! aborting the load, so one bad file cannot brick the catalog.
@@ -639,13 +642,15 @@ where
 /// 2. Shared tier from `~/.agents/skills/` — cross-client, resolved against the
 ///    REAL home directory so every profile sees the same copy
 /// 3. Project-specific skills from `<profile>/projects/*/skills/`
-/// 4. User profile overlay from `<profile>/skills/`
+/// 4. Repo tier from `<repo>/.agents/skills/` — none here: this zero-arg form
+///    has no cwd to walk up from, so it passes no repo roots
+/// 5. User profile overlay from `<profile>/skills/`
 ///
 /// Skills with broken frontmatter are skipped with a warning rather than
 /// aborting the load.
 ///
 /// This is the thin path-resolving caller: the work lives in
-/// [`load_skills_from_scopes`], which takes its three scope directories as
+/// [`load_skills_from_scopes`], which takes its scope directories as
 /// parameters so tests can drive it against tempdirs instead of the live
 /// machine's `~/.opencrabs/skills/`.
 pub fn load_all_skills() -> Vec<Skill> {
@@ -653,21 +658,105 @@ pub fn load_all_skills() -> Vec<Skill> {
         &shared_skills_dir(),
         &crate::services::ProjectService::projects_dir(),
         &user_skills_dir(),
+        &[],
     )
 }
 
-/// Merge the built-in table with three on-disk scopes, in precedence order.
+/// Load every available skill for a session working in `cwd` — the same
+/// catalog as [`load_all_skills`] plus the **repo tier** (#1314 step 4): every
+/// `<ancestor>/.agents/skills/` between `cwd` and the filesystem root.
+///
+/// The repo tier is cwd-scoped on purpose. Its roots come from the directory
+/// the session is actually running in, so a chat pointed at one repository
+/// must never see another repository's skills. A caller that has no cwd to
+/// offer (the ACP catalog, a channel command matcher, a TUI list) keeps using
+/// [`load_all_skills`].
+///
+/// The home directory is never a repo root — see [`repo_skills_dirs`].
+pub fn load_all_skills_for_cwd(cwd: &Path) -> Vec<Skill> {
+    load_skills_from_scopes(
+        &shared_skills_dir(),
+        &crate::services::ProjectService::projects_dir(),
+        &user_skills_dir(),
+        &repo_skills_dirs(cwd),
+    )
+}
+
+/// The repo-tier skill directories governing `cwd`: every
+/// `<ancestor>/.agents/skills/` that exists, **nearest ancestor FIRST**.
+///
+/// Walks `cwd` and its ancestors upward, stopping at the filesystem root. The
+/// walk stops BEFORE it would test the user's home directory
+/// (`dirs::home_dir()`): home's own `.agents/skills` IS [`shared_skills_dir`],
+/// and counting it as a repo scope would load the cross-client tier a second
+/// time at a higher precedence — the shared tier shadowing itself. The same
+/// exclusion is re-checked on canonical paths, so a symlinked home (or a cwd
+/// reached through one) cannot smuggle the shared tier back in.
+///
+/// A cwd that does not exist, or a tree with no `.agents/skills` anywhere,
+/// yields an empty Vec: the missing-tier case, never an error and never a
+/// panic.
+pub(crate) fn repo_skills_dirs(cwd: &Path) -> Vec<PathBuf> {
+    repo_skills_dirs_within(cwd, dirs::home_dir().as_deref(), &shared_skills_dir())
+}
+
+/// The walk behind [`repo_skills_dirs`], with the home directory and the
+/// shared tier supplied as parameters so tests can drive it against tempdirs.
+///
+/// `home` is `None` when the platform reports no home directory; in that case
+/// nothing can be recognised as the shared tier by path, and the canonical
+/// comparison against `shared` still holds.
+pub(crate) fn repo_skills_dirs_within(
+    cwd: &Path,
+    home: Option<&Path>,
+    shared: &Path,
+) -> Vec<PathBuf> {
+    let shared_canon = std::fs::canonicalize(shared).ok();
+
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for ancestor in cwd.ancestors() {
+        // A relative path ends its ancestor chain with the empty path; joining
+        // onto it would test `.agents/skills` against the process cwd, which
+        // is a match nobody asked for.
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        // Never let home's own `.agents/skills` count as a repo scope — it is
+        // the shared tier, and nothing above home is a project tree either.
+        if home == Some(ancestor) {
+            break;
+        }
+        let candidate = ancestor.join(".agents").join("skills");
+        if !candidate.is_dir() {
+            continue;
+        }
+        // Canonical double-check: a candidate that resolves onto the shared
+        // tier IS the shared tier (symlinked home, symlinked cwd).
+        if let (Ok(canon), Some(shared)) =
+            (std::fs::canonicalize(&candidate), shared_canon.as_ref())
+            && canon == *shared
+        {
+            continue;
+        }
+        dirs.push(candidate);
+    }
+    dirs
+}
+
+/// Merge the built-in table with four on-disk scopes, in precedence order.
 ///
 /// `shared` is the cross-client `~/.agents/skills/`, `projects_dir` holds one
-/// `<project>/skills/` tree per project, `user` is `<profile>/skills/`. A
-/// scope directory that does not exist contributes nothing — every read is a
-/// `read_dir` whose failure is simply the empty case, so a missing shared
-/// directory behaves exactly like an empty one and today's catalog is
-/// unchanged (#1314 step 3 ships verified EMPTY).
+/// `<project>/skills/` tree per project, `user` is `<profile>/skills/`, and
+/// `repo_roots` are the repo-tier `<repo>/.agents/skills/` directories a cwd
+/// yielded (see [`repo_skills_dirs`]), nearest first. A scope directory that
+/// does not exist contributes nothing — every read is a `read_dir` whose
+/// failure is simply the empty case, so a missing shared or repo directory
+/// behaves exactly like an empty one (#1314 step 3 ships verified EMPTY).
 pub(crate) fn load_skills_from_scopes(
     shared: &Path,
     projects_dir: &Path,
     user: &Path,
+    repo_roots: &[PathBuf],
 ) -> Vec<Skill> {
     let mut by_name: BTreeMap<String, Skill> = BTreeMap::new();
 
@@ -699,7 +788,23 @@ pub(crate) fn load_skills_from_scopes(
         }
     }
 
-    // 4. User profile overlay: <profile>/skills/<name>/SKILL.md
+    // 4. Repo tier: <repo>/.agents/skills/<name>/SKILL.md, iterated in REVERSE
+    //    so the nearest ancestor (first in `repo_roots`) writes LAST and wins
+    //    (#1314 step 4). It sits above the project tier and BELOW the user
+    //    profile overlay: a repo must never shadow the operator's own profile
+    //    overlay — that hole is closed by the trust gate in step 6, and the
+    //    load precedence here must not pre-empt it by letting a checked-out
+    //    repository outrank the profile the operator owns.
+    //
+    //    Tagged `SkillSource::User` deliberately: no existing variant means
+    //    "repo-local overlay" and the closest honest one is the on-disk profile
+    //    overlay. A new variant would force an exhaustive match in
+    //    `tui::render::skills_dialog::card` to change for a badge colour.
+    for repo_root in repo_roots.iter().rev() {
+        load_scope_dir(repo_root, SkillSource::User, "repo", &mut by_name);
+    }
+
+    // 5. User profile overlay: <profile>/skills/<name>/SKILL.md
     load_scope_dir(user, SkillSource::User, "user", &mut by_name);
 
     by_name.into_values().collect()

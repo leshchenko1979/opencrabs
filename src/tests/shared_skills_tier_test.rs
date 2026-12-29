@@ -7,8 +7,10 @@
 //! EMPTY — no corpus content moves until the later steps of the plan.
 //!
 //! These tests never touch the live box: `load_skills_from_scopes` takes its
-//! three scope directories as parameters, so every case below drives it
-//! against `tempfile::tempdir()` fixtures. `load_all_skills()` on this machine
+//! scope directories (shared, projects, user, repo roots) as parameters, so
+//! every case below drives it against `tempfile::tempdir()` fixtures. They
+//! pass no repo roots (`&[]`) — the repo tier has its own suite in
+//! `repo_skills_tier_test.rs`. `load_all_skills()` on this machine
 //! merges 63 real skills in `~/.opencrabs/skills/`, so a count assertion on it
 //! would be a box-state measurement, not a contract.
 
@@ -57,7 +59,7 @@ fn shared_scope_skill_loads_with_shared_source() {
         &skill_md("shared-probe", "Lives in the shared tier", "Shared body."),
     );
 
-    let skills = load_skills_from_scopes(&shared, &projects, &user);
+    let skills = load_skills_from_scopes(&shared, &projects, &user, &[]);
 
     let found = skills
         .iter()
@@ -86,7 +88,7 @@ fn shared_scope_skill_gets_its_auxiliary_files() {
     std::fs::create_dir_all(&nested).unwrap();
     std::fs::write(nested.join("deep.md"), "nested reference").unwrap();
 
-    let skills = load_skills_from_scopes(&shared, &projects, &user);
+    let skills = load_skills_from_scopes(&shared, &projects, &user, &[]);
 
     let found = skills
         .iter()
@@ -121,7 +123,7 @@ fn shared_scope_overrides_a_builtin_of_the_same_name() {
         ),
     );
 
-    let skills = load_skills_from_scopes(&shared, &projects, &user);
+    let skills = load_skills_from_scopes(&shared, &projects, &user, &[]);
 
     let resolved = skills
         .iter()
@@ -147,7 +149,7 @@ fn builtin_survives_when_the_shared_tier_does_not_shadow_it() {
         &skill_md("unrelated-shared", "Another skill entirely", "Body."),
     );
 
-    let skills = load_skills_from_scopes(&shared, &projects, &user);
+    let skills = load_skills_from_scopes(&shared, &projects, &user, &[]);
 
     let builtin = skills
         .iter()
@@ -176,7 +178,7 @@ fn project_scope_beats_shared_and_user_scope_beats_project() {
     );
 
     // Shared loses to project.
-    let skills = load_skills_from_scopes(&shared, &projects, &user);
+    let skills = load_skills_from_scopes(&shared, &projects, &user, &[]);
     let probe = skills
         .iter()
         .find(|s| s.name == "tier-probe")
@@ -189,7 +191,7 @@ fn project_scope_beats_shared_and_user_scope_beats_project() {
         "tier-probe",
         &skill_md("tier-probe", "from user", "user body"),
     );
-    let skills = load_skills_from_scopes(&shared, &projects, &user);
+    let skills = load_skills_from_scopes(&shared, &projects, &user, &[]);
     let probe = skills
         .iter()
         .find(|s| s.name == "tier-probe")
@@ -212,7 +214,7 @@ fn malformed_shared_skill_is_skipped_and_a_valid_sibling_still_loads() {
         &skill_md("good-shared", "Fine skill", "Good body."),
     );
 
-    let skills = load_skills_from_scopes(&shared, &projects, &user);
+    let skills = load_skills_from_scopes(&shared, &projects, &user, &[]);
 
     assert!(
         !skills.iter().any(|s| s.name == "broken-shared"),
@@ -234,7 +236,7 @@ fn missing_shared_directory_yields_no_shared_skills() {
     let (_temp, _shared, projects, user) = scopes();
     let absent = projects.join("does-not-exist-shared-tier");
 
-    let skills = load_skills_from_scopes(&absent, &projects, &user);
+    let skills = load_skills_from_scopes(&absent, &projects, &user, &[]);
 
     assert!(
         !skills.iter().any(|s| s.source == SkillSource::Shared),
@@ -252,7 +254,7 @@ fn shared_dir_without_skill_md_contributes_nothing() {
     std::fs::create_dir_all(shared.join("not-a-skill")).unwrap();
     std::fs::write(shared.join("stray.md"), "not a skill").unwrap();
 
-    let skills = load_skills_from_scopes(&shared, &projects, &user);
+    let skills = load_skills_from_scopes(&shared, &projects, &user, &[]);
 
     assert!(!skills.iter().any(|s| s.source == SkillSource::Shared));
 }
@@ -306,7 +308,7 @@ fn load_skills_from_scopes_with_all_scopes_absent_keeps_the_builtins() {
     let absent = temp.path().join("nope");
     let absent_projects = temp.path().join("also-nope");
 
-    let skills = load_skills_from_scopes(&absent, &absent_projects, &absent);
+    let skills = load_skills_from_scopes(&absent, &absent_projects, &absent, &[]);
 
     assert!(
         skills.iter().all(|s| s.source == SkillSource::Builtin),
