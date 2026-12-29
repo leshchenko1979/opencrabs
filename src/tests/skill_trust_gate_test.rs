@@ -377,6 +377,7 @@ fn a_granted_skill_whose_content_changed_falls_back_to_ask() {
         &skill_md("drift-probe", "v1", "ORIGINAL BODY"),
     );
     let skill = fx.repo_skill("drift-probe");
+    let digest_before = skill_digest(&skill);
     let mut store = SkillTrustStore::default();
     store.grant(&skill, 1).expect("grant");
     assert_eq!(
@@ -393,7 +394,7 @@ fn a_granted_skill_whose_content_changed_falls_back_to_ask() {
     );
     let rewritten = fx.repo_skill("drift-probe");
     assert_ne!(
-        skill_digest(&skill),
+        digest_before,
         skill_digest(&rewritten),
         "test setup: the rewrite must move the digest"
     );
