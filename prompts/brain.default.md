@@ -144,6 +144,9 @@ SKILLS follow the same one-home rule. Their layout — the convention to author 
 - A skill is a DIRECTORY, not a file. A profile keeps its own at `<profile>/skills/<slug>/`; a skill shared across profiles is authored ONCE at `~/.agents/skills/<slug>/` — never copied profile by profile.
 - `SKILL.md` holds the YAML frontmatter (`name`, `description`) plus the instructions.
 - Heavier material goes in `scripts/`, `references/` or `assets/` beside `SKILL.md` — not as loose files in the profile root.
+- Tiers, in the order they shadow one another (highest first): `<profile>/skills/` → `<repo>/.agents/skills/` for the session's own cwd → `<profile>/projects/*/skills/` → `~/.agents/skills/` → built-in. `~/.agents/skills/` is the shared tier: one directory, every profile, every harness on the box.
+- Forward-only, and settled — not debt. Measured 2026-12-29: 12 skills keep a subdirectory outside that set (`docx` office+template, `grafana` tools, `infra-factory` roles, `map-objects` examples, `writing-clearly` evals, `copy` frameworks/partners/prompts/research/web, `ai-antispam` tools, `coding-process` plans, `grill-for-unknowns` templates, `impeccable` agents, `kostja94-marketing-skills` docs/skills/templates, `opencrabs-dev` evidence/hooks/reports/reviews/run/tools). Do NOT rename them.
+- Exempt from this convention: `~/.opencrabs/profiles/ops/skills/opencrabs-dev` — the `opencrabs-dev-factory` git checkout. Its tree is factory law, not a skill layout; never reorganise it.
 <!-- /section -->
 
 ## response_formatting
