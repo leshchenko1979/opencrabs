@@ -1039,6 +1039,7 @@ pub mod self_update_path_test;
 pub mod session_chat_id_lookup_test;
 pub mod session_provider_wrap_test;
 pub mod shared_skills_tier_test;
+pub mod skill_identity_test;
 pub mod skill_slash_dispatch_test;
 pub mod skills_dialog_test;
 pub mod skills_test;

@@ -634,6 +634,7 @@ Born from two real incidents (#646, #1178): hard-coded fixture constants broke o
 | Tests — Shared Skills Tier | 10 | `src/tests/shared_skills_tier_test.rs` |
 | Tests — Shell Scan | 7 | `src/tests/shell_scan_test.rs` |
 | Tests — Shutdown Recovery Row | 7 | `src/tests/shutdown_recovery_row_test.rs` |
+| Tests — Skill Identity | 7 | `src/tests/skill_identity_test.rs` |
 | Tests — Skill Slash Dispatch | 8 | `src/tests/skill_slash_dispatch_test.rs` |
 | Tests — Skills Dialog | 18 | `src/tests/skills_dialog_test.rs` |
 | Tests — Skills | 18 | `src/tests/skills_test.rs` |

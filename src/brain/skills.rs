@@ -119,6 +119,13 @@ pub enum SkillSource {
     /// A profile-local overlay: `<profile>/skills/` or
     /// `<profile>/projects/*/skills/`.
     User,
+    /// Repo tier: `<repo>/.agents/skills/<name>/`, read only for a cwd by
+    /// [`load_all_skills_for_cwd`] (#1314 step 5). It is its own variant
+    /// because the trust gate (step 6) must decide allow/ask/deny PER
+    /// REPOSITORY: folding this into `User` erased which checkout a skill came
+    /// from, and the badge could not tell a checked-out repository's skill
+    /// from the operator's own overlay.
+    Repo,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -152,6 +159,19 @@ pub struct Skill {
     /// usual flow — the gate lives on the slash, not the skill's topic.
     pub review_gate: bool,
     pub source: SkillSource,
+    /// The directory name the skill was found under, which is NOT always
+    /// [`Self::name`]: four real skills on the box declare a different
+    /// frontmatter `name` than the directory they live in (#1314 step 5).
+    /// Resolution accepts either spelling — see [`Skill::answers_to`] — so a
+    /// slash typed from the file tree and a slash typed from the catalogue
+    /// both land on this skill.
+    pub dir_name: String,
+    /// The skill's own directory on disk — `<scope>/<dir>`, the canonical
+    /// origin of the loaded copy (#1314 step 5). Empty for a built-in, which
+    /// has no on-disk directory. This is what makes a `Skill` answer "which
+    /// repository did this come from": two repositories' `docx` skills differ
+    /// here and nowhere else, and the trust gate (step 6) keys on it.
+    pub origin: PathBuf,
     /// Auxiliary markdown documents of the skill: the `.md` files directly in
     /// the skill directory (e.g. `editor.md`, `fleet-directives.md`, `triage.md`)
     /// plus ONE level into `scripts/`, `references/`, `reference/` and `assets/`
@@ -376,6 +396,11 @@ impl Skill {
             globs: fm_globs,
             review_gate: fm_review_gate,
             source,
+            // Both are filled by the loader for an on-disk skill. A built-in
+            // has no directory, so its directory name is the embedded table's
+            // slug and its origin stays empty.
+            dir_name: name.to_string(),
+            origin: PathBuf::new(),
             auxiliary_files: Vec::new(),
         })
     }
@@ -758,7 +783,19 @@ pub(crate) fn load_skills_from_scopes(
     user: &Path,
     repo_roots: &[PathBuf],
 ) -> Vec<Skill> {
+    // Shadow map: one entry per bare name for the tiers that DO shadow each
+    // other by name (built-in, shared, project, user). Last writer wins, which
+    // is the D3 precedence order the loader has always had.
     let mut by_name: BTreeMap<String, Skill> = BTreeMap::new();
+    // Repo tier: identity-keyed, because two checked-out repositories are
+    // PEERS, not a precedence relation (#1314 step 5). Keying these by bare
+    // name — as the pre-step-5 loader did — let the far repo's copy be
+    // silently destroyed by the near one, and an eleven-name collision count
+    // was measured on the real box. Both copies survive here, appended in the
+    // order `repo_roots` hands over (nearest first), so [`find_in`] takes the
+    // nearest as the bare-slug answer and `<repo-dir-name>/<slug>` reaches
+    // the far one.
+    let mut repo_entries: Vec<Skill> = Vec::new();
 
     // 1. Built-ins
     for (name, raw) in BUILTIN_SKILLS {
@@ -775,7 +812,9 @@ pub(crate) fn load_skills_from_scopes(
     // 2. Shared tier: ~/.agents/skills/<name>/SKILL.md — above built-ins, below
     //    every profile-owned scope, so a profile can always shadow a shared
     //    skill and a shared skill can never be shadowed by a built-in.
-    load_scope_dir(shared, SkillSource::Shared, "shared", &mut by_name);
+    for skill in load_scope_dir(shared, SkillSource::Shared, "shared") {
+        by_name.insert(skill.name.clone(), skill);
+    }
 
     // 3. Project-specific skills: <profile>/projects/*/skills/<name>/SKILL.md
     if let Ok(projects) = std::fs::read_dir(projects_dir) {
@@ -784,35 +823,54 @@ pub(crate) fn load_skills_from_scopes(
             if !skills_dir.is_dir() {
                 continue;
             }
-            load_scope_dir(&skills_dir, SkillSource::User, "project", &mut by_name);
+            for skill in load_scope_dir(&skills_dir, SkillSource::User, "project") {
+                by_name.insert(skill.name.clone(), skill);
+            }
         }
     }
 
-    // 4. Repo tier: <repo>/.agents/skills/<name>/SKILL.md, iterated in REVERSE
-    //    so the nearest ancestor (first in `repo_roots`) writes LAST and wins
-    //    (#1314 step 4). It sits above the project tier and BELOW the user
-    //    profile overlay: a repo must never shadow the operator's own profile
-    //    overlay — that hole is closed by the trust gate in step 6, and the
-    //    load precedence here must not pre-empt it by letting a checked-out
+    // 4. Repo tier: <repo>/.agents/skills/<name>/SKILL.md, walked in the order
+    //    `repo_roots` hands over — NEAREST ancestor FIRST (#1314 step 4). The
+    //    order is what makes a bare slug pick the repository governing the
+    //    session: [`find_in`] takes the first repo candidate, and a farther
+    //    copy of the same name is reached by its qualified address instead.
+    //
+    //    The tier sits above the project tier and BELOW the user profile
+    //    overlay: a repo must never shadow the operator's own profile overlay —
+    //    that hole is closed by the trust gate in step 6, and the load
+    //    precedence here must not pre-empt it by letting a checked-out
     //    repository outrank the profile the operator owns.
     //
-    //    Tagged `SkillSource::User` deliberately: no existing variant means
-    //    "repo-local overlay" and the closest honest one is the on-disk profile
-    //    overlay. A new variant would force an exhaustive match in
-    //    `tui::render::skills_dialog::card` to change for a badge colour.
-    for repo_root in repo_roots.iter().rev() {
-        load_scope_dir(repo_root, SkillSource::User, "repo", &mut by_name);
+    //    A repo skill drops every lower-tier copy of its name from `by_name`
+    //    (repo outranks built-in/shared/project) but NOT a sibling repo's copy:
+    //    two checkouts are peers, so that one stays in `repo_entries`.
+    for repo_root in repo_roots {
+        for skill in load_scope_dir(repo_root, SkillSource::Repo, "repo") {
+            by_name.remove(&skill.name);
+            // Same canonical dir loads only once even if the walk yielded the
+            // directory twice; a distinct repo dir is a distinct identity and
+            // is appended beside its peer.
+            if !repo_entries.iter().any(|s| s.origin == skill.origin) {
+                repo_entries.push(skill);
+            }
+        }
     }
 
     // 5. User profile overlay: <profile>/skills/<name>/SKILL.md
-    load_scope_dir(user, SkillSource::User, "user", &mut by_name);
+    //    Highest precedence, so it shadows BOTH the name-keyed tiers and any
+    //    repo copy of the same name (#1314 D3: user > repo).
+    for skill in load_scope_dir(user, SkillSource::User, "user") {
+        repo_entries.retain(|r| r.name != skill.name);
+        by_name.insert(skill.name.clone(), skill);
+    }
 
-    by_name.into_values().collect()
+    by_name.into_values().chain(repo_entries).collect()
 }
 
-/// Read one skill scope: every `<dir>/<name>/SKILL.md`, inserted into `by_name`
-/// (last writer wins) under `source`. `tier` names the scope in the warn/error
-/// text only.
+/// Read one skill scope: every `<dir>/<name>/SKILL.md`, returned with `source`
+/// and its [`Skill::origin`] set. `tier` names the scope in the warn/error text
+/// only. The caller decides the merge key: the name-shadowed tiers insert by
+/// bare name, the repo tier keeps every distinct origin (#1314 step 5).
 ///
 /// The ONE per-directory loop: the shared, project and user tiers all walk this
 /// shape so they cannot drift in what they accept, how they read, or what they
@@ -820,14 +878,10 @@ pub(crate) fn load_skills_from_scopes(
 /// case, never an error. A malformed skill is skipped with a `tracing::warn!`
 /// and the rest of the scope still loads — a cross-client directory is read by
 /// other harnesses too, so one bad `SKILL.md` there must not brick the catalog.
-fn load_scope_dir(
-    scope_dir: &Path,
-    source: SkillSource,
-    tier: &str,
-    by_name: &mut BTreeMap<String, Skill>,
-) {
+fn load_scope_dir(scope_dir: &Path, source: SkillSource, tier: &str) -> Vec<Skill> {
+    let mut loaded: Vec<Skill> = Vec::new();
     let Ok(entries) = std::fs::read_dir(scope_dir) else {
-        return;
+        return loaded;
     };
     for entry in entries.flatten() {
         let path = entry.path();
@@ -854,19 +908,119 @@ fn load_scope_dir(
         match Skill::parse(name, &raw, source) {
             Ok(mut skill) => {
                 skill.auxiliary_files = discover_aux_files(&path);
-                by_name.insert(skill.name.clone(), skill);
+                // Both identity halves are recorded here, in the ONE place a
+                // skill is read off disk: the directory it lives in and the
+                // name its frontmatter declares. They disagree for four real
+                // skills on the box (`ai-antispam` → `ai-antispam-factory`,
+                // …), and the pre-step-5 loader kept only the frontmatter
+                // spelling while `resolve_skill_dir` searched the directory
+                // spelling — two legs that could not resolve the same slug
+                // (#1314 step 5).
+                skill.dir_name = name.to_string();
+                skill.origin = path;
+                loaded.push(skill);
             }
             Err(e) => {
                 tracing::warn!("skills: {tier} skill '{name}' has bad frontmatter: {e}");
             }
         }
     }
+    loaded
 }
 
-/// Look up a single skill by name, applying the same resolution rules as
-/// `load_all_skills` (user overlay wins).
+impl Skill {
+    /// Is this skill the one `key` selects?
+    ///
+    /// `key` is an ACTIVATION KEY off the session's active set, not a display
+    /// name (#1314 step 5): it may be a bare slug, the directory spelling, or
+    /// a qualified `<repo-dir-name>/<slug>`. The skill gate asked
+    /// `active.contains(&skill.name)`, so a session that activated
+    /// `miidas-template/docx` was told the body was absent and blocked the tool
+    /// call — a gate that refuses a skill the operator has already loaded.
+    pub fn selected_by(&self, key: &str) -> bool {
+        let key = normalize_skill_slug(key);
+        self.answers_to(&key) || self.qualified_name().as_deref() == Some(key.as_str())
+    }
+
+    /// Does this skill answer to `slug`?
+    ///
+    /// Both halves of its identity answer: the frontmatter `name` it is listed
+    /// under, and the directory name it was found in (#1314 step 5). They
+    /// disagree for four real skills — `ai-antispam` → `ai-antispam-factory`,
+    /// `kostja94-marketing-skills` → `marketing-seo-skills`, `miidas` →
+    /// `miidas-factory`, `inferhub` → `inferhub-watch-hq` — and before this
+    /// method the catalogue could only be reached by the frontmatter spelling
+    /// while [`resolve_skill_dir`] could only be reached by the directory
+    /// spelling. A slug that misses here would be a slash the user typed from
+    /// the directory tree that resolved to nothing.
+    pub fn answers_to(&self, slug: &str) -> bool {
+        self.name == slug || self.dir_name == slug
+    }
+
+    /// The qualified address of this copy: `<repo-dir-name>/<slug>` (#1314
+    /// step 5). This is how the far copy of a name two repositories both
+    /// carry is named — a bare slug can only ever pick the nearest one, so
+    /// without a qualified form the second copy would be present in the
+    /// catalog and unreachable.
+    pub fn qualified_name(&self) -> Option<String> {
+        // Only a repo copy has a repository to qualify it by: the origin is
+        // `<repo>/.agents/skills/<dir>`, so the repo directory is three
+        // parents up. A shared/profile copy is owned by no checkout and has
+        // no second copy to disambiguate from, so it has no qualified form.
+        if self.source != SkillSource::Repo {
+            return None;
+        }
+        let repo_dir = self.origin.parent()?.parent()?.parent()?.file_name()?;
+        Some(format!(
+            "{}/{slug}",
+            repo_dir.to_string_lossy(),
+            slug = self.name
+        ))
+    }
+}
+
+/// The catalog lookup: a bare slug or a qualified `<repo-dir-name>/<slug>`.
+///
+/// Bare resolution keeps the D3 precedence the loader already encodes — the
+/// name-shadowed tiers and the repo copies arrive in precedence order, so the
+/// FIRST match is the winner (user > repo > project > shared > built-in).
+/// Among repo candidates the loader appends nearest-FIRST (the `repo_roots`
+/// order), so a bare slug picks the repository governing the session and a
+/// farther copy is reachable only by its qualified name.
+///
+/// A qualified slug is matched against [`Skill::qualified_name`] exactly, so
+/// `miidas-template/docx` selects that repository's `docx` and nothing else.
+pub fn find_in(skills: &[Skill], slug: &str) -> Option<&Skill> {
+    let slug = normalize_skill_slug(slug);
+    if let Some(qualified) = skills
+        .iter()
+        .find(|s| s.qualified_name().as_deref() == Some(slug.as_str()))
+    {
+        return Some(qualified);
+    }
+    // A name-shadowed tier (built-in, shared, project, user) holds exactly one
+    // entry per name, and it outranks every repo copy — the loader drops the
+    // lower tier's copy as it goes.
+    if let Some(shadowed) = skills
+        .iter()
+        .find(|s| s.source != SkillSource::Repo && s.answers_to(&slug))
+    {
+        return Some(shadowed);
+    }
+    // Among repo copies the loader appends nearest-FIRST, so a bare slug picks
+    // the repository governing the session and a farther copy must be reached
+    // by its qualified address.
+    skills
+        .iter()
+        .find(|s| s.source == SkillSource::Repo && s.answers_to(&slug))
+}
+
+/// Look up a single skill by slug, applying the same resolution rules as
+/// `load_all_skills` (user overlay wins). Accepts the frontmatter name or the
+/// directory name (#1314 step 5).
 pub fn resolve_skill(name: &str) -> Option<Skill> {
-    load_all_skills().into_iter().find(|s| s.name == name)
+    let skills = load_all_skills();
+    find_in(&skills, name).cloned()
 }
 
 /// Locate the on-disk directory for a skill (#1236).
@@ -887,29 +1041,66 @@ pub fn resolve_skill_dir(slug: &str) -> Option<PathBuf> {
     let slug = normalize_skill_slug(slug);
 
     // 1. User profile overlay: <profile>/skills/<name>/
-    let user_dir = user_skills_dir().join(&slug);
-    if user_dir.join("SKILL.md").is_file() {
-        return Some(user_dir);
+    if let Some(dir) = skill_dir_in_scope(&user_skills_dir(), &slug) {
+        return Some(dir);
     }
 
     // 2. Project-specific skills: <profile>/projects/*/skills/<name>/
     let projects_dir = crate::services::ProjectService::projects_dir();
     if let Ok(projects) = std::fs::read_dir(&projects_dir) {
         for project_entry in projects.flatten() {
-            let skill_dir = project_entry.path().join("skills").join(&slug);
-            if skill_dir.join("SKILL.md").is_file() {
-                return Some(skill_dir);
+            if let Some(dir) = skill_dir_in_scope(&project_entry.path().join("skills"), &slug) {
+                return Some(dir);
             }
         }
     }
 
     // 3. Shared tier: ~/.agents/skills/<name>/ — last, so both profile-owned
     //    scopes shadow it exactly as they shadow a built-in.
-    let shared_dir = shared_skills_dir().join(&slug);
-    if shared_dir.join("SKILL.md").is_file() {
-        return Some(shared_dir);
-    }
+    skill_dir_in_scope(&shared_skills_dir(), &slug)
+}
 
+/// The directory of the skill a slug names inside ONE scope directory, or
+/// `None` when that scope has no such skill.
+///
+/// Two spellings are accepted, and this is the leg that used to disagree with
+/// the loader (#1314 step 5): a directory-name match is tried first, then a
+/// frontmatter-name match over the scope's other directories. The loader keys
+/// the catalog by frontmatter `name`, so a skill whose directory is spelled
+/// `ai-antispam` while its frontmatter says `ai-antispam-factory` was
+/// reachable from the catalog by ONE spelling and from this function by the
+/// OTHER — a slash typed from the file tree resolved to the catalog entry
+/// whose on-disk path then did not exist. The two legs now share one
+/// acceptance rule, [`Skill::answers_to`], so both spellings resolve on both.
+///
+/// The directory-name check comes first so the common case (they agree) costs
+/// one `is_file` and no frontmatter read; the scan only ever runs on a miss.
+pub(crate) fn skill_dir_in_scope(scope: &Path, slug: &str) -> Option<PathBuf> {
+    let direct = scope.join(slug);
+    if direct.join("SKILL.md").is_file() {
+        return Some(direct);
+    }
+    let entries = std::fs::read_dir(scope).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let skill_path = path.join("SKILL.md");
+        let Ok(raw) = std::fs::read_to_string(&skill_path) else {
+            continue;
+        };
+        let Some(dir_name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        // Parsing is the SAME parser the catalog uses, so a skill this leg
+        // accepts is a skill that leg can list too — never a silhouette.
+        if let Ok(skill) = Skill::parse(dir_name, &raw, SkillSource::User)
+            && skill.answers_to(slug)
+        {
+            return Some(path);
+        }
+    }
     None
 }
 
@@ -1216,11 +1407,28 @@ fn render_skill_injection(
 ) -> SkillInjection {
     // Render order is sorted by canonical slug, so the section is a pure
     // function of the active SET rather than of the caller's slice order.
-    let mut active_skills_sorted: Vec<&Skill> = skills
-        .iter()
-        .filter(|skill| active_skills.contains(&skill.name))
-        .collect();
-    active_skills_sorted.sort_by(|a, b| a.name.cmp(&b.name));
+    //
+    // The selection RESOLVES each active key to ONE skill (#1314 step 5), not
+    // `active.contains(&skill.name)`: the catalog now legitimately holds two
+    // copies of a name when two repositories both ship it, and a name-keyed
+    // filter would inject BOTH bodies for one activation. `find_in` picks the
+    // single winner, and a qualified key (`<repo-dir-name>/<slug>`) picks
+    // exactly the far copy.
+    let mut active_skills_sorted: Vec<&Skill> = Vec::new();
+    for slug in active_skills {
+        if let Some(skill) = find_in(skills, slug)
+            && !active_skills_sorted
+                .iter()
+                .any(|s| s.origin == skill.origin && s.name == skill.name)
+        {
+            active_skills_sorted.push(skill);
+        }
+    }
+    active_skills_sorted.sort_by(|a, b| {
+        a.name
+            .cmp(&b.name)
+            .then_with(|| a.qualified_name().cmp(&b.qualified_name()))
+    });
 
     let mut injected: Vec<String> = Vec::new();
     let mut skill_only = String::new();
@@ -1375,9 +1583,13 @@ fn render_skill_injection(
     }
 
     injected.sort();
+    // A slug is unresolved when it resolves to NO skill — asked of the
+    // resolver, not of `injected`, because a qualified key (or a directory
+    // spelling) resolves to a skill whose `name` is spelled differently
+    // (#1314 step 5). Comparing spellings would manufacture phantoms.
     let mut unresolved: Vec<String> = active_skills
         .iter()
-        .filter(|slug| !injected.contains(*slug))
+        .filter(|slug| find_in(skills, slug.as_str()).is_none())
         .cloned()
         .collect();
     unresolved.sort();
@@ -1558,8 +1770,34 @@ pub fn shed_order(
     while retained_set_tokens(&active, skills, &aux_map) > budget_tokens {
         // (cost, spec, is_aux) — cost only orders the tier, the stopping
         // condition is the measured total above.
-        let mut candidates: Vec<(usize, String, bool)> = Vec::new();
-        for skill in skills.iter().filter(|s| active.contains(&s.name)) {
+        // (cost, display spec, is_aux, the ACTIVE key that selected the skill,
+        // the skill's name — the aux_map key). Carrying the active key instead
+        // of re-deriving it from the display spec is what keeps a qualified
+        // activation (`<repo-dir-name>/<slug>`, #1314 step 5) shedtable: its
+        // spec contains a `/` that has nothing to do with the aux-file
+        // separator.
+        let mut candidates: Vec<(usize, String, bool, String, String)> = Vec::new();
+        // Sorted keys: `active` is a HashSet, and `max_by_key` breaks a tie by
+        // iteration order, so an unsorted walk would make the shed order
+        // depend on hash seeding.
+        let mut active_keys: Vec<&String> = active.iter().collect();
+        active_keys.sort();
+        let mut seen_skills: Vec<(std::path::PathBuf, String)> = Vec::new();
+        for active_key in active_keys {
+            // Resolve, don't name-match: two repositories' `docx` are two
+            // skills, and the active key selects exactly one of them.
+            let Some(skill) = find_in(skills, active_key) else {
+                continue;
+            };
+            // Two active keys that resolve to the SAME copy (a bare slug and
+            // its qualified twin) must not offer that copy twice.
+            if seen_skills
+                .iter()
+                .any(|(o, n)| o == &skill.origin && n == &skill.name)
+            {
+                continue;
+            }
+            seen_skills.push((skill.origin.clone(), skill.name.clone()));
             if let Some(files) = aux_map.get(&skill.name) {
                 for file_name in files {
                     if let Some(aux) = skill.auxiliary_files.iter().find(|a| &a.name == file_name) {
@@ -1567,6 +1805,8 @@ pub fn shed_order(
                             crate::brain::tokenizer::count_tokens(&aux.body),
                             format!("{}/{}", skill.name, file_name),
                             true,
+                            active_key.clone(),
+                            skill.name.clone(),
                         ));
                     }
                 }
@@ -1575,6 +1815,8 @@ pub fn shed_order(
                 crate::brain::tokenizer::count_tokens(&skill.prompt_body()),
                 skill.name.clone(),
                 false,
+                active_key.clone(),
+                skill.name.clone(),
             ));
         }
         // The last entry stays: an emptied set blinds the next turn.
@@ -1584,19 +1826,19 @@ pub fn shed_order(
         let idx = candidates
             .iter()
             .enumerate()
-            .max_by_key(|(_, (cost, _, is_aux))| (*is_aux, *cost))
+            .max_by_key(|(_, (cost, _, is_aux, _, _))| (*is_aux, *cost))
             .map(|(i, _)| i)
             .expect("candidates is non-empty");
-        let (_, spec, is_aux) = candidates.remove(idx);
+        let (_, spec, is_aux, active_key, owner) = candidates.remove(idx);
         if is_aux {
-            if let Some((slug, file)) = spec.split_once('/')
-                && let Some(files) = aux_map.get_mut(slug)
+            if let Some((_, file)) = spec.split_once('/')
+                && let Some(files) = aux_map.get_mut(&owner)
             {
                 files.retain(|f| f != file);
             }
         } else {
-            active.remove(&spec);
-            aux_map.remove(&spec);
+            active.remove(&active_key);
+            aux_map.remove(&owner);
         }
         order.push(spec);
     }

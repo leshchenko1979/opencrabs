@@ -2854,9 +2854,12 @@ impl AgentService {
             // "<skill-slug>", so the prompt argued with itself and the spelling
             // the model was told to follow was the one that did not work.
             let normalized = crate::brain::skills::normalize_skill_slug(skill_name);
-            let skill = all_skills
-                .iter()
-                .find(|s| s.name == normalized || s.slash_name == *skill_name);
+            // Resolved through the catalog lookup, not by name equality: an
+            // active key may be a qualified `<repo-dir-name>/<slug>` or the
+            // directory spelling of a skill whose frontmatter says otherwise
+            // (#1314 step 5). Name equality would bill those rows as
+            // `(unknown skill)`.
+            let skill = crate::brain::skills::find_in(&all_skills, &normalized);
             // #856: an unresolved slug is a name the manifest invented — 33 of
             // 254 `active_skills` entries on 2026-11-15 (`coding` for
             // `coding-process`; `coding-standards` for a brain file that was

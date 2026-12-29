@@ -18,6 +18,8 @@ fn skill(name: &str, description: &str, body: &str, source: SkillSource) -> Skil
         globs: Vec::new(),
         review_gate: false,
         source,
+        dir_name: name.to_string(),
+        origin: std::path::PathBuf::new(),
         auxiliary_files: Vec::new(),
     }
 }

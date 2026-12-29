@@ -20,6 +20,8 @@ fn skill(name: &str, body: &str) -> Skill {
         globs: Vec::new(),
         review_gate: false,
         source: SkillSource::Builtin,
+        dir_name: name.to_string(),
+        origin: std::path::PathBuf::new(),
         auxiliary_files: Vec::new(),
     }
 }
@@ -107,6 +109,8 @@ fn review_gated_skill_dispatch_prepends_reminder() {
         globs: Vec::new(),
         review_gate: true,
         source: crate::brain::skills::SkillSource::User,
+        dir_name: "drop-release".to_string(),
+        origin: std::path::PathBuf::new(),
         auxiliary_files: Vec::new(),
     };
     let skills = vec![gated];
