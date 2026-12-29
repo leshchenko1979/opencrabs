@@ -274,11 +274,14 @@ fn active_skill_recall(
     let all_skills = crate::brain::skills::load_all_skills();
     let mut named_sections: Vec<NamedSection> = Vec::new();
 
-    for skill in all_skills {
-        if !active_skills.contains(&skill.name) {
-            continue;
-        }
-
+    // One resolved skill per active key (#1314 step 5): `active_skills` is a
+    // set of ACTIVATION KEYS — a bare slug or a qualified
+    // `<repo-dir-name>/<slug>` — and name-matching it against the catalog
+    // would both miss a qualified key and pull in a twin repository's copy.
+    for skill in active_skills
+        .iter()
+        .filter_map(|key| crate::brain::skills::find_in(&all_skills, key))
+    {
         // 1. Auxiliary files in the skill directory (e.g. editor.md, fleet-directives.md)
         for aux in &skill.auxiliary_files {
             for sec in split_sections(&aux.body) {

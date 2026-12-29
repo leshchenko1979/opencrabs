@@ -104,9 +104,10 @@ fn repo_scope_skill_loads_when_the_repo_root_is_given() {
         .expect("a repo skill must load when its root is supplied");
     assert_eq!(found.description, "Lives in a repository");
     assert_eq!(found.body, "Repo body.");
-    // No new SkillSource variant: a repo scope is an on-disk overlay, the same
-    // shape the profile overlay already carries.
-    assert_eq!(found.source, SkillSource::User);
+    // `Repo` is its own variant as of step 5: the trust gate has to decide
+    // allow/ask/deny per repository, so the catalog must say a skill came from
+    // a checkout rather than from the operator's profile overlay.
+    assert_eq!(found.source, SkillSource::Repo);
 }
 
 #[test]
@@ -221,8 +222,9 @@ fn nearest_repo_ancestor_wins_when_two_ancestors_hold_the_same_name() {
     let cwd = nested_repo.join("deep");
     std::fs::create_dir_all(&cwd).expect("create cwd");
 
-    // `repo_skills_dirs` returns nearest-first; the loader iterates in REVERSE
-    // so the nearest one writes last and wins.
+    // `repo_skills_dirs` returns nearest-first and the loader appends repo
+    // copies in exactly that order, so the nearest ancestor's copy is the one
+    // a bare slug resolves to (#1314 step 5).
     let dirs = repo_skills_dirs(&cwd);
     let skills = load_skills_from_scopes(&fx.shared, &fx.projects, &fx.user, &dirs);
     let probe = skills

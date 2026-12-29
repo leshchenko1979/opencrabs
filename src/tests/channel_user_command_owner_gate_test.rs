@@ -49,6 +49,8 @@ fn audit_skill() -> Skill {
         globs: Vec::new(),
         review_gate: false,
         source: SkillSource::User,
+        dir_name: "security-audit".to_string(),
+        origin: std::path::PathBuf::new(),
         auxiliary_files: Vec::new(),
     }
 }

@@ -58,8 +58,11 @@ fn verdict_with_skills_opts(
             };
             for c in &candidates {
                 if pattern.matches_path_with(c, options) {
+                    // #1314 step 5: the active set holds ACTIVATION KEYS, which
+                    // may be qualified; ask the skill which keys select it
+                    // instead of comparing against its bare name.
                     if seen_skills::seen_since_compaction(session, &s.name)
-                        || active.contains(&s.name)
+                        || active.iter().any(|key| s.selected_by(key))
                     {
                         return GateVerdict::Pass;
                     }

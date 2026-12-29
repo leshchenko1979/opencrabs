@@ -228,8 +228,13 @@ pub fn check(
                     // #947: either registry entry means the body is available —
                     // SEEN since the last marker, or ACTIVE (promoted at the
                     // marker, re-injected every turn thereafter).
+                    //
+                    // #1314 step 5: the active set holds ACTIVATION KEYS, which
+                    // may be a qualified `<repo-dir-name>/<slug>`; ask the skill
+                    // which keys select it, so a qualified activation is not
+                    // read as "body absent" and blocked.
                     if seen_skills::seen_since_compaction(session_id, &skill.name)
-                        || active.contains(&skill.name)
+                        || active.iter().any(|key| skill.selected_by(key))
                     {
                         return GateVerdict::Pass;
                     }
