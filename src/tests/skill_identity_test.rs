@@ -332,7 +332,10 @@ fn d3_precedence_is_user_over_repo_over_project_over_shared_over_builtin() {
     // Rung 4: repo beats project.
     let repo = fx.repo_skills("a-repo");
     write_skill(&repo, NAME, &skill_md(NAME, "from repo", "REPO-BODY"));
-    let skills = fx.load(&[repo.clone()]);
+    // `from_ref` rather than `&[repo.clone()]`: clippy's
+    // `cloned_ref_to_slice_refs` is denied under `-D warnings`, and the clone
+    // was pointless anyway — the slice borrows the same root rung 5 re-uses.
+    let skills = fx.load(std::slice::from_ref(&repo));
     let found = find_in(&skills, NAME).expect("repo copy must resolve");
     assert_eq!(found.source, SkillSource::Repo);
     assert_eq!(found.body, "REPO-BODY", "repo outranks project");
