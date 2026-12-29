@@ -612,6 +612,60 @@ fn a_stale_snapshot_keeps_error_results_verbatim() {
         rendered.iter().any(|t| t.contains("command not found: gh")),
         "an error result the summary never described was dropped: {rendered:?}"
     );
+    // Carrying the result alone is not enough: `fit_compaction_arrival_delta`
+    // drains a leading run of tool-result-only rows, because a ToolResult whose
+    // ToolUse is gone is rejected by every provider. So the row that carried
+    // the call must be carried with it, ahead of the result.
+    let call_at = context
+        .messages
+        .iter()
+        .position(|m| {
+            m.content
+                .iter()
+                .any(|b| matches!(b, ContentBlock::ToolUse { id, .. } if id == "tu_err"))
+        })
+        .expect("the anchor call was dropped — the carried result is an orphan");
+    let result_at = context
+        .messages
+        .iter()
+        .position(|m| {
+            m.content
+                .iter()
+                .any(|b| matches!(b, ContentBlock::ToolResult { .. }))
+        })
+        .expect("the error result must be in the window");
+    assert!(
+        call_at < result_at,
+        "the call must precede its result or every provider rejects the turn: {rendered:?}"
+    );
+}
+
+#[test]
+fn a_stale_snapshot_keeps_two_adjacent_protected_rows() {
+    // Two user rows with a shielded tool row between them. Cutting the carried
+    // region at "the first protected row" would strand the second; the region
+    // starts at the first and runs to the end of the window.
+    let mut context = ctx(vec![
+        Message::user("first question"),
+        tool_use("tu_ok"),
+        tool_result("tu_ok", "tool output the summary describes"),
+        Message::user("second question"),
+    ]);
+
+    AgentService::apply_compaction_summary_after(
+        &mut context,
+        CompactionScope::FullWindow,
+        "SUMMARY BODY",
+        60,
+    );
+
+    let rendered: Vec<String> = context.messages.iter().map(text_of).collect();
+    for needle in ["first question", "second question"] {
+        assert!(
+            rendered.iter().any(|t| t.contains(needle)),
+            "protected row {needle:?} was not carried: {rendered:?}"
+        );
+    }
 }
 
 #[test]

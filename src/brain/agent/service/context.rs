@@ -756,7 +756,7 @@ fn delta_message_must_keep_verbatim(msg: &Message) -> bool {
     has_text || error_result
 }
 
-fn message_spill_body(msg: &Message) -> String {
+/// Spill directory for compaction arrivals that exceed the verbatim tail (#1017).
     msg.content
         .iter()
         .map(|b| match b {
@@ -3806,7 +3806,7 @@ impl AgentService {
             // to keep. Both scopes are the shapes this guard actually sees in
             // the field: on 2026-12-29 the four logged hits were three
             // `DeltaSinceMarker` and two `SegmentConsolidation`.
-            let delta_start = match scope {
+            let region_start = match scope {
                 CompactionScope::FullWindow => 0,
                 CompactionScope::DeltaSinceMarker => {
                     context.last_marker_index().map_or(0, |i| i + 1)
@@ -3815,10 +3815,37 @@ impl AgentService {
                     context.last_marker_index().map_or(0, |i| i + 1)
                 }
             };
-            let destroying: Vec<Message> = context.messages.split_off(delta_start);
+            let destroying: Vec<Message> = context.messages.split_off(region_start);
+            // A row that must survive may not be carried alone. A tool result
+            // whose call is gone is rejected by every provider, so
+            // `fit_compaction_arrival_delta` drains leading orphans before it
+            // touches the budget — and that is where the first cut of this fix
+            // lost the very error result it was written to keep (gate
+            // 52512450631). An error result therefore brings the assistant row
+            // that carried its `ToolUse`, and the pair lands in the delta in
+            // call-then-result order.
+            let mut error_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for msg in &destroying {
+                for block in &msg.content {
+                    if let ContentBlock::ToolResult {
+                        tool_use_id,
+                        is_error: Some(true),
+                        ..
+                    } = block
+                    {
+                        error_ids.insert(tool_use_id.clone());
+                    }
+                }
+            }
             let protected: Vec<Message> = destroying
                 .into_iter()
-                .filter(delta_message_must_keep_verbatim)
+                .filter(|m| {
+                    delta_message_must_keep_verbatim(m)
+                        || m.content.iter().any(|b| match b {
+                            ContentBlock::ToolUse { id, .. } => error_ids.contains(id),
+                            _ => false,
+                        })
+                })
                 .collect();
             let protected_count = protected.len();
 
@@ -3841,7 +3868,7 @@ impl AgentService {
             tracing::info!(
                 snapshot_len,
                 window_len,
-                delta_start,
+                region_start,
                 carried = kept,
                 shed,
                 "Compaction: snapshot exceeded the rehydrated window — summary applied, \
