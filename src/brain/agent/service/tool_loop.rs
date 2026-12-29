@@ -2031,7 +2031,12 @@ impl AgentService {
         let active_skills = self.active_skills_for_session(session_id);
         let mut skill_update_hints = Vec::new();
         if !active_skills.is_empty() {
-            let skills = crate::brain::skills::load_all_skills_for_cwd(
+            // #1314 step 6: the TRUST-GATED catalog. A repo-tier skill the
+            // profile has not granted is withheld here, so a checked-in
+            // `SKILL.md` from a repository nobody has vouched for can never
+            // reach the system brain — not even after a `read_file` marked it
+            // SEEN and a compaction promoted it to ACTIVE.
+            let skills = crate::brain::skill_trust::load_trusted_skills_for_cwd(
                 &self.get_working_directory_for_session(session_id),
             );
             // #179: selection lives in `active_skill_injection` (matching the
@@ -2127,7 +2132,10 @@ impl AgentService {
         // the leftover loads every skill from disk — a session with no
         // registered documents must not pay that.
         if crate::brain::tools::retained_docs::has_retained_set(session_id) {
-            let skills = crate::brain::skills::load_all_skills_for_cwd(
+            // #1314 step 6: same trust-gated catalog as the injection leg — the
+            // budget measurement must see the SAME set the injection renders,
+            // or an ungranted repo skill would spend budget it can never use.
+            let skills = crate::brain::skill_trust::load_trusted_skills_for_cwd(
                 &self.get_working_directory_for_session(session_id),
             );
             let seen_aux = crate::brain::tools::seen_skills::aux_seen_for_session(session_id);

@@ -636,6 +636,7 @@ Born from two real incidents (#646, #1178): hard-coded fixture constants broke o
 | Tests — Shutdown Recovery Row | 7 | `src/tests/shutdown_recovery_row_test.rs` |
 | Tests — Skill Identity | 7 | `src/tests/skill_identity_test.rs` |
 | Tests — Skill Slash Dispatch | 8 | `src/tests/skill_slash_dispatch_test.rs` |
+| Tests — Skill Trust Gate | 13 | `src/tests/skill_trust_gate_test.rs` |
 | Tests — Skills Dialog | 18 | `src/tests/skills_dialog_test.rs` |
 | Tests — Skills | 18 | `src/tests/skills_test.rs` |
 | Tests — Slack Blocks | 7 | `src/tests/slack_blocks_test.rs` |

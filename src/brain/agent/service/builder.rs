@@ -3010,7 +3010,9 @@ impl AgentService {
         session_id: Uuid,
         max_tokens: usize,
     ) -> RetainedSetEnforcement {
-        let skills = crate::brain::skills::load_all_skills_for_cwd(
+        // #1314 step 6: the trust gate applies here too, so the shed measures
+        // and drops against exactly the catalog the injection leg renders.
+        let skills = crate::brain::skill_trust::load_trusted_skills_for_cwd(
             &self.get_working_directory_for_session(session_id),
         );
         self.shed_retained_set_detailed(session_id, max_tokens, &skills)
