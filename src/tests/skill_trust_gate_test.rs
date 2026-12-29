@@ -602,6 +602,12 @@ fn a_grant_is_keyed_by_the_repository_not_by_the_slug() {
     let mut store = SkillTrustStore::default();
     store.grant(copies[0], 1).expect("grant repo A");
 
+    // Pin the expectations before the catalog moves into the filter: `copies`
+    // borrows it, so nothing may still hold a reference past this line.
+    let granted_origin = copies[0].origin.clone();
+    let key_a = trust_key_for(copies[0]).expect("key for A");
+    let key_b = trust_key_for(copies[1]).expect("key for B");
+
     let gated = filter_by_trust(catalog, &store);
     let survivors: Vec<&Skill> = gated
         .iter()
@@ -614,13 +620,11 @@ fn a_grant_is_keyed_by_the_repository_not_by_the_slug() {
         survivors.iter().map(|s| &s.origin).collect::<Vec<_>>()
     );
     assert_eq!(
-        survivors[0].origin, copies[0].origin,
+        survivors[0].origin, granted_origin,
         "the surviving copy must be the granted one"
     );
 
     // The two keys really are different, and the ungranted repo's entry is absent.
-    let key_a = trust_key_for(copies[0]).expect("key for A");
-    let key_b = trust_key_for(copies[1]).expect("key for B");
     assert_ne!(key_a, key_b, "one key per repository, never one per slug");
     assert!(store.entries.contains_key(&key_a));
     assert!(!store.entries.contains_key(&key_b));
