@@ -20,11 +20,14 @@ pub fn draw(frame: &mut ratatui::Frame, area: Rect, skill: &Skill, selected: boo
         theme::role(Role::TextMuted)
     };
 
-    // Source badge: orange = built-in, teal = user. Same colour rules
-    // as inbox tool / command badges so a glance carries meaning
-    // across surfaces.
+    // Source badge: orange = built-in, teal = user, blue = shared. Same colour
+    // rules as inbox tool / command badges so a glance carries meaning
+    // across surfaces. `Shared` is the cross-client `~/.agents/skills/` tier
+    // (#1314): distinct from both, because a shared skill is neither shipped
+    // in the binary nor owned by this profile.
     let (source_label, badge_color) = match skill.source {
         SkillSource::Builtin => ("built-in", theme::role(Role::Accent)),
+        SkillSource::Shared => ("shared", theme::role(Role::BlueSky)),
         SkillSource::User => ("user", theme::role(Role::AccentTeal)),
     };
 

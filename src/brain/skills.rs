@@ -9,9 +9,10 @@
 //! Layout:
 //!
 //! ```text
-//! ~/.opencrabs/skills/
+//! ~/.agents/skills/                ← shared tier, cross-client (#1314)
+//! ~/.opencrabs/skills/             ← user profile tier
 //! └── <skill-name>/
-//!     └── SKILL.md          ← user-owned, overrides any built-in of the same name
+//!     └── SKILL.md                 ← user-owned, overrides any built-in of the same name
 //! ```
 //!
 //! The repo ships a curated set of built-ins under
@@ -20,13 +21,23 @@
 //! `~/.opencrabs/skills/` is purely user-owned (per `TOOLS.md`); writes
 //! never come from the binary.
 //!
+//! The shared tier at `~/.agents/skills/` is the de-facto cross-harness
+//! location (eight harnesses already read it) and resolves against the REAL
+//! home directory, not the profile — see [`shared_skills_dir`]. It is the
+//! weakest on-disk scope: a built-in of the same name is replaced by a shared
+//! copy, and a project or profile copy replaces the shared one.
+//!
 //! ## Resolution order
 //!
-//! 1. `~/.opencrabs/skills/<name>/SKILL.md` — user override
-//! 2. embedded built-in
+//! Last writer wins, in this order (#1314):
 //!
-//! A user file with a malformed frontmatter falls back to the built-in
-//! (with a warning), so a broken local edit cannot brick the skill.
+//! 1. embedded built-in
+//! 2. shared tier — `~/.agents/skills/<name>/SKILL.md`
+//! 3. project overlay — `<profile>/projects/*/skills/<name>/SKILL.md`
+//! 4. user profile overlay — `<profile>/skills/<name>/SKILL.md`
+//!
+//! A broken skill in any on-disk tier is skipped with a warning rather than
+//! aborting the load, so one bad file cannot brick the catalog.
 //!
 //! ## Frontmatter
 //!
@@ -42,6 +53,7 @@
 //! Only `name` and `description` are recognised today. Other keys are
 //! preserved for forward-compat but ignored.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -90,11 +102,19 @@ const BUILTIN_SKILLS: &[(&str, &str)] = &[
 /// that happens to carry a user copy of the same name.
 pub const BUILTIN_SKILLS_FOR_TEST: &[(&str, &str)] = BUILTIN_SKILLS;
 
-/// Where this skill came from. Used by the TUI to badge built-ins
-/// differently from user-installed ones in the autocomplete dropdown.
+/// Where this skill came from. Used by the TUI to badge each tier differently
+/// in the `/skills` dialog, and by callers that care whether a skill is
+/// compiled in, shared across harnesses, or local to one profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SkillSource {
+    /// Compiled into the binary (`BUILTIN_SKILLS`).
     Builtin,
+    /// Cross-client shared tier: `~/.agents/skills/<name>/` (#1314).
+    /// Resolved against the real home directory, so every profile sees the
+    /// same copy.
+    Shared,
+    /// A profile-local overlay: `<profile>/skills/` or
+    /// `<profile>/projects/*/skills/`.
     User,
 }
 
@@ -571,9 +591,23 @@ pub fn discover_aux_files(dir: &Path) -> Vec<AuxiliaryFile> {
     aux_files
 }
 
-/// User skills directory: `~/.opencrabs/skills/`.
+/// User skills directory: `<profile>/skills/`.
 pub(crate) fn user_skills_dir() -> PathBuf {
     crate::config::opencrabs_home().join("skills")
+}
+
+/// Shared skills directory: `~/.agents/skills/` — the cross-client Agent
+/// Skills location (#1314).
+///
+/// Resolved against the REAL home directory (`dirs::home_dir()`, the same
+/// idiom [`crate::config::profile::base_opencrabs_dir`] uses for the
+/// profile-agnostic `~/.opencrabs/`), NEVER `opencrabs_home()`: the directory
+/// must resolve identically under every profile, because the shared tier is
+/// what profiles have in common, not a profile's own overlay. A
+/// `~/.opencrabs/profiles/<name>/` prefix must never appear in it.
+pub(crate) fn shared_skills_dir() -> PathBuf {
+    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    home.join(".agents").join("skills")
 }
 
 /// Render a skill index as a markdown heading block.
@@ -598,17 +632,44 @@ where
     out
 }
 
-/// Load every available skill (built-ins + project overlays + user overlays).
+/// Load every available skill (built-ins + shared + project + user overlays).
 ///
-/// Resolution order (last writer wins):
+/// Resolution order (last writer wins, #1314 D3):
 /// 1. Built-in skills shipped with the binary
-/// 2. Project-specific skills from `~/.opencrabs/projects/*/skills/`
-/// 3. User profile overlay from `~/.opencrabs/skills/`
+/// 2. Shared tier from `~/.agents/skills/` — cross-client, resolved against the
+///    REAL home directory so every profile sees the same copy
+/// 3. Project-specific skills from `<profile>/projects/*/skills/`
+/// 4. User profile overlay from `<profile>/skills/`
 ///
 /// Skills with broken frontmatter are skipped with a warning rather than
 /// aborting the load.
+///
+/// This is the thin path-resolving caller: the work lives in
+/// [`load_skills_from_scopes`], which takes its three scope directories as
+/// parameters so tests can drive it against tempdirs instead of the live
+/// machine's `~/.opencrabs/skills/`.
 pub fn load_all_skills() -> Vec<Skill> {
-    let mut by_name: std::collections::BTreeMap<String, Skill> = std::collections::BTreeMap::new();
+    load_skills_from_scopes(
+        &shared_skills_dir(),
+        &crate::services::ProjectService::projects_dir(),
+        &user_skills_dir(),
+    )
+}
+
+/// Merge the built-in table with three on-disk scopes, in precedence order.
+///
+/// `shared` is the cross-client `~/.agents/skills/`, `projects_dir` holds one
+/// `<project>/skills/` tree per project, `user` is `<profile>/skills/`. A
+/// scope directory that does not exist contributes nothing — every read is a
+/// `read_dir` whose failure is simply the empty case, so a missing shared
+/// directory behaves exactly like an empty one and today's catalog is
+/// unchanged (#1314 step 3 ships verified EMPTY).
+pub(crate) fn load_skills_from_scopes(
+    shared: &Path,
+    projects_dir: &Path,
+    user: &Path,
+) -> Vec<Skill> {
+    let mut by_name: BTreeMap<String, Skill> = BTreeMap::new();
 
     // 1. Built-ins
     for (name, raw) in BUILTIN_SKILLS {
@@ -622,91 +683,79 @@ pub fn load_all_skills() -> Vec<Skill> {
         }
     }
 
-    // 2. Project-specific skills: ~/.opencrabs/projects/*/skills/<name>/SKILL.md
-    let projects_dir = crate::services::ProjectService::projects_dir();
-    if let Ok(projects) = std::fs::read_dir(&projects_dir) {
+    // 2. Shared tier: ~/.agents/skills/<name>/SKILL.md — above built-ins, below
+    //    every profile-owned scope, so a profile can always shadow a shared
+    //    skill and a shared skill can never be shadowed by a built-in.
+    load_scope_dir(shared, SkillSource::Shared, "shared", &mut by_name);
+
+    // 3. Project-specific skills: <profile>/projects/*/skills/<name>/SKILL.md
+    if let Ok(projects) = std::fs::read_dir(projects_dir) {
         for project_entry in projects.flatten() {
             let skills_dir = project_entry.path().join("skills");
             if !skills_dir.is_dir() {
                 continue;
             }
-            if let Ok(entries) = std::fs::read_dir(&skills_dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if !path.is_dir() {
-                        continue;
-                    }
-                    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                        continue;
-                    };
-                    let skill_path = path.join("SKILL.md");
-                    if !skill_path.exists() {
-                        continue;
-                    }
-                    let raw = match std::fs::read_to_string(&skill_path) {
-                        Ok(s) => s,
-                        Err(e) => {
-                            tracing::warn!(
-                                "skills: failed to read project skill '{name}' at {}: {e}",
-                                skill_path.display()
-                            );
-                            continue;
-                        }
-                    };
-                    match Skill::parse(name, &raw, SkillSource::User) {
-                        Ok(mut skill) => {
-                            skill.auxiliary_files = discover_aux_files(&path);
-                            by_name.insert(skill.name.clone(), skill);
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                "skills: project skill '{name}' has bad frontmatter: {e}"
-                            );
-                        }
-                    }
-                }
-            }
+            load_scope_dir(&skills_dir, SkillSource::User, "project", &mut by_name);
         }
     }
 
-    // 3. User profile overlay: ~/.opencrabs/skills/<name>/SKILL.md
-    let dir = user_skills_dir();
-    if let Ok(entries) = std::fs::read_dir(&dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_dir() {
-                continue;
-            }
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            let skill_path = path.join("SKILL.md");
-            if !skill_path.exists() {
-                continue;
-            }
-            let raw = match std::fs::read_to_string(&skill_path) {
-                Ok(s) => s,
-                Err(e) => {
-                    tracing::warn!(
-                        "skills: failed to read user skill '{name}' at {}: {e}",
-                        skill_path.display()
-                    );
-                    continue;
-                }
-            };
-            match Skill::parse(name, &raw, SkillSource::User) {
-                Ok(mut skill) => {
-                    skill.auxiliary_files = discover_aux_files(&path);
-                    by_name.insert(skill.name.clone(), skill);
-                }
-                Err(e) => {
-                    tracing::warn!("skills: user skill '{name}' has bad frontmatter: {e}");
-                }
-            }
-        }
-    }
+    // 4. User profile overlay: <profile>/skills/<name>/SKILL.md
+    load_scope_dir(user, SkillSource::User, "user", &mut by_name);
 
     by_name.into_values().collect()
+}
+
+/// Read one skill scope: every `<dir>/<name>/SKILL.md`, inserted into `by_name`
+/// (last writer wins) under `source`. `tier` names the scope in the warn/error
+/// text only.
+///
+/// The ONE per-directory loop: the shared, project and user tiers all walk this
+/// shape so they cannot drift in what they accept, how they read, or what they
+/// do with a broken file. A missing or unreadable scope directory is the empty
+/// case, never an error. A malformed skill is skipped with a `tracing::warn!`
+/// and the rest of the scope still loads — a cross-client directory is read by
+/// other harnesses too, so one bad `SKILL.md` there must not brick the catalog.
+fn load_scope_dir(
+    scope_dir: &Path,
+    source: SkillSource,
+    tier: &str,
+    by_name: &mut BTreeMap<String, Skill>,
+) {
+    let Ok(entries) = std::fs::read_dir(scope_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let skill_path = path.join("SKILL.md");
+        if !skill_path.exists() {
+            continue;
+        }
+        let raw = match std::fs::read_to_string(&skill_path) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!(
+                    "skills: failed to read {tier} skill '{name}' at {}: {e}",
+                    skill_path.display()
+                );
+                continue;
+            }
+        };
+        match Skill::parse(name, &raw, source) {
+            Ok(mut skill) => {
+                skill.auxiliary_files = discover_aux_files(&path);
+                by_name.insert(skill.name.clone(), skill);
+            }
+            Err(e) => {
+                tracing::warn!("skills: {tier} skill '{name}' has bad frontmatter: {e}");
+            }
+        }
+    }
 }
 
 /// Look up a single skill by name, applying the same resolution rules as
@@ -716,23 +765,29 @@ pub fn resolve_skill(name: &str) -> Option<Skill> {
 }
 
 /// Locate the on-disk directory for a skill (#1236).
-/// User skills overlay takes precedence over project skills.
-/// Built-in skills return `None` (they are compiled into the binary).
+/// Precedence mirrors [`load_all_skills`]: user profile overlay, then project
+/// overlay, then the shared tier (`~/.agents/skills/`). Built-in skills return
+/// `None` (they are compiled into the binary).
 ///
 /// The two lookup legs are the single source of truth for skill resolution:
 /// [`resolve_skill_path`] and [`skill_body_mtime`] both build on this, so a
 /// skill file and its sibling auxiliary documents can never resolve to
 /// different trees.
+///
+/// The shared leg (#1314) is what keeps this function in agreement with a
+/// loader that now reads the shared tier: without it, a shared skill would
+/// report "compiled in, no file on disk" from the glob gate and would never be
+/// watched by [`skill_body_mtime`].
 pub fn resolve_skill_dir(slug: &str) -> Option<PathBuf> {
     let slug = normalize_skill_slug(slug);
 
-    // 1. User profile overlay: ~/.opencrabs/skills/<name>/
+    // 1. User profile overlay: <profile>/skills/<name>/
     let user_dir = user_skills_dir().join(&slug);
     if user_dir.join("SKILL.md").is_file() {
         return Some(user_dir);
     }
 
-    // 2. Project-specific skills: ~/.opencrabs/projects/*/skills/<name>/
+    // 2. Project-specific skills: <profile>/projects/*/skills/<name>/
     let projects_dir = crate::services::ProjectService::projects_dir();
     if let Ok(projects) = std::fs::read_dir(&projects_dir) {
         for project_entry in projects.flatten() {
@@ -743,12 +798,19 @@ pub fn resolve_skill_dir(slug: &str) -> Option<PathBuf> {
         }
     }
 
+    // 3. Shared tier: ~/.agents/skills/<name>/ — last, so both profile-owned
+    //    scopes shadow it exactly as they shadow a built-in.
+    let shared_dir = shared_skills_dir().join(&slug);
+    if shared_dir.join("SKILL.md").is_file() {
+        return Some(shared_dir);
+    }
+
     None
 }
 
 /// Locate the on-disk file path for a skill (#210).
-/// User skills overlay takes precedence over project skills.
-/// Built-in skills return `None` (they are compiled into the binary).
+/// Precedence matches [`resolve_skill_dir`]: user overlay, project overlay,
+/// shared tier. Built-in skills return `None` (they are compiled in).
 pub fn resolve_skill_path(slug: &str) -> Option<PathBuf> {
     resolve_skill_dir(slug).map(|dir| dir.join("SKILL.md"))
 }
