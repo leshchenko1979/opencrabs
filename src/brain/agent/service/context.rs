@@ -3795,7 +3795,28 @@ impl AgentService {
         // output cannot crowd them out.
         if snapshot_len > context.messages.len() {
             let window_len = context.messages.len();
-            let protected: Vec<Message> = std::mem::take(&mut context.messages)
+            // Which rows is this apply about to destroy? That — and only that —
+            // is the region whose protected rows must be carried. For a full
+            // window the summary describes the whole vector; for a delta or a
+            // consolidation the frozen segments stay in force, so the region is
+            // everything after the last marker. Emptying the whole vector for
+            // those two scopes would destroy the segments the summary extends
+            // and make `compact_with_delta_summary_banner` fall through to its
+            // no-prior-marker arm — losing exactly what the delta pass exists
+            // to keep. Both scopes are the shapes this guard actually sees in
+            // the field: on 2026-12-29 the four logged hits were three
+            // `DeltaSinceMarker` and two `SegmentConsolidation`.
+            let delta_start = match scope {
+                CompactionScope::FullWindow => 0,
+                CompactionScope::DeltaSinceMarker => {
+                    context.last_marker_index().map_or(0, |i| i + 1)
+                }
+                CompactionScope::SegmentConsolidation => {
+                    context.last_marker_index().map_or(0, |i| i + 1)
+                }
+            };
+            let destroying: Vec<Message> = context.messages.split_off(delta_start);
+            let protected: Vec<Message> = destroying
                 .into_iter()
                 .filter(delta_message_must_keep_verbatim)
                 .collect();
@@ -3820,6 +3841,7 @@ impl AgentService {
             tracing::info!(
                 snapshot_len,
                 window_len,
+                delta_start,
                 carried = kept,
                 shed,
                 "Compaction: snapshot exceeded the rehydrated window — summary applied, \

@@ -647,3 +647,48 @@ fn a_stale_snapshot_is_logged_as_carried_not_lost() {
         "both user rows must be carried through a stale-snapshot apply"
     );
 }
+
+#[test]
+fn a_stale_snapshot_keeps_the_frozen_segments_a_delta_extends() {
+    // The shapes this guard actually sees in the field are DeltaSinceMarker and
+    // SegmentConsolidation (2026-12-29: three and two). Both leave the frozen
+    // segments in force, so the carried region starts after the last marker —
+    // emptying the whole vector here would send the delta arm to its
+    // no-prior-marker branch and delete the segments the pass exists to keep.
+    let mut context = ctx(vec![
+        Message::user("FIRST SEGMENT MARKER body"),
+        Message::assistant("work after the first marker"),
+        Message::user("the turn's own message"),
+    ]);
+    // Give row 0 the marker shape the classifier keys on.
+    context.messages[0] = Message::user(format!(
+        "{} — earlier summary",
+        crate::brain::agent::context::COMPACTION_MARKER_PREFIX
+    ));
+    let window_len = context.messages.len();
+
+    AgentService::apply_compaction_summary_after(
+        &mut context,
+        CompactionScope::DeltaSinceMarker,
+        "DELTA SUMMARY BODY",
+        window_len + 50,
+    );
+
+    let rendered: Vec<String> = context.messages.iter().map(text_of).collect();
+    assert!(
+        rendered
+            .iter()
+            .any(|t| t.contains("FIRST SEGMENT MARKER body") || t.contains("earlier summary")),
+        "the frozen segment a delta extends was destroyed: {rendered:?}"
+    );
+    assert!(
+        rendered.iter().any(|t| t.contains("DELTA SUMMARY BODY")),
+        "the delta summary must land as its own segment: {rendered:?}"
+    );
+    assert!(
+        rendered
+            .iter()
+            .any(|t| t.contains("the turn's own message")),
+        "the user row inside the destroyed region must be carried: {rendered:?}"
+    );
+}
