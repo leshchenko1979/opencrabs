@@ -1010,6 +1010,7 @@ pub mod parallel_tools_test;
 pub mod path_lock_test;
 pub mod profile_registry_save_race_test;
 pub mod profile_test;
+pub mod repo_skills_tier_test;
 pub mod retained_documents_test;
 pub mod retention_config_test;
 pub mod retry_notice_drain_test;
