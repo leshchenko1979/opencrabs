@@ -746,3 +746,71 @@ fn a_stale_snapshot_keeps_the_frozen_segments_a_delta_extends() {
         "the user row inside the destroyed region must be carried: {rendered:?}"
     );
 }
+
+#[test]
+fn a_stale_snapshot_shields_the_error_pair_from_the_budget() {
+    // The carried rows go back through the same budgeted path the arrival
+    // delta uses, so an over-budget window sheds them — but shedding the row
+    // that carries the call leaves the kept result an orphan every provider
+    // rejects, and shedding the result loses the very row #1313 exists to
+    // keep. Shedding walks the delta front to back, so the anchor is the FIRST
+    // row it would reach. A complete error pair is therefore shielded whole.
+    let mut context = AgentContext::new(uuid::Uuid::nil(), 50_000);
+    context.add_message(tool_use("tu_err"));
+    context.add_message(Message {
+        role: Role::User,
+        content: vec![ContentBlock::ToolResult {
+            tool_use_id: "tu_err".into(),
+            content: "command not found: gh".into(),
+            is_error: Some(true),
+        }],
+        kind: None,
+    });
+    // A protected row big enough on its own to overrun the ~1 000-token
+    // verbatim tail of a 50k window, so the shed loop actually runs.
+    let long_question = "why did the last deploy fail ".repeat(200);
+    context.add_message(Message::user(long_question.as_str()));
+    let window_len = context.messages.len();
+
+    AgentService::apply_compaction_summary_after(
+        &mut context,
+        CompactionScope::FullWindow,
+        "SUMMARY BODY",
+        window_len + 1,
+    );
+
+    let rendered: Vec<String> = context.messages.iter().map(text_of).collect();
+    let call_at = context
+        .messages
+        .iter()
+        .position(|m| {
+            m.content
+                .iter()
+                .any(|b| matches!(b, ContentBlock::ToolUse { id, .. } if id == "tu_err"))
+        })
+        .expect("the anchor call was shed — the kept result is now an orphan");
+    let result_at = context
+        .messages
+        .iter()
+        .position(|m| {
+            m.content.iter().any(|b| {
+                matches!(
+                    b,
+                    ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == "tu_err"
+                )
+            })
+        })
+        .expect("the error result was shed — the row #1313 exists to keep is gone");
+    assert!(
+        call_at < result_at,
+        "the call must precede its result: {rendered:?}"
+    );
+    assert!(
+        context.messages[result_at].content.iter().any(|b| matches!(
+            b,
+            ContentBlock::ToolResult { content, .. }
+                if content.contains("command not found: gh")
+        )),
+        "the error text must survive verbatim, not as a spill stub: {rendered:?}"
+    );
+}

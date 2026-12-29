@@ -825,22 +825,63 @@ fn shed_compaction_delta_message(session_id: Uuid, msg: Message) -> Message {
 
 /// Fit arrivals that landed during a background summariser call into the tail
 /// budget without dropping them (#1017).
+///
+/// `keep_leading_orphans` is for a set that was HANDED OVER rather than
+/// arrived: the rows a compaction may never lose, lifted out of the window the
+/// apply is about to destroy (#1313). Those rows must reach the window even
+/// when the call that answers for them is not in the set, because dropping them
+/// is the very data loss the lift exists to prevent — so the drain is skipped
+/// for that caller.
 fn fit_compaction_arrival_delta(
     context: &AgentContext,
     mut delta: Vec<Message>,
     tail_budget: usize,
+    keep_leading_orphans: bool,
 ) -> Vec<Message> {
     let orphans = delta
         .iter()
         .position(|m| !AgentContext::is_orphaned_tool_result_msg(m))
         .unwrap_or(delta.len());
-    if orphans > 0 {
+    if orphans > 0 && !keep_leading_orphans {
         tracing::debug!("Compaction delta: dropping {orphans} orphaned tool results");
         delta.drain(..orphans);
     }
     if delta.is_empty() {
         return delta;
     }
+    // Stubbing the row that answers for a kept tool result would leave that
+    // result unanchored — the same rejection the drain above guards against,
+    // reached through the budget instead (#1313). Only a COMPLETE pair is
+    // shielded: a result whose call is absent stays stubbable, because a spill
+    // notice is what repairs a lone result for the arrival path.
+    let mut calls: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut errors: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for row in &delta {
+        for block in &row.content {
+            match block {
+                ContentBlock::ToolUse { id, .. } => {
+                    calls.insert(id.clone());
+                }
+                ContentBlock::ToolResult {
+                    tool_use_id,
+                    is_error: Some(true),
+                    ..
+                } => {
+                    errors.insert(tool_use_id.clone());
+                }
+                _ => {}
+            }
+        }
+    }
+    let anchored_errors: std::collections::HashSet<String> =
+        errors.intersection(&calls).cloned().collect();
+    let shields_an_error_pair = |m: &Message| {
+        m.content.iter().any(|b| match b {
+            ContentBlock::ToolUse { id, .. } => anchored_errors.contains(id),
+            ContentBlock::ToolResult { tool_use_id, .. } => anchored_errors.contains(tool_use_id),
+            _ => false,
+        })
+    };
     let mut shed_count = 0usize;
     loop {
         let total: usize = delta
@@ -852,7 +893,7 @@ fn fit_compaction_arrival_delta(
         }
         let Some(idx) = delta
             .iter()
-            .position(|m| !delta_message_must_keep_verbatim(m))
+            .position(|m| !delta_message_must_keep_verbatim(m) && !shields_an_error_pair(m))
         else {
             tracing::warn!(
                 "Compaction delta: user/error arrivals alone are {total} tokens against a \
@@ -3818,12 +3859,15 @@ impl AgentService {
             let destroying: Vec<Message> = context.messages.split_off(region_start);
             // A row that must survive may not be carried alone. A tool result
             // whose call is gone is rejected by every provider, so
-            // `fit_compaction_arrival_delta` drains leading orphans before it
-            // touches the budget — and that is where the first cut of this fix
-            // lost the very error result it was written to keep (gate
-            // 52512450631). An error result therefore brings the assistant row
-            // that carried its `ToolUse`, and the pair lands in the delta in
-            // call-then-result order.
+            // `fit_compaction_arrival_delta` normally drains leading orphans
+            // before it touches the budget. Measured on gate 52512450631 and
+            // again on 52521932285: an error result is protected only because
+            // it is an error, while the assistant row carrying its `ToolUse`
+            // is an ordinary row the filter drops — so the carried set reached
+            // the drain as a result with no call and was drained. Two things
+            // keep the pair: this filter selects the error result on its own
+            // `is_error` flag, and the answering call alongside it, and the
+            // handed-over set is fitted with `keep_leading_orphans: true`.
             let mut error_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
             for msg in &destroying {
                 for block in &msg.content {
@@ -3841,6 +3885,15 @@ impl AgentService {
                 .into_iter()
                 .filter(|m| {
                     delta_message_must_keep_verbatim(m)
+                        || m.content.iter().any(|b| {
+                            matches!(
+                                b,
+                                ContentBlock::ToolResult {
+                                    is_error: Some(true),
+                                    ..
+                                }
+                            )
+                        })
                         || m.content.iter().any(|b| match b {
                             ContentBlock::ToolUse { id, .. } => error_ids.contains(id),
                             _ => false,
@@ -3856,7 +3909,7 @@ impl AgentService {
             };
 
             let tail_budget = context.verbatim_tail_tokens();
-            let carried = fit_compaction_arrival_delta(context, protected, tail_budget);
+            let carried = fit_compaction_arrival_delta(context, protected, tail_budget, true);
             let kept = carried.len();
             let shed = protected_count.saturating_sub(kept);
             for msg in carried {
@@ -3894,7 +3947,7 @@ impl AgentService {
         // the window the summary had just cleared, with no token accounting
         // anywhere in this function.
         let tail_budget = context.verbatim_tail_tokens();
-        delta = fit_compaction_arrival_delta(context, delta, tail_budget);
+        delta = fit_compaction_arrival_delta(context, delta, tail_budget, false);
 
         let kept = delta.len();
         for msg in delta {
