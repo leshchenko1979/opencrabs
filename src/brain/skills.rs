@@ -129,9 +129,12 @@ pub struct Skill {
     /// usual flow — the gate lives on the slash, not the skill's topic.
     pub review_gate: bool,
     pub source: SkillSource,
-    /// Auxiliary markdown files located directly in the skill directory
-    /// (e.g. `editor.md`, `fleet-directives.md`, `triage.md`), excluding
-    /// `SKILL.md`, `README.md`, `CHANGELOG.md`, dotfiles, and subdirectories.
+    /// Auxiliary markdown documents of the skill: the `.md` files directly in
+    /// the skill directory (e.g. `editor.md`, `fleet-directives.md`, `triage.md`)
+    /// plus ONE level into `scripts/`, `references/`, `reference/` and `assets/`
+    /// (#1314), excluding `SKILL.md`, `README.md`, `CHANGELOG.md`, dotfiles and
+    /// every other subdirectory. A subdirectory document's [`AuxiliaryFile::name`]
+    /// is its slash-joined relative path (`references/foo.md`).
     pub auxiliary_files: Vec<AuxiliaryFile>,
 }
 
@@ -429,63 +432,142 @@ pub(crate) fn split_frontmatter(raw: &str) -> Option<(&str, &str)> {
 /// - Must have `.md` extension.
 /// - Excludes `SKILL.md`, `README.md`, `CHANGELOG.md` (case-sensitive exact match).
 /// - Excludes hidden/dotfiles (starting with `.`).
+///
+/// #1314: this predicate is applied to the FILE NAME at every depth the walk
+/// reaches — the walk recurses, the membership rule does NOT change. See
+/// [`aux_walk`] for why a `.py` under `scripts/` is still not an aux file.
 fn is_aux_file_name(file_name: &str) -> bool {
     !file_name.starts_with('.')
         && file_name.ends_with(".md")
         && !matches!(file_name, "SKILL.md" | "README.md" | "CHANGELOG.md")
 }
 
-/// Discover auxiliary `.md` files directly in a skill directory.
+/// The standard skill subdirectory names — the ONLY subdirectories the
+/// auxiliary walk descends into, and only ONE level deep (#1314).
+///
+/// The three names the Agent Skills standard's layout diagram uses (`scripts`,
+/// `references`, `assets`) plus `reference` (singular), accepted as a synonym:
+/// real skills on disk carry it — the `impeccable` skill holds 49 `.md`
+/// documents under `reference/` — and an extra match arm avoids renaming a
+/// skill to a spelling Anthropic itself does not keep.
+///
+/// Defined ONCE, here: the failure #1236 fixed was a second hand-maintained
+/// list drifting from the first. [`aux_walk`] is the single walker that
+/// [`discover_aux_files`] and [`skill_body_mtime`] both call.
+const STANDARD_AUX_SUBDIRS: &[&str] = &["scripts", "references", "reference", "assets"];
+
+/// Is `name` one of the standard skill subdirectories ([`STANDARD_AUX_SUBDIRS`])?
+fn is_standard_aux_subdir(name: &str) -> bool {
+    STANDARD_AUX_SUBDIRS.contains(&name)
+}
+
+/// Every auxiliary document under `dir`, as `(relative name, path)` — the ONE
+/// walk, shared by [`discover_aux_files`] (which loads the bodies) and
+/// [`skill_body_mtime`] (which watches the mtimes), so the loaded set and the
+/// watched set are the same set by construction. #1236 did this for the
+/// membership predicate; this does it for the directory walk.
 ///
 /// Rules:
-/// - Only inspects top-level directory entries (does not recurse into subdirectories).
-/// - Membership is `is_aux_file_name` — the same predicate `skill_body_mtime`
-///   watches, so the loaded set and the watched set agree by construction.
-/// - Sorted by file name.
-/// - Unreadable files log a warning and are skipped.
-pub fn discover_aux_files(dir: &Path) -> Vec<AuxiliaryFile> {
+/// - The `.md` files directly in `dir`, plus the `.md` files directly inside
+///   ONE level of a standard subdirectory ([`STANDARD_AUX_SUBDIRS`]).
+/// - Exactly ONE level: nothing inside a subdirectory of a subdirectory is
+///   reached (`references/deep/nested.md` is out). A full walk would descend
+///   into `.git/` or a `tools/` tree — `ai-antispam` carries both — and pull
+///   objects and histories into the skill body.
+/// - Membership is [`is_aux_file_name`], applied unchanged to the FILE NAME.
+///   The walk recurses, the predicate does not. So `references/` and
+///   `reference/` become readable (84 `.md` documents in the shipped corpus)
+///   while `scripts/` and `assets/` are walked but contribute nothing today:
+///   no `.md` lives there. A `.py`/`.js` is NOT an aux file by design — an aux
+///   body is injected into the system prompt as markdown prose, so a script
+///   would arrive as text, not as something runnable.
+/// - Any other subdirectory (`reviews/`, `tools/`, `.git/`) is never entered.
+/// - The name is the slash-joined RELATIVE path — `editor.md` at the top level,
+///   `references/foo.md` one level down — because two subdirectories can hold
+///   files of the same name and every consumer (seen-aux, the renderer's
+///   lookup, the injection inventory) keys on this name.
+/// - Sorted by that name, so the result is a pure function of the directory.
+fn aux_walk(dir: &Path) -> Vec<(String, PathBuf)> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
 
-    let mut aux_files = Vec::new();
+    let mut found: Vec<(String, PathBuf)> = Vec::new();
 
     for entry in entries.flatten() {
         let path = entry.path();
-        // Top-level files only: skip directories entirely (e.g. reviews/, tools/).
-        if !path.is_file() {
-            continue;
-        }
-
-        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
 
-        // Shared membership rule — the SAME predicate `skill_body_mtime`
-        // watches (#1236): dotfiles, non-`.md`, and the three excluded
-        // names are all skipped by one definition.
-        if !is_aux_file_name(file_name) {
+        if path.is_file() {
+            // Shared membership rule — the SAME predicate `skill_body_mtime`
+            // watches (#1236): dotfiles, non-`.md`, and the three excluded
+            // names are all skipped by one definition.
+            if is_aux_file_name(name) {
+                found.push((name.to_string(), path));
+            }
             continue;
         }
 
+        // A directory: descend exactly one level, and only into a standard name.
+        if !is_standard_aux_subdir(name) {
+            continue;
+        }
+        let Ok(sub_entries) = std::fs::read_dir(&path) else {
+            continue;
+        };
+        for sub_entry in sub_entries.flatten() {
+            let sub_path = sub_entry.path();
+            // Files only — no second descent, ever.
+            if !sub_path.is_file() {
+                continue;
+            }
+            let Some(sub_name) = sub_path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if is_aux_file_name(sub_name) {
+                found.push((format!("{name}/{sub_name}"), sub_path));
+            }
+        }
+    }
+
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    found
+}
+
+/// Discover the auxiliary `.md` files of a skill directory — the exact set
+/// [`aux_walk`] yields, with their bodies loaded.
+///
+/// Rules:
+/// - Top-level files plus ONE level into `scripts/`, `references/`,
+///   `reference/` and `assets/`; no deeper, and no other subdirectory (#1314).
+/// - Membership is `is_aux_file_name` — the same predicate `skill_body_mtime`
+///   watches, so the loaded set and the watched set agree by construction.
+/// - `name` is the slash-joined relative path (`editor.md`, `references/foo.md`).
+/// - Sorted by name.
+/// - Unreadable files log a warning and are skipped.
+pub fn discover_aux_files(dir: &Path) -> Vec<AuxiliaryFile> {
+    let mut aux_files = Vec::new();
+
+    for (name, path) in aux_walk(dir) {
         match std::fs::read_to_string(&path) {
             Ok(body) => {
                 aux_files.push(AuxiliaryFile {
-                    name: file_name.to_string(),
+                    name,
                     body: body.trim().to_string(),
                 });
             }
             Err(e) => {
                 tracing::warn!(
                     "skills: failed to read auxiliary file '{}' at {}: {e}",
-                    file_name,
+                    name,
                     path.display()
                 );
             }
         }
     }
 
-    aux_files.sort_by(|a, b| a.name.cmp(&b.name));
     aux_files
 }
 
@@ -672,37 +754,29 @@ pub fn resolve_skill_path(slug: &str) -> Option<PathBuf> {
 }
 
 /// Newest `mtime` (unix epoch seconds) across a skill's WHOLE on-disk body
-/// (#1236): `SKILL.md` plus every top-level document [`discover_aux_files`]
-/// would load, as decided by the shared `is_aux_file_name` predicate.
+/// (#1236): `SKILL.md` plus every document [`discover_aux_files`] would load —
+/// the top-level `.md` files and the one-level walk into the standard
+/// subdirectories ([`STANDARD_AUX_SUBDIRS`]), as decided by the shared
+/// [`is_aux_file_name`] predicate.
 ///
 /// Watching only `SKILL.md` made `editor.md`, `fleet-directives.md`, every
 /// `reference-*.md` and the rest invisible to the turn-start drift hint — 20 of
 /// the 21 top-level `.md` files in the `opencrabs-dev` skill produced no notice.
-/// The two legs agree on membership by construction: one predicate, two callers.
+/// The two legs agree by construction: one predicate, one walker ([`aux_walk`]),
+/// two callers. #1314 recursed the walk into `scripts/`, `references/`,
+/// `reference/` and `assets/`; both legs moved together, or the drift hint
+/// would have gone blind to exactly the files the aux API now serves.
 ///
-/// Subdirectories, `README.md`, `CHANGELOG.md` and dotfiles are excluded, so a
-/// write to any of them does not move the watched value. Returns `None` for
-/// built-in or missing skills.
+/// Every other subdirectory (`reviews/`, `tools/`, `.git/`), plus anything
+/// below the one-level bound, `README.md`, `CHANGELOG.md` and dotfiles are
+/// excluded, so a write to any of them does not move the watched value.
+/// Returns `None` for built-in or missing skills.
 pub fn skill_body_mtime(slug: &str) -> Option<u64> {
     let dir = resolve_skill_dir(slug)?;
 
     let mut newest: Option<u64> = file_mtime_secs(&dir.join("SKILL.md"));
 
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return newest;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        // Top-level files only — mirrors `discover_aux_files`.
-        if !path.is_file() {
-            continue;
-        }
-        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if !is_aux_file_name(file_name) {
-            continue;
-        }
+    for (_name, path) in aux_walk(&dir) {
         // `Option<u64>` orders `None` below every `Some`, so this keeps the
         // newest readable timestamp and leaves the value untouched on error.
         newest = newest.max(file_mtime_secs(&path));
@@ -1498,10 +1572,18 @@ mod tests {
         std::fs::write(dir.join(".hidden.md"), "hidden").unwrap();
         std::fs::write(dir.join("oc-deploy"), "binary/tool script").unwrap();
 
-        // 3. Subdirectories (should not recurse)
+        // 3. A NON-standard subdirectory — not recursed into (#1314 walks only
+        // `scripts/`, `references/`, `reference/` and `assets/`).
         let sub = dir.join("reviews");
         std::fs::create_dir(&sub).unwrap();
         std::fs::write(sub.join("reviewer-a.md"), "reviewer a").unwrap();
+
+        // 3b. A `.git` tree is not a standard skill subdirectory (#1314): its
+        // config and any markdown inside it must stay out of the aux set.
+        let git = dir.join(".git");
+        std::fs::create_dir(&git).unwrap();
+        std::fs::write(git.join("config"), "[core]").unwrap();
+        std::fs::write(git.join("notes.md"), "git notes").unwrap();
 
         let aux = discover_aux_files(dir);
         let names: Vec<String> = aux.into_iter().map(|a| a.name).collect();
@@ -1513,6 +1595,125 @@ mod tests {
                 "triage.md".to_string(),
             ]
         );
+        assert!(
+            !names.iter().any(|n| n.contains(".git")),
+            "a `.git` tree must contribute nothing to the aux set: {names:?}"
+        );
+    }
+
+    /// #1314: the walk reaches ONE level into `references/`, `reference/`,
+    /// `scripts/` and `assets/`, and the emitted `name` is the slash-joined
+    /// RELATIVE path. `resources/` is a real name skills use; kept out.
+    #[test]
+    fn discover_aux_files_walks_one_level_into_standard_subdirs() {
+        let temp = tempfile::tempdir().expect("tempdir failed");
+        let dir = temp.path();
+
+        // Top-level: the regression guard — its name stays BARE.
+        std::fs::write(dir.join("editor.md"), "editor procedure").unwrap();
+
+        // The two reference spellings (plural canonical, singular the D4
+        // synonym `impeccable` uses) both become readable.
+        let plural = dir.join("references");
+        std::fs::create_dir(&plural).unwrap();
+        std::fs::write(plural.join("foo.md"), "plural reference body").unwrap();
+
+        let singular = dir.join("reference");
+        std::fs::create_dir(&singular).unwrap();
+        std::fs::write(singular.join("bar.md"), "singular reference body").unwrap();
+
+        // `scripts/` and `assets/` are walked but hold no `.md`: a `.py`/`.js`
+        // is NOT an aux file — an aux body is injected into the system prompt
+        // as markdown, so a script would arrive as prose.
+        let scripts = dir.join("scripts");
+        std::fs::create_dir(&scripts).unwrap();
+        std::fs::write(scripts.join("z.py"), "print('hi')").unwrap();
+        let assets = dir.join("assets");
+        std::fs::create_dir(&assets).unwrap();
+        std::fs::write(assets.join("style.css"), "body {}").unwrap();
+
+        let aux = discover_aux_files(dir);
+        let names: Vec<String> = aux.iter().map(|a| a.name.clone()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "editor.md".to_string(),
+                "reference/bar.md".to_string(),
+                "references/foo.md".to_string(),
+            ],
+            "the one-level walk must emit the relative path, and must NOT turn \
+             .py / .css into aux files"
+        );
+
+        // The positive statement of D10: `scripts/z.py` is walked PAST, not
+        // harvested. `is_aux_file_name` stays `.md`-only — an aux body is
+        // injected into the system prompt as markdown prose, so Python source
+        // would arrive as text, not as something runnable.
+        assert!(
+            !names
+                .iter()
+                .any(|n| n.contains("z.py") || n.contains("scripts")),
+            "scripts/z.py must contribute NO aux entry: {names:?}"
+        );
+
+        for a in &aux {
+            match a.name.as_str() {
+                "editor.md" => assert_eq!(a.body, "editor procedure"),
+                "reference/bar.md" => assert_eq!(a.body, "singular reference body"),
+                "references/foo.md" => assert_eq!(a.body, "plural reference body"),
+                other => panic!("unexpected aux file {other}"),
+            }
+        }
+    }
+
+    /// #1314: the walk is bounded at ONE level and gated on the standard
+    /// subdirectory names. Depth 2 inside a standard subdir is out, and so is
+    /// any non-standard subdir at depth 1.
+    #[test]
+    fn discover_aux_files_does_not_walk_below_one_level_or_off_name() {
+        let temp = tempfile::tempdir().expect("tempdir failed");
+        let dir = temp.path();
+
+        // Depth 2 inside a standard subdirectory: out.
+        let deep = dir.join("references").join("deep");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("nested.md"), "too deep").unwrap();
+        // Depth 1 inside a standard subdirectory: in (the positive control that
+        // makes the depth assertion mean something).
+        std::fs::write(dir.join("references").join("shallow.md"), "shallow").unwrap();
+
+        // Non-standard names at depth 1: out.
+        let reviews = dir.join("reviews");
+        std::fs::create_dir(&reviews).unwrap();
+        std::fs::write(reviews.join("reviewer-a.md"), "reviewer a").unwrap();
+        let tools = dir.join("tools");
+        std::fs::create_dir(&tools).unwrap();
+        std::fs::write(tools.join("tool.md"), "tool doc").unwrap();
+        let resources = dir.join("resources");
+        std::fs::create_dir(&resources).unwrap();
+        std::fs::write(resources.join("res.md"), "resource").unwrap();
+
+        // `.git`: never entered.
+        let git = dir.join(".git");
+        std::fs::create_dir(&git).unwrap();
+        std::fs::write(git.join("config"), "[core]").unwrap();
+        std::fs::write(git.join("notes.md"), "git notes").unwrap();
+
+        let names: Vec<String> = discover_aux_files(dir)
+            .into_iter()
+            .map(|a| a.name)
+            .collect();
+        assert_eq!(
+            names,
+            vec!["references/shallow.md".to_string()],
+            "only the one-level, standard-name file may be discovered"
+        );
+        for forbidden in ["nested", "reviewer-a", "tool.md", "res.md", ".git"] {
+            assert!(
+                !names.iter().any(|n| n.contains(forbidden)),
+                "{forbidden} must not be discovered: {names:?}"
+            );
+        }
     }
 
     #[test]
@@ -1635,6 +1836,57 @@ mod tests {
                 baseline,
                 "excluded entries (subdir, README.md, CHANGELOG.md, dotfile, non-md) \
                  must not move the watched mtime"
+            );
+        });
+    }
+
+    /// #1314: the mtime leg walks the SAME one-level standard subdirectories as
+    /// `discover_aux_files` — one predicate, ONE walker, two callers — so the
+    /// drift hint (#1236) sees a `references/x.md` rewrite instead of going
+    /// blind to the documents the aux API now serves. Explicit `mtime`s, never
+    /// wall-clock spacing: whole-second granularity would make same-second
+    /// writes compare equal and pass for the wrong reason.
+    #[test]
+    fn skill_body_mtime_follows_a_standard_subdir_document() {
+        let temp = tempfile::tempdir().expect("tempdir failed");
+        let home = temp.path().to_path_buf();
+
+        crate::config::profile::with_home_override(home.clone(), || {
+            let dir = home.join("skills").join("aux-watch-subdir");
+            std::fs::create_dir_all(&dir).unwrap();
+            let skill = dir.join("SKILL.md");
+            std::fs::write(
+                &skill,
+                "---\nname: aux-watch-subdir\ndescription: probe\n---\nbody",
+            )
+            .unwrap();
+            set_mtime(&skill, 1_600_000_000);
+
+            // The watched set: a depth-1 document in a standard subdirectory.
+            let references = dir.join("references");
+            std::fs::create_dir(&references).unwrap();
+            let doc = references.join("x.md");
+            std::fs::write(&doc, "reference body").unwrap();
+            set_mtime(&doc, 1_700_000_000);
+
+            // Discriminators, both NEWER than the watched document: a depth-2
+            // file and a non-standard subdirectory. Neither may move the value.
+            let deep = references.join("deep");
+            std::fs::create_dir(&deep).unwrap();
+            let nested = deep.join("nested.md");
+            std::fs::write(&nested, "too deep").unwrap();
+            set_mtime(&nested, 1_800_000_000);
+            let reviews = dir.join("reviews");
+            std::fs::create_dir(&reviews).unwrap();
+            let review = reviews.join("reviewer-a.md");
+            std::fs::write(&review, "reviewer a").unwrap();
+            set_mtime(&review, 1_800_000_000);
+
+            assert_eq!(
+                skill_body_mtime("aux-watch-subdir"),
+                Some(1_700_000_000),
+                "a references/x.md mtime must move the watched value, while a \
+                 depth-2 file and a non-standard subdir must not"
             );
         });
     }

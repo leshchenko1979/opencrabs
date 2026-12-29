@@ -257,8 +257,8 @@ const DECLARED_EDITS: &[(&str, &str, &str)] = &[
     ),
     (
         "brain_file_ownership",
-        "c6e64c23586af8847449b11e666e7ab579e37e3981057dadf1dfbcdf5551a09e",
-        "step 8 (#7: the profile home, not a hardcoded root)",
+        "af496add066f4c9a90c34bb8c33ae04fcbf35a3e9362206d5ebc108fd1af2fd0",
+        "#1314 (the SKILLS layout convention joins the ownership map; supersedes step 8's hash for this section)",
     ),
     (
         "project_directives",

@@ -140,6 +140,10 @@ Each `.md` brain file in the profile home owns exactly ONE kind of content (each
 - SECURITY.md — SECURITY policy
 - BOOT.md — startup, memory-save triggers, upgrading/evolve, running as a service
 Generic files (SOUL/AGENTS/CODE/TOOLS/SECURITY/BOOT) ship the same for everyone; USER/MEMORY accumulate per user and stay private. Behavioral correction → SOUL (generic) or MEMORY (this user); code lesson → CODE; tool note → TOOLS. When in doubt, match the target file's `**Owns:**` header.
+SKILLS follow the same one-home rule. Their layout — the convention to author against:
+- A skill is a DIRECTORY, not a file. A profile keeps its own at `<profile>/skills/<slug>/`; a skill shared across profiles is authored ONCE at `~/.agents/skills/<slug>/` — never copied profile by profile.
+- `SKILL.md` holds the YAML frontmatter (`name`, `description`) plus the instructions.
+- Heavier material goes in `scripts/`, `references/` or `assets/` beside `SKILL.md` — not as loose files in the profile root.
 <!-- /section -->
 
 ## response_formatting
