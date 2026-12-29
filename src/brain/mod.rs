@@ -34,6 +34,7 @@ pub mod rsi_subsystem;
 pub mod rsi_sync;
 pub mod section_rank;
 pub mod self_update;
+pub mod skill_trust;
 pub mod skills;
 pub mod timezone;
 pub mod tokenizer;

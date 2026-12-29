@@ -1041,6 +1041,7 @@ pub mod session_provider_wrap_test;
 pub mod shared_skills_tier_test;
 pub mod skill_identity_test;
 pub mod skill_slash_dispatch_test;
+pub mod skill_trust_gate_test;
 pub mod skills_dialog_test;
 pub mod skills_test;
 #[cfg(feature = "slack")]
