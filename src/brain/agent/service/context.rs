@@ -757,6 +757,9 @@ fn delta_message_must_keep_verbatim(msg: &Message) -> bool {
 }
 
 /// Spill directory for compaction arrivals that exceed the verbatim tail (#1017).
+const COMPACTION_DELTA_SPILL_DIR: &str = "/tmp/opencrabs/compaction_delta";
+
+fn message_spill_body(msg: &Message) -> String {
     msg.content
         .iter()
         .map(|b| match b {
