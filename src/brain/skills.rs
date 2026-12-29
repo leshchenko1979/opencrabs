@@ -990,7 +990,7 @@ impl Skill {
 ///
 /// A qualified slug is matched against [`Skill::qualified_name`] exactly, so
 /// `miidas-template/docx` selects that repository's `docx` and nothing else.
-pub fn find_in(skills: &[Skill], slug: &str) -> Option<&Skill> {
+pub fn find_in<'a>(skills: &'a [Skill], slug: &str) -> Option<&'a Skill> {
     let slug = normalize_skill_slug(slug);
     if let Some(qualified) = skills
         .iter()
