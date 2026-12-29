@@ -257,8 +257,8 @@ const DECLARED_EDITS: &[(&str, &str, &str)] = &[
     ),
     (
         "brain_file_ownership",
-        "af496add066f4c9a90c34bb8c33ae04fcbf35a3e9362206d5ebc108fd1af2fd0",
-        "#1314 (the SKILLS layout convention joins the ownership map; supersedes step 8's hash for this section)",
+        "cfc309d15420e99da134d1aade34a79b371be46d436a3f2788b2550f29092ee8",
+        "#1314 (the SKILLS layout convention joins the ownership map; step 14 adds the tier order, the forward-only ruling naming the 12 non-conforming skills, and the exempt opencrabs-dev tree)",
     ),
     (
         "project_directives",

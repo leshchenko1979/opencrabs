@@ -117,7 +117,7 @@ const POST_FIX_SECTION_SHA256: &[(&str, &str)] = &[
     ),
     (
         "brain_file_ownership",
-        "af496add066f4c9a90c34bb8c33ae04fcbf35a3e9362206d5ebc108fd1af2fd0",
+        "cfc309d15420e99da134d1aade34a79b371be46d436a3f2788b2550f29092ee8",
     ),
     // step 10 (#1: checklist track also waits for Approve; #6: signal not keyword; #8: questions scoped): declared in `DECLARED_EDITS` (preamble_parse_test.rs) and
     // pinned here so the pre-shrink sweep excludes them while they stay guarded.
