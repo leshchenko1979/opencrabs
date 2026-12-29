@@ -3765,21 +3765,67 @@ impl AgentService {
         truncated: bool,
     ) -> String {
         // The index addresses the message vector this turn is appending to.
-        // A vector shorter than the snapshot cannot be that one: the context
-        // is rebuilt from the database at the start of every turn, so this
-        // means the pending entry outlived its turn. There is no delta to
-        // keep, only a summary to apply.
+        //
+        // A vector shorter than the snapshot is NOT proof that the pending
+        // entry outlived its turn (#1313). `snapshot_len` counts the LIVE
+        // vector at spawn; the apply runs against the turn's window, rebuilt
+        // from the database at the start of every turn by `from_db_messages`,
+        // which drops rows carrying neither content nor thinking, with
+        // `clean_rows_for_llm` applied on the reload path. A live 132-message
+        // vector and a rehydrated 132- or 15-message window are the SAME
+        // conversation read at two fidelities, so the two lengths can never be
+        // expected to agree — measured 2026-12-29 in this profile's log, the
+        // guard fired eight times with windows of 41, 56, 105 and 132 rows
+        // against snapshots of 118, 67, 115 and 142.
+        //
+        // The old reading of that mismatch — "there is no delta to keep, only a
+        // summary to apply" — threw away whatever the window held and left the
+        // summary alone. When the window held the user message this turn had
+        // just loaded, the model answered a summary it had never been asked to
+        // continue from: the live incident in #1313, where the operator's
+        // message never reached the provider.
+        //
+        // The summary does describe the window's older content — it was
+        // computed from a vector that contained it — so re-appending the whole
+        // window would duplicate what the document already says. What must
+        // survive are the rows a compaction is never allowed to lose: user text
+        // and error results (`delta_message_must_keep_verbatim`). Those are
+        // lifted out before the swap and re-appended through the same budgeted
+        // path the arrival delta uses, so a window full of oversized tool
+        // output cannot crowd them out.
         if snapshot_len > context.messages.len() {
-            tracing::warn!(
-                "Compaction snapshot ({snapshot_len} messages) outlived its context ({}) — \
-                 applying the summary without a delta",
-                context.messages.len(),
-            );
-            return if truncated {
+            let window_len = context.messages.len();
+            let protected: Vec<Message> = std::mem::take(&mut context.messages)
+                .into_iter()
+                .filter(delta_message_must_keep_verbatim)
+                .collect();
+            let protected_count = protected.len();
+
+            let applied_marker = if truncated {
                 Self::apply_truncated_summary_notice(context, scope)
             } else {
                 Self::apply_scoped_compaction_summary(context, scope, summary)
             };
+
+            let tail_budget = context.verbatim_tail_tokens();
+            let carried = fit_compaction_arrival_delta(context, protected, tail_budget);
+            let kept = carried.len();
+            let shed = protected_count.saturating_sub(kept);
+            for msg in carried {
+                context.add_message(msg);
+            }
+            // #1313 point 4: this was a WARN that read as benign. It is the
+            // normal shape of a mid-turn spawn, and the two counts are what
+            // tells a reader whether the window was actually preserved.
+            tracing::info!(
+                snapshot_len,
+                window_len,
+                carried = kept,
+                shed,
+                "Compaction: snapshot exceeded the rehydrated window — summary applied, \
+                 protected rows carried"
+            );
+            return applied_marker;
         }
 
         let mut delta = context.messages.split_off(snapshot_len);

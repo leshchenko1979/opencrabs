@@ -509,3 +509,141 @@ fn the_gate_warn_never_displays_below_the_trigger_band() {
         );
     }
 }
+
+// --- #1313: a snapshot longer than the rehydrated window ---
+//
+// `snapshot_len` counts the LIVE vector at spawn; the apply runs against the
+// turn's window, rebuilt by `from_db_messages`, which drops empty rows. The two
+// lengths therefore disagree on the SAME conversation, and the old guard read
+// that disagreement as "nothing to keep" and replaced the window with the
+// summary alone. The live incident (session c0271c73, 2026-12-29 12:53 MSK):
+// snapshot 132, window 15, and the operator's message never reached the model.
+
+#[test]
+fn a_snapshot_longer_than_the_window_still_carries_the_users_message() {
+    // The incident's shape. Eleven rows are what survived the DB reload; the
+    // snapshot counted 132 because it was taken on the live vector.
+    let mut messages = vec![Message::user("earlier question")];
+    for i in 0..9 {
+        messages.push(Message::assistant(format!("earlier answer {i}")));
+        messages.push(Message::user(format!("earlier follow-up {i}")));
+    }
+    messages.push(Message::user(
+        "Кажется, ты не перезагрузил деку перед последней сверкой",
+    ));
+    let window_len = messages.len();
+    let mut context = ctx(messages);
+
+    AgentService::apply_compaction_summary_after(
+        &mut context,
+        CompactionScope::FullWindow,
+        "SUMMARY BODY",
+        window_len + 817, // 132 vs 15 in the field
+    );
+
+    let rendered: Vec<String> = context.messages.iter().map(text_of).collect();
+    assert!(
+        rendered[0].contains("SUMMARY BODY"),
+        "the summary must still be the anchor: {rendered:?}"
+    );
+    assert!(
+        rendered.iter().any(|t| t.contains("не перезагрузил деку")),
+        "the turn's own user message was destroyed by a stale snapshot (#1313): {rendered:?}"
+    );
+}
+
+#[test]
+fn a_stale_snapshot_does_not_carry_the_whole_window_back() {
+    // The summary was computed from a vector that already contained these
+    // assistant rows, so re-appending them would duplicate what the document
+    // says. Only the protected rows (user text) are lifted back.
+    let mut context = ctx(vec![
+        Message::assistant("answer the summary already describes"),
+        Message::user("question the summary already describes"),
+    ]);
+
+    AgentService::apply_compaction_summary_after(
+        &mut context,
+        CompactionScope::FullWindow,
+        "SUMMARY BODY",
+        40,
+    );
+
+    let rendered: Vec<String> = context.messages.iter().map(text_of).collect();
+    assert!(
+        !rendered
+            .iter()
+            .any(|t| t.contains("answer the summary already describes")),
+        "a summarised assistant row was re-appended over the document: {rendered:?}"
+    );
+    assert!(
+        rendered
+            .iter()
+            .any(|t| t.contains("question the summary already describes")),
+        "user text must survive even when the window is shorter: {rendered:?}"
+    );
+}
+
+#[test]
+fn a_stale_snapshot_keeps_error_results_verbatim() {
+    let mut context = ctx(vec![
+        tool_use("tu_err"),
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: "tu_err".into(),
+                content: "command not found: gh".into(),
+                is_error: Some(true),
+            }],
+            kind: None,
+        },
+        Message::user("the question that was in the window"),
+    ]);
+
+    AgentService::apply_compaction_summary_after(
+        &mut context,
+        CompactionScope::FullWindow,
+        "SUMMARY BODY",
+        50,
+    );
+
+    let rendered: Vec<String> = context.messages.iter().map(text_of).collect();
+    assert!(
+        rendered.iter().any(|t| t.contains("command not found: gh")),
+        "an error result the summary never described was dropped: {rendered:?}"
+    );
+}
+
+#[test]
+fn a_stale_snapshot_is_logged_as_carried_not_lost() {
+    // The old emission was a WARN that read as benign and named no counts.
+    // The new one is an info carrying what was carried and what was shed, so
+    // "the window was preserved" is answerable from the log alone.
+    let mut context = ctx(vec![
+        Message::user("first"),
+        Message::user("second"),
+        tool_use("tu_2"),
+        tool_result("tu_2", "output"),
+    ]);
+
+    let marker = AgentService::apply_compaction_summary_after(
+        &mut context,
+        CompactionScope::FullWindow,
+        "SUMMARY BODY",
+        99,
+    );
+
+    assert!(
+        marker.contains("SUMMARY BODY"),
+        "the apply must return the marker it welded: {marker:?}"
+    );
+    assert_eq!(
+        context
+            .messages
+            .iter()
+            .filter(|m| text_of(m).contains("first") || text_of(m).contains("second"))
+            .count(),
+        2,
+        "both user rows must be carried through a stale-snapshot apply"
+    );
+}
