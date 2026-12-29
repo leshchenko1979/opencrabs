@@ -162,7 +162,7 @@ fn an_unknown_repository_qualifier_does_not_fall_back_to_the_bare_slug() {
 
 // ── (2) dir-name vs frontmatter-name disagreement resolves BOTH ways ───────
 
-/// The four skills measured on this box whose directory name and frontmatter
+/// The five skills measured on this box whose directory name and frontmatter
 /// `name` disagree. Each must resolve under both spellings.
 ///
 /// The failure this pins was a split identity: `Skill::parse` lists the skill
@@ -171,6 +171,11 @@ fn an_unknown_repository_qualifier_does_not_fall_back_to_the_bare_slug() {
 /// searched by directory name, so `resolve_skill_dir("ai-antispam-factory")` —
 /// the frontmatter spelling — missed the disk. A slash that resolved on one
 /// leg resolved to nothing on the other.
+///
+/// The fifth pair (`joke` → `joke-lab`) was found by `oc-skill validate`
+/// rather than by the eleven-name collision count: it lives in the default
+/// profile's `~/.opencrabs/skills/`, not in the ops profile, so a scan of one
+/// tree missed it. A count of what one scope holds is not a bound on the box.
 #[test]
 fn a_skill_whose_directory_and_frontmatter_names_disagree_resolves_under_both() {
     // (directory name, frontmatter name) — measured on the box, 2026-12-29.
@@ -179,6 +184,7 @@ fn a_skill_whose_directory_and_frontmatter_names_disagree_resolves_under_both() 
         ("kostja94-marketing-skills", "marketing-seo-skills"),
         ("miidas", "miidas-factory"),
         ("inferhub", "inferhub-watch-hq"),
+        ("joke", "joke-lab"),
     ];
 
     for (dir_name, fm_name) in pairs {
