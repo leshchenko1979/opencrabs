@@ -126,14 +126,6 @@ pub(crate) async fn repersist_context_tail_after_marker(
         }
         let role = message_role_for_persistence(msg);
         let content = message_content_for_persistence(msg);
-        // #1304: the tool-call index note `clean_rows_for_llm` mints on the
-        // in-memory copy is context, not conversation. It is never user text
-        // and must never be written back — a re-persisted note would come
-        // back on reload as an ordinary user message and become a permanent
-        // part of the session.
-        if crate::brain::agent::service::context_rows::is_tool_index_note(&content) {
-            continue;
-        }
         // #1308: the in-memory message carries the kind it was loaded from or
         // written as, so the re-persisted row keeps that answer instead of
         // re-deriving it from the text. A message nobody labelled is stamped

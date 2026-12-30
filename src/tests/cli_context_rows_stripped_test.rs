@@ -10,6 +10,11 @@
 //! saw that content. The CLI prompt builder flattens every text block
 //! verbatim, so it saw all of it: of 2.6M characters, 1.9M were ledgers and
 //! 0.4M were reasoning.
+//!
+//! The strip is the WHOLE treatment (#1322): the plain-text call index that
+//! used to be re-emitted for a cleaned row is gone, so nothing of the ledger
+//! — not its JSON, not its output body, not a `- <call> → ok` line — survives
+//! into context.
 
 use chrono::Utc;
 use uuid::Uuid;
@@ -77,19 +82,24 @@ fn ledgers_and_reasoning_are_dropped_without_a_thinking_hoist() {
     let text = visible(&rows);
     assert!(
         text.starts_with("Suite green, landing the edit now."),
-        "the visible answer survives the clean, ahead of the stub: {text}"
-    );
-    assert!(
-        text.contains("- bash: cargo test --all-features → ok"),
-        "the stub still says which calls the row made: {text}"
+        "the visible answer survives the clean: {text}"
     );
     assert!(
         !text.contains("\"o\":"),
         "the ledger's JSON is gone: {text}"
     );
     assert!(
-        text.contains("running 8300 tests"),
-        "but the body survives on the entry line, so a later turn can skip the call: {text}"
+        !text.contains("→") && !text.contains("- bash"),
+        "no call index is minted back (#1322): {text}"
+    );
+    assert!(
+        !text.contains("running 8300 tests"),
+        "and the output body stays out of context: {text}"
+    );
+    assert_eq!(rows.len(), 1, "the clean never grows the row list");
+    assert!(
+        !rows.iter().any(|r| r.content.contains("tool-index")),
+        "no synthetic note row is inserted"
     );
     assert!(
         rows[0].thinking.is_none(),
@@ -105,7 +115,7 @@ fn a_thinking_hoist_keeps_the_reasoning_in_the_thinking_column() {
 
     assert!(
         visible(&rows).starts_with("Suite green, landing the edit now."),
-        "the visible answer survives the clean, ahead of the stub: {}",
+        "the visible answer survives the clean: {}",
         visible(&rows)
     );
     let thinking = rows[0].thinking.as_deref().expect("reasoning hoisted");
