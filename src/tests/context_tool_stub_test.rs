@@ -101,9 +101,7 @@ fn twelve_calls_render_eight_entry_lines_and_one_closing_line() {
         "the closing line accounts for what it left out: {note}"
     );
     assert!(
-        note.contains(&format!(
-            "- bash: cargo test --all-features → failed :: running 8300 tests"
-        )),
+        note.contains("- bash: cargo test --all-features → failed :: running 8300 tests"),
         "entry line names the call and its outcome, and carries no spill path (#1320): {note}"
     );
     assert!(
