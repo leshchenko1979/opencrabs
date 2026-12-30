@@ -92,7 +92,7 @@
     },
     {
       "task": "review this document hard from more than one angle, one pass is not catching enough",
-      "gold": "subagent-review"
+      "gold": "document-review-panel"
     },
     {
       "task": "work out which constraint is actually holding this system back and what to do about it",
@@ -188,7 +188,7 @@
     },
     {
       "task": "write the instructions file an agent reads before working in this repo",
-      "gold": "writing-for-agents"
+      "gold": "agent-doc-authoring"
     }
   ]
 }
