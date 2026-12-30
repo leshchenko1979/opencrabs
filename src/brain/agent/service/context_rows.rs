@@ -85,13 +85,18 @@ const STUB_ENTRY_PREFIX: &str = "- ";
 /// ledgers recorded, or `None` when the row carries no v2 ledger entry.
 ///
 /// `strip_llm_artifacts` deletes the ledger whole (#1522), which took the
-/// only in-context record of *what the row did* with it; the full output
-/// still lives in the spill file the ledger's `p` names. This renders the
-/// call list — description, success, spill path — plus a TRUNCATED `o`, never
-/// the full payload (#1310): the point of the index is that a later turn can
+/// only in-context record of *what the row did* with it. This renders the
+/// call list — description, success — plus a TRUNCATED `o`, never the full
+/// payload (#1310): the point of the index is that a later turn can
 /// recognise what a call returned without re-running it, which the call name
 /// alone never told it. Always plain text, never ledger syntax: the
 /// echo-prevention behind `0c0bf4126` needs the artifact itself to stay gone.
+///
+/// The ledger's spill path `p` is deliberately NOT rendered (#1320): over the
+/// truncated window 6 984 paths were shown and 33 were ever read again later
+/// in the same session — 0.47%. The key still rides the persisted ledger, so
+/// the path is recoverable; what goes is its presence in the model's context.
+/// Nothing consumes the path locally, so its cost was pure.
 fn tool_stub_for(content: &str) -> Option<String> {
     let mut lines: Vec<String> = Vec::new();
     let mut total = 0usize;
@@ -113,10 +118,9 @@ fn tool_stub_for(content: &str) -> Option<String> {
                 };
                 let call =
                     truncate_oneline(d, TOOL_STUB_DESC_CHARS).unwrap_or_else(|| "?".to_string());
-                let mut line = match entry["p"].as_str() {
-                    Some(p) => format!("{STUB_ENTRY_PREFIX}{call} → {status} · {p}"),
-                    None => format!("{STUB_ENTRY_PREFIX}{call} → {status}"),
-                };
+                // #1320: no spill path on the entry line — `p` is shown to the
+                // model and read by nothing (0.47% reuse measured).
+                let mut line = format!("{STUB_ENTRY_PREFIX}{call} → {status}");
                 // #1310: what the call RETURNED, truncated, on the entry's own
                 // line — a separate line at column zero would read as tool text
                 // to the outbound guard behind `strip_trailing_tool_index`,
@@ -138,8 +142,7 @@ fn tool_stub_for(content: &str) -> Option<String> {
     let listed = lines.len();
     lines.push(format!(
         "[tool outputs truncated to {TOOL_STUB_OUTPUT_CHARS} chars — listed {listed} of \
-         {total} calls; spill files are temporary and may have been pruned, so re-run a \
-         call whose path is gone]"
+         {total} calls]"
     ));
     Some(lines.join("\n"))
 }

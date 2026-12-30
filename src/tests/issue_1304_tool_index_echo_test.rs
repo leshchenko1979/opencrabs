@@ -198,7 +198,7 @@ fn a_mid_text_outcome_line_followed_by_prose_survives() {
 fn footer_present_with_a_single_entry_line_is_dropped() {
     let answer = "Answer only.";
     let text = format!(
-        "{answer}\n\n- bash: ls → ok\n[tool outputs truncated to 160 chars — listed 1 of 1 calls; spill files are temporary and may have been pruned, so re-run a call whose path is gone]"
+        "{answer}\n\n- bash: ls → ok\n[tool outputs truncated to 160 chars — listed 1 of 1 calls]"
     );
     assert_eq!(strip_trailing_tool_index(&text), answer);
 }

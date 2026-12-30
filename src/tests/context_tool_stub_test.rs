@@ -4,8 +4,8 @@
 //! which took the only in-context record of what a row's tools did along
 //! with the payload (#1522): a reloaded session knew the assistant had
 //! answered, not that it had run anything. `clean_rows_for_llm` now leaves a
-//! plain-text index of those calls — description, success, spill path, and a
-//! TRUNCATED output (#1310) — as a SEPARATE synthetic user-role note row right
+//! plain-text index of those calls — description, success and a TRUNCATED
+//! output (#1310) — as a SEPARATE synthetic user-role note row right
 //! after the assistant row it describes (#1304). Never in the assistant's own
 //! content, never ledger syntax, never JSON, never the full `o` payload: the
 //! echo-prevention behind `0c0bf4126` needs the artifact itself to stay gone,
@@ -102,13 +102,21 @@ fn twelve_calls_render_eight_entry_lines_and_one_closing_line() {
     );
     assert!(
         note.contains(&format!(
-            "- bash: cargo test --all-features → failed · {SPILL_PATH}"
+            "- bash: cargo test --all-features → failed :: running 8300 tests"
         )),
-        "entry line names the call, its outcome and the spill file: {note}"
+        "entry line names the call and its outcome, and carries no spill path (#1320): {note}"
     );
     assert!(
-        note.contains("spill files are temporary"),
-        "and warns the spill may be gone: {note}"
+        !note.contains(SPILL_PATH),
+        "the spill path is never rendered into context (#1320): {note}"
+    );
+    assert!(
+        !note.contains('·'),
+        "no separator, since no path is rendered (#1320): {note}"
+    );
+    assert!(
+        !note.contains("spill files are temporary"),
+        "and the footer no longer qualifies spill paths: {note}"
     );
     // Nothing of the ledger, its JSON, or the payload survives.
     assert!(
@@ -137,19 +145,40 @@ fn twelve_calls_render_eight_entry_lines_and_one_closing_line() {
 }
 
 #[test]
-fn entries_without_a_spill_path_carry_no_dangling_separator() {
-    let ledger = ledger_of(r#"{"d":"bash","o":"ok"}"#, 2);
-    let mut rows = vec![row("assistant", &format!("Done.\n\n{ledger}"))];
+fn no_entry_line_carries_a_separator_whether_or_not_a_path_was_spilled() {
+    // #1320: the ledger's `p` is never rendered, so an entry line is
+    // `- <desc> → <ok|failed> :: <output>` whether or not a spill happened.
+    let plain = ledger_of(r#"{"d":"bash","o":"ok"}"#, 2);
+    let spilled = ledger_of(SPILLED, 2);
+    let mut rows = vec![
+        row("assistant", &format!("Done.\n\n{plain}")),
+        row("assistant", &format!("Done.\n\n{spilled}")),
+    ];
 
     clean_rows_for_llm(&mut rows, false);
 
-    let out = &rows[1].content;
+    assert_eq!(rows.len(), 4, "one note row per assistant ledger row");
+    let plain_note = &rows[1].content;
+    let spilled_note = &rows[3].content;
+
     assert_eq!(
-        entry_lines(out),
+        entry_lines(plain_note),
         vec!["- bash → ok :: ok", "- bash → ok :: ok"],
-        "no `p`, so no `·`; the body is truncated onto the entry line: {out}"
+        "the body is truncated onto the entry line: {plain_note}"
     );
-    assert!(!out.contains('·'), "no dangling separator: {out}");
+    assert!(!plain_note.contains('·'), "no separator: {plain_note}");
+    assert_eq!(
+        entry_lines(spilled_note),
+        vec![
+            "- bash: cargo test --all-features → failed :: running 8300 tests ... test result: ok",
+            "- bash: cargo test --all-features → failed :: running 8300 tests ... test result: ok"
+        ],
+        "a spilled call renders exactly like an unspilled one: {spilled_note}"
+    );
+    assert!(
+        !spilled_note.contains(SPILL_PATH) && !spilled_note.contains('·'),
+        "the spill path and its separator are gone (#1320): {spilled_note}"
+    );
 }
 
 #[test]
