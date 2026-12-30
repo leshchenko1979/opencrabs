@@ -1042,10 +1042,54 @@ impl AgentContext {
     /// actually happened, or the marker's first line is a lie.
     pub(crate) fn compact_with_banner(
         &mut self,
-        summary: String,
+        mut summary: String,
         keep_token_budget: usize,
         banner: &str,
     ) -> String {
+        // #1324 — pin the CURRENT EXCHANGE outside the tail budget.
+        //
+        // The budget walk below keeps whatever fills `available` counting back
+        // from the end, and mid-turn the newest rows are tool RESULTS — the
+        // largest messages in the window. A long assistant report followed by a
+        // few tool calls therefore fell entirely outside the 2 000-token tail
+        // and survived only as the summariser's prose. Measured specimen
+        // (2026-12-30, default profile): a 36 354-token report, then a delta pass
+        // 270 s later that kept 10.9 % of it and, in its own Files Modified row,
+        // asserted "Nothing committed." while the report's last section listed
+        // five pushed commits. The resumed agent rebuilt the report instead of
+        // resuming — the complaint that opened this issue.
+        //
+        // So: the last ASSISTANT message and every message after it are kept in
+        // full, regardless of the tail budget. `j` is that message — it opens the
+        // exchange the user is continuing from, so starting the kept slice there
+        // is also the only point that cannot separate a tool_use from its
+        // tool_result. The pin never wins over compaction itself: above half the
+        // window it is abandoned, the summary SAYS SO, and the budgeted tail
+        // stands unchanged.
+        let pin_start = (keep_token_budget > 0)
+            .then(|| {
+                self.messages
+                    .iter()
+                    .rposition(|m| m.role == Role::Assistant)
+            })
+            .flatten();
+        let pin_tokens = pin_start.map_or(0, |j| self.token_tail_from(j));
+        let pin_ceiling = self.max_tokens / 2;
+        let pin_start = match pin_start {
+            // A zero-token window has no ceiling to be under; the pin is the only
+            // thing that keeps anything at all there, so it stands.
+            Some(_) if pin_ceiling == 0 || pin_tokens <= pin_ceiling => pin_start,
+            Some(_) => {
+                summary.push_str(&format!(
+                    "\n\n[#1324: the current exchange is {pin_tokens} tokens, above the \
+                     {pin_ceiling}-token ceiling (half the window), so it was summarised with \
+                     everything else instead of being kept verbatim.]"
+                ));
+                None
+            }
+            None => None,
+        };
+
         // Walk backwards from end, keeping messages until we hit the budget
         let summary_tokens = Self::estimate_tokens_for(&summary, &self.model) + 50; // +50 for the marker text
         let available = keep_token_budget.saturating_sub(summary_tokens);
@@ -1067,6 +1111,13 @@ impl AgentContext {
             keep_count = keep_count.max(2.min(self.messages.len()));
         }
         let mut keep_start = self.messages.len().saturating_sub(keep_count);
+
+        // #1324: the pin wins over the budget walk, and the backward extension is
+        // safe because the orphan guard below only moves FORWARD (a pinned start
+        // is an assistant message, never an orphaned tool_result).
+        if let Some(j) = pin_start {
+            keep_start = keep_start.min(j);
+        }
 
         // Advance past any leading orphaned tool_result messages in the kept slice.
         // If the assistant(tool_use) that precedes them is being dropped, they'd be invalid.
@@ -1111,6 +1162,18 @@ impl AgentContext {
         // with a stale delta (#211).
         self.provider_token_anchor = None;
         marker_text
+    }
+
+    /// The token size of `messages[start..]` (#1324).
+    ///
+    /// The pinned-exchange arithmetic in [`Self::compact_with_banner`] charges
+    /// exactly the slice it is about to keep, so the ceiling comparison and the
+    /// marker's reported number are the same measurement.
+    fn token_tail_from(&self, start: usize) -> usize {
+        self.messages[start..]
+            .iter()
+            .map(|m| self.estimate_message_tokens(m))
+            .sum()
     }
 
     /// #943: the verbatim tail budget for this context's window.

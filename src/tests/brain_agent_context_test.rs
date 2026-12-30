@@ -343,3 +343,140 @@ fn the_compaction_scope_count_is_family_aware() {
     claude.add_message(Message::user(MODEL_FIXTURE));
     assert_eq!(claude.delta_token_count(), FIXTURE_O200K_MESSAGE);
 }
+
+// --- #1324: the pinned current exchange ---
+
+/// #1324: the current exchange is pinned OUTSIDE the tail budget.
+///
+/// The specimen this reproduces: a long assistant report, then several tool
+/// results and a user message. The two sides are the whole test — today's code
+/// keeps the tool noise and loses the report, so asserting on the report's own
+/// first and last bytes is the discriminator.
+#[test]
+fn test_1324_the_last_assistant_message_survives_the_tail_budget() {
+    let session_id = Uuid::new_v4();
+    let mut context = AgentContext::new(session_id, 100_000);
+
+    context.add_message(Message::user("an old question from earlier in the session"));
+    // The report. ~16 000 chars ≈ 4 000 tokens, twice the 2 000-token tail.
+    let report_body = "r".repeat(16_000);
+    let report = format!("HEAD-OF-REPORT {report_body} TAIL-OF-REPORT 341877dc pushed");
+    context.add_message(Message::assistant(report));
+
+    // Mid-turn rows that followed it — the largest messages in the window, and
+    // the reason the report fell out of the tail.
+    for i in 0..6 {
+        context.add_message(Message::user(format!(
+            "tool output {i} {}",
+            "t".repeat(6_000)
+        )));
+    }
+    context.add_message(Message::user("go"));
+
+    let production_tail = context.verbatim_tail_tokens();
+    context.compact_with_verbatim_tail("SUMMARY".to_string(), production_tail);
+
+    let kept: String = context
+        .messages
+        .iter()
+        .filter_map(|m| match m.content.first() {
+            Some(ContentBlock::Text { text }) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    assert!(
+        kept.contains("HEAD-OF-REPORT"),
+        "#1324: the report's first bytes were evicted; kept {} messages",
+        context.messages.len()
+    );
+    assert!(
+        kept.contains("TAIL-OF-REPORT 341877dc pushed"),
+        "#1324: the report's last bytes — the part that carries the outcome — were evicted"
+    );
+    assert!(
+        kept.contains("go"),
+        "#1324: the user message that opened the continuation was dropped"
+    );
+}
+
+/// #1324: `keep_token_budget == 0` is the clean-compaction contract and the pin
+/// must not quietly defeat it — several callers rely on the window being
+/// replaced by the marker alone.
+#[test]
+fn test_1324_the_pin_does_not_defeat_a_clean_compaction() {
+    let session_id = Uuid::new_v4();
+    let mut context = AgentContext::new(session_id, 100_000);
+    context.add_message(Message::user("earlier"));
+    context.add_message(Message::assistant("a report that must NOT be pinned"));
+
+    context.compact_with_summary("SUMMARY".to_string(), 0);
+
+    assert_eq!(
+        context.messages.len(),
+        1,
+        "keep_token_budget 0 must still keep nothing but the marker"
+    );
+}
+
+/// #1324: the ceiling. A pinned region above half the window must be abandoned,
+/// and the marker must SAY SO — a silent fallback is the failure mode this test
+/// exists to prevent.
+#[test]
+fn test_1324_an_oversized_exchange_is_abandoned_and_the_marker_says_so() {
+    let session_id = Uuid::new_v4();
+    let window = 10_000; // ceiling is window/2 = 5 000 tokens
+    let mut context = AgentContext::new(session_id, window);
+    context.add_message(Message::user("earlier"));
+    // ~80 000 chars ≈ 20 000 tokens, far above the ceiling.
+    context.add_message(Message::assistant("x".repeat(80_000)));
+
+    context.compact_with_verbatim_tail("SUMMARY".to_string(), 500);
+
+    let marker = match context.messages[0].content.first() {
+        Some(ContentBlock::Text { text }) => text.clone(),
+        other => panic!("expected a text marker, got {other:?}"),
+    };
+    assert!(
+        marker.contains("#1324"),
+        "the marker must name the abandonment; got: {marker}"
+    );
+    assert!(
+        marker.contains("ceiling"),
+        "the marker must name the ceiling it exceeded"
+    );
+}
+
+/// #1324: the kept slice must never begin with a tool_result whose tool_use was
+/// cut — the pin moves the start BACKWARD to an assistant message, so it cannot
+/// introduce that shape, and this pins the invariant.
+#[test]
+fn test_1324_the_kept_slice_never_begins_with_an_orphaned_tool_result() {
+    let session_id = Uuid::new_v4();
+    let mut context = AgentContext::new(session_id, 100_000);
+    context.add_message(Message::user("earlier"));
+    context.add_message(Message::assistant("report"));
+    for i in 0..4 {
+        context.add_message(Message::user(format!("result {i}")));
+    }
+
+    context.compact_with_verbatim_tail("SUMMARY".to_string(), 100);
+
+    // Message 0 is the marker; whatever follows must not open with a result
+    // orphaned by the cut.
+    assert!(context.messages.len() > 1);
+    let first_kept = context
+        .messages
+        .get(1)
+        .and_then(|m| m.content.first())
+        .and_then(|b| match b {
+            ContentBlock::Text { text } => Some(text.clone()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    assert!(
+        !first_kept.starts_with("result "),
+        "#1324: the kept slice opened with a tool_result, which the provider rejects"
+    );
+}
