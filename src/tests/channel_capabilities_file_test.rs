@@ -50,13 +50,16 @@ const PRE_MOVE_TELEGRAM_BODY_SHA256: &str =
 
 /// The declared edit to the `telegram_capabilities` body: the owner's text
 /// edit of 2026-12-14 (image-includes/mermaid/local-file-links/tables/glyphs
-/// reworded; see the module docs). A body matching neither the pre-move hash
+/// reworded; see the module docs), carrying #1321's two added facts — the
+/// mermaid LABEL rule (previously emitted only by the render-failure nudge)
+/// and reply-is-the-delivery. A body matching neither the pre-move hash
 /// nor this declaration fails the guard, and a stale declaration (still equal
 /// to the pre-move value) fails it too.
 const TELEGRAM_BODY_DECLARED_EDIT_SHA256: &str =
-    "e638f5792ebe1f1fb5a1f22d13ffcd03a6b510e8a4d3aea60a5218c28856448a";
-const TELEGRAM_BODY_DECLARED_EDIT_BYTES: usize = 654;
-const TELEGRAM_BODY_DECLARED_EDIT: &str = "owner text edit 2026-12-14";
+    "c3a4801d05757714472ed18904a415825a9d284c0efdb20e13bf9c0f74ba3ca0";
+const TELEGRAM_BODY_DECLARED_EDIT_BYTES: usize = 1049;
+const TELEGRAM_BODY_DECLARED_EDIT: &str =
+    "owner text edit 2026-12-14 + #1321 mermaid-label and reply-is-the-delivery";
 
 /// Body of `CHANNEL_FILE_DELIVERY_BODY` at `f0bcbacb6` — the historical record
 /// of the section #1260 REMOVED. Kept, never re-frozen, and guarded below to be
@@ -77,14 +80,14 @@ const PRE_MOVE_TELEGRAM_BLOCK_BYTES: usize = 1_847;
 const PRE_MOVE_TELEGRAM_BLOCK_SHA256: &str =
     "bc022747505c437709e42143833cb999fe2569840576cd7c610f975e95e142d7";
 
-/// The assembled Telegram block after the owner's 2026-12-14 text edit and
-/// #1260's removal of the appended file-delivery body: marker + telegram body,
-/// nothing else.
-const TELEGRAM_BLOCK_DECLARED_EDIT_BYTES: usize = 692;
+/// The assembled Telegram block after the owner's 2026-12-14 text edit,
+/// #1260's removal of the appended file-delivery body and #1321's two added
+/// facts: marker + telegram body, nothing else.
+const TELEGRAM_BLOCK_DECLARED_EDIT_BYTES: usize = 1087;
 const TELEGRAM_BLOCK_DECLARED_EDIT_SHA256: &str =
-    "7540b702192868d2c60972113751d09564c55df9ea2beff03cf13455af0665b6";
+    "766ff02d123a45dd41711cbe075080361bca387649a024ff1cb253082331efbe";
 const TELEGRAM_BLOCK_DECLARED_EDIT: &str =
-    "owner text edit 2026-12-14 + #1260 file-delivery removal";
+    "owner text edit 2026-12-14 + #1260 file-delivery removal + #1321";
 
 /// The override cache is process-global and holds ONE entry, so the tests that
 /// write it are serialized against each other here (same reason as
