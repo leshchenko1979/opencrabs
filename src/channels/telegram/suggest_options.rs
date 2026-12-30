@@ -324,6 +324,28 @@ pub(crate) enum SuggestLayout {
     NumberedProse,
 }
 
+/// The tick `mark_picked_button` prepends to a tapped label (#1323). It is a
+/// RECEIPT, not part of the option's name, so it must never move a width
+/// verdict: a 30-unit label plus this 2-unit decoration measured 32 and
+/// re-decided geometry the tap must not touch.
+const PICK_TICK: char = '\u{2713}';
+
+/// The label as the option was CHOSEN, with the pick decoration stripped
+/// (#1323). Layout judges this form; the display tick stays on the button.
+/// Only a leading tick (plus the space it carries) is removed — a label that
+/// does not wear the decoration is returned verbatim, so nothing else is
+/// re-measured on a different unit.
+fn undecorated_label(label: &str) -> &str {
+    let rest = label.trim_start();
+    if let Some(stripped) = rest
+        .strip_prefix(PICK_TICK)
+        .or_else(|| rest.strip_prefix('\u{2714}'))
+    {
+        return stripped.trim_start();
+    }
+    label
+}
+
 /// THE budget verdict — sole authority on whether one button row ships
 /// byte-identical or folds (#119 refactor, option A). Both consumers call
 /// THIS: `pick_layout` at the emitter and `enforce_button_fit` at the
@@ -349,12 +371,15 @@ pub(crate) enum SuggestLayout {
 /// approved, folding a 30-unit label that read as 34 (#396).
 pub(crate) fn row_fits(labels: &[&str]) -> bool {
     if labels.len() == 1 {
-        labels[0].chars().count() <= SINGLE_BUTTON_MAX_UNITS
+        undecorated_label(labels[0]).chars().count() <= SINGLE_BUTTON_MAX_UNITS
     } else {
-        let total: usize = labels.iter().map(|l| l.chars().count()).sum();
+        let total: usize = labels
+            .iter()
+            .map(|l| undecorated_label(l).chars().count())
+            .sum();
         labels
             .iter()
-            .all(|l| l.chars().count() <= SHARED_ROW_MAX_CHARS)
+            .all(|l| undecorated_label(l).chars().count() <= SHARED_ROW_MAX_CHARS)
             && total <= SHARED_ROW_TOTAL_UNITS
     }
 }
@@ -419,11 +444,20 @@ pub(crate) fn go_tier_lines_rich(options: &[String]) -> String {
 /// order 2026-09-09, updated 2026-09-14): n>=2 = `N. <FirstWord>` (e.g. `1. Deploy`, `2. Skip`),
 /// pairing with the restored `1. <label>` body lines while giving each button immediate context;
 /// n=1 = the single `Go!` button of the confirmed Go! tier. `number` is 1-based.
+///
+/// #1323: the first word must carry a letter or digit. A pick-decorated label
+/// leads with the tick (`✓ Approve…`), and taking that token verbatim minted a
+/// button reading `1. ✓` — the option's name destroyed by punctuation. The
+/// first ALPHANUMERIC token is the fold word; a label with none falls back to
+/// the bare index, which is the one label that is never meaningless.
 pub(crate) fn go_button_label(number: usize, label: &str, is_single: bool) -> String {
     if is_single {
         String::from("Go!")
     } else {
-        let first_word = label.split_whitespace().next().unwrap_or_default();
+        let first_word = label
+            .split_whitespace()
+            .find(|w| w.chars().any(|c| c.is_alphanumeric()))
+            .unwrap_or_default();
         if first_word.is_empty() {
             number.to_string()
         } else {
@@ -652,10 +686,22 @@ pub(crate) fn enforce_button_fit(html: &str) -> String {
         row_fits(&refs)
     };
 
+    // #1323: a pick redraw never re-lays-out. The rows that shipped are the
+    // rows that get disabled — a tap changes the tap state, not the geometry —
+    // so a set whose every button is already `type="disabled"` ships verbatim.
+    // Both rich pick paths (RichHost and RichMarkdownHost) ride this funnel, so
+    // the guard covers both planes without a second transport arm.
+    let set_is_pick_redraw = |set: &EnforcerSet<'_>| -> bool {
+        set.rows
+            .iter()
+            .flat_map(|r| &r.buttons)
+            .all(|b| b.open_tag.contains("type=\"disabled\""))
+    };
+
     // Quick check: if every row in every set satisfies row_fits as-authored, return untouched.
     let all_as_authored_fit = sets
         .iter()
-        .all(|s| s.rows.iter().all(|r| display_fits(&r.buttons)));
+        .all(|s| set_is_pick_redraw(s) || s.rows.iter().all(|r| display_fits(&r.buttons)));
     if all_as_authored_fit {
         return html.to_string();
     }
@@ -668,7 +714,8 @@ pub(crate) fn enforce_button_fit(html: &str) -> String {
         // Append text preceding this set
         out.push_str(&html[pos..set.set_start]);
 
-        let set_fits_as_authored = set.rows.iter().all(|r| display_fits(&r.buttons));
+        let set_fits_as_authored =
+            set_is_pick_redraw(set) || set.rows.iter().all(|r| display_fits(&r.buttons));
 
         if set_fits_as_authored {
             out.push_str(&html[set.set_start..set.set_end]);

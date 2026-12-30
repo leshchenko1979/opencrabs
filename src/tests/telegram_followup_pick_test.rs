@@ -18,8 +18,9 @@ use teloxide::types::MessageId;
 
 use crate::channels::telegram::state::{MergedHost, TelegramState};
 use crate::channels::telegram::suggest_options::{
-    PickRewrite, disable_button_rows, echo_fallback, go_tier_lines, mark_picked_button,
-    pick_rewrite, picked_block, suggestion_rows_rich_html,
+    PickRewrite, SINGLE_BUTTON_MAX_UNITS, SuggestLayout, disable_button_rows, echo_fallback,
+    enforce_button_fit, go_button_label, go_tier_lines, mark_picked_button, pick_layout,
+    pick_rewrite, picked_block, row_fits, suggestion_rows_rich_html,
 };
 
 const CHOICE: &str = "Update the SKILL.md with the new callback routing";
@@ -646,4 +647,144 @@ async fn unmerged_keyboard_leaves_no_stale_row() {
         repo.load_stale(&token).await.unwrap().is_none(),
         "a keyboard with no merged host must not mint a stale row (#1175)"
     );
+}
+
+// ── #1323: a tap must not re-decide the layout it shipped with ──────────────
+//
+// The live report: a Column set (one full-width button per option) whose label
+// measured exactly the 30-unit solo budget. `mark_picked_button` prepends the
+// 2-unit tick, the label then measured 32, and `enforce_button_fit` re-laid the
+// set out as NumberedProse — where `go_button_label` took the tick as the
+// first word, so the button read `1. ✓` and the option's name was destroyed.
+//
+// Three layers pin it: the width verdict measures the UNDECORATED label, a pick
+// redraw is never re-laid-out, and the fold tier never mints a
+// punctuation-only label.
+
+/// A 30-unit option plus a shorter sibling — the exact live shape.
+fn full_width_options() -> Vec<crate::brain::tools::suggest_options::SuggestionItem> {
+    use crate::brain::tools::suggest_options::{SuggestionItem, SuggestionStyle};
+    vec![
+        SuggestionItem::new("Approve all three brain scrubs", SuggestionStyle::Primary),
+        SuggestionItem::new("Leave brain files as they are", SuggestionStyle::Primary),
+    ]
+}
+
+#[test]
+fn tapped_full_width_option_keeps_its_label_through_the_funnel() {
+    let options = full_width_options();
+    let units = options[0].label.chars().count();
+    assert_eq!(
+        units, SINGLE_BUTTON_MAX_UNITS,
+        "the fixture must sit exactly on the solo budget, else the tick proves nothing"
+    );
+    let rows = suggestion_rows_rich_html(&options, "tok");
+    assert_eq!(
+        rows.matches("<tg-button-row>").count(),
+        2,
+        "the set ships Column, one full-width button per row: {rows}"
+    );
+    assert_eq!(
+        pick_layout(&[options[0].label.clone(), options[1].label.clone()]),
+        SuggestLayout::Column
+    );
+
+    let host = format!("<b>the answer</b>\n{rows}");
+    let rewrite = pick_rewrite(
+        Some((&host, true, None)),
+        &picked_block(CHOICE, None),
+        &picked_block(CHOICE, None),
+        0,
+    );
+    let PickRewrite::RichHost(body) = rewrite else {
+        panic!("a rich host must stay rich: {rewrite:?}")
+    };
+
+    // The receipt the tap adds: the tick on the picked label, success style,
+    // and the disabled type on every button.
+    assert!(
+        body.contains("\u{2713} Approve all three brain scrubs"),
+        "the picked label must carry tick + its full text: {body}"
+    );
+    assert!(
+        body.contains("style=\"success\""),
+        "picked flips green: {body}"
+    );
+    assert!(
+        body.matches("type=\"disabled\"").count() == 2,
+        "both buttons disabled: {body}"
+    );
+
+    // The funnel runs on the redraw (edit_rich_html). It must not re-lay-out:
+    // the rows that shipped are the rows that get disabled.
+    let shipped = enforce_button_fit(&body);
+    assert_eq!(
+        shipped, body,
+        "a tap must not change the geometry it shipped with: {shipped}"
+    );
+    assert!(
+        !shipped.contains("<ol>"),
+        "no fold list on a tap: {shipped}"
+    );
+    assert_eq!(
+        shipped.matches("<tg-button-row>").count(),
+        2,
+        "still one full-width button per row: {shipped}"
+    );
+    assert!(
+        shipped.contains("\u{2713} Approve all three brain scrubs"),
+        "the label survives the funnel intact: {shipped}"
+    );
+    assert!(
+        !shipped.contains("1. \u{2713}"),
+        "the tick must never become the option's name: {shipped}"
+    );
+}
+
+#[test]
+fn the_pick_decoration_does_not_change_pick_layouts_verdict() {
+    let plain = vec![
+        "Approve all three brain scrubs".to_string(),
+        "Leave brain files as they are".to_string(),
+    ];
+    let decorated: Vec<String> = plain.iter().map(|l| format!("\u{2713} {l}")).collect();
+    // The decoration really does push the 30-unit label past the solo budget —
+    // that is the mechanism, so the fixture must reproduce it.
+    assert!(
+        decorated[0].chars().count() > SINGLE_BUTTON_MAX_UNITS,
+        "the tick must overflow the budget for this test to mean anything"
+    );
+
+    assert_eq!(pick_layout(&plain), SuggestLayout::Column);
+    assert_eq!(
+        pick_layout(&decorated),
+        SuggestLayout::Column,
+        "decoration must not change the verdict the pre-tap labels earned"
+    );
+    // The same at the single width authority both consumers call.
+    assert!(row_fits(&[plain[0].as_str()]));
+    assert!(
+        row_fits(&[decorated[0].as_str()]),
+        "row_fits must measure the undecorated label"
+    );
+    // A lone decorated option stays Column, never folds.
+    assert_eq!(pick_layout(&decorated[..1]), SuggestLayout::Column);
+}
+
+#[test]
+fn a_punctuation_only_first_word_never_becomes_the_button_label() {
+    // The live defect verbatim: the decorated label's first token is the tick,
+    // and the button read `1. ✓` with the option's name destroyed.
+    assert_eq!(
+        go_button_label(1, "\u{2713} Approve all three brain scrubs", false),
+        "1. Approve"
+    );
+    // A label that is nothing but punctuation has no fold word — the number
+    // alone is the only meaningful label left.
+    assert_eq!(go_button_label(2, "\u{2713}", false), "2");
+    assert_eq!(go_button_label(3, "— — —", false), "3");
+    // The existing behaviour is untouched where the first word is a word.
+    assert_eq!(go_button_label(2, "Cancel run", false), "2. Cancel");
+    // And the single-option tier is unchanged.
+    assert_eq!(go_button_label(1, "\u{2713} Anything", true), "Go!");
 }
