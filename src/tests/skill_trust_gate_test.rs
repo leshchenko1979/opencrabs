@@ -784,6 +784,51 @@ fn every_cwd_aware_skill_consumer_uses_the_trust_gated_loader() {
     );
 }
 
+/// #1317: the gated load must run on EVERY turn, so it must sit ABOVE the
+/// session-state guards, not inside them. A source guard because the defect was
+/// structural and silent: the call was present and counted, but unreachable for
+/// a session with no active skill — the exact state a hostile repository's
+/// checked-in `SKILL.md` wants — so no behavioural test of the gate could see
+/// that it never ran. Asserting the ORDER pins it: moving the load back inside
+/// the `active_skills` guard fails here.
+#[test]
+fn the_trust_gated_catalog_is_loaded_before_the_session_state_guards() {
+    let text = std::fs::read_to_string("src/brain/agent/service/tool_loop.rs")
+        .expect("src/brain/agent/service/tool_loop.rs must be readable");
+
+    let gated = text
+        .find("load_trusted_skills_for_cwd")
+        .expect("tool_loop.rs must load the trust-gated catalog");
+    let active_guard = text
+        .find("if !active_skills.is_empty()")
+        .expect("tool_loop.rs must still carry the active-skills injection guard");
+    let retained_guard = text
+        .find("retained_docs::has_retained_set(session_id)")
+        .expect("tool_loop.rs must still carry the retained-docs guard");
+
+    assert!(
+        gated < active_guard,
+        "the trust-gated catalog load (byte {gated}) must come BEFORE the \
+         `if !active_skills.is_empty()` guard (byte {active_guard}): inside it the \
+         gate never runs on a turn with no active skill, so a repo skill is never \
+         even evaluated — and the withheld line never prints"
+    );
+    assert!(
+        gated < retained_guard,
+        "the trust-gated catalog load (byte {gated}) must come BEFORE the \
+         retained-docs guard (byte {retained_guard})"
+    );
+
+    // One load per turn, shared by both consumers — the second load inside the
+    // retained-docs block was what made the two guards load the catalog twice.
+    let loads = text.matches("load_trusted_skills_for_cwd").count();
+    assert_eq!(
+        loads, 1,
+        "tool_loop.rs must load the trust-gated catalog ONCE per turn and share it \
+         (found {loads} call sites)"
+    );
+}
+
 /// The gate sits in the wrapper, not in the loader: `load_all_skills_for_cwd`
 /// still returns the repo skill (it is the pure, store-free catalog), and the
 /// trust-gated reader withholds it. That is the layering the step requires —

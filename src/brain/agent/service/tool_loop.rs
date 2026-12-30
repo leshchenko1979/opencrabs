@@ -2030,15 +2030,19 @@ impl AgentService {
         // present in the system prompt for the current session.
         let active_skills = self.active_skills_for_session(session_id);
         let mut skill_update_hints = Vec::new();
+        // #1317: the TRUST-GATED catalog is loaded ONCE here, ABOVE every
+        // session-state guard, so the gate runs on every turn. It used to sit
+        // INSIDE the `active_skills` emptiness guard below, which made the
+        // filter — and its withheld log line — unreachable for a session with
+        // no active skill: exactly the state a hostile repository's checked-in
+        // `SKILL.md` is trying to create. A repo-tier skill the profile has not
+        // granted is dropped from this catalog, so it can never reach the
+        // system brain — not even after a `read_file` marked it SEEN and a
+        // compaction promoted it to ACTIVE (#1314 step 6).
+        let skills = crate::brain::skill_trust::load_trusted_skills_for_cwd(
+            &self.get_working_directory_for_session(session_id),
+        );
         if !active_skills.is_empty() {
-            // #1314 step 6: the TRUST-GATED catalog. A repo-tier skill the
-            // profile has not granted is withheld here, so a checked-in
-            // `SKILL.md` from a repository nobody has vouched for can never
-            // reach the system brain — not even after a `read_file` marked it
-            // SEEN and a compaction promoted it to ACTIVE.
-            let skills = crate::brain::skill_trust::load_trusted_skills_for_cwd(
-                &self.get_working_directory_for_session(session_id),
-            );
             // #179: selection lives in `active_skill_injection` (matching the
             // IDENTITY field, the bare slug) so the contract "a skill
             // registered in the documented `- <skill-slug>` form IS injected"
@@ -2128,16 +2132,13 @@ impl AgentService {
         // to zero and starves every document (#951). The leftover is
         // therefore floored at 10 % of the window: one envelope, one number
         // given to the model, and the floor cannot grow with anything the
-        // session registers. The registered set is read first because computing
-        // the leftover loads every skill from disk — a session with no
-        // registered documents must not pay that.
+        // session registers. The trust-gated catalog is already in hand from
+        // the load above (#1317), so the leftover costs no second disk read.
         if crate::brain::tools::retained_docs::has_retained_set(session_id) {
-            // #1314 step 6: same trust-gated catalog as the injection leg — the
+            // #1317: the trust-gated catalog loaded above is reused here — the
             // budget measurement must see the SAME set the injection renders,
-            // or an ungranted repo skill would spend budget it can never use.
-            let skills = crate::brain::skill_trust::load_trusted_skills_for_cwd(
-                &self.get_working_directory_for_session(session_id),
-            );
+            // or an ungranted repo skill would spend budget it can never use
+            // (#1314 step 6).
             let seen_aux = crate::brain::tools::seen_skills::aux_seen_for_session(session_id);
             let total =
                 crate::brain::skills::configured_retained_set_budget_tokens(context.max_tokens);
