@@ -2731,7 +2731,7 @@ async fn execute_plan_review_subagent(
         resolved.content.as_deref(),
     );
 
-    let input = crate::channels::telegram::plan_card::plan_review_spawn_input(session_id, brief);
+    let input = crate::channels::telegram::plan_card::plan_review_spawn_input(brief);
     let mut ctx = crate::brain::tools::ToolExecutionContext::new(session_id);
     ctx.service_context = Some(agent.context().clone());
     ctx.subagent_manager = Some(manager.clone());
@@ -3059,7 +3059,7 @@ async fn execute_review_impl_subagent(
         )
     };
 
-    let input = crate::channels::telegram::plan_card::review_impl_spawn_input(session_id, brief);
+    let input = crate::channels::telegram::plan_card::review_impl_spawn_input(brief);
     let mut ctx = crate::brain::tools::ToolExecutionContext::new(session_id);
     ctx.service_context = Some(agent.context().clone());
     ctx.subagent_manager = Some(manager.clone());

@@ -3764,11 +3764,13 @@ pub(crate) fn report_after_worker(
 }
 
 /// Spawn a fresh worker session for one plan task (#908 option A). The
-/// child gets ONLY the brief plus the parent's plan file (`plan_session`
-/// input → `plan_session_override` on the child context) — no parent
-/// conversation. Blocks until the worker finishes. Returns the worker's
-/// final output; Err means the spawn itself failed (caller falls back to
-/// inline execution).
+/// child gets ONLY the brief plus the parent's plan file — no parent
+/// conversation. WHICH plan travels on the trusted execution context
+/// (`plan_session_override`), never in the spawn input: `spawn_agent` derives
+/// the child's override from the caller's context, so a model-authored key can
+/// never point a worker at another session's plan file. Blocks until the
+/// worker finishes. Returns the worker's final output; Err means the spawn
+/// itself failed (caller falls back to inline execution).
 async fn spawn_plan_worker(
     context: &ToolExecutionContext,
     plan_sid: uuid::Uuid,
@@ -3802,11 +3804,18 @@ async fn spawn_plan_worker(
         "prompt": brief,
         "label": format!("plan-task-{order}"),
         "agent_type": "general",
-        "plan_session": plan_sid.to_string(),
         "allow_nested": worker_nesting,
         "read_only": worker_read_only,
     });
-    let res = spawn_tool.execute(input, context).await?;
+    // #1319: the worker's plan target travels on the TRUSTED context, not in
+    // the spawn input — the same route the telegram review workers take. The
+    // spawn host derives the child's override from the caller's context
+    // (`plan_session_override` first, then the delegation owner it derives),
+    // so stamping it here is what makes the worker resolve THIS plan. Nothing
+    // a model can type reaches it.
+    let mut worker_ctx = context.clone();
+    worker_ctx.plan_session_override = Some(plan_sid);
+    let res = spawn_tool.execute(input, &worker_ctx).await?;
     if !res.success {
         let msg = res
             .error

@@ -463,9 +463,7 @@ fn rich_footer_rides_as_sub_but_classic_stays_plain() {
 
 #[test]
 fn review_worker_is_spawned_under_the_label_the_write_grant_keys_on() {
-    let session_id = Uuid::new_v4();
-    let session_str = session_id.to_string();
-    let input = plan_review_spawn_input(session_id, "review the plan".to_string());
+    let input = plan_review_spawn_input("review the plan".to_string());
 
     assert_eq!(
         input["label"].as_str(),
@@ -487,10 +485,14 @@ fn review_worker_is_spawned_under_the_label_the_write_grant_keys_on() {
          trusted execution context (`plan_review_worker`), stamped by the \
          Review button's own code path"
     );
-    assert_eq!(
-        input["plan_session"].as_str(),
-        Some(session_str.as_str()),
-        "the worker rewrites the PARENT's plan, so its plan state resolves there"
+    assert!(
+        input.get("plan_session").is_none(),
+        "the worker's plan target is DERIVED from the trusted context, not passed \
+         as a `spawn_agent` input key (#1319). The caller stamps \
+         `ctx.plan_session_override = Some(session_id)`; that plus \
+         `spawn_agent`'s own `plan_session_override.unwrap_or(session_id)` is \
+         what makes the worker rewrite the PARENT's plan. A session id in this \
+         map would be a model-authored route to another session's plan"
     );
     assert_eq!(
         input["read_only"].as_bool(),
@@ -848,13 +850,14 @@ fn completed_review_card_keyboard_structure() {
 
 #[test]
 fn review_impl_spawn_input_sets_read_only_and_correct_label() {
-    let session_id = Uuid::new_v4();
     let brief = "Test implementation review brief".to_string();
-    let input = review_impl_spawn_input(session_id, brief.clone());
+    let input = review_impl_spawn_input(brief.clone());
 
-    assert_eq!(
-        input["plan_session"].as_str().unwrap(),
-        session_id.to_string()
+    assert!(
+        input.get("plan_session").is_none(),
+        "the plan target is derived from the caller's context, never typed into \
+         the spawn input (#1319) — `ctx.plan_session_override = Some(session_id)` \
+         is stamped by the caller beside the spawn"
     );
     assert_eq!(input["prompt"].as_str().unwrap(), brief);
     assert_eq!(

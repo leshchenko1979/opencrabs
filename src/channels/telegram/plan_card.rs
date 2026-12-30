@@ -1733,24 +1733,30 @@ pub(crate) fn plan_card_with_footer(body: String, footer: Option<&str>, small: b
 /// request by emitting a key is not a privilege — it only moves the hole from
 /// comparing `label` to reading a boolean.
 ///
+/// The same principle removed `plan_session` (#1319): the plan this worker
+/// resolves is derived from the TRUSTED context too — the caller stamps
+/// `plan_session_override = Some(session_id)` beside `plan_review_worker`, and
+/// `spawn_agent` propagates `plan_session_override.unwrap_or(session_id)`.
+/// No session id travels in this JSON, so no model-authored key can point a
+/// worker at someone else's plan.
+///
 /// [`ToolExecutionContext`]: crate::brain::tools::ToolExecutionContext
-pub(crate) fn plan_review_spawn_input(session_id: Uuid, brief: String) -> serde_json::Value {
+pub(crate) fn plan_review_spawn_input(brief: String) -> serde_json::Value {
     serde_json::json!({
         "prompt": brief,
         "label": PLAN_REVIEW_LABEL,
-        "plan_session": session_id.to_string(),
         "read_only": false,
         "include_brain": true,
     })
 }
 
 /// Spawn input for the implementation-review worker (#234). Pure so the test
-/// asserts the exact contract the production path sends.
-pub(crate) fn review_impl_spawn_input(session_id: Uuid, brief: String) -> serde_json::Value {
+/// asserts the exact contract the production path sends. Like the plan-review
+/// worker, its plan target is derived from the context, not from this map.
+pub(crate) fn review_impl_spawn_input(brief: String) -> serde_json::Value {
     serde_json::json!({
         "prompt": brief,
         "label": REVIEW_IMPL_LABEL,
-        "plan_session": session_id.to_string(),
         "read_only": true,
         "include_brain": true,
     })
