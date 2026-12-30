@@ -52,26 +52,18 @@ impl Tool for SpawnAgentTool {
     }
 
     fn description(&self) -> &str {
-        "Spawn a subagent (sub-agent / child agent) for work that would otherwise burn this session's \
-         context: long-running or multi-source research, bulk file processing, or code development across \
-         several files. It gets its own session, runs in the background, and is resumable by id. Do NOT \
-         spawn for a single command, one file read, or a one-line edit — delegating costs more than \
-         doing. Independent items can run in parallel. Returns an agent_id. Reading it back: the \
-         completion wake is the normal path — you are woken with its result. Mid-run, the child reports \
-         via report_progress and you read it with status <id>; steer a running child with tell <id>, and \
-         continue one that ended its turn with the same tell <id> — it starts the child again with your \
-         text. status with a wait_secs is the EXCEPTION, for a genuine precondition, never to wait for \
-         work you will be woken for. A child that goes QUIET is watched too: when it has recorded no \
-         activity for ten minutes — no tool call, no report_progress line — the daemon tells you in your \
-         own context, unprompted, and says whether its run task is still executing — you will be told, so \
-         do not poll it and do not spawn a replacement for work that is still running. There is also a \
-         hard cap on how many children this session may have ALIVE at once (`[agent] max_live_subagents`, \
-         default 8): a spawn past it is refused with the current count, so cancel one you no longer need \
-         before spawning more. Finished children (completed / failed / cancelled) hold no slot. \n\n\
-         Provider/model: there are NO per-call provider/model arguments. The child runs on the \
-         config.toml `[agent]` keys `subagent_provider` / `subagent_model`; when a key is unset \
-         the child falls back to `[agent] default_provider` and that provider's default model — \
-         the configured default, not this session's currently selected pair."
+        "Spawn a sub-agent for work that would burn your context: long-running or multi-source \
+         research, bulk file processing, or code development across several files. Do NOT spawn \
+         for a single command, one file read, or a one-line edit — delegating costs more than \
+         doing. Fan out in parallel when the items are independent: none needs another's output, \
+         each integrable on its own. Each child in a repo gets its OWN worktree, so reads never \
+         collide; the collision is at merge. `[agent] max_live_subagents` bounds THIS \
+         SESSION's live children: only a RUNNING child, or one PARKED-WAITING-FOR-ITS-REPLY, \
+         holds a slot. It gets its own session, wakes you with its result when it finishes, and \
+         mid-run writes report_progress — read it with `status <id>`, steer it with `tell <id>`. \
+         Do not poll it, and do not spawn a replacement while its run task is still executing: a \
+         child silent for ten minutes is reported to you unprompted. Routing: \
+         `[agent] subagent_provider` / `subagent_model`, else `default_provider`."
     }
 
     fn input_schema(&self) -> Value {
@@ -88,23 +80,19 @@ impl Tool for SpawnAgentTool {
                 },
                 "allow_nested": {
                     "type": "boolean",
-                    "description": "Whether THIS CHILD may spawn further sub-agents or background tasks (#1195). Default true. Set false for pure workers: any spawn_agent call it makes is refused, and its long bash commands run attached instead of detached. Plan workers are always spawned with false."
+                    "description": "Whether THIS CHILD may spawn further sub-agents or background tasks. Default true. Set false for pure workers: any spawn_agent call it makes is refused, and its long bash commands run attached instead of detached. Plan workers are always spawned with false."
                 },
                 "read_only": {
                     "type": "boolean",
-                    "description": "Spawn this child with a read-restricted tool registry (#1173): file reads, glob/grep/ls and web research only — no writes, no bash, no spawning. Use for exploration, code review, and research children. Omit or false for a full-capability worker (still minus recursive/dangerous tools)."
+                    "description": "Spawn this child with a read-restricted tool registry: file reads, glob/grep/ls and web research only — no writes, no bash, no spawning. Use for exploration, code review, and research children. Omit or false for a full-capability worker (still minus recursive/dangerous tools)."
                 },
                 "include_brain": {
                     "type": "boolean",
-                    "description": "Whether to pre-inject workspace brain files (SOUL.md, USER.md, AGENTS.md) into the child agent (#145). Default false (lean execution — sub-agents query workspace files on demand via load_brain_file). Set true when delegating full co-worker tasks that need immediate ambient access to all workspace rules and personality."
-                },
-                "plan_session": {
-                    "type": "string",
-                    "description": "Optional session UUID whose plan state this child RESOLVES (#908). When set, the child's plan tool reads that session's plan files (JSON, design .md, markers) instead of its own — the child's own session stays fresh. This is a state-routing key ONLY: on its own it grants no plan access, and a child spawned with just `plan_session` is refused by the plan tool entirely (it does the work and reports; the parent records the verdict). To actually hand the child the checklist, pass `delegate_plan: true` as well."
+                    "description": "Whether to pre-inject workspace brain files (SOUL.md, USER.md, AGENTS.md) into the child agent. Default false (lean execution — sub-agents query workspace files on demand via load_brain_file). Set true when delegating full co-worker tasks that need immediate ambient access to all workspace rules and personality."
                 },
                 "delegate_plan": {
                     "type": "boolean",
-                    "description": "Hand this child OWNERSHIP of the plan named by `plan_session` (#1182). Requires `plan_session` — without it the spawn is refused with a named error. A delegated child may `show_plan` (read the checklist and its statuses), `start` (claim a task) and `complete` (record a task's verdict, only for a task it started). It may NOT `init`, `add_tasks`, `add_task`, `approve`, `grant_autonomy`, `revoke_autonomy` or `discard` — those stay with the owning session, so no child can approve a design you never saw or shred the plan it was given. While the delegation is live the owning session cannot transition the plan (it is told who holds it); it reclaims control automatically once the child's heartbeat goes quiet for `[agent] plan_delegation_stale_secs` (default 900). Default false: a plain worker that reports and lets the parent tick the boxes."
+                    "description": "Hand this child OWNERSHIP of the plan in scope for this spawn — your OWN plan, or the plan owner's when this session is itself a delegate. There is no session id to pass: the plan is derived from the caller, and a spawn with no live plan is refused with `cannot delegate: the plan session has no live plan to delegate`. A delegated child may `show_plan` (read the checklist and its statuses), `start` (claim a task) and `complete` (record a task's verdict, only for a task it started). It may NOT `init`, `add_tasks`, `add_task`, `approve`, `grant_autonomy`, `revoke_autonomy` or `discard` — those stay with the owning session, so no child can approve a design you never saw or shred the plan it was given. While the delegation is live the owning session cannot transition the plan (it is told who holds it); it reclaims control automatically once the child's heartbeat goes quiet for `[agent] plan_delegation_stale_secs` (default 900). Default false: a plain worker that reports and lets the parent tick the boxes."
                 }
             },
             "required": ["prompt"]
@@ -220,30 +208,13 @@ impl Tool for SpawnAgentTool {
             (None, None) => (false, None),
         };
 
-        // Optional plan-state override (#908 option A): plan-driven
-        // execution hands the child the PARENT's session id so the worker's
-        // plan tool resolves the parent's checklist while the worker session
-        // itself stays fresh. A malformed UUID is a hard error — silently
-        // falling back to the child's own session would let the worker run
-        // against an empty plan and report success on nothing.
-        let plan_session_override = match input
-            .get("plan_session")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(raw) => Some(uuid::Uuid::parse_str(raw).map_err(|e| {
-                ToolError::InvalidInput(format!("'plan_session' must be a valid UUID: {e}"))
-            })?),
-            None => None,
-        };
-
         // Whole-plan delegation (#1182): the child OWNS the plan it is handed,
         // so its `plan` tool may read and drive `start`/`complete` instead of
-        // being refused outright. Only meaningful beside `plan_session` — the
-        // override is what names WHICH plan — so the pairing is validated here
-        // rather than silently ignored: a delegation with no plan to delegate
-        // would otherwise look granted and behave like a plain worker.
+        // being refused outright. There is no session id to pair it with any
+        // more — the plan is DERIVED below from the caller — so the only
+        // validation left is the type: a non-boolean is a hard error, not a
+        // silent default, because the caller asked for a grant and must not
+        // get a different one because of a type mistake.
         let delegate_plan = match input.get("delegate_plan") {
             None | Some(serde_json::Value::Bool(_)) => input
                 .get("delegate_plan")
@@ -257,14 +228,26 @@ impl Tool for SpawnAgentTool {
                 ));
             }
         };
-        if delegate_plan && plan_session_override.is_none() {
-            return Ok(ToolResult::error(
-                "'delegate_plan' requires 'plan_session': there is no plan to delegate \
-                 without a plan session id. Pass the owning session's UUID as \
-                 'plan_session', or drop 'delegate_plan' to spawn a plain worker."
-                    .to_string(),
-            ));
-        }
+
+        // The plan this child resolves: the caller's own plan, or — when this
+        // session is itself running a delegated plan task — the plan OWNER's,
+        // exactly as the plan tool resolves it (plan_tool.rs:1729). DERIVED,
+        // never typed: the model used to have to pass another session's uuid as
+        // `plan_session` (removed, for #1319), which is why the field is gone and
+        // this line replaces it.
+        let plan_owner = context.plan_session_override.unwrap_or(context.session_id);
+
+        // What the CHILD is pinned to. Two cases, and the difference is
+        // load-bearing: a caller that already stamped an override on its own
+        // context (the review workers, the plan-task worker, a nested
+        // delegate) passes it through UNCHANGED, and a plain session that
+        // grants a whole-plan delegation pins the child to the derived owner —
+        // which is exactly what `plan_session` used to carry. Everything else
+        // stays `None`, so a plain worker keeps the fresh plan surface it has
+        // always had instead of inheriting its parent's plan by accident.
+        let child_plan_override = context
+            .plan_session_override
+            .or_else(|| delegate_plan.then_some(plan_owner));
 
         // Live-child admission cap (#1084). Placed here — after every input
         // check above, and above session creation, the worktree cut and the
@@ -358,7 +341,8 @@ impl Tool for SpawnAgentTool {
         // call sees "no delegation recorded" and refuses a child that was
         // legitimately granted the plan. Stamped through the shared store so
         // the write is serialised with every other plan mutation.
-        if delegate_plan && let Some(plan_sid) = plan_session_override {
+        if delegate_plan {
+            let plan_sid = plan_owner;
             let delegate_id = child_session_id;
             let stamped = crate::utils::plan_files::mutate_plan(plan_sid, move |plan| {
                 let Some(current) = plan.as_mut() else {
@@ -397,7 +381,8 @@ impl Tool for SpawnAgentTool {
         // Best-effort: a failed write must not abort a spawn that is otherwise
         // sound. The cost of the failure is that this child's post-compaction
         // context is thinner than it should be, not that the work cannot start.
-        if delegate_plan && let Some(plan_sid) = plan_session_override {
+        if delegate_plan {
+            let plan_sid = plan_owner;
             let child_dir = worktree
                 .as_ref()
                 .map(|w| w.path.clone())
@@ -580,7 +565,11 @@ impl Tool for SpawnAgentTool {
                             })
                         },
                     )))
-                    .with_plan_session_override(plan_session_override)
+                    // #1319: the child resolves the plan OWNER's state — the
+                    // caller's own plan, or its owner's when this session is
+                    // itself a delegate. Derived from the context, never typed
+                    // by the model as a session uuid.
+                    .with_plan_session_override(child_plan_override)
                     // #1182: the child OWNS this plan's checklist. Stamped
                     // from the validated input above, never read back out of
                     // tool JSON by the plan tool itself.
@@ -621,7 +610,7 @@ impl Tool for SpawnAgentTool {
         // exits, gated exactly like the SET above — a delegation that was never
         // stamped has nothing to release, so a plain worker carries `None` and
         // the runtime's settle block does no plan I/O at all.
-        let plan_session = plan_session_override.filter(|_| delegate_plan);
+        let plan_session = delegate_plan.then_some(plan_owner);
 
         // #1205: where the harness should OBSERVE this child's work. The tree
         // when one was cut, else the parent's directory — the child really
@@ -683,12 +672,20 @@ impl Tool for SpawnAgentTool {
              Talk to it: `tell {}` steers a running child, answers one parked mid-round, \
              or starts a finished one again with your text; `status {}` reads its record \
              without waiting; it wakes you with its result when it finishes, so there is \
-             nothing to wait for.\nPrompt: {}{}",
+             nothing to wait for.\n\
+             Quiet child: a child with no recorded activity for ten minutes is reported to you \
+             in your own context, unprompted, and the notice says whether its run task is still \
+             executing. Do not poll it, and do not spawn a replacement for it while its run task \
+             is still executing — it will be reported.\n\
+             Cap: `[agent] max_live_subagents` bounds THIS session's live children. Only a \
+             RUNNING child, or one parked waiting for its reply, holds a slot; a finished child \
+             (completed / failed / cancelled) holds none. A spawn past the cap is refused with \
+             the current count, so cancel one you no longer need first.\nPrompt: {}{}",
             label,
             agent_id,
             child_session_id,
             if effective_read_only {
-                "read-only (#1173): reads/search/research only"
+                "read-only: reads/search/research only"
             } else {
                 "full (minus recursive/dangerous tools)"
             },
