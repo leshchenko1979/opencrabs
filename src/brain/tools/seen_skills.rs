@@ -112,6 +112,73 @@ pub fn skill_slug_from_path(path: &Path) -> Option<String> {
     slug.as_os_str().to_str().map(|s| s.to_string())
 }
 
+/// The KEY a read of `path` must record in the seen registry (#1318).
+///
+/// [`skill_slug_from_path`] answers with the bare directory name, which is the
+/// right key for the name-shadowed tiers (built-in, shared, project, profile —
+/// exactly one copy of each name exists) and the WRONG one for a repo copy:
+/// two checkouts can both ship `docx`, so a bare key recorded off repo A would
+/// pre-satisfy repo B's glob — the defect the qualified key closes.
+///
+/// A repo-tier definition is `<repo>/.agents/skills/<dir>/<file>.md`, so the
+/// repository root is four components up from the file. The qualified key is
+/// `<repo-dir-name>/<dir>` — the same spelling [`Skill::qualified_name_of`]
+/// derives from the loaded copy's origin, which is what makes the recorded key
+/// and the key the gate looks for identical by construction rather than by two
+/// independent derivations agreeing.
+///
+/// The SHARED tier has the same `.agents/skills` shape (`~/.agents/skills/`)
+/// and is NOT repo-tier: it is one name-shadowed scope for the whole machine,
+/// so it keeps its bare key. [`shared_skills_dir`] is the discriminator, and it
+/// is the same function the loader uses to keep that scope out of the repo
+/// walk (`repo_skills_dirs`) — one rule, both legs. Without it a `read_file` of
+/// a shared skill would record `root/opencrabs-dev` for a copy whose
+/// [`Skill::registry_keys`] are bare, and the gate would refuse a body the
+/// session had just read.
+///
+/// [`Skill::qualified_name_of`]: crate::brain::skills::Skill::qualified_name_of
+/// [`shared_skills_dir`]: crate::brain::skills::shared_skills_dir
+/// [`Skill::registry_keys`]: crate::brain::skills::Skill::registry_keys
+pub fn skill_key_from_path(path: &Path) -> Option<String> {
+    let bare = skill_slug_from_path(path)?;
+    // `<file>.md` / `<dir>` / `skills` / `.agents` / `<repo-dir>`: only a
+    // `.agents/skills` scope that is NOT the shared tier is repo-tier.
+    let dir = path.parent()?;
+    let scope = dir.parent()?; // `…/skills`
+    let agents = scope.parent()?; // `…/.agents`
+    if agents.file_name().and_then(|n| n.to_str()) != Some(".agents") || is_shared_scope(scope) {
+        return Some(bare);
+    }
+    let Some(repo) = agents
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+    else {
+        return Some(bare);
+    };
+    let Some(dir) = dir.file_name().and_then(|n| n.to_str()) else {
+        return Some(bare);
+    };
+    Some(format!("{repo}/{dir}"))
+}
+
+/// Whether `scope` (`…/skills`) is the shared cross-client tier — the one
+/// `.agents/skills` directory that is NOT a repository's.
+///
+/// Compared against `shared_skills_dir` verbatim, then canonicalized: a read
+/// can arrive through a symlink (`~/.agents` is one on some boxes), and the two
+/// legs must still agree that this scope is name-shadowed, not repo-tier.
+fn is_shared_scope(scope: &Path) -> bool {
+    let shared = crate::brain::skills::shared_skills_dir();
+    if scope == shared.as_path() {
+        return true;
+    }
+    match (std::fs::canonicalize(scope), std::fs::canonicalize(&shared)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
 /// Record that `session_id` consumed an auxiliary file belonging to `slug` (issue #216).
 ///
 /// Kept in a dedicated in-memory registry separate from `mark_seen` so that
@@ -255,6 +322,24 @@ pub fn seen_since_compaction(session_id: Uuid, slug: &str) -> bool {
         return false;
     };
     stored >= current_epoch(session_id)
+}
+
+/// Whether ANY of `keys` is in `session_id`'s context as of the current epoch
+/// (#1318).
+///
+/// The single-key [`seen_since_compaction`] asks about ONE exact key, which is
+/// the wrong question for a skill whose copy answers to more than one: a
+/// name-shadowed skill's two writers disagree on the spelling (`load_brain_file`
+/// records the frontmatter `name`, `read_file` records the directory name), so
+/// the gate must accept either. [`Skill::registry_keys`] is the list, and it is
+/// deliberately a LIST rather than a fuzzy match — a repo copy's keys are
+/// qualified, so a bare entry left behind by another repository's same-named
+/// skill can never satisfy it.
+///
+/// [`Skill::registry_keys`]: crate::brain::skills::Skill::registry_keys
+pub fn seen_since_compaction_any(session_id: Uuid, keys: &[String]) -> bool {
+    keys.iter()
+        .any(|key| seen_since_compaction(session_id, key))
 }
 
 /// The registry seeds derived from the persisted rows (#138 part 2, #210).

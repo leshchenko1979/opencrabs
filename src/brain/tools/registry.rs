@@ -429,6 +429,8 @@ impl ToolRegistry {
         );
         if let super::skill_gate::GateVerdict::Block {
             skill,
+            seen_key,
+            source_path,
             matched_path,
             globs,
         } = verdict
@@ -442,11 +444,18 @@ impl ToolRegistry {
             // Arm the retry BEFORE the agent sees the result: with the
             // epoch-carrying registry (#150) this upserts the current
             // epoch, so the identical re-issued call passes.
-            super::seen_skills::mark_seen(context.session_id, &skill);
-            // Resolve the skill's own source file here and pass it IN: the
-            // formatter stays pure, and a built-in skill (`None`) is still
-            // covered by the `load_brain_file` route it names.
-            let source_path = crate::brain::skills::resolve_skill_path(&skill);
+            //
+            // #1318: the key recorded is the one the gate will look for. It is
+            // the display name for a name-shadowed tier, and the qualified
+            // `<repo-dir-name>/<slug>` for a repo copy — recording the bare
+            // name there would arm a key the seen leg never reads, and the
+            // retry would be blocked again.
+            super::seen_skills::mark_seen(context.session_id, &seen_key);
+            // The matched copy's OWN `SKILL.md`, resolved by the gate where the
+            // catalog was in hand (#1318). Re-resolving it here from the
+            // display name could only miss for a repo copy, and could name a
+            // same-named copy in another tier — the notice would then point the
+            // reader at a different file than the one that matched.
             let content = super::skill_gate::gate_block_message(
                 &skill,
                 &matched_path,

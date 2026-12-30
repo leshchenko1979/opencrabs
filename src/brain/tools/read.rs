@@ -238,7 +238,13 @@ impl Tool for ReadTool {
             if let Some(slug) = super::seen_skills::skill_slug_from_path(&path) {
                 let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
                 if file_name == "SKILL.md" {
-                    super::seen_skills::mark_seen(context.session_id, &slug);
+                    // #1318: record the key the gate will look for — the bare
+                    // slug for a name-shadowed tier, the qualified
+                    // `<repo-dir-name>/<slug>` for a repo copy. A bare key off
+                    // repo A's `docx` would pre-satisfy repo B's glob.
+                    let key = super::seen_skills::skill_key_from_path(&path)
+                        .unwrap_or_else(|| slug.clone());
+                    super::seen_skills::mark_seen(context.session_id, &key);
                 } else {
                     super::seen_skills::mark_aux_seen(context.session_id, &slug, file_name);
                 }

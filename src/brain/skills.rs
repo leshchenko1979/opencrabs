@@ -963,6 +963,15 @@ impl Skill {
     /// without a qualified form the second copy would be present in the
     /// catalog and unreachable.
     pub fn qualified_name(&self) -> Option<String> {
+        self.qualified_name_of(&self.name)
+    }
+
+    /// The same address for an ARBITRARY slug spelling (#1318).
+    ///
+    /// The directory spelling needs a qualified form too: `read_file` marks
+    /// the skill registries on the DIRECTORY name, so a repo copy read off
+    /// disk must be able to record the key its own gate will look for.
+    pub fn qualified_name_of(&self, slug: &str) -> Option<String> {
         // Only a repo copy has a repository to qualify it by: the origin is
         // `<repo>/.agents/skills/<dir>`, so the repo directory is three
         // parents up. A shared/profile copy is owned by no checkout and has
@@ -971,11 +980,46 @@ impl Skill {
             return None;
         }
         let repo_dir = self.origin.parent()?.parent()?.parent()?.file_name()?;
-        Some(format!(
-            "{}/{slug}",
-            repo_dir.to_string_lossy(),
-            slug = self.name
-        ))
+        Some(format!("{}/{slug}", repo_dir.to_string_lossy()))
+    }
+
+    /// The keys this copy is recorded under in the session skill registries
+    /// (#1318).
+    ///
+    /// A REPO copy is keyed by its qualified address and nothing else: two
+    /// checkouts shipping the same skill name are two skills, so a bare key
+    /// would let seeing repo A's copy satisfy repo B's glob — the defect this
+    /// keying closes. Every other tier is name-shadowed (exactly one copy
+    /// exists), so its key stays bare, with the directory spelling beside the
+    /// frontmatter one because the two writers disagree (`load_brain_file`
+    /// marks `name`, `read_file` marks `dir_name`) for four real skills.
+    pub fn registry_keys(&self) -> Vec<String> {
+        let mut keys: Vec<String> = Vec::new();
+        if self.source == SkillSource::Repo {
+            for slug in [self.name.clone(), self.dir_name.clone()] {
+                if let Some(qualified) = self.qualified_name_of(&slug)
+                    && !keys.contains(&qualified)
+                {
+                    keys.push(qualified);
+                }
+            }
+            return keys;
+        }
+        keys.push(self.name.clone());
+        if self.dir_name != self.name {
+            keys.push(self.dir_name.clone());
+        }
+        keys
+    }
+
+    /// The ONE key this copy is written under — the first of
+    /// [`Self::registry_keys`], and what the gate names in a refusal so the
+    /// retry arms the same key the next check reads.
+    pub fn registry_key(&self) -> String {
+        self.registry_keys()
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| self.name.clone())
     }
 }
 
@@ -1846,7 +1890,17 @@ pub fn shed_order(
     order
 }
 
-type GlobsCache = std::sync::Mutex<Option<(std::time::Instant, PathBuf, Vec<Skill>)>>;
+/// `(profile home, session cwd)` → the globs-bearing skills last read for
+/// that pair, with the instant it was read.
+///
+/// BOTH halves of the key are load-bearing (#1318): the home picks the
+/// profile/shared tiers, and the **cwd picks the repo tier**
+/// ([`repo_skills_dirs`]), so a working set built for one repository's tree is
+/// a stale answer for the next one. The zero-arg form has no cwd to offer and
+/// keys on `None`, which is a distinct entry rather than a shared one.
+type GlobsCacheKey = (PathBuf, Option<PathBuf>);
+type GlobsCache =
+    std::sync::Mutex<std::collections::HashMap<GlobsCacheKey, (std::time::Instant, Vec<Skill>)>>;
 static GLOBS_CACHE: OnceLock<GlobsCache> = OnceLock::new();
 
 /// Clear the globs cache (for tests or explicit reload).
@@ -1854,8 +1908,33 @@ pub fn invalidate_globs_cache() {
     if let Some(cache) = GLOBS_CACHE.get()
         && let Ok(mut guard) = cache.lock()
     {
-        *guard = None;
+        guard.clear();
     }
+}
+
+/// The cache behind both globs lookups. Expired entries are pruned on every
+/// call, so the map stays bounded by the cwds IN FLIGHT rather than by every
+/// cwd this process ever ran in.
+fn globs_cached(cwd: Option<&Path>, load: impl FnOnce() -> Vec<Skill>) -> Vec<Skill> {
+    static TTL: std::time::Duration = std::time::Duration::from_secs(60);
+    let cache = GLOBS_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let key: GlobsCacheKey = (crate::config::opencrabs_home(), cwd.map(Path::to_path_buf));
+    {
+        let mut guard = cache.lock().expect("skills_with_globs cache poisoned");
+        guard.retain(|_, (at, _)| at.elapsed() < TTL);
+        if let Some((_, skills)) = guard.get(&key) {
+            return skills.clone();
+        }
+    }
+    // The scan runs with the lock RELEASED: it is filesystem work over the
+    // skills trees, and the gate calls this on every tool call from every
+    // session, so holding the one map lock across it would serialize them.
+    let fresh: Vec<Skill> = load().into_iter().filter(|s| !s.globs.is_empty()).collect();
+    cache
+        .lock()
+        .expect("skills_with_globs cache poisoned")
+        .insert(key, (std::time::Instant::now(), fresh.clone()));
+    fresh
 }
 
 /// The skills that declare `globs` — the skill-gate's working set (#150).
@@ -1863,23 +1942,35 @@ pub fn invalidate_globs_cache() {
 /// skills tree per call would dominate it. A freshly added globs skill
 /// becomes visible within a minute or on restart; failure to read the
 /// cache source is fail-open (empty vec → gate passes everything).
+///
+/// **This zero-arg form has no cwd, so it cannot see the repo tier**
+/// (#1318). A caller that HAS a cwd — the skill gate does — must use
+/// [`skills_with_globs_for_cwd`]; this one stays for the callers that do not.
 pub fn skills_with_globs() -> Vec<Skill> {
-    static TTL: std::time::Duration = std::time::Duration::from_secs(60);
-    let cache = GLOBS_CACHE.get_or_init(|| std::sync::Mutex::new(None));
-    let current_home = crate::config::opencrabs_home();
-    let mut guard = cache.lock().expect("skills_with_globs cache poisoned");
-    if let Some((at, home, skills)) = guard.as_ref()
-        && at.elapsed() < TTL
-        && home == &current_home
-    {
-        return skills.clone();
-    }
-    let fresh: Vec<Skill> = load_all_skills()
-        .into_iter()
-        .filter(|s| !s.globs.is_empty())
-        .collect();
-    *guard = Some((std::time::Instant::now(), current_home, fresh.clone()));
-    fresh
+    globs_cached(None, load_all_skills)
+}
+
+/// The globs-bearing skills governing a session working in `cwd` (#1318): the
+/// zero-arg working set PLUS the repo tier, and trust-gated.
+///
+/// Two differences from [`skills_with_globs`], and both are the point:
+///
+/// 1. the catalog is [`load_all_skills_for_cwd`], so a skill checked in at
+///    `<repo>/.agents/skills/<name>/` can actually gate its topic — before
+///    this, a repo-tier `globs:` declaration could never fire;
+/// 2. it goes through the TRUST GATE ([`crate::brain::skill_trust::load_trusted_skills_for_cwd`]),
+///    so that widening the gate's working set does not become a way for an
+///    ungranted repository to enforce skills on the operator. A withheld repo
+///    skill is not absent from the gate's set — it is absent from the
+///    enforcement decision, which is the same treatment it gets in the
+///    catalog the injection path reads.
+///
+/// Cached per `(home, cwd)` for 60s, for the same reason as the zero-arg form:
+/// the gate calls this on every tool call.
+pub fn skills_with_globs_for_cwd(cwd: &Path) -> Vec<Skill> {
+    globs_cached(Some(cwd), || {
+        crate::brain::skill_trust::load_trusted_skills_for_cwd(cwd)
+    })
 }
 
 #[cfg(test)]

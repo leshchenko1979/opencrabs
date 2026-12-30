@@ -116,7 +116,21 @@ pub enum GateVerdict {
     /// (#405) — it cost 23–47 KB per trigger and arrived truncated at the
     /// harness cap anyway.
     Block {
+        /// Display name of the skill — the frontmatter `name`, what the
+        /// notice and the log line call it.
         skill: String,
+        /// The key `registry.rs` must record so the identical retry passes
+        /// (#1318). For a name-shadowed tier this is the bare name; for a repo
+        /// copy it is the qualified `<repo-dir-name>/<slug>`, which is the one
+        /// key the seen leg above will accept — marking the bare name there
+        /// would leave the retry blocked forever.
+        seen_key: String,
+        /// The matched copy's `SKILL.md`, when the loader found one on disk —
+        /// the copy's OWN origin, resolved here where the catalog is in hand.
+        /// `registry.rs` used to re-resolve it from the display name, which
+        /// for a repo copy can only miss (or, worse, name a same-named copy in
+        /// another tier) — the same two-legs-disagree trap #1314 closed.
+        source_path: Option<std::path::PathBuf>,
         matched_path: String,
         globs: Vec<String>,
     },
@@ -191,7 +205,13 @@ pub fn check(
         return GateVerdict::Pass;
     }
     // Fast-exit: no loaded skill declares globs (decision 12 — zero cost).
-    let skills = crate::brain::skills::skills_with_globs();
+    //
+    // #1318: the working set is the CWD-SCOPED one, so a skill checked in at
+    // `<repo>/.agents/skills/` can gate its topic. The zero-arg form carries
+    // no repo tier (`load_all_skills` passes `&[]` repo roots) and could never
+    // see one. It goes through the trust gate, so a withheld repo skill stays
+    // withheld here exactly as it is in the catalog the injection path reads.
+    let skills = crate::brain::skills::skills_with_globs_for_cwd(cwd);
     if skills.is_empty() {
         return GateVerdict::Pass;
     }
@@ -233,13 +253,27 @@ pub fn check(
                     // may be a qualified `<repo-dir-name>/<slug>`; ask the skill
                     // which keys select it, so a qualified activation is not
                     // read as "body absent" and blocked.
-                    if seen_skills::seen_since_compaction(session_id, &skill.name)
+                    //
+                    // #1318: the SEEN leg asks for the keys THIS COPY can have
+                    // been recorded under. A repo copy's keys are qualified, so
+                    // repo A's `docx` no longer pre-satisfies repo B's — which
+                    // a bare-name check did, because both copies are called
+                    // `docx`. The asymmetry with the ACTIVE leg is deliberate:
+                    // a bare activation injects the nearest copy, so it really
+                    // does answer for this one; a bare READ only ever recorded
+                    // the copy that was actually read.
+                    if seen_skills::seen_since_compaction_any(session_id, &skill.registry_keys())
                         || active.iter().any(|key| skill.selected_by(key))
                     {
                         return GateVerdict::Pass;
                     }
                     return GateVerdict::Block {
                         skill: skill.name.clone(),
+                        seen_key: skill.registry_key(),
+                        // A built-in has an empty origin (compiled in, no file
+                        // on disk) — `gate_block_message` says so.
+                        source_path: (!skill.origin.as_os_str().is_empty())
+                            .then(|| skill.origin.join("SKILL.md")),
                         matched_path: candidate.display().to_string(),
                         globs: skill.globs.clone(),
                     };

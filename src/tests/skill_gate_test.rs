@@ -61,13 +61,21 @@ fn verdict_with_skills_opts(
                     // #1314 step 5: the active set holds ACTIVATION KEYS, which
                     // may be qualified; ask the skill which keys select it
                     // instead of comparing against its bare name.
-                    if seen_skills::seen_since_compaction(session, &s.name)
+                    //
+                    // #1318: the SEEN leg asks for the keys THIS COPY can have
+                    // been recorded under — qualified for a repo copy, so a
+                    // same-named skill in another repository is not
+                    // pre-satisfied. Keep this in step with `check`.
+                    if seen_skills::seen_since_compaction_any(session, &s.registry_keys())
                         || active.iter().any(|key| s.selected_by(key))
                     {
                         return GateVerdict::Pass;
                     }
                     return GateVerdict::Block {
                         skill: s.name.clone(),
+                        seen_key: s.registry_key(),
+                        source_path: (!s.origin.as_os_str().is_empty())
+                            .then(|| s.origin.join("SKILL.md")),
                         matched_path: c.display().to_string(),
                         globs: s.globs.clone(),
                     };
@@ -105,6 +113,7 @@ fn match_blocks_and_names_the_skill() {
         skill,
         matched_path,
         globs,
+        ..
     } = v
     else {
         panic!("expected Block, got {v:?}");
