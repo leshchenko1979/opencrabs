@@ -556,6 +556,7 @@ pub fn hydrate_from_db() {
 ///
 /// `resolves` is a parameter so the predicate is testable without a filesystem
 /// — the same split [`hydrate_from_rows`] makes for the boot arithmetic.
+#[allow(clippy::type_complexity)]
 pub fn non_skill_rows(
     rows: &[(Uuid, String, Option<i64>, bool, Option<i64>)],
     resolves: impl Fn(&str) -> bool,
@@ -592,6 +593,7 @@ pub fn non_skill_rows(
 ///
 /// A DB error on one row is a WARN, not a failure: the cleanup is hygiene, and
 /// the next boot re-selects whatever was left behind.
+#[allow(clippy::type_complexity)]
 pub async fn retire_non_skill_rows(
     repo: &crate::db::repository::SessionSkillsRepository,
     rows: &[(Uuid, String, Option<i64>, bool, Option<i64>)],
