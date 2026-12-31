@@ -174,6 +174,7 @@ async fn the_two_doors_differ_on_the_same_slug() {
 /// Rows in the shape `SessionSkillsRepository::all()` returns. The `resolves`
 /// predicate stands in for the skill catalog so the pass is tested without a
 /// filesystem — the same split `hydrate_from_rows` makes for the boot maths.
+#[allow(clippy::type_complexity)]
 fn rows_fixture(sid: Uuid) -> Vec<(Uuid, String, Option<i64>, bool, Option<i64>)> {
     vec![
         (sid, "bash".to_string(), Some(0), true, None),
