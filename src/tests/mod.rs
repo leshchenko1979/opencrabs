@@ -1203,6 +1203,7 @@ pub mod skill_aux_injection_bound_test;
 pub mod skill_gate_test;
 pub mod skill_glob_gate_repo_test;
 pub mod skill_size_warning_test;
+pub mod skipdir_prune_notice_test;
 #[cfg(feature = "slack")]
 pub mod slack_handler_test;
 pub mod slack_history_dedup_test;
