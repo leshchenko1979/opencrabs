@@ -107,18 +107,38 @@ required_tools: []
 
 /// The door is not a blanket refusal: a spec that DOES resolve is still
 /// recorded, so the manifest's legitimate work is untouched.
+///
+/// #1336 removed the compiled-in skill tier, so this used to name
+/// `security-audit` and lean on the binary shipping it. The skill is now
+/// seeded into a throwaway home: a real fixture proves the same path without
+/// borrowing whatever the developer has installed.
 #[tokio::test]
 async fn manifest_real_skill_is_still_registered() {
     let svc = make_service().await;
     let sid = Uuid::new_v4();
 
+    let home = tempfile::tempdir().expect("temp home");
+    let dir = home.path().join("skills").join("manifest-probe");
+    std::fs::create_dir_all(&dir).expect("create skill dir");
+    std::fs::write(
+        dir.join("SKILL.md"),
+        "---\nname: manifest-probe\ndescription: probe the manifest door\n---\n\nPROBE BODY.\n",
+    )
+    .expect("write seeded SKILL.md");
+
+    let accepted =
+        crate::config::profile::with_home_override_async(home.path().to_path_buf(), async {
+            svc.register_manifest_active_skill(sid, "manifest-probe")
+        })
+        .await;
+
     assert!(
-        svc.register_manifest_active_skill(sid, "security-audit"),
-        "a built-in skill named by the manifest must still be recorded"
+        accepted,
+        "a skill that resolves must still be recorded by the manifest door"
     );
     let active = svc.active_skills_for_session(sid);
     assert!(
-        active.contains("security-audit"),
+        active.contains("manifest-probe"),
         "expected the resolved skill to be active, got: {active:?}"
     );
 }
