@@ -88,6 +88,19 @@ impl Drop for Isolated {
     }
 }
 
+/// One scripted round: what the fake engine returns for one turn.
+///
+/// `failure` is the engine's own verdict (#1340) — `Some` means the round ended
+/// in failure even though it returned `Ok`, which is exactly the shape the real
+/// engine now reports and what the run loop must classify rather than infer
+/// from an empty string.
+#[derive(Clone)]
+struct Round {
+    content: String,
+    stop_reason_is_tool_use: bool,
+    failure: Option<String>,
+}
+
 /// The child's engine, as far as the loop can tell.
 ///
 /// It emits the events it was given through the progress callback, then returns
@@ -95,10 +108,10 @@ impl Drop for Isolated {
 /// than one round is what a park-and-continue case needs: the loop runs a round,
 /// parks for input, and runs the next one with the text it received.
 struct FakeRunner {
-    /// One entry per round: the content, and whether that round ended on a
-    /// pending tool call (the park trigger). The LAST entry repeats, so a case
-    /// that only cares about one round writes one.
-    rounds: Vec<(String, bool)>,
+    /// One entry per round: the content, whether that round ended on a pending
+    /// tool call (the park trigger), and the engine's failure record. The LAST
+    /// entry repeats, so a case that only cares about one round writes one.
+    rounds: Vec<Round>,
     /// Tools reported through the progress callback, on the FIRST round.
     tools: Vec<&'static str>,
     /// Make the first round fail instead of returning.
@@ -113,11 +126,24 @@ impl FakeRunner {
 
     fn script(rounds: Vec<(String, bool)>) -> Self {
         Self {
-            rounds,
+            rounds: rounds
+                .into_iter()
+                .map(|(content, stop_reason_is_tool_use)| Round {
+                    content,
+                    stop_reason_is_tool_use,
+                    failure: None,
+                })
+                .collect(),
             tools: Vec::new(),
             fail: false,
             calls: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    /// Stamp the engine's failure record on one scripted round (#1340).
+    fn with_failure(mut self, round: usize, reason: &str) -> Self {
+        self.rounds[round].failure = Some(reason.to_string());
+        self
     }
 
     fn with_tools(mut self, tools: Vec<&'static str>) -> Self {
@@ -157,15 +183,16 @@ impl ChildRunner for FakeRunner {
         if self.fail {
             return Err(AgentError::Internal("the fake engine broke".to_string()));
         }
-        let (content, stop_reason_is_tool_use) = self
+        let round = self
             .rounds
             .get(call)
             .or_else(|| self.rounds.last())
             .cloned()
             .expect("a scripted runner has at least one round");
         Ok(ChildTurnOutcome {
-            content,
-            stop_reason_is_tool_use,
+            content: round.content,
+            stop_reason_is_tool_use: round.stop_reason_is_tool_use,
+            failure: round.failure,
         })
     }
 }
@@ -640,6 +667,246 @@ async fn a_shutdown_cut_is_recorded_as_interrupted() {
             "a cut-off round's fragment is not a result"
         );
         shutdown::reset_for_test();
+    })
+    .await;
+}
+
+// ────────────────────────── #1340: an empty report ──────────────────────────
+//
+// A child whose provider refused to answer was recorded `Completed` with
+// `output_full=""` and its parent was told the work was done: the run loop broke
+// `Ok(response.content)` with no emptiness check, and the engine had already
+// returned `Ok` after spending five empty-answer nudges and a fallback that came
+// back 402 insufficient credits. The four cases below pin the classification
+// that replaced it — retry once, then FAIL LOUDLY — and the invariants it must
+// not break.
+
+/// The engine's failure record reaches the parent's wake as a reason.
+///
+/// This is the incident itself: every recovery inside the round is spent, the
+/// engine says so on `failure`, and the child must end `Failed` with that reason
+/// instead of `Completed` with an empty report.
+#[tokio::test]
+async fn an_empty_round_with_an_engine_failure_fails_the_child_with_the_reason() {
+    let home = temp_home("empty-fails");
+    with_home_override_async(home.clone(), async {
+        let _iso = isolate(&home);
+        let agent_id = format!("resumed-{}", Uuid::new_v4());
+        let rig = Rig::new(&agent_id, true);
+
+        // One round, empty, with the engine's own reason attached. The retry
+        // repeats the same round (the script's last entry repeats), so the
+        // single-retry budget is spent and the child must fail.
+        let runner = FakeRunner::script(vec![(String::new(), false)]).with_failure(
+            0,
+            "the model produced no answer after 5 empty-answer nudges and no fallback \
+             recovered: fallback 'openrouter/glm-5.1' failed: API error (402) insufficient credits",
+        );
+
+        run_child_run(
+            rig.manager.clone(),
+            rig.spec(
+                runner,
+                ChildStatus::Resumed {
+                    record: Some(Box::new(previous_round(&rig))),
+                },
+                None,
+                CancellationToken::new(),
+            ),
+        )
+        .await;
+
+        let after = WorkStatus::read(&agent_id).expect("the record is still on disk");
+        assert_eq!(
+            after.state,
+            WorkState::Failed,
+            "a round that ended because the engine failed must not read as Completed — \
+             that is the #1340 bug"
+        );
+        let finish = after
+            .finish
+            .as_ref()
+            .expect("a terminal record has a finish");
+        assert!(
+            finish.output_full.is_none(),
+            "a failed child has no report to persist; writing \"\" as one is the lie"
+        );
+        let error = finish
+            .error
+            .as_deref()
+            .expect("the failure carries a reason the parent can act on");
+        assert!(
+            error.contains("no report"),
+            "the reason must say what went wrong, got {error:?}"
+        );
+        assert!(
+            error.contains("402") || error.contains("insufficient credits"),
+            "the engine's own reason must survive into the parent's wake, got {error:?}"
+        );
+        assert!(
+            matches!(rig.state(), SubAgentState::Failed(ref why) if why.contains("no report")),
+            "the roster must agree with the record, and carry the reason too — \
+             got {:?}",
+            rig.state()
+        );
+    })
+    .await;
+}
+
+/// An empty round is retried once, and a real answer on the retry completes.
+///
+/// The retry is the whole point of not failing on the first empty round: the
+/// engine may have burned its budget on a provider that has since recovered.
+#[tokio::test]
+async fn an_empty_round_is_retried_once_and_a_real_report_completes() {
+    let home = temp_home("empty-retry");
+    with_home_override_async(home.clone(), async {
+        let _iso = isolate(&home);
+        let agent_id = format!("resumed-{}", Uuid::new_v4());
+        let rig = Rig::new(&agent_id, true);
+
+        // Round one: empty with a failure record. Round two: the answer.
+        let runner = FakeRunner::script(vec![
+            (String::new(), false),
+            ("the report, on the retry".to_string(), false),
+        ])
+        .with_failure(0, "the turn produced no visible answer");
+
+        run_child_run(
+            rig.manager.clone(),
+            rig.spec(
+                runner,
+                ChildStatus::Resumed {
+                    record: Some(Box::new(previous_round(&rig))),
+                },
+                None,
+                CancellationToken::new(),
+            ),
+        )
+        .await;
+
+        let after = WorkStatus::read(&agent_id).expect("the record is still on disk");
+        assert_eq!(
+            after.state,
+            WorkState::Completed,
+            "the retry produced a real report, so the child completed"
+        );
+        assert_eq!(
+            after.finish.as_ref().and_then(|f| f.output_full.as_deref()),
+            Some("the report, on the retry"),
+            "the retry's report is this round's answer"
+        );
+        assert!(
+            matches!(rig.state(), SubAgentState::Completed),
+            "the roster must agree with the record"
+        );
+    })
+    .await;
+}
+
+/// A gated empty round PARKS: a pending tool call is not a missing report.
+///
+/// The classification must not turn #1184 into a failure. A round that ended on
+/// a pending tool call has empty content BY CONSTRUCTION — its product is the
+/// call, not prose — and must park exactly as before.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn a_gated_empty_round_parks_instead_of_failing() {
+    // The park path pushes an attention notice to the parent's session, and a
+    // parent with no route parks that notice in the process-global queue — the
+    // same shared state the sibling park case above serializes on.
+    let _routes = crate::brain::agent::service::restart_recovery::test_guard();
+
+    let home = temp_home("gated-empty");
+    with_home_override_async(home.clone(), async {
+        let _iso = isolate(&home);
+        let agent_id = format!("resumed-{}", Uuid::new_v4());
+        let rig = Rig::new(&agent_id, true);
+
+        // The parent's route: an attention notice for this child must reach it
+        // rather than sit in the parked queue the guard exists to protect.
+        crate::brain::agent::service::session_routes::register_session_route(
+            rig.parent_session,
+            Arc::new(|_sid: Uuid, _msg: crate::brain::agent::QueuedUserMessage| {}),
+        );
+
+        // Round one is GATED and empty (approval prompt pending). Round two,
+        // after the follow-up, answers.
+        let runner = FakeRunner::script(vec![
+            (String::new(), true),
+            ("answered after the park".to_string(), false),
+        ]);
+
+        let tx = rig.input_tx.clone();
+        let nudge = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let _ = tx.send("approved, carry on".to_string());
+        });
+
+        run_child_run(
+            rig.manager.clone(),
+            rig.spec(
+                runner,
+                ChildStatus::Resumed {
+                    record: Some(Box::new(previous_round(&rig))),
+                },
+                None,
+                CancellationToken::new(),
+            ),
+        )
+        .await;
+        nudge.await.expect("the nudge task finishes");
+
+        let after = WorkStatus::read(&agent_id).expect("the record is still on disk");
+        assert_eq!(
+            after.state,
+            WorkState::Completed,
+            "the parked round resumed and finished — it must never have failed"
+        );
+        assert_eq!(
+            after.finish.as_ref().and_then(|f| f.output_full.as_deref()),
+            Some("answered after the park")
+        );
+    })
+    .await;
+}
+
+/// A short but real answer is a report — it completes, it does not fail.
+///
+/// The classification keys on emptiness, not on length: a one-word answer is a
+/// delivered answer, and a length threshold would have turned honest terse
+/// reports into failures.
+#[tokio::test]
+async fn a_short_non_empty_report_completes() {
+    let home = temp_home("short-report");
+    with_home_override_async(home.clone(), async {
+        let _iso = isolate(&home);
+        let agent_id = format!("resumed-{}", Uuid::new_v4());
+        let rig = Rig::new(&agent_id, true);
+
+        run_child_run(
+            rig.manager.clone(),
+            rig.spec(
+                FakeRunner::one("ok"),
+                ChildStatus::Resumed {
+                    record: Some(Box::new(previous_round(&rig))),
+                },
+                None,
+                CancellationToken::new(),
+            ),
+        )
+        .await;
+
+        let after = WorkStatus::read(&agent_id).expect("the record is still on disk");
+        assert_eq!(
+            after.state,
+            WorkState::Completed,
+            "a non-empty answer is a report, however short"
+        );
+        assert_eq!(
+            after.finish.as_ref().and_then(|f| f.output_full.as_deref()),
+            Some("ok")
+        );
     })
     .await;
 }

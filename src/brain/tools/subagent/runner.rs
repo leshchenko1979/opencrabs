@@ -72,6 +72,15 @@ pub struct ChildTurnOutcome {
     /// mapping from the provider's `StopReason::ToolUse` lives in the host
     /// implementor, not here (#1118).
     pub stop_reason_is_tool_use: bool,
+    /// The engine's own record that this turn ended in FAILURE even though it
+    /// returned `Ok` (#1340). `None` = the round really finished.
+    ///
+    /// This is what makes an empty `content` diagnosable. Without it the run
+    /// loop could only see an empty string, and an empty string is ALSO what a
+    /// genuinely gated round looks like — so it could neither fail a broken
+    /// turn nor stay quiet on a parked one. The engine knows which it was; this
+    /// field is how it says so.
+    pub failure: Option<String>,
 }
 
 /// The child's engine, seen from the run loop.

@@ -156,6 +156,7 @@ impl ChildRunner for FakeRunner {
         Ok(ChildTurnOutcome {
             content: "done".to_string(),
             stop_reason_is_tool_use: false,
+            failure: None,
         })
     }
 }

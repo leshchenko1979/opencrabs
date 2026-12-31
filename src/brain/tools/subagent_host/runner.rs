@@ -72,6 +72,10 @@ impl ChildRunner for AgentService {
         Ok(ChildTurnOutcome {
             stop_reason_is_tool_use: response.stop_reason == Some(StopReason::ToolUse),
             content: response.content,
+            // #1340: mapped, not inferred. The engine is the only party that
+            // knows whether this turn failed while returning `Ok`; the run loop
+            // classifies on the engine's record rather than on an empty string.
+            failure: response.failure,
         })
     }
 }
