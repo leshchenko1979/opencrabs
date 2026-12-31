@@ -480,3 +480,127 @@ fn test_1324_the_kept_slice_never_begins_with_an_orphaned_tool_result() {
         "#1324: the kept slice opened with a tool_result, which the provider rejects"
     );
 }
+
+// --- #1324 delta arm: the pin must reach the DELTA path ---
+
+/// #1324: the delta arm was measured failing in the field (smoke, 2026-12-31):
+/// marker rowid 80264, session 3734af31, last assistant row 80251 — the
+/// 158 554-char daily-cycle report — and the fingerprint the report ended on
+/// (`**What now/next:** next cycle 2027-01-01 05:26 MSK.`) was gone from the
+/// 11 865-char marker, with 2 boundary rows kept and no verbatim exchange at
+/// all.
+///
+/// The pin lived only in `compact_with_banner`, and this arm short-circuited to
+/// `truncate(idx + 1)` whenever a prior marker existed — which is every delta
+/// pass after the first. So a second compaction lost the current exchange even
+/// though a first one kept it.
+#[test]
+fn test_1324_the_pin_reaches_the_delta_arm() {
+    let session_id = Uuid::new_v4();
+    let mut context = AgentContext::new(session_id, 100_000);
+
+    context.add_message(Message::user("first task"));
+    // A prior marker, so the NEXT compaction takes the delta arm.
+    context.compact_with_verbatim_tail("FIRST-SUMMARY".to_string(), 0);
+
+    context.add_message(Message::user("carry on"));
+    // The report — ~16 000 chars, far past any tail budget.
+    let report_body = "r".repeat(16_000);
+    context.add_message(Message::assistant(format!(
+        "REPORT-HEAD {report_body} **What now/next:** next cycle 2027-01-01 05:26 MSK."
+    )));
+    // Mid-turn rows after it: the largest messages in the window.
+    for i in 0..6 {
+        context.add_message(Message::user(format!(
+            "tool output {i} {}",
+            "t".repeat(6_000)
+        )));
+    }
+
+    context.compact_with_delta_summary("DELTA-SUMMARY".to_string());
+
+    let kept: String = context
+        .messages
+        .iter()
+        .filter_map(|m| match m.content.first() {
+            Some(ContentBlock::Text { text }) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    assert!(
+        kept.contains("REPORT-HEAD"),
+        "#1324: the delta arm dropped the report's head; kept {} messages",
+        context.messages.len()
+    );
+    assert!(
+        kept.contains("next cycle 2027-01-01 05:26 MSK"),
+        "#1324: the delta arm dropped the report's last line — the field fingerprint"
+    );
+    assert!(
+        kept.contains("DELTA-SUMMARY"),
+        "#1324: the delta marker itself was lost"
+    );
+}
+
+/// #1324: a delta pass with NO assistant message in the region keeps its old
+/// behaviour — the frozen segments stand, the delta is dropped, and the marker
+/// is the only new row.
+#[test]
+fn test_1324_a_delta_with_no_assistant_message_still_drops_the_delta() {
+    let session_id = Uuid::new_v4();
+    let mut context = AgentContext::new(session_id, 100_000);
+    context.add_message(Message::user("first task"));
+    context.compact_with_verbatim_tail("FIRST-SUMMARY".to_string(), 0);
+    context.add_message(Message::user("just a user line"));
+
+    let len_before = context.messages.len();
+    context.compact_with_delta_summary("DELTA-SUMMARY".to_string());
+
+    assert!(
+        context.messages.len() < len_before + 1,
+        "#1324: nothing to pin, so the delta must still be dropped"
+    );
+    assert_eq!(
+        context.messages.len(),
+        2,
+        "#1324: the prior marker + the new delta marker is the whole window"
+    );
+}
+
+/// #1324: the delta ceiling is charged against the region the arm actually
+/// destroys — never the frozen segments above the marker, which it keeps
+/// unconditionally.
+#[test]
+fn test_1324_the_delta_pin_ceiling_excludes_the_frozen_segments() {
+    let session_id = Uuid::new_v4();
+    let window = 20_000; // ceiling = 10 000 tokens
+    let mut context = AgentContext::new(session_id, window);
+    context.add_message(Message::user("first task"));
+    // A big frozen segment: ~60 000 chars ≈ 15 000 tokens, above the ceiling
+    // on its own. If the ceiling charged it, NO delta pin could ever stand.
+    context.compact_with_verbatim_tail(format!("FIRST-SUMMARY {}", "s".repeat(60_000)), 0);
+    context.add_message(Message::user("carry on"));
+    context.add_message(Message::assistant("SMALL-REPORT-TO-PIN"));
+
+    context.compact_with_delta_summary("DELTA-SUMMARY".to_string());
+
+    let kept: String = context
+        .messages
+        .iter()
+        .filter_map(|m| match m.content.first() {
+            Some(ContentBlock::Text { text }) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        kept.contains("SMALL-REPORT-TO-PIN"),
+        "#1324: a frozen segment charged against the delta ceiling killed a pin it must not see"
+    );
+    assert!(
+        !kept.contains("#1324"),
+        "#1324: no abandonment marker may be emitted when the pin fits"
+    );
+}

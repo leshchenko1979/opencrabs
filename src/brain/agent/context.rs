@@ -777,7 +777,7 @@ impl AgentContext {
     /// restarts it (`compaction_boundary::classify_user_marker`).
     pub(crate) fn compact_with_delta_summary_banner(
         &mut self,
-        summary: String,
+        mut summary: String,
         banner: &str,
     ) -> String {
         let Some(idx) = self.last_marker_index() else {
@@ -787,8 +787,31 @@ impl AgentContext {
             let tail = self.verbatim_tail_tokens();
             return self.compact_with_verbatim_tail_banner(summary, tail, banner);
         };
-        // Keep the frozen segments; drop the delta the summary covers.
-        self.messages.truncate(idx + 1);
+        // #1324: the pin reaches this arm too — and this is the arm the
+        // issue's specimen came from. A delta pass keeps NO tail at all, so
+        // without the pin a long assistant report followed by any tool rows is
+        // dropped in full the moment a delta lands, and the summary describes
+        // its head while asserting the opposite of its ending (the measured
+        // default-profile specimen: 36 354 tokens in, 10.9 % summarised, five
+        // pushed commits vanished, "Nothing committed." survived).
+        //
+        // The floor is the marker itself: everything ABOVE it is frozen
+        // segments this arm never touches, so the ceiling must not be charged
+        // for them. `pinned_exchange_start` returns indices only, so the pin
+        // can be judged before a single message is dropped.
+        let pin_start = self.pinned_exchange_start(idx + 1, &mut summary);
+        let kept: Vec<Message> = match pin_start {
+            Some(j) => {
+                let kept = self.messages.split_off(j);
+                self.messages.truncate(idx + 1);
+                kept
+            }
+            None => {
+                // Keep the frozen segments; drop the delta the summary covers.
+                self.messages.truncate(idx + 1);
+                Vec::new()
+            }
+        };
         let marker_text = marker_text(banner, &summary);
         let summary_msg = Message {
             role: Role::User,
@@ -802,6 +825,11 @@ impl AgentContext {
             kind: marker_recorded_kind(banner),
         };
         self.messages.push(summary_msg);
+        // #1324: the pinned exchange rides BELOW the marker, the same order a
+        // full-window swap emits, so the classifier still reads the marker as
+        // the boundary row (`kind` above) and the kept rows sit where a
+        // continuation document expects them.
+        self.messages.extend(kept);
         self.recount_tokens_after_compaction();
         self.provider_token_anchor = None;
         marker_text
@@ -1066,28 +1094,10 @@ impl AgentContext {
         // tool_result. The pin never wins over compaction itself: above half the
         // window it is abandoned, the summary SAYS SO, and the budgeted tail
         // stands unchanged.
-        let pin_start = (keep_token_budget > 0)
-            .then(|| {
-                self.messages
-                    .iter()
-                    .rposition(|m| m.role == Role::Assistant)
-            })
-            .flatten();
-        let pin_tokens = pin_start.map_or(0, |j| self.token_tail_from(j));
-        let pin_ceiling = self.max_tokens / 2;
-        let pin_start = match pin_start {
-            // A zero-token window has no ceiling to be under; the pin is the only
-            // thing that keeps anything at all there, so it stands.
-            Some(_) if pin_ceiling == 0 || pin_tokens <= pin_ceiling => pin_start,
-            Some(_) => {
-                summary.push_str(&format!(
-                    "\n\n[#1324: the current exchange is {pin_tokens} tokens, above the \
-                     {pin_ceiling}-token ceiling (half the window), so it was summarised with \
-                     everything else instead of being kept verbatim.]"
-                ));
-                None
-            }
-            None => None,
+        let pin_start = if keep_token_budget > 0 {
+            self.pinned_exchange_start(0, &mut summary)
+        } else {
+            None
         };
 
         // Walk backwards from end, keeping messages until we hit the budget
@@ -1162,6 +1172,48 @@ impl AgentContext {
         // with a stale delta (#211).
         self.provider_token_anchor = None;
         marker_text
+    }
+
+    /// #1324: where the CURRENT EXCHANGE starts, or `None` when the pin is
+    /// abandoned.
+    ///
+    /// The last ASSISTANT message at or after `floor` opens the exchange the
+    /// user is continuing from, so starting a kept slice there is also the only
+    /// point that cannot separate a `tool_use` from its `tool_result`. That is
+    /// the whole pin: the full-window arm budgets its tail, the delta arm keeps
+    /// no tail at all, and both would otherwise lose a long report to whatever
+    /// matched their rule.
+    ///
+    /// `floor` is the lowest index this caller may keep — `0` for a full-window
+    /// swap, `last_marker_index() + 1` for a delta segment, whose frozen
+    /// segments above the marker are ALREADY unconditionally kept. Scoping to
+    /// the region the caller is about to destroy is what keeps the ceiling
+    /// honest: a delta pass must not measure the history it never touches.
+    ///
+    /// The ceiling is half the window, and abandoning it is never silent: the
+    /// summary says so with the measured size and the ceiling it exceeded.
+    ///
+    /// Returns indices only. No message is moved here, so a caller can decide
+    /// whether to honour the pin before it destroys anything.
+    fn pinned_exchange_start(&self, floor: usize, summary: &mut String) -> Option<usize> {
+        let start = floor.min(self.messages.len());
+        let j = self.messages[start..]
+            .iter()
+            .rposition(|m| m.role == Role::Assistant)
+            .map(|off| off + start)?;
+        let pin_tokens = self.token_tail_from(j);
+        let pin_ceiling = self.max_tokens / 2;
+        // A zero-token window has no ceiling to be under; the pin is the only
+        // thing that keeps anything at all there, so it stands.
+        if pin_ceiling > 0 && pin_tokens > pin_ceiling {
+            summary.push_str(&format!(
+                "\n\n[#1324: the current exchange is {pin_tokens} tokens, above the \
+                 {pin_ceiling}-token ceiling (half the window), so it was summarised with \
+                 everything else instead of being kept verbatim.]"
+            ));
+            return None;
+        }
+        Some(j)
     }
 
     /// The token size of `messages[start..]` (#1324).
