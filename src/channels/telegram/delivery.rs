@@ -152,7 +152,10 @@ pub(crate) fn withhold_refused_rich_reply(
                 // announce that Telegram refused the reply or that anything
                 // went wrong — the reader sees the corrected reply and nothing
                 // else, and only the model is told what the channel said.
-                "🔄 adjusting the reply before sending it".to_string(),
+                // #1344: the same neutral label, from ONE const — see
+                // `WITHHELD_CORRECTION_LABEL`. Two literals would drift into one
+                // neutral label and one confessional one.
+                WITHHELD_CORRECTION_LABEL.to_string(),
             ),
         );
         WithholdOutcome::CorrectionQueued
@@ -165,6 +168,148 @@ pub(crate) fn withhold_refused_rich_reply(
              media correction budget (#1292) is spent — degrading the reply for delivery"
         );
         WithholdOutcome::BudgetExhausted
+    }
+}
+
+/// The push/history label every withheld-reply correction carries (#1291, #1344).
+///
+/// NEUTRAL on purpose: this label can reach the session history and any chrome
+/// that renders a push, so it must not announce that the channel refused the
+/// reply or that anything went wrong — the reader sees the corrected reply and
+/// nothing else, and only the model is told what the channel said. Shared by
+/// both withhold arms so the two cannot drift into one neutral label and one
+/// confessional one.
+pub(crate) const WITHHELD_CORRECTION_LABEL: &str = "🔄 adjusting the reply before sending it";
+
+/// The channel refusals in one family (#1344): [`LocalImageFailureReason::DeliveryFailed`]
+/// entries only.
+///
+/// A named function rather than a closure because the return borrows from the
+/// argument: the signature writes both lifetimes out, so the exclusion rule
+/// reads in one place that every caller shares. The other reasons are PREFLIGHT
+/// rejections and are deliberately excluded — see
+/// [`withhold_refused_attachments`].
+fn refused_attachments(list: &[LocalImageFailure]) -> Vec<&LocalImageFailure> {
+    list.iter()
+        .filter(|f| f.reason == LocalImageFailureReason::DeliveryFailed)
+        .collect()
+}
+
+/// #1344: the channel REFUSED an attachment that resolved and validated — hold
+/// the whole reply back instead of publishing a mutilated body and apologising
+/// in a later turn.
+///
+/// This is the attachment twin of [`withhold_refused_rich_reply`], and the two
+/// disagreeing is what the owner measured on 2026-12-31 (thread 13512): a rich
+/// media refusal withheld the reply and corrected in the same exchange, while a
+/// channel refusal of a plain attachment let the mutilated body out first —
+/// `msg=40615` landed at 08:01:47.816 UTC, the re-entry was queued 44 ms later
+/// (`delivery.rs:2693`), a NEW turn started at 08:01:49.277 and `msg=40616`
+/// (len 46) was the bare apology bubble. Two turns for one answer, and the
+/// reader kept the broken one.
+///
+/// The refusal is KNOWN before the body is sent — the attachment floors run
+/// first (`send_local_images` / `send_local_videos` / `send_local_files`) —
+/// so the decision can be taken here rather than after the fact. While the
+/// #1292 budget has room the caller withholds: no body, no guard line, no
+/// fallback, exactly like the #1291 rich arm.
+///
+/// Only [`LocalImageFailureReason::DeliveryFailed`] entries count. The other
+/// reasons are PREFLIGHT rejections (no such file, empty, too large): the
+/// in-loop regen ladder already handed those to the model before the reply went
+/// final, and their in-body notice is the #286/#1916 honest floor rather than a
+/// refusal the model has never seen.
+///
+/// Returns `None` when nothing was refused — the caller proceeds normally.
+/// `Some(CorrectionQueued)` means NOTHING may be sent this turn.
+/// `Some(BudgetExhausted)` means the budget is spent and the caller must
+/// DELIVER the degraded reply (#1292: silence is never the trade).
+pub(crate) fn withhold_refused_attachments(
+    telegram_state: &TelegramState,
+    session_id: Uuid,
+    images: &[LocalImageFailure],
+    videos: &[LocalImageFailure],
+    files: &[LocalImageFailure],
+) -> Option<WithholdOutcome> {
+    let images = refused_attachments(images);
+    let videos = refused_attachments(videos);
+    let files = refused_attachments(files);
+    if images.is_empty() && videos.is_empty() && files.is_empty() {
+        return None;
+    }
+    // The families keep their own nouns: the model is being asked to decide what
+    // to drop, so it must be able to tell a picture from a clip from a document.
+    let mut detail = String::new();
+    for (noun, list) in [("image", &images), ("video", &videos), ("file", &files)] {
+        for failure in list {
+            detail.push_str(&format!("- {noun}: {}\n", failure.describe()));
+        }
+    }
+    let total = images.len() + videos.len() + files.len();
+
+    if telegram_state.try_spend_media_correction(session_id) {
+        let nudge = crate::brain::agent::service::nudge::withheld_attachment_nudge(&detail);
+        tracing::info!(
+            "Telegram: the channel refused {total} attachment(s) BEFORE the body was sent — the \
+             reply is WITHHELD (#1344) and one correction turn is queued for session \
+             {session_id}; nothing was published"
+        );
+        telegram_state.enqueue_detached_result(
+            session_id,
+            crate::brain::agent::QueuedUserMessage::system(
+                nudge,
+                WITHHELD_CORRECTION_LABEL.to_string(),
+            ),
+        );
+        Some(WithholdOutcome::CorrectionQueued)
+    } else {
+        tracing::warn!(
+            "Telegram: the channel refused {total} attachment(s) for session {session_id} and \
+             the media correction budget (#1292) is spent — delivering the reply degraded (#1344)"
+        );
+        Some(WithholdOutcome::BudgetExhausted)
+    }
+}
+
+/// [`withhold_refused_attachments`] as the delivery path uses it: the decision
+/// plus the streaming-bubble teardown it owes.
+///
+/// Returns `true` when the caller must stop right there (the reply was held
+/// back and the model has its correction turn). The teardown mirrors the #1291
+/// arms: a placeholder that outlives a withheld reply leaves the reader staring
+/// at a spinner for an answer that is still being rewritten.
+///
+/// #1344 scope note: when this answers `true`, attachments the floors already
+/// SENT stay in the chat. That is inherent to probing the attachment sends
+/// before the body — the probe IS the send — and it is still strictly better
+/// than the measured behaviour, where the reader kept a body whose attachment
+/// was missing and got the correction as an unrelated second answer.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn attachment_refusal_gate(
+    telegram_state: &TelegramState,
+    session_id: Uuid,
+    bot: &Bot,
+    chat_id: ChatId,
+    streaming_msg_id: &mut Option<MessageId>,
+    images: &[LocalImageFailure],
+    videos: &[LocalImageFailure],
+    files: &[LocalImageFailure],
+) -> bool {
+    match withhold_refused_attachments(telegram_state, session_id, images, videos, files) {
+        Some(WithholdOutcome::CorrectionQueued) => {
+            tracing::warn!(
+                "Telegram: reply WITHHELD (#1344) — the channel refused an attachment, so no body \
+                 was sent and the model has one correction turn"
+            );
+            if let Some(mid) = streaming_msg_id.take() {
+                best_effort_delete(bot, chat_id, mid, "withheld-attachment cleanup").await;
+            }
+            true
+        }
+        // #1292: past the budget the caller DEGRADES — the honest notice the
+        // floors appended already names the missing attachment, so the reader
+        // gets the reply rather than silence.
+        Some(WithholdOutcome::BudgetExhausted) | None => false,
     }
 }
 
@@ -1474,6 +1619,38 @@ pub(crate) async fn deliver_final_response(
                 send_local_files(session_id, bot, chat_id, thread_id, &file_paths).await
             };
             file_failures.extend(refused);
+
+            // ── #1344: the withhold-first gate (floor site 1) ────────────────
+            // Everything above this line has run BEFORE any body was sent, so
+            // this is the last moment at which the reply can be held back
+            // whole. A channel refusal here is a fact the model has never seen
+            // and cannot predict: the file exists, validated, and the CHANNEL
+            // then would not take it. Publishing the body anyway is exactly
+            // what the owner measured on 2026-12-31 — `msg=40615` landed at
+            // 08:01:47.816 UTC with `msg=40616` (len 46) the bare apology in a
+            // separate turn 4.4 s later. While the #1292 correction budget has
+            // room the reply is WITHHELD instead: nothing is published, the
+            // streaming placeholder is torn down, and one correction turn is
+            // queued so the model repairs the reply in the SAME exchange.
+            //
+            // The honest notices below (append_failure_notice and its video and
+            // file twins) still serve the BudgetExhausted and preflight-reject
+            // cases — this gate returns false there and the reply is delivered
+            // degraded rather than withheld into silence (#1292).
+            if attachment_refusal_gate(
+                telegram_state,
+                session_id,
+                bot,
+                chat_id,
+                &mut streaming_msg_id,
+                &image_failures,
+                &video_failures,
+                &file_failures,
+            )
+            .await
+            {
+                return Ok(false);
+            }
             // #1918: now that each document has a bubble of its own, the marker
             // standing in for it can point at that bubble — where the chat has a
             // message-link form at all. That is a property of the CHAT ID, not of
@@ -2240,6 +2417,19 @@ pub(crate) async fn deliver_final_response(
                     };
 
                 if !delivered_rich {
+                    // #1344: the SECOND floor site, and it is still PRE-SEND —
+                    // the rich send did not deliver, so the body below
+                    // (`display_html`, chunked into the classic dialect) has
+                    // not gone out either. These three floors are the ones the
+                    // rich plane owned, so the gate at floor site 1 could not
+                    // see their refusals: they are collected here and gated
+                    // SEPARATELY rather than folded into the outer vectors,
+                    // because folding them would also arm the post-delivery
+                    // ladder (#286/#1916) for a reply the reader may already
+                    // have — a second correction path for one refusal.
+                    let mut fallback_image_failures: Vec<LocalImageFailure> = Vec::new();
+                    let mut fallback_video_failures: Vec<LocalImageFailure> = Vec::new();
+                    let mut fallback_file_failures: Vec<LocalImageFailure> = Vec::new();
                     // #487: the rich plane owned this body's images and did not
                     // deliver them. The extraction leg is the floor — without it
                     // the picture would vanish with no notice at all, which is
@@ -2253,6 +2443,7 @@ pub(crate) async fn deliver_final_response(
                         if !refused.is_empty() {
                             display_html =
                                 crate::utils::append_failure_notice(&display_html, &refused);
+                            fallback_image_failures.extend(refused);
                         }
                     }
                     // #465: the video twin of the floor above, under its own
@@ -2267,6 +2458,7 @@ pub(crate) async fn deliver_final_response(
                         if !refused.is_empty() {
                             display_html =
                                 crate::utils::append_video_failure_notice(&display_html, &refused);
+                            fallback_video_failures.extend(refused);
                         }
                     }
                     // #1918: and the file twin, under its own noun. The floor
@@ -2285,7 +2477,26 @@ pub(crate) async fn deliver_final_response(
                         if !refused.is_empty() {
                             display_html =
                                 crate::utils::append_file_failure_notice(&display_html, &refused);
+                            fallback_file_failures.extend(refused);
                         }
+                    }
+                    // #1344: the same withhold-first rule as floor site 1,
+                    // applied to this site's own refusals. The reader has seen
+                    // nothing yet, so a withheld reply here is a reply nobody
+                    // read — which is the whole point of the #1344 fix.
+                    if attachment_refusal_gate(
+                        telegram_state,
+                        session_id,
+                        bot,
+                        chat_id,
+                        &mut streaming_msg_id,
+                        &fallback_image_failures,
+                        &fallback_video_failures,
+                        &fallback_file_failures,
+                    )
+                    .await
+                    {
+                        return Ok(false);
                     }
                     // #tg-mermaid-delivery-hardening: last-chance mermaid render
                     // before degrading to chunks — the classic chunked HTML path

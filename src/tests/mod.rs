@@ -602,6 +602,7 @@ pub mod stored_key_test;
 pub mod stream_final_delta_guard_test;
 pub mod systemd_unit_test;
 pub mod tasks_list_test;
+pub mod telegram_attachment_withhold_test;
 #[cfg(feature = "telegram")]
 pub mod telegram_await_sweep_test;
 #[cfg(feature = "telegram")]

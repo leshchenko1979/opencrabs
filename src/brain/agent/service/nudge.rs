@@ -362,6 +362,42 @@ pub(crate) fn rich_media_refusal_nudge(detail: &str) -> String {
     )
 }
 
+/// Correction for a reply the sender WITHHELD because the CHANNEL refused one of
+/// its attachments (#1344) — the attachment twin of [`rich_media_refusal_nudge`].
+///
+/// Deliberately NOT [`local_file_delivery_failure_nudge`] / [`local_image_delivery_failure_nudge`].
+/// Those two are worded for a reply the reader HAS ALREADY SEEN ("tell the user
+/// plainly which file is missing"), because until #1344 that is what happened: the
+/// mutilated body went out first and the apology arrived in a separate synthetic
+/// turn (measured 2026-12-31 08:01:47 UTC: `msg=40615` landed, 44 ms later the
+/// re-entry was queued, 4.4 s later `msg=40616` was the bare correction bubble).
+///
+/// Here NOTHING reached the reader: the body was held back while the #1292
+/// correction budget had room, so the instruction is to re-emit the reply, not to
+/// apologise for one that is already on the screen. Every sentence is load-bearing:
+///
+/// * the reader has seen nothing, so the model must not write as if a turn closed;
+/// * the attachment was extracted and VALIDATED before the send — the channel then
+///   refused it — so rewriting the reference will not help and "fix your path" would
+///   send the model hunting a bug that does not exist;
+/// * the remedy is the model's to choose: drop the attachment and describe the file,
+///   or drop the line that announced it — but the rest of the reply must survive
+///   verbatim, because the reader genuinely lost none of it.
+pub(crate) fn withheld_attachment_nudge(detail: &str) -> String {
+    format!(
+        "[System: The reply you just wrote was WITHHELD — NOTHING was shown to the user, \
+         so the user has read none of it. Every attachment reference in it resolved and \
+         passed validation; the CHANNEL then refused to deliver at least one of them. \
+         This is not a markdown problem and not a bad path.\n\
+         The channel's refusals:\n{detail}\n\
+         Re-emit your COMPLETE reply with a remedy you choose: drop the attachment and \
+         name the file in prose, or remove the line that announced it. Keep the rest of \
+         what you wrote — the reader lost none of it, and the withheld reply was not \
+         trimmed. Do not re-emit the identical reply unchanged: the same refusal will \
+         come back.]"
+    )
+}
+
 /// Post-delivery correction for a mermaid diagram that failed to RENDER at
 /// send time (#982).
 ///
