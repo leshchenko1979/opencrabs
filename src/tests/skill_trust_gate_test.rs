@@ -425,7 +425,7 @@ fn evaluate_verdict_covers_every_arm() {
     };
     // Non-repo tiers are allowed with NO entry and with an entry that denies:
     // the store has no say over the operator's own material.
-    for tier in [SkillSource::Builtin, SkillSource::Shared, SkillSource::User] {
+    for tier in [SkillSource::Shared, SkillSource::User] {
         assert_eq!(
             evaluate_verdict(tier, None, ""),
             SkillTrustVerdict::Allow,
@@ -480,9 +480,10 @@ fn evaluate_verdict_covers_every_arm() {
 
 // ── 4. the operator's own tiers never consult the store ─────────────────────
 
-/// Built-ins, the shared tier and the profile overlays load with an EMPTY store.
-/// This is the "could break" half of the criterion: defaulting to deny must not
-/// disable the 59 consolidated shared links.
+/// The shared tier and the profile overlays load with an EMPTY store. This is
+/// the "could break" half of the criterion: defaulting to deny must not disable
+/// the 59 consolidated shared links. (#1336 removed the compiled-in tier this
+/// case used to include.)
 #[test]
 fn non_repo_tiers_load_untouched_with_an_empty_store() {
     let fx = Fixture::new();
@@ -503,7 +504,7 @@ fn non_repo_tiers_load_untouched_with_an_empty_store() {
         .filter(|s| s.source != SkillSource::Repo)
         .count();
     let gated = filter_by_trust(catalog, &SkillTrustStore::default());
-    for slug in ["shared-probe", "user-probe", "security-audit"] {
+    for slug in ["shared-probe", "user-probe"] {
         assert!(
             gated.iter().any(|s| s.name == slug),
             "{slug} must load with an empty trust store — the operator's own tiers are \

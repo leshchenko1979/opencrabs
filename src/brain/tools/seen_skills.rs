@@ -115,7 +115,7 @@ pub fn skill_slug_from_path(path: &Path) -> Option<String> {
 /// The KEY a read of `path` must record in the seen registry (#1318).
 ///
 /// [`skill_slug_from_path`] answers with the bare directory name, which is the
-/// right key for the name-shadowed tiers (built-in, shared, project, profile —
+/// right key for the name-shadowed tiers (shared, project, profile —
 /// exactly one copy of each name exists) and the WRONG one for a repo copy:
 /// two checkouts can both ship `docx`, so a bare key recorded off repo A would
 /// pre-satisfy repo B's glob — the defect the qualified key closes.

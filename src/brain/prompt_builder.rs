@@ -410,7 +410,8 @@ impl BrainLoader {
     /// This is the always-on AWARENESS layer: in lazy-tools mode the agent
     /// otherwise can't know about commands/skills added at runtime — they're
     /// not tools (so `tool_search` won't surface them), and TOOLS.md is
-    /// on-demand and lists only built-ins. The skill `description` is exactly
+    /// on-demand and lists only the shipped rows. The skill `description` is
+    /// exactly
     /// what "the LLM reads to decide when to invoke", so it has to be here.
     fn push_commands_and_skills(&self, prompt: &mut String) {
         let commands =

@@ -2,9 +2,10 @@
 //!
 //! `~/.agents/skills/` is the de-facto cross-harness location eight other
 //! clients already read. Step 3 makes `load_all_skills()` read it as a third
-//! scope, above the compiled-in built-ins and below the profile's own
-//! project/user overlays (D3: shared < project < user), and it ships verified
-//! EMPTY — no corpus content moves until the later steps of the plan.
+//! scope, the weakest of them (#1314 step 3, and since #1336 there is no
+//! compiled-in tier beneath it): below the profile's own project/user overlays
+//! (D3: shared < project < user). It ships verified EMPTY — no corpus content
+//! moves until the later steps of the plan.
 //!
 //! These tests never touch the live box: `load_skills_from_scopes` takes its
 //! scope directories (shared, projects, user, repo roots) as parameters, so
@@ -105,22 +106,50 @@ fn shared_scope_skill_gets_its_auxiliary_files() {
     );
 }
 
-// ── (b) shared beats a built-in on a name collision ─────────────────────────
+// ── (b) no compiled-in tier survives beneath the shared one ──────────────────
 
+/// The eight names that were compiled in until #1336 must not come back from
+/// anywhere but disk. An empty scope set yields an empty catalog: if a
+/// compiled-in table is ever re-introduced, this fails with the name it
+/// resurrected.
 #[test]
-fn shared_scope_overrides_a_builtin_of_the_same_name() {
-    // `security-audit` ships compiled into the binary — a real collision, not
-    // a synthetic one. The shared copy must win: the built-in pass runs first
-    // and the shared pass writes over it (last writer wins).
+fn former_builtin_names_resolve_to_nothing_when_no_scope_holds_them() {
+    let (_temp, shared, projects, user) = scopes();
+
+    let skills = load_skills_from_scopes(&shared, &projects, &user, &[]);
+
+    for name in [
+        "security-audit",
+        "cost-estimate",
+        "repo-audit",
+        "multi-agent",
+        "browser-cdp",
+        "a2a-gateway",
+        "dynamic-tools",
+        "github",
+    ] {
+        assert!(
+            !skills.iter().any(|s| s.name == name),
+            "{name} resolved with every scope empty — a compiled-in tier is back"
+        );
+    }
+    assert!(
+        skills.is_empty(),
+        "an empty scope set must produce an empty catalog, got {:?}",
+        skills.iter().map(|s| &s.name).collect::<Vec<_>>()
+    );
+}
+
+/// The other side of the same coin: a former built-in name is still perfectly
+/// legal on disk. Anyone who wants `security-audit` back installs it into a
+/// scope and the shared tier picks it up like any other skill.
+#[test]
+fn a_former_builtin_name_loads_from_the_shared_tier_when_installed() {
     let (_temp, shared, projects, user) = scopes();
     write_skill(
         &shared,
         "security-audit",
-        &skill_md(
-            "security-audit",
-            "Shared override of the built-in",
-            "SHARED BODY",
-        ),
+        &skill_md("security-audit", "Operator-installed copy", "SHARED BODY"),
     );
 
     let skills = load_skills_from_scopes(&shared, &projects, &user, &[]);
@@ -128,20 +157,15 @@ fn shared_scope_overrides_a_builtin_of_the_same_name() {
     let resolved = skills
         .iter()
         .find(|s| s.name == "security-audit")
-        .expect("security-audit must resolve");
-    assert_eq!(
-        resolved.source,
-        SkillSource::Shared,
-        "the shared copy must win over the built-in"
-    );
-    assert_eq!(resolved.description, "Shared override of the built-in");
+        .expect("an installed security-audit must resolve");
+    assert_eq!(resolved.source, SkillSource::Shared);
     assert_eq!(resolved.body, "SHARED BODY");
 }
 
-/// The built-in is untouched when the shared tier does NOT carry the name —
-/// the tier only shadows what it actually holds.
+/// The shared tier contributes exactly what it holds and nothing else — the
+/// old "built-ins are always there" backdrop is gone.
 #[test]
-fn builtin_survives_when_the_shared_tier_does_not_shadow_it() {
+fn shared_tier_contributes_only_what_it_holds() {
     let (_temp, shared, projects, user) = scopes();
     write_skill(
         &shared,
@@ -151,11 +175,9 @@ fn builtin_survives_when_the_shared_tier_does_not_shadow_it() {
 
     let skills = load_skills_from_scopes(&shared, &projects, &user, &[]);
 
-    let builtin = skills
-        .iter()
-        .find(|s| s.name == "security-audit")
-        .expect("built-in security-audit must still load");
-    assert_eq!(builtin.source, SkillSource::Builtin);
+    let names: Vec<&str> = skills.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, vec!["unrelated-shared"], "got {names:?}");
+    assert_eq!(skills[0].source, SkillSource::Shared);
 }
 
 // ── precedence: shared < project < user ─────────────────────────────────────
@@ -225,8 +247,14 @@ fn malformed_shared_skill_is_skipped_and_a_valid_sibling_still_loads() {
         .find(|s| s.name == "good-shared")
         .expect("a valid sibling in the same scope must still load");
     assert_eq!(good.source, SkillSource::Shared);
-    // And the load itself did not abort: the built-ins are still present.
-    assert!(skills.iter().any(|s| s.name == "security-audit"));
+    // And the load itself did not abort: the valid sibling is the ONLY entry,
+    // since the scopes hold nothing else (#1336 removed the compiled floor).
+    assert_eq!(
+        skills.len(),
+        1,
+        "got {:?}",
+        skills.iter().map(|s| &s.name).collect::<Vec<_>>()
+    );
 }
 
 // ── (d) a missing shared directory contributes nothing ──────────────────────
@@ -235,6 +263,11 @@ fn malformed_shared_skill_is_skipped_and_a_valid_sibling_still_loads() {
 fn missing_shared_directory_yields_no_shared_skills() {
     let (_temp, _shared, projects, user) = scopes();
     let absent = projects.join("does-not-exist-shared-tier");
+    write_skill(
+        &user,
+        "user-probe",
+        &skill_md("user-probe", "Lives in the profile tier", "User body."),
+    );
 
     let skills = load_skills_from_scopes(&absent, &projects, &user, &[]);
 
@@ -242,8 +275,10 @@ fn missing_shared_directory_yields_no_shared_skills() {
         !skills.iter().any(|s| s.source == SkillSource::Shared),
         "a missing shared dir must contribute nothing"
     );
-    // The built-ins still load — a missing tier is not a failed load.
-    assert!(skills.iter().any(|s| s.name == "security-audit"));
+    // A missing tier is not a failed load: the sibling profile tier still
+    // resolves, and it is the only entry.
+    assert!(skills.iter().any(|s| s.name == "user-probe"));
+    assert_eq!(skills.len(), 1);
 }
 
 /// A directory with no `SKILL.md` (and a stray file) contributes nothing —
@@ -299,11 +334,12 @@ async fn shared_skills_dir_is_profile_independent() {
 }
 
 /// The shipped state: `~/.agents/skills` does not exist on this box (measured
-/// 2026-12-29), so the default scope list must still produce the same catalog.
-/// Asserted structurally, not by count — the live machine's profile skills are
-/// not a fixture.
+/// 2026-12-29), so the default scope list produces an EMPTY catalog. Asserted
+/// structurally, not by count — the live machine's profile skills are not a
+/// fixture — and pinned as empty rather than "the built-ins remain", which was
+/// the contract until #1336 dropped the compiled-in tier.
 #[test]
-fn load_skills_from_scopes_with_all_scopes_absent_keeps_the_builtins() {
+fn load_skills_from_scopes_with_all_scopes_absent_yields_an_empty_catalog() {
     let temp = tempfile::tempdir().expect("tempdir");
     let absent = temp.path().join("nope");
     let absent_projects = temp.path().join("also-nope");
@@ -311,9 +347,8 @@ fn load_skills_from_scopes_with_all_scopes_absent_keeps_the_builtins() {
     let skills = load_skills_from_scopes(&absent, &absent_projects, &absent, &[]);
 
     assert!(
-        skills.iter().all(|s| s.source == SkillSource::Builtin),
-        "with every on-disk scope missing, only built-ins remain"
+        skills.is_empty(),
+        "with every on-disk scope missing and no compiled tier, nothing loads; got {:?}",
+        skills.iter().map(|s| &s.name).collect::<Vec<_>>()
     );
-    assert!(skills.iter().any(|s| s.name == "security-audit"));
-    assert!(skills.iter().any(|s| s.name == "cost-estimate"));
 }

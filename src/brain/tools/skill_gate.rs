@@ -141,7 +141,8 @@ pub enum GateVerdict {
 /// appended, and a durable route to the complete body.
 ///
 /// `source_path` is resolved by the CALLER and passed in — `None` for a
-/// built-in skill, which has no file on disk — so this formatter is pure
+/// `Skill` parsed without a path, which has no file on disk — so this
+/// formatter is pure
 /// and testable without touching a live home. `load_brain_file` (with the
 /// slug) is named in both arms: it is the one route that works for every
 /// skill, and it marks the skill seen exactly like the gate's own
@@ -270,8 +271,8 @@ pub fn check(
                     return GateVerdict::Block {
                         skill: skill.name.clone(),
                         seen_key: skill.registry_key(),
-                        // A built-in has an empty origin (compiled in, no file
-                        // on disk) — `gate_block_message` says so.
+                        // A `Skill` parsed without a path has an empty origin
+                        // (no file on disk) — `gate_block_message` says so.
                         source_path: (!skill.origin.as_os_str().is_empty())
                             .then(|| skill.origin.join("SKILL.md")),
                         matched_path: candidate.display().to_string(),

@@ -26,7 +26,7 @@ fn skill_md(name: &str, body: &str) -> String {
 /// A parsed synthetic skill whose body is recognisable in assertions.
 fn skill(name: &str) -> Skill {
     let body = format!("BODY-OF-{name}");
-    Skill::parse(name, &skill_md(name, &body), SkillSource::Builtin)
+    Skill::parse(name, &skill_md(name, &body), SkillSource::User)
         .expect("synthetic test skill should parse")
 }
 
@@ -77,19 +77,26 @@ fn normalize_skill_slug_handles_degenerate_input() {
 
 // --- the identity invariant the matcher depends on ------------------------
 
-/// Every shipped skill exposes a bare `name` and a sigil-prefixed
-/// `slash_name` that normalises back to it. This is the invariant that makes
-/// the documented manifest spelling work — if `name` ever carried a sigil,
-/// the matcher would break again.
+/// Any skill exposes a bare `name` and a sigil-prefixed `slash_name` that
+/// normalises back to it. This is the invariant that makes the documented
+/// manifest spelling work — if `name` ever carried a sigil, the matcher would
+/// break again.
+///
+/// The names are a synthetic fixture on purpose: #1336 removed the
+/// compiled-in tier, so there is no shipped catalog left for this test to
+/// enumerate — and the invariant is a property of `Skill::parse`, not of any
+/// particular catalog.
 #[test]
-fn builtin_skill_names_are_canonical_bare_slugs() {
-    let mut checked = 0usize;
-    for (raw_name, raw) in crate::brain::skills::BUILTIN_SKILLS_FOR_TEST {
-        // A built-in that fails to parse is skipped by `load_all_skills`
-        // (with an error log), so tolerate it here and assert on the rest.
-        let Ok(s) = Skill::parse(raw_name, raw, SkillSource::Builtin) else {
-            continue;
-        };
+fn skill_names_are_canonical_bare_slugs() {
+    let names = [
+        "canarya",
+        "opencrabs-dev",
+        "security-audit",
+        "multi-agent",
+        "cost-estimate",
+    ];
+    for name in names {
+        let s = skill(name);
         assert!(
             !s.name.starts_with('/'),
             "skill name must be the bare slug, got {:?}",
@@ -102,9 +109,7 @@ fn builtin_skill_names_are_canonical_bare_slugs() {
             "slash_name must normalise back to name for {:?}",
             s.name
         );
-        checked += 1;
     }
-    assert!(checked > 0, "no built-in skills parsed — test is vacuous");
 }
 
 // --- the defect, inverted -------------------------------------------------

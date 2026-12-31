@@ -132,9 +132,10 @@ async fn test_new_and_cowork_return_guidance_not_error() {
 /// pre-fix code measures its own constants): the fixture declares
 /// `review_gate: true`, and `prompt_body()` prepends the reminder while the bare
 /// body does not — so the assertion below FAILS against the pre-fix path. SIZE
-/// could not serve as the discriminator here: no built-in skill exceeds the
-/// 500-line threshold (largest is 280), so a built-in-only fixture would pass
-/// under BOTH implementations and prove nothing.
+/// could not serve as the discriminator here: none of the skills shipped in
+/// the repo's templates exceeded the 500-line threshold (the largest was 280;
+/// #1336 dropped that tier), so a shipped-skill-only fixture would pass under
+/// BOTH implementations and prove nothing.
 #[tokio::test]
 async fn skill_arm_carries_prompt_body_not_the_bare_body() {
     let profile = format!("test-slash-skill-{}", uuid::Uuid::new_v4());

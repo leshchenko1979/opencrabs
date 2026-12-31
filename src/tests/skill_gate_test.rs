@@ -21,7 +21,7 @@ fn skill(globs: &[&str]) -> Skill {
         "---\nname: guard-skill\ndescription: gated\nglobs: {}\n---\nBODY-MARKER\n",
         globs.join(", ")
     );
-    Skill::parse("guard-skill", &fm, SkillSource::Builtin).unwrap()
+    Skill::parse("guard-skill", &fm, SkillSource::User).unwrap()
 }
 
 /// Mirror of `skill_gate::check` for tests — kept in step with it by hand,
@@ -385,9 +385,12 @@ fn gate_message_names_the_source_path_and_the_reload_route() {
 }
 
 #[test]
-fn gate_message_builtin_arm_keeps_the_reload_route_without_a_file() {
-    // A compiled-in skill has no source file to name, so the message must
-    // drop the file route and keep the one that always works.
+fn gate_message_pathless_skill_keeps_the_reload_route_without_a_file() {
+    // A `Skill` parsed without a path has no source file to name, so the
+    // message must drop the file route and keep the one that always works.
+    // (#1336 removed the compiled-in skill that used to be this arm's
+    // standing example; the `None` branch is still reachable — the gate
+    // passes `None` whenever `origin` is empty.)
     let no_globs: &[String] = &[];
     let msg = gate_block_message("guard-skill", "/work/guard/file.md", no_globs, None);
     assert!(msg.contains("load_brain_file 'guard-skill'"));

@@ -48,8 +48,7 @@ fn skill(name: &str, aux: &[(&str, &str)]) -> Skill {
     let raw = format!(
         "---\nname: {name}\ndescription: bound test skill {name}\n---\n\nSKILL-BODY-{name}\n"
     );
-    let mut parsed =
-        Skill::parse(name, &raw, SkillSource::Builtin).expect("synthetic skill parses");
+    let mut parsed = Skill::parse(name, &raw, SkillSource::User).expect("synthetic skill parses");
     parsed.auxiliary_files = aux
         .iter()
         .map(|(file, body)| AuxiliaryFile {

@@ -28,7 +28,7 @@ fn skill(name: &str) -> Skill {
         "---\nname: {name}\ndescription: synthetic test skill {name}\n---\n\n\
          BODY-OF-{name}\n"
     );
-    Skill::parse(name, &raw, SkillSource::Builtin).expect("synthetic skill parses")
+    Skill::parse(name, &raw, SkillSource::User).expect("synthetic skill parses")
 }
 
 /// The rendered skill section exactly as `run_tool_loop` builds it

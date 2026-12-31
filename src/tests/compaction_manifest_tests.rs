@@ -3,6 +3,32 @@ use crate::brain::agent::service::context::{parse_context_manifest, resolve_cont
 use std::collections::HashSet;
 use uuid::Uuid;
 
+/// Seed one skill into a throwaway profile home and run `f` with
+/// `opencrabs_home()` pointed at it.
+///
+/// #1336 removed the compiled-in skill tier, so `format_context_inventory` —
+/// which resolves through `load_all_skills()` — finds nothing unless the skill
+/// is on disk. Every inventory test that names a real skill seeds one here, so
+/// the rows are MEASURED on any machine: that hermeticity is the whole point
+/// of #856, and a compiled-in table was only ever a convenient way to get it.
+fn with_seeded_skill<T>(name: &str, f: impl FnOnce() -> T) -> T {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let home = temp.path().to_path_buf();
+    let dir = home.join("skills").join(name);
+    std::fs::create_dir_all(&dir).expect("create seeded skill dir");
+    std::fs::write(
+        dir.join("SKILL.md"),
+        format!("---\nname: {name}\ndescription: seeded fixture skill\n---\n\nBODY OF {name}.\n"),
+    )
+    .expect("write seeded SKILL.md");
+    crate::config::profile::with_home_override(home, f)
+}
+
+/// The skill the inventory tests seed. A bare `SKILL.md` with no sibling
+/// documents, so its auxiliary list is empty and an aux row for it is honestly
+/// unweighable (#856).
+const FIXTURE_SKILL: &str = "cost-estimate";
+
 #[test]
 fn test_parse_context_manifest_yaml() {
     let summary = r#"
@@ -201,83 +227,90 @@ required_tools:
 
 #[test]
 fn test_format_context_inventory() {
-    let mut active_skills = HashSet::new();
-    active_skills.insert("cost-estimate".to_string());
+    with_seeded_skill(FIXTURE_SKILL, || {
+        let mut active_skills = HashSet::new();
+        active_skills.insert("cost-estimate".to_string());
 
-    let mut active_tools = HashSet::new();
-    active_tools.insert("telegram_send".to_string());
+        let mut active_tools = HashSet::new();
+        active_tools.insert("telegram_send".to_string());
 
-    let table = AgentService::format_context_inventory(
-        200_000,
-        &active_skills,
-        &std::collections::HashMap::new(),
-        &active_tools,
-        None,
-        &[],
-        0,
-    );
-    // The table must render the canonical bare slug. A slashed cell here would
-    // contradict the `<skill-slug>` rule documented in the very same prompt —
-    // that contradiction is #179 F2, so pin both directions.
-    assert!(table.contains("| `cost-estimate` | Skill |"));
-    assert!(!table.contains("| `/cost-estimate` | Skill |"));
-    assert!(table.contains("| `telegram_send` | Lazy Tool |"));
-    // #1106: the guidance percentage is RENDERED from the configured ratio, so
-    // a card can never state a budget the compaction does not enforce. Assert
-    // the SHAPE, not a literal: pinning "5%" would pass while the enforcement
-    // moved to 15%, and pinning the resolved ratio would make this test depend
-    // on ambient config. The pairing itself is covered by
-    // `resolve_ratio`'s own unit tests.
-    let guidance = table
-        .lines()
-        .find(|l| l.starts_with("Guidance: aim to keep active skills and lazy tools <= "))
-        .unwrap_or_else(|| panic!("guidance line missing from:\n{table}"));
-    assert!(
-        guidance.contains("% target (~") && guidance.ends_with(" tokens)."),
-        "guidance must state a percentage and the token budget, got: {guidance}"
-    );
+        let table = AgentService::format_context_inventory(
+            200_000,
+            &active_skills,
+            &std::collections::HashMap::new(),
+            &active_tools,
+            None,
+            &[],
+            0,
+        );
+        // The table must render the canonical bare slug. A slashed cell here would
+        // contradict the `<skill-slug>` rule documented in the very same prompt —
+        // that contradiction is #179 F2, so pin both directions.
+        assert!(table.contains("| `cost-estimate` | Skill |"));
+        assert!(!table.contains("| `/cost-estimate` | Skill |"));
+        assert!(table.contains("| `telegram_send` | Lazy Tool |"));
+        // #1106: the guidance percentage is RENDERED from the configured ratio, so
+        // a card can never state a budget the compaction does not enforce. Assert
+        // the SHAPE, not a literal: pinning "5%" would pass while the enforcement
+        // moved to 15%, and pinning the resolved ratio would make this test depend
+        // on ambient config. The pairing itself is covered by
+        // `resolve_ratio`'s own unit tests.
+        let guidance = table
+            .lines()
+            .find(|l| l.starts_with("Guidance: aim to keep active skills and lazy tools <= "))
+            .unwrap_or_else(|| panic!("guidance line missing from:\n{table}"));
+        assert!(
+            guidance.contains("% target (~") && guidance.ends_with(" tokens)."),
+            "guidance must state a percentage and the token budget, got: {guidance}"
+        );
+    });
 }
 
-/// #216 listing property, made hermetic by #856: the parent is a BUILT-IN
-/// (`cost-estimate`) so the rows exist on any machine. The old fixture used
-/// `opencrabs-dev`, which resolves only where that skill happens to be
-/// installed — and it passed in CI solely because the unresolved row was billed
-/// a fabricated 100 tokens. A test that only goes green because of the bug it
-/// sits next to is not a control.
+/// #216 listing property, made hermetic by #856: the parent skill is SEEDED
+/// into a throwaway home (`with_seeded_skill`) so the rows exist on any
+/// machine. The old fixture used `opencrabs-dev`, which resolves only where
+/// that skill happens to be installed — and it passed in CI solely because the
+/// unresolved row was billed a fabricated 100 tokens. A test that only goes
+/// green because of the bug it sits next to is not a control.
+///
+/// Until #1336 a compiled-in skill (`cost-estimate`) supplied that hermeticity
+/// for free; the tier is gone, so the fixture writes the file.
 #[test]
 fn test_format_context_inventory_with_auxiliary() {
-    let mut active_skills = HashSet::new();
-    active_skills.insert("cost-estimate".to_string());
+    with_seeded_skill(FIXTURE_SKILL, || {
+        let mut active_skills = HashSet::new();
+        active_skills.insert("cost-estimate".to_string());
 
-    let mut seen_aux = std::collections::HashMap::new();
-    seen_aux.insert("cost-estimate".to_string(), vec!["notes.md".to_string()]);
+        let mut seen_aux = std::collections::HashMap::new();
+        seen_aux.insert("cost-estimate".to_string(), vec!["notes.md".to_string()]);
 
-    let active_tools = HashSet::new();
+        let active_tools = HashSet::new();
 
-    let table = AgentService::format_context_inventory(
-        200_000,
-        &active_skills,
-        &seen_aux,
-        &active_tools,
-        None,
-        &[],
-        0,
-    );
-    assert!(
-        table.contains("| `cost-estimate` | Skill |"),
-        "got: {table}"
-    );
-    // The aux row is LISTED — that is #216 …
-    assert!(
-        table.contains("| `cost-estimate/notes.md` | Skill aux |"),
-        "aux row missing, got: {table}"
-    );
-    // … and because a built-in carries no auxiliary files, it is honestly
-    // unweighable rather than billed 100 (#856).
-    assert!(
-        table.contains("| `cost-estimate/notes.md` | Skill aux | — | — |"),
-        "aux row must be unweighable, not fabricated, got: {table}"
-    );
+        let table = AgentService::format_context_inventory(
+            200_000,
+            &active_skills,
+            &seen_aux,
+            &active_tools,
+            None,
+            &[],
+            0,
+        );
+        assert!(
+            table.contains("| `cost-estimate` | Skill |"),
+            "got: {table}"
+        );
+        // The aux row is LISTED — that is #216 …
+        assert!(
+            table.contains("| `cost-estimate/notes.md` | Skill aux |"),
+            "aux row missing, got: {table}"
+        );
+        // … and because the seeded skill carries no auxiliary files, it is
+        // honestly unweighable rather than billed 100 (#856).
+        assert!(
+            table.contains("| `cost-estimate/notes.md` | Skill aux | — | — |"),
+            "aux row must be unweighable, not fabricated, got: {table}"
+        );
+    });
 }
 
 /// #856, the defect itself: an unresolved slug must not enter the table as a
@@ -286,51 +319,53 @@ fn test_format_context_inventory_with_auxiliary() {
 /// tokens across 2026-11-15's manifests.
 #[test]
 fn test_phantom_skill_is_listed_but_not_billed() {
-    let mut real_only = HashSet::new();
-    real_only.insert("cost-estimate".to_string());
+    with_seeded_skill(FIXTURE_SKILL, || {
+        let mut real_only = HashSet::new();
+        real_only.insert("cost-estimate".to_string());
 
-    let mut with_phantom = real_only.clone();
-    with_phantom.insert("coding".to_string());
+        let mut with_phantom = real_only.clone();
+        with_phantom.insert("coding".to_string());
 
-    let empty_tools = HashSet::new();
-    let render = |skills: &HashSet<String>| {
-        AgentService::format_context_inventory(
-            200_000,
-            skills,
-            &std::collections::HashMap::new(),
-            &empty_tools,
-            None,
-            &[],
-            0,
-        )
-    };
+        let empty_tools = HashSet::new();
+        let render = |skills: &HashSet<String>| {
+            AgentService::format_context_inventory(
+                200_000,
+                skills,
+                &std::collections::HashMap::new(),
+                &empty_tools,
+                None,
+                &[],
+                0,
+            )
+        };
 
-    let baseline = render(&real_only);
-    let phantom = render(&with_phantom);
+        let baseline = render(&real_only);
+        let phantom = render(&with_phantom);
 
-    // The built-in resolves, so the baseline row is a measured one.
-    assert!(
-        !baseline.contains("`cost-estimate (unknown skill)`"),
-        "cost-estimate is a built-in and must resolve, got: {baseline}"
-    );
-    // The ghost is visible, marked, and unweighed.
-    assert!(
-        phantom.contains("| `coding (unknown skill)` | Skill | — | — |"),
-        "phantom row must be marked and unweighed, got: {phantom}"
-    );
-    // …and it costs nothing: the footer total is identical to the run that
-    // never mentioned it.
-    let total_of = |t: &str| {
-        t.lines()
-            .find(|l| l.starts_with("Total active skills & tools:"))
-            .map(str::to_string)
-    };
-    assert!(total_of(&baseline).is_some(), "footer total line missing");
-    assert_eq!(
-        total_of(&baseline),
-        total_of(&phantom),
-        "a phantom slug must not change the billed total"
-    );
+        // The seeded skill resolves, so the baseline row is a measured one.
+        assert!(
+            !baseline.contains("`cost-estimate (unknown skill)`"),
+            "the seeded fixture skill must resolve, got: {baseline}"
+        );
+        // The ghost is visible, marked, and unweighed.
+        assert!(
+            phantom.contains("| `coding (unknown skill)` | Skill | — | — |"),
+            "phantom row must be marked and unweighed, got: {phantom}"
+        );
+        // …and it costs nothing: the footer total is identical to the run that
+        // never mentioned it.
+        let total_of = |t: &str| {
+            t.lines()
+                .find(|l| l.starts_with("Total active skills & tools:"))
+                .map(str::to_string)
+        };
+        assert!(total_of(&baseline).is_some(), "footer total line missing");
+        assert_eq!(
+            total_of(&baseline),
+            total_of(&phantom),
+            "a phantom slug must not change the billed total"
+        );
+    });
 }
 
 /// #856, the tool half: a registry MISS used to be billed a fabricated 150.
@@ -438,81 +473,83 @@ fn test_format_context_inventory_with_documents() {
 /// it was before this feature — no extra row, no extra sentence.
 #[test]
 fn test_format_context_inventory_without_documents_is_unchanged() {
-    let mut active_skills = HashSet::new();
-    active_skills.insert("cost-estimate".to_string());
-    let mut active_tools = HashSet::new();
-    active_tools.insert("telegram_send".to_string());
+    with_seeded_skill(FIXTURE_SKILL, || {
+        let mut active_skills = HashSet::new();
+        active_skills.insert("cost-estimate".to_string());
+        let mut active_tools = HashSet::new();
+        active_tools.insert("telegram_send".to_string());
 
-    let table = AgentService::format_context_inventory(
-        200_000,
-        &active_skills,
-        &std::collections::HashMap::new(),
-        &active_tools,
-        None,
-        &[],
-        0,
-    );
+        let table = AgentService::format_context_inventory(
+            200_000,
+            &active_skills,
+            &std::collections::HashMap::new(),
+            &active_tools,
+            None,
+            &[],
+            0,
+        );
 
-    assert!(!table.contains("| Document |"), "no document rows expected");
-    assert!(
-        !table.contains("more documents read"),
-        "no omission row expected"
-    );
-    assert!(!table.contains("Documents re-injected on wake"));
-    assert!(table.contains("| `cost-estimate` | Skill |"));
-    assert!(table.contains("| `telegram_send` | Lazy Tool |"));
-    // The guidance line must still close the card, and must state a token
-    // budget DERIVED from the window (#1106 renders the percentage from the
-    // configured ratio). Neither figure is pinned as a literal: a hardcoded
-    // "~10000 tokens" is what 5% of 200_000 produced, and it read as a stale
-    // failure the moment the ratio moved to 15%. The two properties that
-    // actually matter are asserted instead — the shape, and that the figure
-    // scales with the window rather than being a typed constant.
-    let guidance = table
-        .lines()
-        .find(|l| l.starts_with("Guidance: aim to keep active skills and lazy tools <= "))
-        .unwrap_or_else(|| panic!("guidance line missing from:\n{table}"));
-    assert!(
-        guidance.ends_with(" tokens)."),
-        "guidance must close on a token budget, got: {guidance}"
-    );
-    let budget_of = |card: &str| -> usize {
-        let line = card
+        assert!(!table.contains("| Document |"), "no document rows expected");
+        assert!(
+            !table.contains("more documents read"),
+            "no omission row expected"
+        );
+        assert!(!table.contains("Documents re-injected on wake"));
+        assert!(table.contains("| `cost-estimate` | Skill |"));
+        assert!(table.contains("| `telegram_send` | Lazy Tool |"));
+        // The guidance line must still close the card, and must state a token
+        // budget DERIVED from the window (#1106 renders the percentage from the
+        // configured ratio). Neither figure is pinned as a literal: a hardcoded
+        // "~10000 tokens" is what 5% of 200_000 produced, and it read as a stale
+        // failure the moment the ratio moved to 15%. The two properties that
+        // actually matter are asserted instead — the shape, and that the figure
+        // scales with the window rather than being a typed constant.
+        let guidance = table
             .lines()
             .find(|l| l.starts_with("Guidance: aim to keep active skills and lazy tools <= "))
-            .unwrap_or_else(|| panic!("guidance line missing from:\n{card}"));
-        let tail = line
-            .rsplit_once("(~")
-            .unwrap_or_else(|| panic!("no token figure in: {line}"))
-            .1;
-        tail.split_once(" tokens)")
-            .expect("token figure shape")
-            .0
-            .parse()
-            .expect("token figure is a number")
-    };
-    let narrow = budget_of(&table);
-    assert!(
-        narrow > 0,
-        "a 200_000-token window must buy a non-zero budget"
-    );
+            .unwrap_or_else(|| panic!("guidance line missing from:\n{table}"));
+        assert!(
+            guidance.ends_with(" tokens)."),
+            "guidance must close on a token budget, got: {guidance}"
+        );
+        let budget_of = |card: &str| -> usize {
+            let line = card
+                .lines()
+                .find(|l| l.starts_with("Guidance: aim to keep active skills and lazy tools <= "))
+                .unwrap_or_else(|| panic!("guidance line missing from:\n{card}"));
+            let tail = line
+                .rsplit_once("(~")
+                .unwrap_or_else(|| panic!("no token figure in: {line}"))
+                .1;
+            tail.split_once(" tokens)")
+                .expect("token figure shape")
+                .0
+                .parse()
+                .expect("token figure is a number")
+        };
+        let narrow = budget_of(&table);
+        assert!(
+            narrow > 0,
+            "a 200_000-token window must buy a non-zero budget"
+        );
 
-    // Doubling the window must double the budget — a flat literal would not move.
-    let wider = AgentService::format_context_inventory(
-        400_000,
-        &active_skills,
-        &std::collections::HashMap::new(),
-        &active_tools,
-        None,
-        &[],
-        0,
-    );
-    assert_eq!(
-        budget_of(&wider),
-        narrow * 2,
-        "the budget must be a RATIO of the window, not a flat count"
-    );
-    assert!(table.ends_with('\n'), "the card must end on a newline");
+        // Doubling the window must double the budget — a flat literal would not move.
+        let wider = AgentService::format_context_inventory(
+            400_000,
+            &active_skills,
+            &std::collections::HashMap::new(),
+            &active_tools,
+            None,
+            &[],
+            0,
+        );
+        assert_eq!(
+            budget_of(&wider),
+            narrow * 2,
+            "the budget must be a RATIO of the window, not a flat count"
+        );
+        assert!(table.ends_with('\n'), "the card must end on a newline");
+    });
 }
 
 // ---------------------------------------------------------------------

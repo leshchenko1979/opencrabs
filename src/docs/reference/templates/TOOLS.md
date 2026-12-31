@@ -40,18 +40,15 @@ Skill pointers, command/tool/skill distinction, profile-aware paths, custom rout
 
 | Skill | Command | What it covers |
 |-------|---------|----------------|
-| Browser CDP | `/browser-cdp` | CDP automation, selectors, screenshots |
 | Channels | `/channels` | Telegram, Discord, Slack, Trello, WhatsApp setup |
-| Dynamic Tools | `/dynamic-tools` | tools.toml format, runtime tool management |
 | SocialCrabs | `/socialcrabs` | Twitter/X, Instagram, LinkedIn automation |
 | Google CLI | `/gog` | Gmail, Calendar via gog CLI |
 | GitHub Workflow | `/github_workflow` | CI/CD, branch protection, release workflow |
-| A2A Gateway | `/a2a-gateway` | Agent-to-Agent protocol reference |
 | Servers | `/servers` | SSH aliases, Docker containers, Nginx sites |
 
 ## Commands vs Tools vs Skills
 
-Tool = function the agent calls (`bash`, `grep`); command = slash shortcut in commands.toml (`/check`); skill = workflow template loaded on demand (`/browser-cdp`).
+Tool = function the agent calls (`bash`, `grep`); command = slash shortcut in commands.toml (`/check`); skill = workflow template loaded on demand (`/channels`).
 
 `decide_cached` (#1648): decision-shaped questions through the L1 reuse cache, tiers in `[decisions.tiers.<name>]` — `shadow` (default) calls the model and counts would-hits, `live` serves fresh exact repeats, `off` kills it; promotion is an operator call. See `src/docs/reference/DECISIONS.md`.
 
@@ -59,7 +56,7 @@ Tool = function the agent calls (`bash`, `grep`); command = slash shortcut in co
 
 A `SKILL.md` may declare `globs:` so its topic is ENFORCED, not advisory: a tool call referencing a matching path is rejected with a bounded NOTICE when the skill body is not in the current session context (fresh session or after compaction); the identical retry succeeds. The notice names the matched path, the skill, its globs, and the durable route to the complete text — `read_file` on the skill's source path, or `load_brain_file` with the slug. The body itself does NOT ride the rejection (#405): it cost 23–47 KB per trigger, and tool output is capped at 16 KB, so a full body would arrive as a head/tail preview anyway. Accepted forms — Cursor comma-string `globs: a/**, b.md`, inline flow `globs: [a/**, b.md]`, block list — quotes stripped; `metadata.globs` is ignored.
 
-- **Opt-in per skill:** no `globs` key = invisible to the gate; built-ins ship glob-less.
+- **Opt-in per skill:** no `globs` key = invisible to the gate; the skills the repo used to compile in were glob-less (that tier was dropped in #1336).
 - **Match:** case-insensitive against the normalized ABSOLUTE candidate path; `*` = one segment, `**` = recursive — write `**/` prefixes.
 - **Pattern resolution (narrow by design):** a leading `~` expands to the home directory; a WILDCARD-LED pattern (`**/x`, `*/x`, `[ab]/x`) is UNANCHORED and used verbatim, matching at any depth — never prefix it with a path, or the skill is silently disarmed; any other relative pattern anchors at the tool cwd; the result is normalized.
 - **Harvested:** `path`/`file_path`/`filePath` + path-like tokens in bash `command`; `grep`/`glob` tool `pattern`s never are.

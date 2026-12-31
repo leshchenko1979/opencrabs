@@ -101,7 +101,7 @@ fn a_skill_outside_the_menu_still_keeps_its_body_and_description() {
 ///
 /// This drives `audit_config_problems` against a throwaway profile whose
 /// `skills/` holds `MANY` skills, of which `OPTED_IN` carry
-/// `user-invocable: true`. The built-in and `commands.toml` counts are read
+/// `user-invocable: true`. The chat-command and `commands.toml` counts are read
 /// from the same sources the alert uses, so the assertion is about the skills
 /// term alone.
 #[cfg(feature = "telegram")]
@@ -178,6 +178,6 @@ async fn a_profile_with_many_skills_but_few_menu_members_raises_no_alert() {
     assert!(
         overflow.is_empty(),
         "no CommandCatalogOverflow may fire when only {OPTED_IN} of {MANY} skills \
-         opt into the menu, even though the catalog holds {MANY}+ built-ins (#1332): {overflow:?}"
+         opt into the menu, even though the catalog holds {MANY}+ loaded skills (#1332): {overflow:?}"
     );
 }

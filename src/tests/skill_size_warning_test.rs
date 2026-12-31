@@ -37,7 +37,7 @@ fn body_of_lines(n: usize) -> String {
 /// disagree with the code under test about what a body is.
 fn skill_with_body(name: &str, body: &str) -> Skill {
     let raw = format!("---\nname: {name}\ndescription: size-warning test skill\n---\n\n{body}\n");
-    Skill::parse(name, &raw, SkillSource::Builtin).expect("synthetic skill should parse")
+    Skill::parse(name, &raw, SkillSource::User).expect("synthetic skill should parse")
 }
 
 fn active(items: &[&str]) -> HashSet<String> {
@@ -86,7 +86,7 @@ fn gated_skill_measures_its_own_body_not_the_reminder() {
         "---\nname: canarya\ndescription: gated skill\nreview_gate: true\n---\n\n{}\n",
         body_of_lines(SKILL_LINE_WARN_THRESHOLD)
     );
-    let skills = vec![Skill::parse("canarya", &raw, SkillSource::Builtin).expect("gated skill")];
+    let skills = vec![Skill::parse("canarya", &raw, SkillSource::User).expect("gated skill")];
 
     let section = inject(&skills, &HashMap::new());
 
@@ -232,7 +232,7 @@ fn review_gate_reminder_keeps_the_first_line() {
         "---\nname: canarya\ndescription: gated skill\nreview_gate: true\n---\n\n{}\n",
         body_of_lines(SKILL_LINE_WARN_THRESHOLD + 1)
     );
-    let skills = vec![Skill::parse("canarya", &raw, SkillSource::Builtin).expect("gated skill")];
+    let skills = vec![Skill::parse("canarya", &raw, SkillSource::User).expect("gated skill")];
 
     let section = inject(&skills, &HashMap::new());
 

@@ -50,7 +50,7 @@
 
 **Brain file** — a markdown file in the profile home that shapes agent behavior; each declares what it owns in an `Owns:` header. Two load classes and no others: **always-loaded** (in the system channel on every turn — the preamble, `USER.md`, `SOUL.md`, `AGENTS.md`) and **on-demand** (read only when a turn asks for it, via `load_brain_file` — `TOOLS.md`, `CODE.md`, `SECURITY.md`, `MEMORY.md`, `BOOT.md`, `HEARTBEAT.md`, and any user-created file). The class is carried by the code's own constants (`CORE_BRAIN_FILES`, `ALWAYS_LOADED_FILES`, `CONTEXTUAL_BRAIN_FILES` in `prompt_builder.rs`), which are the list; no prose copy of the list is maintained. **Not:** "memory file" as a name for a brain file — memory is one brain file among several, and the `memory/` daily logs are a separate thing; "core file" / "contextual file" as names for the classes — those were the old vocabulary and `core` now names nothing.
 
-**Skill** — a reusable multi-step workflow defined in `SKILL.md` with YAML frontmatter; user skills live in `<profile home>/skills/<name>/`, built-in skills are embedded in the binary. **Not:** "command" (a command is a slash mapping, below).
+**Skill** — a reusable multi-step workflow defined in `SKILL.md` with YAML frontmatter; every skill is a file on disk in one of four tiers (`~/.agents/skills/`, a project overlay, a repo's `.agents/skills/`, `<profile home>/skills/<name>/`) — the binary embeds none (#1336). **Not:** "command" (a command is a slash mapping, below).
 
 **Command** — a user-defined `/<name>` slash command in `commands.toml`, mapping to a prompt or system action. **Not:** "skill".
 

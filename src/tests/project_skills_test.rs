@@ -2,7 +2,8 @@
 //!
 //! Verifies that `load_all_skills()` picks up skills placed under
 //! `~/.opencrabs/projects/<slug>/skills/<name>/SKILL.md` in addition to
-//! the built-in and user profile layers.
+//! the user profile layer (which has been the floor since #1336 removed the
+//! compiled-in tier).
 
 use crate::brain::skills::{SkillSource, load_all_skills, resolve_skill};
 use crate::config::profile::{home_for_profile, with_profile_home_async};
@@ -105,12 +106,30 @@ User-level deploy.
     );
 }
 
-/// Built-in skills still resolve when no project or user overlays exist.
-#[test]
-fn builtins_still_resolve_without_overlays() {
-    let skill = resolve_skill("security-audit");
-    assert!(skill.is_some());
-    assert_eq!(skill.unwrap().source, SkillSource::Builtin);
+/// A profile skill resolves with no project overlay at all — the user tier is
+/// the floor now that #1336 removed the compiled-in one.
+#[tokio::test]
+async fn a_profile_skill_resolves_without_project_overlays() {
+    let profile = throwaway_profile();
+
+    let out = with_profile_home_async(Some(&profile), async {
+        let skill_dir = crate::config::opencrabs_home().join("skills").join("solo");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: solo\ndescription: Profile-only skill\n---\nSolo body.\n",
+        )
+        .unwrap();
+
+        resolve_skill("solo")
+    })
+    .await;
+
+    let _ = std::fs::remove_dir_all(home_for_profile(Some(&profile)));
+
+    let skill = out.expect("a profile-only skill must resolve with no overlay present");
+    assert_eq!(skill.source, SkillSource::User);
+    assert_eq!(skill.description, "Profile-only skill");
 }
 
 /// Multiple projects each contribute their own skills.

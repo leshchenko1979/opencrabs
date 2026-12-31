@@ -1,4 +1,4 @@
-//! Skill loader — embedded built-in skills with user-directory overlay.
+//! Skill loader — the on-disk skill tiers, with no compiled-in tier.
 //!
 //! Skills are workflow templates: a `name`, a `description` (read by the
 //! LLM to decide when to invoke), and a `body` (the actual instructions).
@@ -12,32 +12,33 @@
 //! ~/.agents/skills/                ← shared tier, cross-client (#1314)
 //! ~/.opencrabs/skills/             ← user profile tier
 //! └── <skill-name>/
-//!     └── SKILL.md                 ← user-owned, overrides any built-in of the same name
+//!     └── SKILL.md                 ← user-owned, overrides any lower tier of the same name
 //! ```
 //!
-//! The repo ships a curated set of built-ins under
-//! `src/docs/reference/templates/skills/<name>/SKILL.md`, embedded at
-//! compile time via `include_str!`. The user directory at
-//! `~/.opencrabs/skills/` is purely user-owned (per `TOOLS.md`); writes
-//! never come from the binary.
+//! Every tier is on disk. The binary compiles in no skill bodies: there is no
+//! embedded catalog and no `include_str!` of a `SKILL.md` (the built-in tier
+//! was removed in #1336 — eight compiled skills had zero activations across
+//! 3.5 months, and a compiled tier is the lowest-precedence one anyway, so
+//! any user or shared copy of the same name masked it outright). The user
+//! directory at `~/.opencrabs/skills/` is purely user-owned (per `TOOLS.md`);
+//! writes never come from the binary.
 //!
 //! The shared tier at `~/.agents/skills/` is the de-facto cross-harness
 //! location (eight harnesses already read it) and resolves against the REAL
 //! home directory, not the profile — see [`shared_skills_dir`]. It is the
-//! weakest on-disk scope: a built-in of the same name is replaced by a shared
-//! copy, and a project or profile copy replaces the shared one.
+//! weakest scope: a project or profile copy of the same name replaces the
+//! shared one.
 //!
 //! ## Resolution order
 //!
 //! Last writer wins, in this order (#1314):
 //!
-//! 1. embedded built-in
-//! 2. shared tier — `~/.agents/skills/<name>/SKILL.md`
-//! 3. project overlay — `<profile>/projects/*/skills/<name>/SKILL.md`
-//! 4. repo tier — `<repo>/.agents/skills/<name>/SKILL.md`, read ONLY by the
+//! 1. shared tier — `~/.agents/skills/<name>/SKILL.md`
+//! 2. project overlay — `<profile>/projects/*/skills/<name>/SKILL.md`
+//! 3. repo tier — `<repo>/.agents/skills/<name>/SKILL.md`, read ONLY by the
 //!    cwd-aware [`load_all_skills_for_cwd`]; the nearest ancestor of the cwd
 //!    wins over a farther one
-//! 5. user profile overlay — `<profile>/skills/<name>/SKILL.md`
+//! 4. user profile overlay — `<profile>/skills/<name>/SKILL.md`
 //!
 //! A broken skill in any on-disk tier is skipped with a warning rather than
 //! aborting the load, so one bad file cannot brick the catalog.
@@ -60,58 +61,11 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-/// Compile-time table of built-in skills shipped with the binary.
-///
-/// To add a new built-in, drop a `SKILL.md` under
-/// `src/docs/reference/templates/skills/<name>/` and add a line here.
-const BUILTIN_SKILLS: &[(&str, &str)] = &[
-    (
-        "cost-estimate",
-        include_str!("../docs/reference/templates/skills/cost-estimate/SKILL.md"),
-    ),
-    (
-        "security-audit",
-        include_str!("../docs/reference/templates/skills/security-audit/SKILL.md"),
-    ),
-    (
-        "repo-audit",
-        include_str!("../docs/reference/templates/skills/repo-audit/SKILL.md"),
-    ),
-    (
-        "browser-cdp",
-        include_str!("../docs/reference/templates/skills/browser-cdp/SKILL.md"),
-    ),
-    (
-        "a2a-gateway",
-        include_str!("../docs/reference/templates/skills/a2a-gateway/SKILL.md"),
-    ),
-    (
-        "dynamic-tools",
-        include_str!("../docs/reference/templates/skills/dynamic-tools/SKILL.md"),
-    ),
-    (
-        "github",
-        include_str!("../docs/reference/templates/skills/github/SKILL.md"),
-    ),
-    (
-        "multi-agent",
-        include_str!("../docs/reference/templates/skills/multi-agent/SKILL.md"),
-    ),
-];
-
-/// The built-in table, exposed for tests (#990). Asserting through
-/// `load_all_skills` cannot do this job: it merges built-ins with the user's
-/// own `~/.opencrabs/skills/`, so a missing built-in is masked on any machine
-/// that happens to carry a user copy of the same name.
-pub const BUILTIN_SKILLS_FOR_TEST: &[(&str, &str)] = BUILTIN_SKILLS;
-
 /// Where this skill came from. Used by the TUI to badge each tier differently
 /// in the `/skills` dialog, and by callers that care whether a skill is
-/// compiled in, shared across harnesses, or local to one profile.
+/// shared across harnesses, or local to one profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SkillSource {
-    /// Compiled into the binary (`BUILTIN_SKILLS`).
-    Builtin,
     /// Cross-client shared tier: `~/.agents/skills/<name>/` (#1314).
     /// Resolved against the real home directory, so every profile sees the
     /// same copy.
@@ -184,8 +138,8 @@ pub struct Skill {
     /// both land on this skill.
     pub dir_name: String,
     /// The skill's own directory on disk — `<scope>/<dir>`, the canonical
-    /// origin of the loaded copy (#1314 step 5). Empty for a built-in, which
-    /// has no on-disk directory. This is what makes a `Skill` answer "which
+    /// origin of the loaded copy (#1314 step 5). Empty only for a `Skill`
+    /// parsed without a path. This is what makes a `Skill` answer "which
     /// repository did this come from": two repositories' `docx` skills differ
     /// here and nowhere else, and the trust gate (step 6) keys on it.
     pub origin: PathBuf,
@@ -425,9 +379,10 @@ impl Skill {
             review_gate: fm_review_gate,
             user_invocable: fm_user_invocable,
             source,
-            // Both are filled by the loader for an on-disk skill. A built-in
-            // has no directory, so its directory name is the embedded table's
-            // slug and its origin stays empty.
+            // Both are filled by the loader for an on-disk skill. `parse` is
+            // also called directly by tests and by `skill_dir_in_scope`, which
+            // have no path in hand, so the defaults stay: the caller's `name`
+            // as the directory spelling and an empty origin.
             dir_name: name.to_string(),
             origin: PathBuf::new(),
             auxiliary_files: Vec::new(),
@@ -689,16 +644,17 @@ where
     out
 }
 
-/// Load every available skill (built-ins + shared + project + user overlays).
+/// Load every available skill (shared + project + user overlays).
 ///
 /// Resolution order (last writer wins, #1314 D3):
-/// 1. Built-in skills shipped with the binary
-/// 2. Shared tier from `~/.agents/skills/` — cross-client, resolved against the
-///    REAL home directory so every profile sees the same copy
-/// 3. Project-specific skills from `<profile>/projects/*/skills/`
-/// 4. Repo tier from `<repo>/.agents/skills/` — none here: this zero-arg form
+/// 1. Shared tier from `~/.agents/skills/` — cross-client, resolved against the
+///    REAL home directory so every profile sees the same copy. It is the
+///    weakest scope: #1336 removed the compiled-in tier that used to sit
+///    beneath it, so nothing comes from the binary.
+/// 2. Project-specific skills from `<profile>/projects/*/skills/`
+/// 3. Repo tier from `<repo>/.agents/skills/` — none here: this zero-arg form
 ///    has no cwd to walk up from, so it passes no repo roots
-/// 5. User profile overlay from `<profile>/skills/`
+/// 4. User profile overlay from `<profile>/skills/`
 ///
 /// Skills with broken frontmatter are skipped with a warning rather than
 /// aborting the load.
@@ -812,7 +768,7 @@ pub(crate) fn repo_skills_dirs_within(
     dirs
 }
 
-/// Merge the built-in table with four on-disk scopes, in precedence order.
+/// Merge the four on-disk scopes, in precedence order.
 ///
 /// `shared` is the cross-client `~/.agents/skills/`, `projects_dir` holds one
 /// `<project>/skills/` tree per project, `user` is `<profile>/skills/`, and
@@ -828,8 +784,8 @@ pub(crate) fn load_skills_from_scopes(
     repo_roots: &[PathBuf],
 ) -> Vec<Skill> {
     // Shadow map: one entry per bare name for the tiers that DO shadow each
-    // other by name (built-in, shared, project, user). Last writer wins, which
-    // is the D3 precedence order the loader has always had.
+    // other by name (shared, project, user). Last writer wins, which is the D3
+    // precedence order the loader has always had.
     let mut by_name: BTreeMap<String, Skill> = BTreeMap::new();
     // Repo tier: identity-keyed, because two checked-out repositories are
     // PEERS, not a precedence relation (#1314 step 5). Keying these by bare
@@ -841,26 +797,14 @@ pub(crate) fn load_skills_from_scopes(
     // the far one.
     let mut repo_entries: Vec<Skill> = Vec::new();
 
-    // 1. Built-ins
-    for (name, raw) in BUILTIN_SKILLS {
-        match Skill::parse(name, raw, SkillSource::Builtin) {
-            Ok(skill) => {
-                by_name.insert(skill.name.clone(), skill);
-            }
-            Err(e) => {
-                tracing::error!("skills: built-in '{name}' failed to parse: {e}");
-            }
-        }
-    }
-
-    // 2. Shared tier: ~/.agents/skills/<name>/SKILL.md — above built-ins, below
-    //    every profile-owned scope, so a profile can always shadow a shared
-    //    skill and a shared skill can never be shadowed by a built-in.
+    // 1. Shared tier: ~/.agents/skills/<name>/SKILL.md — the weakest scope,
+    //    below every profile-owned one, so a profile can always shadow a
+    //    shared skill. Nothing is compiled in beneath it any more (#1336).
     for skill in load_scope_dir(shared, SkillSource::Shared, "shared") {
         by_name.insert(skill.name.clone(), skill);
     }
 
-    // 3. Project-specific skills: <profile>/projects/*/skills/<name>/SKILL.md
+    // 2. Project-specific skills: <profile>/projects/*/skills/<name>/SKILL.md
     if let Ok(projects) = std::fs::read_dir(projects_dir) {
         for project_entry in projects.flatten() {
             let skills_dir = project_entry.path().join("skills");
@@ -873,7 +817,7 @@ pub(crate) fn load_skills_from_scopes(
         }
     }
 
-    // 4. Repo tier: <repo>/.agents/skills/<name>/SKILL.md, walked in the order
+    // 3. Repo tier: <repo>/.agents/skills/<name>/SKILL.md, walked in the order
     //    `repo_roots` hands over — NEAREST ancestor FIRST (#1314 step 4). The
     //    order is what makes a bare slug pick the repository governing the
     //    session: [`find_in`] takes the first repo candidate, and a farther
@@ -886,7 +830,7 @@ pub(crate) fn load_skills_from_scopes(
     //    repository outrank the profile the operator owns.
     //
     //    A repo skill drops every lower-tier copy of its name from `by_name`
-    //    (repo outranks built-in/shared/project) but NOT a sibling repo's copy:
+    //    (repo outranks shared/project) but NOT a sibling repo's copy:
     //    two checkouts are peers, so that one stays in `repo_entries`.
     for repo_root in repo_roots {
         for skill in load_scope_dir(repo_root, SkillSource::Repo, "repo") {
@@ -900,7 +844,7 @@ pub(crate) fn load_skills_from_scopes(
         }
     }
 
-    // 5. User profile overlay: <profile>/skills/<name>/SKILL.md
+    // 4. User profile overlay: <profile>/skills/<name>/SKILL.md
     //    Highest precedence, so it shadows BOTH the name-keyed tiers and any
     //    repo copy of the same name (#1314 D3: user > repo).
     for skill in load_scope_dir(user, SkillSource::User, "user") {
@@ -1071,7 +1015,7 @@ impl Skill {
 ///
 /// Bare resolution keeps the D3 precedence the loader already encodes — the
 /// name-shadowed tiers and the repo copies arrive in precedence order, so the
-/// FIRST match is the winner (user > repo > project > shared > built-in).
+/// FIRST match is the winner (user > repo > project > shared).
 /// Among repo candidates the loader appends nearest-FIRST (the `repo_roots`
 /// order), so a bare slug picks the repository governing the session and a
 /// farther copy is reachable only by its qualified name.
@@ -1086,9 +1030,9 @@ pub fn find_in<'a>(skills: &'a [Skill], slug: &str) -> Option<&'a Skill> {
     {
         return Some(qualified);
     }
-    // A name-shadowed tier (built-in, shared, project, user) holds exactly one
-    // entry per name, and it outranks every repo copy — the loader drops the
-    // lower tier's copy as it goes.
+    // A name-shadowed tier (shared, project, user) holds exactly one entry per
+    // name, and it outranks every repo copy — the loader drops the lower
+    // tier's copy as it goes.
     if let Some(shadowed) = skills
         .iter()
         .find(|s| s.source != SkillSource::Repo && s.answers_to(&slug))
@@ -1113,8 +1057,7 @@ pub fn resolve_skill(name: &str) -> Option<Skill> {
 
 /// Locate the on-disk directory for a skill (#1236).
 /// Precedence mirrors [`load_all_skills`]: user profile overlay, then project
-/// overlay, then the shared tier (`~/.agents/skills/`). Built-in skills return
-/// `None` (they are compiled into the binary).
+/// overlay, then the shared tier (`~/.agents/skills/`).
 ///
 /// The two lookup legs are the single source of truth for skill resolution:
 /// [`resolve_skill_path`] and [`skill_body_mtime`] both build on this, so a
@@ -1144,7 +1087,7 @@ pub fn resolve_skill_dir(slug: &str) -> Option<PathBuf> {
     }
 
     // 3. Shared tier: ~/.agents/skills/<name>/ — last, so both profile-owned
-    //    scopes shadow it exactly as they shadow a built-in.
+    //    scopes shadow it exactly as they shadow a shared copy.
     skill_dir_in_scope(&shared_skills_dir(), &slug)
 }
 
@@ -1194,7 +1137,7 @@ pub(crate) fn skill_dir_in_scope(scope: &Path, slug: &str) -> Option<PathBuf> {
 
 /// Locate the on-disk file path for a skill (#210).
 /// Precedence matches [`resolve_skill_dir`]: user overlay, project overlay,
-/// shared tier. Built-in skills return `None` (they are compiled in).
+/// shared tier.
 pub fn resolve_skill_path(slug: &str) -> Option<PathBuf> {
     resolve_skill_dir(slug).map(|dir| dir.join("SKILL.md"))
 }
@@ -1216,7 +1159,7 @@ pub fn resolve_skill_path(slug: &str) -> Option<PathBuf> {
 /// Every other subdirectory (`reviews/`, `tools/`, `.git/`), plus anything
 /// below the one-level bound, `README.md`, `CHANGELOG.md` and dotfiles are
 /// excluded, so a write to any of them does not move the watched value.
-/// Returns `None` for built-in or missing skills.
+/// Returns `None` for a missing skill.
 pub fn skill_body_mtime(slug: &str) -> Option<u64> {
     let dir = resolve_skill_dir(slug)?;
 

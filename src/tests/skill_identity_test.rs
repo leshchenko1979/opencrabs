@@ -15,9 +15,9 @@
 //!    resolves under BOTH spellings** — in the catalog and on the on-disk
 //!    lookup leg. Those two legs disagreed: `Skill::parse` takes the name from
 //!    frontmatter, `resolve_skill_dir` searched by directory name.
-//! 3. **The D3 ladder is unchanged**: user > repo > project > shared >
-//!    built-in. Identity keys were added around the precedence, not instead
-//!    of it.
+//! 3. **The D3 ladder is unchanged**: user > repo > project > shared.
+//!    Identity keys were added around the precedence, not instead of it. The
+//!    shared tier is the floor since #1336 removed the compiled-in one.
 //!
 //! Every case drives `load_skills_from_scopes` / `skill_dir_in_scope` against
 //! `tempfile::tempdir()` fixtures. Nothing here reads the live box's
@@ -258,66 +258,60 @@ fn a_matching_directory_and_frontmatter_name_is_unambiguous() {
     );
 }
 
-/// A built-in has no directory, so its `origin` stays empty and it has no
+/// A `Skill` parsed without a path has an empty `origin` and therefore no
 /// qualified address — the `None` branch a repo copy must never take.
+///
+/// Until #1336 this case was pinned with a compiled-in skill, which was the
+/// only `Skill` that genuinely had no directory. The tier is gone; the
+/// invariant is not, and it now pins `Skill::parse`'s documented defaults
+/// instead of a table that no longer exists.
 #[test]
-fn a_builtin_skill_has_an_empty_origin_and_no_qualified_address() {
-    let fx = Fixture::new();
-    let skills = fx.load(&[]);
+fn a_pathless_parsed_skill_has_an_empty_origin_and_no_qualified_address() {
+    let raw = skill_md("no-dir-skill", "parsed without a path", "BODY");
+    let skill =
+        Skill::parse("no-dir-skill", &raw, SkillSource::User).expect("the fixture skill parses");
 
-    let builtin = skills
-        .iter()
-        .find(|s| s.source == SkillSource::Builtin)
-        .expect("the embedded built-ins must always load");
     assert!(
-        builtin.origin.as_os_str().is_empty(),
-        "a built-in has no on-disk directory: {:?}",
-        builtin.origin
+        skill.origin.as_os_str().is_empty(),
+        "a pathless parse has no on-disk directory: {:?}",
+        skill.origin
     );
     assert_eq!(
-        builtin.qualified_name(),
+        skill.qualified_name(),
         None,
-        "a built-in must not invent a repository qualifier"
+        "a pathless skill must not invent a repository qualifier"
     );
     assert_eq!(
-        builtin.dir_name, builtin.name,
-        "the embedded table's slug is both the directory and the frontmatter name"
+        skill.dir_name, skill.name,
+        "the caller's name is both the directory spelling and the frontmatter name"
     );
 }
 
 // ── (3) the D3 ladder, pinned end to end ───────────────────────────────────
 
-/// D3: user > repo > project > shared > built-in. The identity keys were added
-/// around this ladder, not in place of it, so each rung is asserted by adding
-/// the next-higher scope's copy of ONE name and watching the winner change.
+/// D3: user > repo > project > shared. The identity keys were added around
+/// this ladder, not in place of it, so each rung is asserted by adding the
+/// next-higher scope's copy of ONE name and watching the winner change.
+///
+/// The floor is the shared tier: #1336 removed the compiled-in tier that used
+/// to sit beneath it, so rung 1 is a fixture like every other rung.
 #[test]
-fn d3_precedence_is_user_over_repo_over_project_over_shared_over_builtin() {
+fn d3_precedence_is_user_over_repo_over_project_over_shared() {
     let fx = Fixture::new();
-    // `security-audit` ships compiled into the binary — a real built-in, so
-    // the first rung needs no fixture.
-    const NAME: &str = "security-audit";
+    const NAME: &str = "ladder-probe";
 
-    // Rung 1: built-in only.
-    let skills = fx.load(&[]);
-    let found = find_in(&skills, NAME).expect("the built-in must resolve");
-    assert_eq!(found.source, SkillSource::Builtin, "built-in is the floor");
-
-    // Rung 2: shared beats built-in.
+    // Rung 1: shared only — the floor.
     write_skill(
         &fx.shared,
         NAME,
         &skill_md(NAME, "from shared", "SHARED-BODY"),
     );
     let skills = fx.load(&[]);
-    assert_eq!(
-        find_in(&skills, NAME)
-            .expect("shared copy must resolve")
-            .source,
-        SkillSource::Shared,
-        "shared outranks the built-in"
-    );
+    let found = find_in(&skills, NAME).expect("the shared copy must resolve");
+    assert_eq!(found.source, SkillSource::Shared, "shared is the floor");
+    assert_eq!(found.body, "SHARED-BODY");
 
-    // Rung 3: project beats shared.
+    // Rung 2: project beats shared.
     let project_skills = fx.projects.join("proj-a").join("skills");
     write_skill(
         &project_skills,
@@ -329,12 +323,12 @@ fn d3_precedence_is_user_over_repo_over_project_over_shared_over_builtin() {
     assert_eq!(found.source, SkillSource::User);
     assert_eq!(found.body, "PROJECT-BODY", "project outranks shared");
 
-    // Rung 4: repo beats project.
+    // Rung 3: repo beats project.
     let repo = fx.repo_skills("a-repo");
     write_skill(&repo, NAME, &skill_md(NAME, "from repo", "REPO-BODY"));
     // `from_ref` rather than `&[repo.clone()]`: clippy's
     // `cloned_ref_to_slice_refs` is denied under `-D warnings`, and the clone
-    // was pointless anyway — the slice borrows the same root rung 5 re-uses.
+    // was pointless anyway — the slice borrows the same root rung 4 re-uses.
     let skills = fx.load(std::slice::from_ref(&repo));
     let found = find_in(&skills, NAME).expect("repo copy must resolve");
     assert_eq!(found.source, SkillSource::Repo);
@@ -346,7 +340,7 @@ fn d3_precedence_is_user_over_repo_over_project_over_shared_over_builtin() {
          still in force, only the repo-vs-repo key changed"
     );
 
-    // Rung 5: user beats repo — the rung the trust gate (step 6) depends on,
+    // Rung 4: user beats repo — the rung the trust gate (step 6) depends on,
     // because a checked-out repository must never outrank the profile the
     // operator owns.
     write_skill(&fx.user, NAME, &skill_md(NAME, "from user", "USER-BODY"));

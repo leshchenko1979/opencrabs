@@ -20,16 +20,16 @@ pub fn draw(frame: &mut ratatui::Frame, area: Rect, skill: &Skill, selected: boo
         theme::role(Role::TextMuted)
     };
 
-    // Source badge: orange = built-in, teal = user, blue = shared, purple =
-    // repo. Same colour rules as inbox tool / command badges so a glance
-    // carries meaning across surfaces. `Shared` is the cross-client
+    // Source badge: teal = user, blue = shared, purple = repo. Same colour
+    // rules as inbox tool / command badges so a glance carries meaning across
+    // surfaces. There is no compiled-in tier to badge — #1336 removed it.
+    // `Shared` is the cross-client
     // `~/.agents/skills/` tier and `Repo` is a checked-out repository's own
     // `<repo>/.agents/skills/` (#1314 step 5): both are distinct from the
     // profile overlay because a shared skill is owned by no profile and a repo
     // skill is owned by a checkout — and the repo badge is the visible signal
     // that the trust gate (step 6) has a per-repository decision to make.
     let (source_label, badge_color) = match skill.source {
-        SkillSource::Builtin => ("built-in", theme::role(Role::Accent)),
         SkillSource::Shared => ("shared", theme::role(Role::BlueSky)),
         SkillSource::User => ("user", theme::role(Role::AccentTeal)),
         SkillSource::Repo => ("repo", theme::role(Role::PurpleSoft)),

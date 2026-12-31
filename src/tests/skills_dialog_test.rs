@@ -38,7 +38,7 @@ fn ctrl_key(c: char) -> KeyEvent {
 #[test]
 fn empty_filter_returns_every_skill() {
     let skills = vec![
-        skill("a", "first", "body a", SkillSource::Builtin),
+        skill("a", "first", "body a", SkillSource::User),
         skill("b", "second", "body b", SkillSource::User),
     ];
     let visible = matching(&skills, "");
@@ -52,9 +52,9 @@ fn filter_matches_substring_of_name() {
             "security-audit",
             "comprehensive audit",
             "body",
-            SkillSource::Builtin,
+            SkillSource::User,
         ),
-        skill("cost-estimate", "valuation", "body", SkillSource::Builtin),
+        skill("cost-estimate", "valuation", "body", SkillSource::User),
     ];
     let visible = matching(&skills, "secur");
     assert_eq!(visible.len(), 1);
@@ -67,7 +67,7 @@ fn filter_is_case_insensitive() {
         "Security-Audit",
         "comprehensive audit",
         "body",
-        SkillSource::Builtin,
+        SkillSource::User,
     )];
     let visible = matching(&skills, "security");
     assert_eq!(visible.len(), 1);
@@ -80,9 +80,9 @@ fn filter_matches_description_substring() {
             "foo",
             "estimate cost-to-build for the codebase",
             "body",
-            SkillSource::Builtin,
+            SkillSource::User,
         ),
-        skill("bar", "completely unrelated", "body", SkillSource::Builtin),
+        skill("bar", "completely unrelated", "body", SkillSource::User),
     ];
     let visible = matching(&skills, "cost-to-build");
     assert_eq!(visible.len(), 1);
@@ -134,9 +134,9 @@ fn ctrl_chars_are_not_consumed_as_filter_input() {
 #[test]
 fn tab_advances_selection_within_filtered_count() {
     let skills = vec![
-        skill("a", "x", "b", SkillSource::Builtin),
-        skill("b", "x", "b", SkillSource::Builtin),
-        skill("c", "x", "b", SkillSource::Builtin),
+        skill("a", "x", "b", SkillSource::User),
+        skill("b", "x", "b", SkillSource::User),
+        skill("c", "x", "b", SkillSource::User),
     ];
     let mut s = SkillsDialogState::default();
     decide(&mut s, &skills, key(KeyCode::Tab));
@@ -148,8 +148,8 @@ fn tab_advances_selection_within_filtered_count() {
 #[test]
 fn down_at_last_wraps_to_first() {
     let skills = vec![
-        skill("a", "x", "b", SkillSource::Builtin),
-        skill("b", "x", "b", SkillSource::Builtin),
+        skill("a", "x", "b", SkillSource::User),
+        skill("b", "x", "b", SkillSource::User),
     ];
     let mut s = SkillsDialogState {
         selected_index: 1,
@@ -162,9 +162,9 @@ fn down_at_last_wraps_to_first() {
 #[test]
 fn tab_at_last_wraps_to_first() {
     let skills = vec![
-        skill("a", "x", "b", SkillSource::Builtin),
-        skill("b", "x", "b", SkillSource::Builtin),
-        skill("c", "x", "b", SkillSource::Builtin),
+        skill("a", "x", "b", SkillSource::User),
+        skill("b", "x", "b", SkillSource::User),
+        skill("c", "x", "b", SkillSource::User),
     ];
     let mut s = SkillsDialogState {
         selected_index: 2,
@@ -177,9 +177,9 @@ fn tab_at_last_wraps_to_first() {
 #[test]
 fn up_at_first_wraps_to_last() {
     let skills = vec![
-        skill("a", "x", "b", SkillSource::Builtin),
-        skill("b", "x", "b", SkillSource::Builtin),
-        skill("c", "x", "b", SkillSource::Builtin),
+        skill("a", "x", "b", SkillSource::User),
+        skill("b", "x", "b", SkillSource::User),
+        skill("c", "x", "b", SkillSource::User),
     ];
     let mut s = SkillsDialogState::default();
     decide(&mut s, &skills, key(KeyCode::Up));
@@ -189,8 +189,8 @@ fn up_at_first_wraps_to_last() {
 #[test]
 fn back_tab_at_first_wraps_to_last() {
     let skills = vec![
-        skill("a", "x", "b", SkillSource::Builtin),
-        skill("b", "x", "b", SkillSource::Builtin),
+        skill("a", "x", "b", SkillSource::User),
+        skill("b", "x", "b", SkillSource::User),
     ];
     let mut s = SkillsDialogState::default();
     decide(&mut s, &skills, key(KeyCode::BackTab));
@@ -200,8 +200,8 @@ fn back_tab_at_first_wraps_to_last() {
 #[test]
 fn back_tab_goes_backward() {
     let skills = vec![
-        skill("a", "x", "b", SkillSource::Builtin),
-        skill("b", "x", "b", SkillSource::Builtin),
+        skill("a", "x", "b", SkillSource::User),
+        skill("b", "x", "b", SkillSource::User),
     ];
     let mut s = SkillsDialogState {
         selected_index: 1,
@@ -216,9 +216,9 @@ fn navigation_uses_filtered_count_not_total() {
     // Total of 3 skills, filter narrows to 1 match. Down should clamp
     // at index 0, not advance into the filtered-out entries.
     let skills = vec![
-        skill("alpha", "x", "b", SkillSource::Builtin),
-        skill("beta", "x", "b", SkillSource::Builtin),
-        skill("gamma", "x", "b", SkillSource::Builtin),
+        skill("alpha", "x", "b", SkillSource::User),
+        skill("beta", "x", "b", SkillSource::User),
+        skill("gamma", "x", "b", SkillSource::User),
     ];
     let mut s = SkillsDialogState {
         filter: "beta".to_string(),
@@ -233,8 +233,8 @@ fn navigation_uses_filtered_count_not_total() {
 #[test]
 fn enter_executes_selected_skill_with_its_body() {
     let skills = vec![
-        skill("audit", "x", "BODY-A", SkillSource::Builtin),
-        skill("estimate", "x", "BODY-B", SkillSource::Builtin),
+        skill("audit", "x", "BODY-A", SkillSource::User),
+        skill("estimate", "x", "BODY-B", SkillSource::User),
     ];
     let mut s = SkillsDialogState::default();
     decide(&mut s, &skills, key(KeyCode::Tab));
@@ -265,8 +265,8 @@ fn typing_until_one_match_leaves_first_index_focused_and_executable() {
     // narrows to a single skill, that skill is at index 0 of the
     // filtered list and Enter fires it.
     let skills = vec![
-        skill("security-audit", "x", "AUDIT-BODY", SkillSource::Builtin),
-        skill("cost-estimate", "x", "ESTIMATE-BODY", SkillSource::Builtin),
+        skill("security-audit", "x", "AUDIT-BODY", SkillSource::User),
+        skill("cost-estimate", "x", "ESTIMATE-BODY", SkillSource::User),
     ];
     let mut s = SkillsDialogState::default();
     for c in "secur".chars() {

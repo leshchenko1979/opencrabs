@@ -1,22 +1,22 @@
-//! Tests for the skill loader — frontmatter parsing, built-in registry,
-//! and user-directory overlay.
+//! Tests for the skill loader — frontmatter parsing and user-directory
+//! overlay. There is no compiled-in skill tier (#1336).
 
 use crate::brain::skills::{Skill, SkillSource, load_all_skills, resolve_skill};
 
 #[test]
 fn parses_minimal_frontmatter() {
     let raw = "---\nname: foo\ndescription: A test skill\n---\n\nBody here.\n";
-    let skill = Skill::parse("foo", raw, SkillSource::Builtin).unwrap();
+    let skill = Skill::parse("foo", raw, SkillSource::User).unwrap();
     assert_eq!(skill.name, "foo");
     assert_eq!(skill.description, "A test skill");
     assert_eq!(skill.body, "Body here.");
-    assert_eq!(skill.source, SkillSource::Builtin);
+    assert_eq!(skill.source, SkillSource::User);
 }
 
 #[test]
 fn parses_crlf_line_endings() {
     let raw = "---\r\nname: foo\r\ndescription: windows\r\n---\r\n\r\nBody.\r\n";
-    let skill = Skill::parse("foo", raw, SkillSource::Builtin).unwrap();
+    let skill = Skill::parse("foo", raw, SkillSource::User).unwrap();
     assert_eq!(skill.description, "windows");
     assert_eq!(skill.body, "Body.");
 }
@@ -24,18 +24,18 @@ fn parses_crlf_line_endings() {
 #[test]
 fn tolerates_utf8_bom() {
     let raw = "\u{FEFF}---\nname: foo\ndescription: bom\n---\n\nBody.\n";
-    let skill = Skill::parse("foo", raw, SkillSource::Builtin).unwrap();
+    let skill = Skill::parse("foo", raw, SkillSource::User).unwrap();
     assert_eq!(skill.description, "bom");
 }
 
 #[test]
 fn strips_quotes_around_values() {
     let raw_double = "---\nname: foo\ndescription: \"quoted\"\n---\nBody.\n";
-    let skill = Skill::parse("foo", raw_double, SkillSource::Builtin).unwrap();
+    let skill = Skill::parse("foo", raw_double, SkillSource::User).unwrap();
     assert_eq!(skill.description, "quoted");
 
     let raw_single = "---\nname: foo\ndescription: 'single'\n---\nBody.\n";
-    let skill = Skill::parse("foo", raw_single, SkillSource::Builtin).unwrap();
+    let skill = Skill::parse("foo", raw_single, SkillSource::User).unwrap();
     assert_eq!(skill.description, "single");
 }
 
@@ -50,14 +50,14 @@ fn name_falls_back_to_argument_when_frontmatter_lacks_it() {
 #[test]
 fn missing_description_is_an_error() {
     let raw = "---\nname: foo\n---\nBody.\n";
-    let err = Skill::parse("foo", raw, SkillSource::Builtin).unwrap_err();
+    let err = Skill::parse("foo", raw, SkillSource::User).unwrap_err();
     assert!(err.contains("description"), "got: {err}");
 }
 
 #[test]
 fn missing_frontmatter_fence_is_an_error() {
     let raw = "Just a body, no fence.";
-    let err = Skill::parse("foo", raw, SkillSource::Builtin).unwrap_err();
+    let err = Skill::parse("foo", raw, SkillSource::User).unwrap_err();
     assert!(err.contains("frontmatter"), "got: {err}");
 }
 
@@ -65,14 +65,14 @@ fn missing_frontmatter_fence_is_an_error() {
 fn unmatched_open_fence_is_an_error() {
     // Opens with --- but never closes — should not silently swallow the body.
     let raw = "---\nname: foo\ndescription: leak\n";
-    let err = Skill::parse("foo", raw, SkillSource::Builtin).unwrap_err();
+    let err = Skill::parse("foo", raw, SkillSource::User).unwrap_err();
     assert!(err.contains("frontmatter"), "got: {err}");
 }
 
 #[test]
 fn unknown_keys_are_ignored_for_forward_compat() {
     let raw = "---\nname: foo\ndescription: ok\nmodel: claude-haiku-4-5\nfuture_field: whatever\n---\nBody.\n";
-    let skill = Skill::parse("foo", raw, SkillSource::Builtin).unwrap();
+    let skill = Skill::parse("foo", raw, SkillSource::User).unwrap();
     assert_eq!(skill.description, "ok");
 }
 
@@ -80,28 +80,9 @@ fn unknown_keys_are_ignored_for_forward_compat() {
 fn body_preserves_internal_blank_lines_and_markdown() {
     let raw =
         "---\nname: foo\ndescription: ok\n---\n\n# Heading\n\nParagraph 1.\n\n- item 1\n- item 2\n";
-    let skill = Skill::parse("foo", raw, SkillSource::Builtin).unwrap();
+    let skill = Skill::parse("foo", raw, SkillSource::User).unwrap();
     assert!(skill.body.starts_with("# Heading"));
     assert!(skill.body.contains("- item 1\n- item 2"));
-}
-
-#[test]
-fn builtin_security_audit_loads_via_resolver() {
-    // The compile-time embedded security-audit skill must always resolve.
-    let skill = resolve_skill("security-audit").expect("built-in 'security-audit' must exist");
-    assert_eq!(skill.source, SkillSource::Builtin);
-    assert!(
-        skill.description.to_lowercase().contains("security"),
-        "description should mention security"
-    );
-    assert!(!skill.body.is_empty());
-}
-
-#[test]
-fn builtin_cost_estimate_loads_via_resolver() {
-    let skill = resolve_skill("cost-estimate").expect("built-in 'cost-estimate' must exist");
-    assert_eq!(skill.source, SkillSource::Builtin);
-    assert!(skill.description.to_lowercase().contains("cost"));
 }
 
 #[test]
@@ -161,7 +142,7 @@ fn review_gate_defaults_false_and_prompt_is_untouched() {
 #[test]
 fn parses_folded_block_scalar_description() {
     let raw = "---\nname: folded-skill\ndescription: >\n  This is line one.\n  This is line two.\n\n  This is paragraph two.\n---\nBody.\n";
-    let skill = Skill::parse("folded-skill", raw, SkillSource::Builtin).unwrap();
+    let skill = Skill::parse("folded-skill", raw, SkillSource::User).unwrap();
     assert_eq!(
         skill.description,
         "This is line one. This is line two.\n\nThis is paragraph two."
@@ -171,23 +152,15 @@ fn parses_folded_block_scalar_description() {
 #[test]
 fn parses_literal_block_scalar_description() {
     let raw = "---\nname: literal-skill\ndescription: |\n  Line one\n  Line two\n---\nBody.\n";
-    let skill = Skill::parse("literal-skill", raw, SkillSource::Builtin).unwrap();
+    let skill = Skill::parse("literal-skill", raw, SkillSource::User).unwrap();
     assert_eq!(skill.description, "Line one\nLine two");
 }
 
 #[test]
 fn parses_folded_strip_indicator_scalar_description() {
     let raw = "---\nname: folded-strip\ndescription: >-\n  First sentence.\n  Second sentence.\n---\nBody.\n";
-    let skill = Skill::parse("folded-strip", raw, SkillSource::Builtin).unwrap();
+    let skill = Skill::parse("folded-strip", raw, SkillSource::User).unwrap();
     assert_eq!(skill.description, "First sentence. Second sentence.");
-}
-
-#[test]
-fn load_all_includes_every_builtin() {
-    let skills = load_all_skills();
-    let names: Vec<&str> = skills.iter().map(|s| s.name.as_str()).collect();
-    assert!(names.contains(&"security-audit"), "names: {:?}", names);
-    assert!(names.contains(&"cost-estimate"), "names: {:?}", names);
 }
 
 /// Issue #231: a skill placed in a NAMED profile's own skills dir
@@ -251,87 +224,41 @@ async fn profile_skill_is_discovered_under_its_own_profile_only() {
     );
 }
 
-// --- Built-in registration guard (#990) ------------------------------------
-
-/// Every skill shipped under the templates directory is registered in
-/// `BUILTIN_SKILLS`, and therefore actually reaches users.
-///
-/// `multi-agent` sat in the templates directory for a full release cycle
-/// without a `BUILTIN_SKILLS` entry, so it shipped in the repo and loaded for
-/// nobody. The doc comment above that table already said to add a line when
-/// dropping in a `SKILL.md`; prose is not a gate, so this is the gate.
-///
-/// Note that `load_all_includes_every_builtin` above does not cover this
-/// despite its name: it asserts two skills by name, so a builtin nobody wrote
-/// an assertion for stays invisible.
-///
-/// Asserts against `BUILTIN_SKILLS` directly rather than `load_all_skills()`.
-/// The latter merges built-ins with the user's own `~/.opencrabs/skills/`, so
-/// a developer carrying a user copy of the same skill sees the test pass while
-/// the built-in is still missing. The first version of this test did exactly
-/// that and passed with the fix reverted.
-#[test]
-fn every_shipped_skill_template_is_registered_as_a_builtin() {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("src/docs/reference/templates/skills");
-    let entries = std::fs::read_dir(&dir).expect("templates skills dir reads");
-
-    let names: Vec<&str> = crate::brain::skills::BUILTIN_SKILLS_FOR_TEST
-        .iter()
-        .map(|(n, _)| *n)
-        .collect();
-
-    for entry in entries.flatten() {
-        if !entry.path().is_dir() {
-            continue;
-        }
-        if !entry.path().join("SKILL.md").exists() {
-            continue;
-        }
-        let dir_name = entry.file_name().to_string_lossy().to_string();
-        assert!(
-            names.contains(&dir_name.as_str()),
-            "{dir_name} ships under templates/skills but is not in BUILTIN_SKILLS, \
-             so it reaches no user. BUILTIN_SKILLS: {names:?}"
-        );
-    }
-}
-
 // --- globs frontmatter (issue #150) ---
 
 #[test]
 fn globs_comma_string_form() {
     let raw =
         "---\nname: foo\ndescription: d\nglobs: skills/opencrabs-dev/**, README.md\n---\nBody.\n";
-    let skill = Skill::parse("foo", raw, SkillSource::Builtin).unwrap();
+    let skill = Skill::parse("foo", raw, SkillSource::User).unwrap();
     assert_eq!(skill.globs, vec!["skills/opencrabs-dev/**", "README.md"]);
 }
 
 #[test]
 fn globs_inline_flow_form() {
     let raw = "---\nname: foo\ndescription: d\nglobs: [a/**, b.md]\n---\nBody.\n";
-    let skill = Skill::parse("foo", raw, SkillSource::Builtin).unwrap();
+    let skill = Skill::parse("foo", raw, SkillSource::User).unwrap();
     assert_eq!(skill.globs, vec!["a/**", "b.md"]);
 }
 
 #[test]
 fn globs_block_list_form() {
     let raw = "---\nname: foo\ndescription: d\nglobs:\n  - one/**\n  - \"two.md\"\n  - 'three.md'\n---\nBody.\n";
-    let skill = Skill::parse("foo", raw, SkillSource::Builtin).unwrap();
+    let skill = Skill::parse("foo", raw, SkillSource::User).unwrap();
     assert_eq!(skill.globs, vec!["one/**", "two.md", "three.md"]);
 }
 
 #[test]
 fn globs_quotes_stripped_comma_string() {
     let raw = "---\nname: foo\ndescription: d\nglobs: \"a/**\", 'b.md'\n---\nBody.\n";
-    let skill = Skill::parse("foo", raw, SkillSource::Builtin).unwrap();
+    let skill = Skill::parse("foo", raw, SkillSource::User).unwrap();
     assert_eq!(skill.globs, vec!["a/**", "b.md"]);
 }
 
 #[test]
 fn globs_empty_when_absent() {
     let raw = "---\nname: foo\ndescription: d\n---\nBody.\n";
-    let skill = Skill::parse("foo", raw, SkillSource::Builtin).unwrap();
+    let skill = Skill::parse("foo", raw, SkillSource::User).unwrap();
     assert!(skill.globs.is_empty());
 }
 
@@ -340,14 +267,14 @@ fn globs_nested_metadata_ignored() {
     // A nested `metadata:` block is an unknown-key region for the
     // top-level parser; its `globs:` line must NOT be picked up.
     let raw = "---\nname: foo\ndescription: d\nmetadata:\n  globs: nested/**\n---\nBody.\n";
-    let skill = Skill::parse("foo", raw, SkillSource::Builtin).unwrap();
+    let skill = Skill::parse("foo", raw, SkillSource::User).unwrap();
     assert!(skill.globs.is_empty());
 }
 
 #[test]
 fn globs_block_list_closed_by_next_key() {
     let raw = "---\nname: foo\ndescription: d\nglobs:\n  - a/**\nreview_gate: true\n---\nBody.\n";
-    let skill = Skill::parse("foo", raw, SkillSource::Builtin).unwrap();
+    let skill = Skill::parse("foo", raw, SkillSource::User).unwrap();
     assert_eq!(skill.globs, vec!["a/**"]);
     assert!(skill.review_gate);
 }
@@ -355,6 +282,6 @@ fn globs_block_list_closed_by_next_key() {
 #[test]
 fn globs_empty_items_skipped() {
     let raw = "---\nname: foo\ndescription: d\nglobs: a/**, , b.md,\n---\nBody.\n";
-    let skill = Skill::parse("foo", raw, SkillSource::Builtin).unwrap();
+    let skill = Skill::parse("foo", raw, SkillSource::User).unwrap();
     assert_eq!(skill.globs, vec!["a/**", "b.md"]);
 }

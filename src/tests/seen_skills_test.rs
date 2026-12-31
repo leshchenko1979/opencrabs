@@ -1,6 +1,12 @@
 // Tests for issue #131: skills are loadable via `load_brain_file` slug form,
 // and any skill-body consumption (read or slug-load) marks the skill SEEN so
 // the post-compaction inventory stamp (#125) lists it.
+//
+// #1336 removed the compiled-in skill tier, so the cases that need a
+// RESOLVABLE slug seed one into a throwaway profile home
+// (`with_seeded_skill`) instead of leaning on a skill the binary used to
+// ship. The fixture name `cost-estimate` is a plain string; nothing about it
+// is compiled in any more.
 
 use crate::brain::tools::Tool;
 use crate::brain::tools::ToolExecutionContext;
@@ -16,36 +22,68 @@ fn tool() -> LoadBrainFileTool {
     LoadBrainFileTool
 }
 
+/// Seed one skill into a throwaway profile home and run `fut` with
+/// `opencrabs_home()` pointed at it.
+///
+/// #1336 removed the compiled-in skill tier. The slug and filename forms
+/// under test resolve through `load_all_skills()`, which reads only the disk
+/// scopes — so the fixture skill has to exist in the throwaway home or the
+/// form resolves nothing and the test would be asserting against a not-found
+/// body.
+async fn with_seeded_skill<T, F>(name: &str, fut: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    let temp = tempfile::tempdir().expect("tempdir");
+    let home = temp.path().to_path_buf();
+    let dir = home.join("skills").join(name);
+    std::fs::create_dir_all(&dir).expect("create seeded skill dir");
+    std::fs::write(
+        dir.join("SKILL.md"),
+        format!("---\nname: {name}\ndescription: seeded fixture skill\n---\n\nUSAGE OF {name}.\n"),
+    )
+    .expect("write seeded SKILL.md");
+    crate::config::profile::with_home_override_async(home, fut).await
+}
+
+const FIXTURE_SKILL: &str = "cost-estimate";
+
 // ── acceptance 1: slug form loads the body; traversal still refused ────────
 
 #[tokio::test]
-async fn slug_form_loads_builtin_skill_body() {
-    let c = ctx();
-    let result = tool()
-        .execute(serde_json::json!({"name": "cost-estimate"}), &c)
-        .await
-        .unwrap();
-    assert!(result.success, "slug form of a built-in skill must succeed");
-    let text = result.output;
-    assert!(
-        text.contains("--- skill: cost-estimate ---"),
-        "body must be framed as a skill, got: {}",
-        &text[..text.len().min(200)]
-    );
-    assert!(!text.is_empty(), "skill body must not be empty");
+async fn slug_form_loads_a_skill_body() {
+    with_seeded_skill(FIXTURE_SKILL, async {
+        let c = ctx();
+        let result = tool()
+            .execute(serde_json::json!({"name": "cost-estimate"}), &c)
+            .await
+            .unwrap();
+        assert!(result.success, "slug form of a seeded skill must succeed");
+        let text = result.output;
+        assert!(
+            text.contains("--- skill: cost-estimate ---"),
+            "body must be framed as a skill, got: {}",
+            &text[..text.len().min(200)]
+        );
+        assert!(!text.is_empty(), "skill body must not be empty");
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn slug_form_with_query_returns_matching_sections() {
-    let c = ctx();
-    let result = tool()
-        .execute(
-            serde_json::json!({"name": "cost-estimate", "query": "usage"}),
-            &c,
-        )
-        .await
-        .unwrap();
-    assert!(result.success, "slug+query form must succeed");
+    with_seeded_skill(FIXTURE_SKILL, async {
+        let c = ctx();
+        let result = tool()
+            .execute(
+                serde_json::json!({"name": "cost-estimate", "query": "usage"}),
+                &c,
+            )
+            .await
+            .unwrap();
+        assert!(result.success, "slug+query form must succeed");
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -91,24 +129,27 @@ async fn unknown_slug_falls_through_to_brain_file_error() {
 
 #[tokio::test]
 async fn slug_load_marks_skill_seen_for_session() {
-    let c = ctx();
-    let session = c.session_id;
-    assert!(
-        !seen_skills::was_seen(session, "cost-estimate"),
-        "fresh session must not have the skill seen"
-    );
-    tool()
-        .execute(serde_json::json!({"name": "cost-estimate"}), &c)
-        .await
-        .unwrap();
-    assert!(
-        seen_skills::was_seen(session, "cost-estimate"),
-        "slug-load must mark the skill seen"
-    );
-    assert_eq!(
-        seen_skills::seen_for_session(session),
-        vec!["cost-estimate".to_string()]
-    );
+    with_seeded_skill(FIXTURE_SKILL, async {
+        let c = ctx();
+        let session = c.session_id;
+        assert!(
+            !seen_skills::was_seen(session, "cost-estimate"),
+            "fresh session must not have the skill seen"
+        );
+        tool()
+            .execute(serde_json::json!({"name": "cost-estimate"}), &c)
+            .await
+            .unwrap();
+        assert!(
+            seen_skills::was_seen(session, "cost-estimate"),
+            "slug-load must mark the skill seen"
+        );
+        assert_eq!(
+            seen_skills::seen_for_session(session),
+            vec!["cost-estimate".to_string()]
+        );
+    })
+    .await;
 }
 
 // ── acceptance 2/3: read_file on a SKILL.md also counts ────────────────────
@@ -290,44 +331,50 @@ fn active_and_seen_are_independent_registries() {
 
 #[tokio::test]
 async fn filename_form_marks_skill_seen() {
-    let c = ctx();
-    let session = c.session_id;
-    assert!(!seen_skills::was_seen(session, "cost-estimate"));
-    let result = tool()
-        .execute(serde_json::json!({"name": "cost-estimate.md"}), &c)
-        .await
-        .unwrap();
-    assert!(
-        result.success,
-        "filename form of a built-in skill must succeed"
-    );
-    assert!(
-        result.output.contains("--- skill: cost-estimate ---"),
-        "filename form must render as skill content, got: {}",
-        &result.output[..result.output.len().min(200)]
-    );
-    assert!(
-        seen_skills::was_seen(session, "cost-estimate"),
-        "filename-form load must mark the skill seen (#138 gap 2)"
-    );
+    with_seeded_skill(FIXTURE_SKILL, async {
+        let c = ctx();
+        let session = c.session_id;
+        assert!(!seen_skills::was_seen(session, "cost-estimate"));
+        let result = tool()
+            .execute(serde_json::json!({"name": "cost-estimate.md"}), &c)
+            .await
+            .unwrap();
+        assert!(
+            result.success,
+            "filename form of a seeded skill must succeed"
+        );
+        assert!(
+            result.output.contains("--- skill: cost-estimate ---"),
+            "filename form must render as skill content, got: {}",
+            &result.output[..result.output.len().min(200)]
+        );
+        assert!(
+            seen_skills::was_seen(session, "cost-estimate"),
+            "filename-form load must mark the skill seen (#138 gap 2)"
+        );
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn filename_form_with_query_marks_skill_seen_and_filters() {
-    let c = ctx();
-    let session = c.session_id;
-    let result = tool()
-        .execute(
-            serde_json::json!({"name": "cost-estimate.md", "query": "usage"}),
-            &c,
-        )
-        .await
-        .unwrap();
-    assert!(result.success, "filename+query form must succeed");
-    assert!(
-        seen_skills::was_seen(session, "cost-estimate"),
-        "query-filtered filename-form load is consumption too (#138 gap 2)"
-    );
+    with_seeded_skill(FIXTURE_SKILL, async {
+        let c = ctx();
+        let session = c.session_id;
+        let result = tool()
+            .execute(
+                serde_json::json!({"name": "cost-estimate.md", "query": "usage"}),
+                &c,
+            )
+            .await
+            .unwrap();
+        assert!(result.success, "filename+query form must succeed");
+        assert!(
+            seen_skills::was_seen(session, "cost-estimate"),
+            "query-filtered filename-form load is consumption too (#138 gap 2)"
+        );
+    })
+    .await;
 }
 
 #[tokio::test]

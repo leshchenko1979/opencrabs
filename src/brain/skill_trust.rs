@@ -11,9 +11,11 @@
 //! **Trust is per repository, not per skill name.** `Skill::origin` (step 5)
 //! is the skill's own directory on disk, so the repository that offered it is
 //! three parents up. The shared tier (`~/.agents/skills/`, the 59 consolidated
-//! links), the built-ins and the profile overlays are trusted **by definition**
-//! — the operator put them there — and never consult the store, which is what
-//! keeps them loading untouched with no store on disk at all.
+//! links) and the profile overlays are trusted **by definition** — the operator
+//! put them there — and never consult the store, which is what keeps them
+//! loading untouched with no store on disk at all. (There is no compiled-in
+//! tier since #1336; the non-repo arm keeps its meaning for the two tiers that
+//! remain.)
 //!
 //! ## The store
 //!
@@ -172,7 +174,9 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 /// The canonical repository root a repo-tier skill came from, or `None` for a
-/// skill that is not repo-tier (a built-in has no on-disk origin at all).
+/// skill that is not repo-tier (and for a `Skill` parsed without a path, whose
+/// origin is empty — #1336 removed the compiled-in tier that used to be the
+/// standing example).
 ///
 /// `Skill::origin` is `<repo>/.agents/skills/<dir_name>`, so the repository is
 /// three parents up. The path is canonicalized so a checkout reached through a
@@ -221,8 +225,8 @@ pub fn evaluate_verdict(
     entry: Option<&TrustRecord>,
     digest: &str,
 ) -> SkillTrustVerdict {
-    // The operator's own material: built-ins, the shared cross-client tier and
-    // the profile overlays. Trusted by definition — never a store lookup, so a
+    // The operator's own material: the shared cross-client tier and the
+    // profile overlays. Trusted by definition — never a store lookup, so a
     // machine with no store file keeps loading all of them.
     if source != SkillSource::Repo {
         return SkillTrustVerdict::Allow;
@@ -289,15 +293,15 @@ impl SkillTrustStore {
     /// Record an `Allow` for a repo-tier skill, pinning the `SKILL.md` digest.
     /// Returns the store key written.
     ///
-    /// Refused for a non-repo skill (built-in, shared and profile skills are
-    /// trusted by definition and must not need a store entry), and refused when
+    /// Refused for a non-repo skill (shared and profile skills are trusted by
+    /// definition and must not need a store entry), and refused when
     /// no digest can be read: a grant that pins nothing would be a grant for
     /// whatever the file becomes next.
     pub fn grant(&mut self, skill: &Skill, granted_unix: u64) -> Result<String, String> {
         let key = trust_key_for(skill).ok_or_else(|| {
             format!(
-                "skill '{}' (source {:?}) is not repo-tier: built-in, shared and profile \
-                 skills are trusted by definition and need no store entry",
+                "skill '{}' (source {:?}) is not repo-tier: shared and profile skills \
+                 are trusted by definition and need no store entry",
                 skill.name, skill.source
             )
         })?;

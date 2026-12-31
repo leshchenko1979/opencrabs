@@ -12,7 +12,9 @@
 //! text; a markdown span is the form that survives that pipeline.
 //!
 //! Pure: no agent, no locks, no network. `load_all_skills()` reads the local
-//! skill registry, which always contains the built-ins.
+//! skill registry, which is the profile's `skills/` directory plus the shared
+//! tier. Every case that needs a resolvable skill seeds one into a throwaway
+//! home — until #1336 the compiled-in tier supplied one for free.
 
 use std::time::Duration;
 
@@ -21,6 +23,31 @@ use crate::channels::telegram::flow::{
     CompactionBreakdown, TRUNCATED_SUMMARY_CARD_LABEL, TRUNCATED_SUMMARY_MARKER_REF,
     compacted_flow_line, compaction_breakdown,
 };
+
+/// Seed one skill into a throwaway profile home and run `f` with
+/// `opencrabs_home()` pointed at it.
+///
+/// #1336 removed the compiled-in skill tier. `compaction_breakdown` resolves
+/// `active_skills` entries through `load_all_skills()`, so with no tier left
+/// the one resolvable name in these fixtures has to exist on disk — otherwise
+/// the "kept" group would silently become a row of `(unknown …)` entries and
+/// the assertions on KB/%/LOC would pass against nothing.
+fn with_seeded_skill<T>(name: &str, f: impl FnOnce() -> T) -> T {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let home = temp.path().to_path_buf();
+    let dir = home.join("skills").join(name);
+    std::fs::create_dir_all(&dir).expect("create seeded skill dir");
+    std::fs::write(
+        dir.join("SKILL.md"),
+        format!("---\nname: {name}\ndescription: seeded fixture skill\n---\n\nBODY OF {name}.\n"),
+    )
+    .expect("write seeded SKILL.md");
+    crate::config::profile::with_home_override(home, f)
+}
+
+/// The skill the manifest fixtures name, seeded by every case that expects a
+/// resolvable `kept` entry.
+const FIXTURE_SKILL: &str = "cost-estimate";
 
 /// The measured tool set the next request carries. Sizes chosen so every
 /// rendered figure is exact: 16_384 B = 16.0 KB, 4_000 tok of 200 K = 2.0 %.
@@ -71,8 +98,8 @@ fn no_manifest() -> &'static str {
     "the conversation continued; no machine-readable block here."
 }
 
-/// A manifest naming one resolvable built-in skill and two tool names, which
-/// is the shape the live `discard_skills` list actually took.
+/// A manifest naming one seeded, resolvable skill and two tool names, which is
+/// the shape the live `discard_skills` list actually took.
 fn mixed_manifest() -> &'static str {
     "## Continuation\n\n\
      ```context-manifest\n\
@@ -184,57 +211,61 @@ fn the_tools_row_is_a_total_only() {
 
 #[test]
 fn a_resolvable_skill_carries_kb_share_and_loc() {
-    let out = card(mixed_manifest());
-    let kept_head = out
-        .lines()
-        .find(|l| l.starts_with("| kept |"))
-        .expect("a kept row");
-    assert!(kept_head.contains("1 entry"), "{kept_head}");
-    // The group's own totals, in the same units as its rows.
-    assert!(
-        kept_head.contains("KB"),
-        "kept head carries KB: {kept_head}"
-    );
-    assert!(kept_head.contains('%'), "kept head carries %: {kept_head}");
+    with_seeded_skill(FIXTURE_SKILL, || {
+        let out = card(mixed_manifest());
+        let kept_head = out
+            .lines()
+            .find(|l| l.starts_with("| kept |"))
+            .expect("a kept row");
+        assert!(kept_head.contains("1 entry"), "{kept_head}");
+        // The group's own totals, in the same units as its rows.
+        assert!(
+            kept_head.contains("KB"),
+            "kept head carries KB: {kept_head}"
+        );
+        assert!(kept_head.contains('%'), "kept head carries %: {kept_head}");
 
-    let kept_detail = out
-        .lines()
-        .skip_while(|l| !l.starts_with("| kept |"))
-        .nth(1)
-        .expect("a kept detail row");
-    assert!(kept_detail.contains("`cost-estimate`"), "{kept_detail}");
-    assert!(kept_detail.contains("KB"), "size: {kept_detail}");
-    assert!(kept_detail.contains('%'), "share: {kept_detail}");
-    assert!(kept_detail.contains(" LOC"), "line count: {kept_detail}");
+        let kept_detail = out
+            .lines()
+            .skip_while(|l| !l.starts_with("| kept |"))
+            .nth(1)
+            .expect("a kept detail row");
+        assert!(kept_detail.contains("`cost-estimate`"), "{kept_detail}");
+        assert!(kept_detail.contains("KB"), "size: {kept_detail}");
+        assert!(kept_detail.contains('%'), "share: {kept_detail}");
+        assert!(kept_detail.contains(" LOC"), "line count: {kept_detail}");
+    });
 }
 
 #[test]
 fn a_discarded_tool_name_is_not_reported_as_a_skill() {
-    // Measured on session 2fbfb2f8: every `discard_skills` entry was a TOOL
-    // name. They reach `unregister_active_skill`, which no-ops — inert, but
-    // calling them skills would be a false statement on the card.
-    let out = card(mixed_manifest());
-    let dropped_head = out
-        .lines()
-        .find(|l| l.starts_with("| dropped |"))
-        .expect("a dropped row");
-    assert!(
-        dropped_head.contains("none resolve to a skill"),
-        "tool names must be reported as unresolved: {dropped_head}"
-    );
-    let dropped_detail = out
-        .lines()
-        .skip_while(|l| !l.starts_with("| dropped |"))
-        .nth(1)
-        .expect("a dropped detail row");
-    assert!(dropped_detail.contains("`a2a_send`"), "{dropped_detail}");
-    // Unmeasured is stated as unmeasured: no invented KB, no invented LOC.
-    let segment = dropped_detail
-        .split(" · ")
-        .find(|s| s.contains("a2a_send"))
-        .expect("the a2a_send segment");
-    assert!(!segment.contains("KB"), "no invented size: {segment}");
-    assert!(!segment.contains("LOC"), "no invented LOC: {segment}");
+    with_seeded_skill(FIXTURE_SKILL, || {
+        // Measured on session 2fbfb2f8: every `discard_skills` entry was a TOOL
+        // name. They reach `unregister_active_skill`, which no-ops — inert, but
+        // calling them skills would be a false statement on the card.
+        let out = card(mixed_manifest());
+        let dropped_head = out
+            .lines()
+            .find(|l| l.starts_with("| dropped |"))
+            .expect("a dropped row");
+        assert!(
+            dropped_head.contains("none resolve to a skill"),
+            "tool names must be reported as unresolved: {dropped_head}"
+        );
+        let dropped_detail = out
+            .lines()
+            .skip_while(|l| !l.starts_with("| dropped |"))
+            .nth(1)
+            .expect("a dropped detail row");
+        assert!(dropped_detail.contains("`a2a_send`"), "{dropped_detail}");
+        // Unmeasured is stated as unmeasured: no invented KB, no invented LOC.
+        let segment = dropped_detail
+            .split(" · ")
+            .find(|s| s.contains("a2a_send"))
+            .expect("the a2a_send segment");
+        assert!(!segment.contains("KB"), "no invented size: {segment}");
+        assert!(!segment.contains("LOC"), "no invented LOC: {segment}");
+    });
 }
 
 #[test]
@@ -267,18 +298,20 @@ fn an_unknown_ceiling_states_no_share() {
 
 #[test]
 fn every_emitted_name_is_wrapped_in_code() {
-    // Bare `.md` / `.rs` auto-link in Telegram (Moldova and Serbia are real
-    // ccTLDs). Measured live: eight `url` entities on one card before the
-    // wrapper. So no dot-file token may survive outside a code span.
-    let summary = "```context-manifest\n\
+    with_seeded_skill(FIXTURE_SKILL, || {
+        // Bare `.md` / `.rs` auto-link in Telegram (Moldova and Serbia are real
+        // ccTLDs). Measured live: eight `url` entities on one card before the
+        // wrapper. So no dot-file token may survive outside a code span.
+        let summary = "```context-manifest\n\
                    active_skills:\n  - cost-estimate\n  - opencrabs-dev/editor.md\n\
                    discard_skills:\n  - opencrabs-dev/triage.md\n\
                    required_tools:\n  - bash\n  - src/brain/skills.rs\n\
                    ```\n";
-    let out = card(summary);
-    let bare = without_code_spans(&out);
-    assert!(!bare.contains(".md"), "a bare .md leaked: {bare}");
-    assert!(!bare.contains(".rs"), "a bare .rs leaked: {bare}");
+        let out = card(summary);
+        let bare = without_code_spans(&out);
+        assert!(!bare.contains(".md"), "a bare .md leaked: {bare}");
+        assert!(!bare.contains(".rs"), "a bare .rs leaked: {bare}");
+    });
 }
 
 #[test]
@@ -384,71 +417,73 @@ fn the_classic_leg_states_the_summary_total_only() {
 
 #[test]
 fn the_card_is_one_table() {
-    // The #853 ban on tables is RETIRED and this test is its replacement; the
-    // argument for the reversal lives on `compaction_breakdown` itself. Both of
-    // the ban's premises are gone: the `: : :` cells were FABRICATED
-    // placeholders, removed by #856, which made an unresolved entry say `—`
-    // instead of inventing a number; and the one real rich-plane defect left —
-    // an empty first cell rendering as a bare `<b></b>:` — is fixed in
-    // `render_key_value` and pinned by `an_empty_first_cell_renders_the_value_alone`.
-    // So the card is ONE table, and this is the guard against it becoming two
-    // or none.
-    let out = card(mixed_manifest());
-    let lines: Vec<&str> = out.lines().collect();
+    with_seeded_skill(FIXTURE_SKILL, || {
+        // The #853 ban on tables is RETIRED and this test is its replacement; the
+        // argument for the reversal lives on `compaction_breakdown` itself. Both of
+        // the ban's premises are gone: the `: : :` cells were FABRICATED
+        // placeholders, removed by #856, which made an unresolved entry say `—`
+        // instead of inventing a number; and the one real rich-plane defect left —
+        // an empty first cell rendering as a bare `<b></b>:` — is fixed in
+        // `render_key_value` and pinned by `an_empty_first_cell_renders_the_value_alone`.
+        // So the card is ONE table, and this is the guard against it becoming two
+        // or none.
+        let out = card(mixed_manifest());
+        let lines: Vec<&str> = out.lines().collect();
 
-    // Exactly one header, exactly one separator, separator immediately below
-    // the header: a delimiter row anywhere else parses as nothing at all.
-    let headers = lines.iter().filter(|l| l.starts_with("| metric |")).count();
-    assert_eq!(headers, 1, "exactly one header row: {out}");
-    let seps = lines.iter().filter(|l| l.starts_with("|---")).count();
-    assert_eq!(seps, 1, "exactly one separator row: {out}");
-    let h = lines
-        .iter()
-        .position(|l| *l == "| metric | value |")
-        .expect("a header row");
-    assert_eq!(lines[h + 1], "|---|---|", "separator follows header: {out}");
+        // Exactly one header, exactly one separator, separator immediately below
+        // the header: a delimiter row anywhere else parses as nothing at all.
+        let headers = lines.iter().filter(|l| l.starts_with("| metric |")).count();
+        assert_eq!(headers, 1, "exactly one header row: {out}");
+        let seps = lines.iter().filter(|l| l.starts_with("|---")).count();
+        assert_eq!(seps, 1, "exactly one separator row: {out}");
+        let h = lines
+            .iter()
+            .position(|l| *l == "| metric | value |")
+            .expect("a header row");
+        assert_eq!(lines[h + 1], "|---|---|", "separator follows header: {out}");
 
-    // The table begins its own block: without the blank line above the header
-    // it degrades to pipe text on the markdown plane.
-    assert_eq!(lines[h - 1], "", "blank line before the header: {out}");
+        // The table begins its own block: without the blank line above the header
+        // it degrades to pipe text on the markdown plane.
+        assert_eq!(lines[h - 1], "", "blank line before the header: {out}");
 
-    // Everything below the separator is a row — no prose, no second table.
-    for line in &lines[h + 2..] {
-        assert!(line.starts_with('|'), "not a table row: {line}");
-    }
-    // Two cells per row, so exactly three pipes: two outer and one between.
-    // More means a row lost its line break and collapsed into its neighbour.
-    for line in lines.iter().filter(|l| l.starts_with('|')) {
-        assert_eq!(line.matches('|').count(), 3, "one row, two cells: {line}");
-    }
+        // Everything below the separator is a row — no prose, no second table.
+        for line in &lines[h + 2..] {
+            assert!(line.starts_with('|'), "not a table row: {line}");
+        }
+        // Two cells per row, so exactly three pipes: two outer and one between.
+        // More means a row lost its line break and collapsed into its neighbour.
+        for line in lines.iter().filter(|l| l.starts_with('|')) {
+            assert_eq!(line.matches('|').count(), 3, "one row, two cells: {line}");
+        }
 
-    // The card's own title stays OUTSIDE the table: the headline must be line 1
-    // (`is_compaction_card` matches it, and a folded card is invisible), and the
-    // section span names the block for the reader.
-    assert!(lines[0].contains("compact:"), "headline first: {out}");
-    assert!(
-        lines[1].contains("post-compaction context"),
-        "section span second: {out}"
-    );
+        // The card's own title stays OUTSIDE the table: the headline must be line 1
+        // (`is_compaction_card` matches it, and a folded card is invisible), and the
+        // section span names the block for the reader.
+        assert!(lines[0].contains("compact:"), "headline first: {out}");
+        assert!(
+            lines[1].contains("post-compaction context"),
+            "section span second: {out}"
+        );
 
-    // The CONTENT survives the re-flow: the kept total, the name it counts, and
-    // the tool total that names no tool.
-    let kept = lines
-        .iter()
-        .find(|l| l.starts_with("| kept |"))
-        .expect("a kept row");
-    assert!(kept.contains("1 entry"), "{kept}");
-    assert!(kept.contains("KB"), "size: {kept}");
-    assert!(kept.contains('%'), "share: {kept}");
-    assert!(out.contains("`cost-estimate`"), "the name it counts: {out}");
+        // The CONTENT survives the re-flow: the kept total, the name it counts, and
+        // the tool total that names no tool.
+        let kept = lines
+            .iter()
+            .find(|l| l.starts_with("| kept |"))
+            .expect("a kept row");
+        assert!(kept.contains("1 entry"), "{kept}");
+        assert!(kept.contains("KB"), "size: {kept}");
+        assert!(kept.contains('%'), "share: {kept}");
+        assert!(out.contains("`cost-estimate`"), "the name it counts: {out}");
 
-    let tools = lines
-        .iter()
-        .find(|l| l.starts_with("| tools |"))
-        .expect("a tools total row");
-    // 28_672 B = 28.0 KB, 7_400 tok of 200 K = 3.7 %.
-    assert!(tools.contains("3 · 28.0KB · 3.7%"), "{tools}");
-    assert!(!out.contains("`read_file`"), "no tool names: {out}");
+        let tools = lines
+            .iter()
+            .find(|l| l.starts_with("| tools |"))
+            .expect("a tools total row");
+        // 28_672 B = 28.0 KB, 7_400 tok of 200 K = 3.7 %.
+        assert!(tools.contains("3 · 28.0KB · 3.7%"), "{tools}");
+        assert!(!out.contains("`read_file`"), "no tool names: {out}");
+    });
 }
 
 #[test]
@@ -483,46 +518,48 @@ fn the_summary_rides_the_one_table() {
 
 #[test]
 fn every_row_occupies_its_own_line() {
-    // The message-783 defect: on the rich MARKDOWN plane a single `\n` is a
-    // SOFT break, so the whole card arrived as one run-on paragraph — five rows
-    // and a table header flattened into a single line. The card is emitted one
-    // row per line, and the flow plane it now rides (Telegram HTML) keeps `\n`
-    // as a line break. This test pins the emission side of that contract: a row
-    // that shares a line with its neighbour is the bug, whatever the plane.
-    let out = card(mixed_manifest());
-    let lines: Vec<&str> = out.lines().collect();
-    assert!(
-        lines.len() >= 6,
-        "a row per line, got {}: {out}",
-        lines.len()
-    );
-
-    for label in ["tokens", "fill", "took", "scope", "summary", "tools"] {
-        // The label sits in the table's FIRST cell, so the row reads
-        // `| tokens | … |`. Matching the cell rather than a bare prefix keeps
-        // this honest: `|  | … |` continuation rows start with a pipe and no
-        // label, and a row that lost its label would otherwise slip through.
-        let cell = format!("| {label} |");
-        let hits: Vec<&str> = lines
-            .iter()
-            .copied()
-            .filter(|l| l.starts_with(&cell))
-            .collect();
-        assert_eq!(hits.len(), 1, "exactly one `{label}` row: {out}");
-    }
-
-    // No row may carry another row's label inside it, which is what a collapsed
-    // card looks like once the newlines are gone.
-    for line in &lines {
-        let labels_on_this_line = ["| tokens |", "| fill |", "| took |", "| scope |"]
-            .iter()
-            .filter(|cell| line.contains(*cell))
-            .count();
+    with_seeded_skill(FIXTURE_SKILL, || {
+        // The message-783 defect: on the rich MARKDOWN plane a single `\n` is a
+        // SOFT break, so the whole card arrived as one run-on paragraph — five rows
+        // and a table header flattened into a single line. The card is emitted one
+        // row per line, and the flow plane it now rides (Telegram HTML) keeps `\n`
+        // as a line break. This test pins the emission side of that contract: a row
+        // that shares a line with its neighbour is the bug, whatever the plane.
+        let out = card(mixed_manifest());
+        let lines: Vec<&str> = out.lines().collect();
         assert!(
-            labels_on_this_line <= 1,
-            "collapsed rows on one line: {line}"
+            lines.len() >= 6,
+            "a row per line, got {}: {out}",
+            lines.len()
         );
-    }
+
+        for label in ["tokens", "fill", "took", "scope", "summary", "tools"] {
+            // The label sits in the table's FIRST cell, so the row reads
+            // `| tokens | … |`. Matching the cell rather than a bare prefix keeps
+            // this honest: `|  | … |` continuation rows start with a pipe and no
+            // label, and a row that lost its label would otherwise slip through.
+            let cell = format!("| {label} |");
+            let hits: Vec<&str> = lines
+                .iter()
+                .copied()
+                .filter(|l| l.starts_with(&cell))
+                .collect();
+            assert_eq!(hits.len(), 1, "exactly one `{label}` row: {out}");
+        }
+
+        // No row may carry another row's label inside it, which is what a collapsed
+        // card looks like once the newlines are gone.
+        for line in &lines {
+            let labels_on_this_line = ["| tokens |", "| fill |", "| took |", "| scope |"]
+                .iter()
+                .filter(|cell| line.contains(*cell))
+                .count();
+            assert!(
+                labels_on_this_line <= 1,
+                "collapsed rows on one line: {line}"
+            );
+        }
+    });
 }
 
 #[test]
@@ -714,32 +751,34 @@ fn a_partial_refusal_prints_both_the_rows_and_the_reason() {
 
 #[test]
 fn documents_render_as_a_row_with_a_reconciling_total() {
-    // The docs group carries the same shape as kept/dropped: one labelled row
-    // stating the group's size and share, then the names it counts. It rides
-    // the card's single table (`the_card_is_one_table`), so the total must
-    // reconcile in the head rather than in a `**total**` row of its own.
-    let docs = vec![
-        doc("/root/proj/AGENTS.md", 4_000, 20_480, 312),
-        doc("/root/proj/docs/ops.md", 1_000, 5_120, 90),
-    ];
-    let out = card_with_docs(&docs, &[], mixed_manifest());
-    // One header for the whole card, and the docs group does NOT bring a second.
-    assert_eq!(
-        out.lines().filter(|l| l.starts_with("| metric |")).count(),
-        1,
-        "docs ride the one table: {out}"
-    );
-    let head = out
-        .lines()
-        .find(|l| l.starts_with("| docs |"))
-        .expect("a docs row");
-    // 25_600 B = 25.0 KB, 5_000 tok of 200 K = 2.5 % — the sum of both rows.
-    assert!(head.contains("2 entries"), "{head}");
-    assert!(head.contains("25.0KB"), "{head}");
-    assert!(head.contains("2.5%"), "{head}");
-    // The names stay: a total with no entries is a number with no subject.
-    assert!(out.contains("`/root/proj/AGENTS.md`"), "{out}");
-    assert!(out.contains("`/root/proj/docs/ops.md`"), "{out}");
+    with_seeded_skill(FIXTURE_SKILL, || {
+        // The docs group carries the same shape as kept/dropped: one labelled row
+        // stating the group's size and share, then the names it counts. It rides
+        // the card's single table (`the_card_is_one_table`), so the total must
+        // reconcile in the head rather than in a `**total**` row of its own.
+        let docs = vec![
+            doc("/root/proj/AGENTS.md", 4_000, 20_480, 312),
+            doc("/root/proj/docs/ops.md", 1_000, 5_120, 90),
+        ];
+        let out = card_with_docs(&docs, &[], mixed_manifest());
+        // One header for the whole card, and the docs group does NOT bring a second.
+        assert_eq!(
+            out.lines().filter(|l| l.starts_with("| metric |")).count(),
+            1,
+            "docs ride the one table: {out}"
+        );
+        let head = out
+            .lines()
+            .find(|l| l.starts_with("| docs |"))
+            .expect("a docs row");
+        // 25_600 B = 25.0 KB, 5_000 tok of 200 K = 2.5 % — the sum of both rows.
+        assert!(head.contains("2 entries"), "{head}");
+        assert!(head.contains("25.0KB"), "{head}");
+        assert!(head.contains("2.5%"), "{head}");
+        // The names stay: a total with no entries is a number with no subject.
+        assert!(out.contains("`/root/proj/AGENTS.md`"), "{out}");
+        assert!(out.contains("`/root/proj/docs/ops.md`"), "{out}");
+    });
 }
 
 // ---------------------------------------------------------------------------

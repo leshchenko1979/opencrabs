@@ -26,9 +26,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::channels::telegram::state::TelegramState;
 use teloxide::Bot;
 
-/// Signature of every skill the command catalog can currently see. Builtins
-/// are embedded in the binary and cannot change at runtime, so only the
-/// on-disk overlays are hashed.
+/// Signature of every skill the command catalog can currently see. Every tier
+/// is on disk (#1336 removed the compiled-in one), so the signature hashes the
+/// overlays that can change at runtime.
 pub(crate) fn skills_signature() -> u64 {
     skills_signature_from(
         &crate::brain::skills::user_skills_dir(),

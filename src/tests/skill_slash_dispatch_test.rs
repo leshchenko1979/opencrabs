@@ -20,7 +20,7 @@ fn skill(name: &str, body: &str) -> Skill {
         globs: Vec::new(),
         review_gate: false,
         user_invocable: false,
-        source: SkillSource::Builtin,
+        source: SkillSource::User,
         dir_name: name.to_string(),
         origin: std::path::PathBuf::new(),
         auxiliary_files: Vec::new(),

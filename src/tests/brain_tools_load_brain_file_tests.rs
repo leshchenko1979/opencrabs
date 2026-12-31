@@ -263,8 +263,12 @@ async fn test_returned_content_includes_section_header() {
 // because that form could previously ONLY miss — skills live in
 // skills/<slug>/SKILL.md, never in the home dir's flat namespace. So it may
 // only claim names that still miss. A file the user wrote in their own home
-// outranks a shipped skill, and handing back skill text under the name of a
+// outranks a loaded skill, and handing back skill text under the name of a
 // file they can see on disk is a substitution nothing in the output reveals.
+//
+// Since #1336 there is no compiled-in tier, so the "a skill resolves" half of
+// this pair seeds its skill into the throwaway home — see
+// `filename_form_still_resolves_the_skill_when_nothing_shadows_it`.
 
 #[tokio::test]
 async fn filename_form_yields_to_a_real_brain_file_of_the_same_name() {
@@ -296,7 +300,7 @@ async fn filename_form_yields_to_a_real_brain_file_of_the_same_name() {
     );
     assert!(
         !result.output.contains("--- skill: cost-estimate ---"),
-        "a shipped skill must not be substituted for a home file of the same name"
+        "a skill must not be substituted for a home file of the same name"
     );
 }
 
@@ -304,6 +308,18 @@ async fn filename_form_yields_to_a_real_brain_file_of_the_same_name() {
 async fn filename_form_still_resolves_the_skill_when_nothing_shadows_it() {
     use crate::config::profile::with_home_override_async;
     let dir = TempDir::new().unwrap();
+    // #1336 removed the compiled-in skill tier: the skill this case resolves
+    // now has to be on disk. Seed it in the throwaway home's own `skills/` so
+    // the filename form is exercised against the SAME hermetic fixture as the
+    // shadowing case above — and with no `cost-estimate.md` flat file present,
+    // which is what makes "the skill wins" meaningful.
+    let skill_dir = dir.path().join("skills").join("cost-estimate");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: cost-estimate\ndescription: fixture skill\n---\n\nFIXTURE SKILL BODY.\n",
+    )
+    .unwrap();
 
     let result = with_home_override_async(dir.path().to_path_buf(), async {
         tool()
@@ -315,7 +331,7 @@ async fn filename_form_still_resolves_the_skill_when_nothing_shadows_it() {
 
     assert!(
         result.success,
-        "filename form of a built-in skill must succeed"
+        "filename form of a seeded skill must succeed"
     );
     assert!(
         result.output.contains("--- skill: cost-estimate ---"),

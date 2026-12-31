@@ -5,8 +5,8 @@
 //! walks `cwd` and its ancestors upward, collecting every `<ancestor>/.agents/skills/`
 //! that exists, nearest ancestor first.
 //!
-//! Precedence (D3, last writer wins): built-in → shared → project → **repo**
-//! → user profile overlay. The repo tier deliberately sits BELOW the user
+//! Precedence (D3, last writer wins): shared → project → **repo** → user
+//! profile overlay. There is no compiled-in tier beneath `shared` since #1336. The repo tier deliberately sits BELOW the user
 //! profile overlay: a checkout must never shadow the operator's own profile.
 //! The hole a checked-in skill could open is closed by the trust gate in step 6,
 //! not pre-empted here by outranking the profile.
@@ -119,13 +119,24 @@ fn repo_scope_skill_is_absent_when_no_repo_roots_are_given() {
         &skill_md("repo-only-probe", "Repo scope only", "Repo body."),
     );
 
+    // The profile tier is seeded here because the compiled-in tier that used
+    // to prove "the load did not abort" is gone since #1336.
+    write_skill(
+        &fx.user,
+        "user-floor-probe",
+        &skill_md("user-floor-probe", "from user", "user body"),
+    );
+
     let skills = fx.load_without_repo();
     assert!(
         !skills.iter().any(|s| s.name == "repo-only-probe"),
         "with no repo roots the repo scope must contribute nothing"
     );
-    // The load did not abort: built-ins are still there.
-    assert!(skills.iter().any(|s| s.name == "security-audit"));
+    assert!(
+        skills.iter().any(|s| s.name == "user-floor-probe"),
+        "the load must still surface the profile tier, got: {:?}",
+        skills.iter().map(|s| &s.name).collect::<Vec<_>>()
+    );
 }
 
 #[test]
@@ -401,14 +412,29 @@ fn user_overlay_still_beats_a_repo_scope_of_the_same_name() {
 
 #[test]
 fn load_all_skills_for_cwd_returns_a_catalog_for_a_temp_cwd() {
-    let temp = tempfile::tempdir().expect("tempdir");
-    let cwd = temp.path().join("repo");
-    std::fs::create_dir_all(&cwd).expect("create cwd");
+    // Hermetic since #1336: the compiled-in tier that used to guarantee a
+    // non-empty catalog is gone, so the profile home is redirected at a
+    // throwaway dir and the repo tier is seeded in the cwd under test. What is
+    // pinned is the same property as before — the cwd-aware loader returns a
+    // real catalog that includes the repo scope — without depending on what
+    // this box happens to have in `~/.opencrabs/skills/`.
+    let home = tempfile::tempdir().expect("tempdir");
+    let cwd_temp = tempfile::tempdir().expect("tempdir");
+    let cwd = cwd_temp.path().join("repo");
+    write_skill(
+        &cwd.join(".agents").join("skills"),
+        "cwd-probe",
+        &skill_md("cwd-probe", "lives in the cwd repo", "Repo body."),
+    );
 
-    let skills = load_all_skills_for_cwd(&cwd);
+    let skills = crate::config::profile::with_home_override(home.path().to_path_buf(), || {
+        load_all_skills_for_cwd(&cwd)
+    });
+
     assert!(
-        !skills.is_empty(),
-        "load_all_skills_for_cwd must still return the built-in catalog"
+        skills.iter().any(|s| s.name == "cwd-probe"),
+        "load_all_skills_for_cwd must surface the cwd's repo tier, got: {:?}",
+        skills.iter().map(|s| &s.name).collect::<Vec<_>>()
     );
     assert!(skills.iter().all(|s| !s.name.is_empty()));
 }

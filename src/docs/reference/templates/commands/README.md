@@ -6,9 +6,10 @@ of this directory. The mechanical, zero-cost versions of these commands
 (`/architecture`, `/attach`, `/audit`) ship **inside the binary** and need no
 install.
 
-This directory follows the same opt-in tier as `templates/skills/` and
-`templates/cron/`: nothing here is embedded, seeded, or wired into runtime.
-Who wants it, copies it.
+This directory follows the same opt-in tier as `templates/cron/`: nothing
+here is embedded, seeded, or wired into runtime. Who wants it, copies it.
+(There is no `templates/skills/` any more — #1336 removed the compiled-in
+skill tier, and with it the eight `SKILL.md` templates it shipped.)
 
 ## Install
 
