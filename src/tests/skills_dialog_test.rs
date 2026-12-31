@@ -17,6 +17,7 @@ fn skill(name: &str, description: &str, body: &str, source: SkillSource) -> Skil
         body: body.to_string(),
         globs: Vec::new(),
         review_gate: false,
+        user_invocable: false,
         source,
         dir_name: name.to_string(),
         origin: std::path::PathBuf::new(),

@@ -48,6 +48,7 @@ fn audit_skill() -> Skill {
         body: "Run a full security audit and report findings.".to_string(),
         globs: Vec::new(),
         review_gate: false,
+        user_invocable: false,
         source: SkillSource::User,
         dir_name: "security-audit".to_string(),
         origin: std::path::PathBuf::new(),
