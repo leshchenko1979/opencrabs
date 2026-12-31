@@ -473,23 +473,27 @@ pub fn hydrate_from_db() {
                 // profile. Resolving through a single loaded catalog keeps the
                 // boot pass at one scan.
                 let catalog = crate::brain::skills::load_all_skills();
-                // Guard: a catalog of built-ins ALONE is the signature of a
-                // failed — or partial — read of the file-backed tiers, not of a
-                // machine that has no skills. The built-ins are compiled in, so
-                // the catalog is never literally empty, and retiring against
-                // that catalog would delete every legitimate profile/shared/
-                // project row (measured on the ops table: 643 bare rows, of
-                // which 354 are `opencrabs-dev` alone) on a boot where the skill
-                // directories merely could not be read. Retirement is hygiene;
-                // it must never be the thing that wipes a registry, so it runs
-                // only when the catalog proves the disk tiers loaded.
-                let retired = if !catalog
-                    .iter()
-                    .any(|s| s.source != crate::brain::skills::SkillSource::Builtin)
-                {
+                // Guard: an EMPTY catalog is the signature of a failed — or
+                // partial — read of the file-backed tiers, not of a machine
+                // that legitimately has no skills. Retiring against it would
+                // delete every legitimate profile/shared/project row (measured
+                // on the ops table: 643 bare rows, of which 354 are
+                // `opencrabs-dev` alone) on a boot where the skill directories
+                // merely could not be read. Retirement is hygiene; it must
+                // never be the thing that wipes a registry, so it runs only
+                // when the catalog proves the disk tiers loaded.
+                //
+                // #1336 removed the compiled-in tier, which is the ONLY reason
+                // this was not already an emptiness check: the eight built-ins
+                // kept the catalog non-empty on every box, so "loaded nothing"
+                // could only be tested as "loaded nothing but built-ins". With
+                // them gone the two conditions coincide, and the guard is now
+                // strictly stronger — a genuinely skill-free machine now also
+                // skips the pass instead of wiping its own rows.
+                let retired = if catalog.is_empty() {
                     tracing::warn!(
                         catalog_len = catalog.len(),
-                        "seen_skills: skill catalog holds built-ins only at boot — skipping the \
+                        "seen_skills: skill catalog is empty at boot — skipping the \
                          #1335 non-skill row retirement this boot (a failed read of the skill \
                          directories must not read as `every slug is a phantom`)"
                     );
