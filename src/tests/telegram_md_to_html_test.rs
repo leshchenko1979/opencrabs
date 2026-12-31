@@ -115,3 +115,30 @@ fn a_local_path_link_collapses_to_its_label_in_the_classic_leg() {
         "a relative target is prose, not a local path: {relative}"
     );
 }
+
+#[test]
+fn a_local_path_link_inside_a_code_span_stays_visible_documentation() {
+    // The #1345 guard runs in `convert_links`, which the classic leg calls from
+    // `format_inline` — BEFORE the backtick pass that turns a code span into
+    // `<code>`. So the guard sees a reference inside backticks and must leave
+    // it exactly as written: there the path is DOCUMENTATION (the author is
+    // showing the syntax), not a claim about a file.
+    //
+    // Measured by the CI gate on 91434f7e7: the guard collapsed it to the bare
+    // label and `plain_outbox_image_test::a_reference_inside_a_code_span_is_
+    // not_delivery_input` went red because `chart.png` had disappeared from the
+    // delivered text. The path then reaches the reader inside `<code>`, where
+    // Telegram renders it literally and no anchor exists — which is what keeps
+    // this compatible with #1345's rule that no LINK may target a local path.
+    let html = crate::channels::telegram::handler::markdown_to_telegram_html(
+        "the syntax is `![chart](/tmp/x/chart.png)`",
+    );
+    assert!(
+        html.contains("chart.png"),
+        "a code span is documentation and its text must survive: {html}"
+    );
+    assert!(
+        !html.contains("<a href="),
+        "nothing in a code span may become an anchor: {html}"
+    );
+}

@@ -247,7 +247,7 @@ async fn a_synthesized_partial_reaches_the_wire_without_the_ledger() {
         .await;
     let text_mock = server
         .mock("POST", "/botTESTTOKEN/SendMessage")
-        .match_body(mockito::Matcher::Regex("q3\\.pdf".to_string()))
+        .match_body(mockito::Matcher::Regex("Q3 report".to_string()))
         .with_status(200)
         .with_header("content-type", "application/json")
         .with_body(SEND_MESSAGE_OK)
@@ -282,8 +282,18 @@ async fn a_synthesized_partial_reaches_the_wire_without_the_ledger() {
         "the ledger's embed is not delivery input: {wire}"
     );
     assert!(
-        wire.contains("q3.pdf"),
-        "the real user-authored link target survives: {wire}"
+        wire.contains("Q3 report"),
+        "the real user-authored label survives: {wire}"
+    );
+    // #1345: the TARGET is a local path, so it must NOT ride the wire as a
+    // link. This test used to pin `wire.contains("q3.pdf")` — the anchor
+    // target surviving — which is the very thing the #1345 rule forbids:
+    // Telegram has no file system, so `/tmp/…/q3.pdf` is a link the reader can
+    // never open. What survives is the label the author wrote; the path was
+    // never the user-visible part.
+    assert!(
+        !wire.contains("q3.pdf"),
+        "no local path may be published as a link target: {wire}"
     );
     assert!(
         !wire.contains("File not attached") && !wire.contains("not attached"),

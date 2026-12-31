@@ -559,6 +559,10 @@ pub(crate) fn format_inline(text: &str) -> String {
 pub(crate) fn convert_links(text: &str) -> String {
     let mut result = String::new();
     let mut rest = text;
+    // Byte offset of `rest` inside `text`: the code-span map is indexed in the
+    // ORIGINAL text's coordinates, and this loop advances a suffix.
+    let mut base = 0usize;
+    let code = crate::utils::image::code_regions(text);
     while let Some(open) = rest.find('[') {
         result.push_str(&rest[..open]);
         let after_open = &rest[open + 1..];
@@ -579,19 +583,39 @@ pub(crate) fn convert_links(text: &str) -> String {
                 // rich plane's normaliser and the html renderer apply, kept in
                 // all three so no leg can publish a local path as a link.
                 if crate::utils::image::is_local_path_target(&clean_url) {
-                    result.push_str(link_text);
-                    rest = &after_paren[end_paren + 1..];
+                    let span_end = open + 1 + close + 2 + end_paren + 1;
+                    if code.get(base + open).copied().unwrap_or(false) {
+                        // Inside a code span the reference is DOCUMENTATION —
+                        // the author is showing the syntax, not claiming a file.
+                        // Collapsing it would delete the path from the example
+                        // and leave the reader a bare label; emitting an anchor
+                        // would publish a local path as a link, which is the
+                        // #1345 defect and what this guard exists to stop. So
+                        // the reference is copied through verbatim, exactly as
+                        // `extract_local_files` and `neutralize_local_path_links`
+                        // both skip code regions (measured by the gate on
+                        // 91434f7e7: `a_reference_inside_a_code_span_is_not_
+                        // delivery_input` went red because the code span had
+                        // lost its `chart.png`).
+                        result.push_str(&rest[open..span_end]);
+                    } else {
+                        result.push_str(link_text);
+                    }
+                    rest = &rest[span_end..];
+                    base += span_end;
                     continue;
                 }
                 let safe_url = escape_html(&clean_url);
                 result.push_str(&format!("<a href=\"{}\">{}</a>", safe_url, link_text));
-                rest = &after_paren[end_paren + 1..];
+                rest = &rest[open + 1 + close + 2 + end_paren + 1..];
+                base += open + 1 + close + 2 + end_paren + 1;
                 continue;
             }
         }
         // Not a valid link, emit the '[' and continue
         result.push('[');
         rest = after_open;
+        base += open + 1;
     }
     result.push_str(rest);
     result
