@@ -344,3 +344,151 @@ fn kill_switch_allows_heavy_commands() {
         "OC_BASH_GUARD=0 must disable the guard entirely"
     );
 }
+
+// ── #1327: the guard refused bounded writes and non-walking flags ────
+
+#[test]
+fn a_heredoc_write_is_never_refused_for_its_payload() {
+    // The sharpest defect in #1327: the body of a heredoc is TEXT BEING
+    // WRITTEN, never a command the shell runs. A bug report ABOUT this guard
+    // quotes `grep -rIl`, and refusing it blocked the report's own filing.
+    let cmd = concat!(
+        "cat > /tmp/report.md <<'EOF'\n",
+        "grep -rIl \"usage\" \"$D\" | wc -l\n",
+        "find / -name x\n",
+        "EOF"
+    );
+    assert_eq!(
+        classify_heavy(cmd),
+        None,
+        "a heredoc write must not be refused for text it writes: {cmd}"
+    );
+
+    // Bash's own quit-runbook pair, the measured case from the issue.
+    let cmd = concat!(
+        "cat > /tmp/a.md <<'PROSE'\n",
+        "grep -rIl \"usage\" \"$D\" | wc -l\n",
+        "find / -name x\nPROSE\n"
+    );
+    assert_eq!(classify_heavy(cmd), None);
+}
+
+#[test]
+fn a_command_around_a_heredoc_still_classifies() {
+    // Blanking bodies must not blind the guard to the command line that opens
+    // one — a walk on the same line keeps its verdict.
+    let cmd = "grep -rn foo . && cat > /tmp/x.md <<'EOF'\nunrelated body\nEOF";
+    assert_eq!(
+        classify_heavy(cmd),
+        Some(HeavyKind::RecursiveGrep),
+        "the command on either side of the heredoc still counts"
+    );
+}
+
+#[test]
+fn a_grep_option_argument_is_not_a_recursive_flag() {
+    // `grep -er x FILE` is `-e r`, the pattern "r": a single-file grep with no
+    // recursion at all. Matching an `r` ANYWHERE in the cluster refused it.
+    for cmd in [
+        "grep -er x /tmp/a.txt",
+        "grep -fRe pattern /tmp/a.txt",
+        "ls -I foo /tmp",
+    ] {
+        assert_eq!(
+            classify_heavy(cmd),
+            None,
+            "a value-taking option's argument is not a flag: {cmd}"
+        );
+    }
+
+    // …and the genuine recursive spellings are still caught.
+    for cmd in [
+        "grep -rn foo .",
+        "grep -Re pattern .",
+        "grep -Rni foo .",
+        "ls -R /tmp",
+        "ls -laR /tmp",
+        "ls --recursive /tmp",
+    ] {
+        assert!(
+            classify_heavy(cmd).is_some(),
+            "the recursive form must still classify: {cmd}"
+        );
+    }
+}
+
+#[test]
+fn the_refusal_puts_the_repeat_sentence_first() {
+    // The one instruction that needs no new information must be the first
+    // paragraph — a lane that stops reading at the wall must already have it.
+    let _guard = lock();
+    clear_heavy_bash_state();
+    let sid = Uuid::new_v4();
+    let hint = check_heavy_bash(sid, "grep -rn foo .").expect("first sighting refused");
+
+    let repeat_at = hint
+        .find("repeat this exact command")
+        .expect("the escape hatch must be stated");
+    let native_at = hint
+        .find("native tool")
+        .expect("the native alternative must be stated");
+    assert!(
+        repeat_at < native_at,
+        "the repeat sentence must precede the rewrite-it alternatives, got: {hint}"
+    );
+    assert!(
+        hint.find("Already bounded?").is_some(),
+        "the first paragraph must read as permission, not a last resort: {hint}"
+    );
+}
+
+#[test]
+fn the_hint_names_a_file_pattern_free_native_grep() {
+    // Fleet `oc-*` tools carry no extension, so a hinted
+    // `file_pattern=\"*.rs\"` cannot express the target — the hint has to say
+    // that the filter is optional.
+    let _guard = lock();
+    clear_heavy_bash_state();
+    let sid = Uuid::new_v4();
+    let hint = check_heavy_bash(sid, "grep -rn foo .").expect("first sighting refused");
+    assert!(
+        hint.contains("file_pattern") && hint.contains("optional"),
+        "the hint must say file_pattern is optional: {hint}"
+    );
+}
+
+/// NEGATIVE CONTROL for #1327. The fix must not cost the guard its job: a
+/// genuinely unbounded walk over the tree is STILL refused, first sighting.
+#[test]
+fn an_unbounded_walk_is_still_refused() {
+    let _guard = lock();
+    clear_heavy_bash_state();
+    let sid = Uuid::new_v4();
+
+    for cmd in [
+        "find /root -name '*.journal'",
+        "grep -r foo /etc",
+        "grep -rn foo .",
+        "ls -R /root",
+        "find $D -name 'oc-*'",
+    ] {
+        clear_heavy_bash_state();
+        assert!(
+            check_heavy_bash(sid, cmd).is_some(),
+            "an unbounded walk must still be refused: {cmd}"
+        );
+        assert!(
+            classify_heavy(cmd).is_some(),
+            "and classify_heavy must still say so: {cmd}"
+        );
+    }
+
+    // And a bounded / depth-bounded compound is NOT refused, which is the
+    // shape the issue reported: the grep leg fired, the -maxdepth leg did not.
+    clear_heavy_bash_state();
+    assert_eq!(
+        classify_heavy("find \"$D\" -maxdepth 2 -type f -name 'oc-*' | wc -l"),
+        None,
+        "a shallow -maxdepth find leg is bounded by construction"
+    );
+}

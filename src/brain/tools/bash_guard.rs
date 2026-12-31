@@ -143,7 +143,13 @@ fn is_unexpressible_find_filter(token: &str) -> bool {
 /// walker (or a `grep` reading stdin — `gh pr view 1 | grep foo` is everywhere
 /// on this box) contributes nothing.
 pub(crate) fn classify_heavy(command: &str) -> Option<HeavyKind> {
-    for segment in split_segments(command) {
+    // A heredoc BODY is data the shell never executes (#1327): a
+    // `cat > notes.md <<'EOF'` whose text quotes a recursive grep is a WRITE,
+    // and refusing it blocks the lane from even filing a report about this
+    // guard. Blank the bodies before segmenting, so the command line on either
+    // side of the heredoc still classifies.
+    let command = strip_heredoc_bodies(command);
+    for segment in split_segments(&command) {
         let tokens = tokenize(&segment);
         let Some(index) = command_index(&tokens) else {
             continue;
@@ -176,7 +182,7 @@ pub(crate) fn classify_heavy(command: &str) -> Option<HeavyKind> {
             "ls" => {
                 if args
                     .iter()
-                    .any(|t| t.as_str() == "--recursive" || (is_short_flag(t) && t.contains('R')))
+                    .any(|t| t == "--recursive" || cluster_has_flag(t, &['R'], &LS_VALUE_OPTIONS))
                 {
                     return Some(HeavyKind::LsRecursive);
                 }
@@ -331,11 +337,163 @@ fn is_short_flag(token: &str) -> bool {
     token.starts_with('-') && !token.starts_with("--") && token.len() > 1
 }
 
-/// `--recursive`, or a short-flag cluster carrying `r`/`R` (`-r`, `-R`, `-rn`,
-/// `-rni`, `-Rl`). A `grep` with no recursive flag reads stdin or one file and
-/// must not classify.
+/// Short `grep` options that take a VALUE. Every letter after one of these in
+/// the same cluster is that option's argument, not a flag: `grep -er x file`
+/// is the one-character pattern `r`, not a recursive grep (#1327).
+const GREP_VALUE_OPTIONS: [char; 8] = ['e', 'f', 'm', 'A', 'B', 'C', 'd', 'D'];
+
+/// Short `ls` options that take a VALUE (`-I PATTERN`, `-w COLS`, `-T COLS`).
+const LS_VALUE_OPTIONS: [char; 3] = ['I', 'w', 'T'];
+
+/// Does this short-flag cluster carry one of `targets` as a flag, before any
+/// value-taking option swallows the rest of the cluster?
+///
+/// The cluster is read left to right: the first target found is a flag, and a
+/// value-taking letter before it ends the scan — `-eR` is `-e R`, `-Re` is
+/// recursive. A long option is never a cluster.
+fn cluster_has_flag(token: &str, targets: &[char], value_options: &[char]) -> bool {
+    if !is_short_flag(token) {
+        return false;
+    }
+    for ch in token.chars().skip(1) {
+        if targets.contains(&ch) {
+            return true;
+        }
+        if value_options.contains(&ch) {
+            return false;
+        }
+    }
+    false
+}
+
+/// `--recursive`, or a short-flag cluster carrying `r`/`R` before any option
+/// that takes a value (`-r`, `-R`, `-rn`, `-rni`, `-Rl`). A `grep` with no
+/// recursive flag reads stdin or one file and must not classify.
 fn is_recursive_grep_flag(token: &str) -> bool {
-    token == "--recursive" || (is_short_flag(token) && (token.contains('r') || token.contains('R')))
+    token == "--recursive"
+        || token == "--dereference-recursive"
+        || cluster_has_flag(token, &['r', 'R'], &GREP_VALUE_OPTIONS)
+}
+
+/// Blank out the heredoc BODIES of a command, keeping every command line.
+///
+/// `cat > report.md <<'EOF' … EOF` writes text; the shell never runs the body.
+/// The classifier works on segments of the command, so a body that QUOTES a
+/// recursive grep — which is what a bug report about this guard does — was
+/// refused as if it were the walk itself (#1327). Each body line is replaced
+/// by an empty line so the surrounding command lines keep their shape.
+///
+/// Bodies are recognised the way the shell reads them: `<<`, an optional `-`
+/// (leading tabs stripped), then the delimiter word (quoted or bare). The body
+/// runs from the line after the command to the line that IS the delimiter.
+fn strip_heredoc_bodies(command: &str) -> String {
+    let mut out = String::with_capacity(command.len());
+    let mut pending: VecDeque<(String, bool)> = VecDeque::new();
+
+    for line in command.split_inclusive('\n') {
+        let (body, newline) = match line.strip_suffix('\n') {
+            Some(rest) => (rest, "\n"),
+            None => (line, ""),
+        };
+        if !pending.is_empty() {
+            // Inside a body every line is data: blank it, and close the body on
+            // the delimiter line.
+            let closes = pending.front().is_some_and(|(delimiter, strip_tabs)| {
+                let candidate = if *strip_tabs {
+                    body.trim_start_matches('\t')
+                } else {
+                    body
+                };
+                candidate == delimiter.as_str()
+            });
+            if closes {
+                pending.pop_front();
+            }
+            out.push_str(newline);
+            continue;
+        }
+        out.push_str(body);
+        out.push_str(newline);
+        collect_heredoc_delimiters(body, &mut pending);
+    }
+
+    out
+}
+
+/// Push the heredoc delimiters one command line opens, left to right.
+///
+/// Quote-aware through the shared `shell_scan` pass, so `echo "<<EOF"` and
+/// `grep 'x' <<'EOF'` are told apart, and `<<<` (a here-string) is not a
+/// heredoc at all.
+fn collect_heredoc_delimiters(line: &str, out: &mut VecDeque<(String, bool)>) {
+    let scanned = crate::utils::shell_scan::scan(line);
+    let chars: Vec<char> = scanned.iter().map(|c| c.ch).collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let tag = scanned[i];
+        if tag.literal || tag.quote_mark || tag.ch != '<' {
+            i += 1;
+            continue;
+        }
+        // `<` at the very end of the line has no `<<` to follow it.
+        let opens_heredoc = chars.get(i + 1) == Some(&'<') && !scanned[i + 1].literal;
+        if !opens_heredoc {
+            i += 1;
+            continue;
+        }
+        // `<<<` is a here-string, not a heredoc.
+        if chars.get(i + 2) == Some(&'<') {
+            i += 3;
+            continue;
+        }
+
+        let mut j = i + 2;
+        let strip_tabs = chars.get(j) == Some(&'-');
+        if strip_tabs {
+            j += 1;
+        }
+        while chars.get(j).is_some_and(|c| c.is_whitespace()) {
+            j += 1;
+        }
+
+        // The delimiter word: quotes are removed, a backslash escapes.
+        let mut delimiter = String::new();
+        let mut quote: Option<char> = None;
+        // Only a word that ENDS the command (or is followed by whitespace or a
+        // redirection) is a heredoc delimiter. `$((1<<2))` parses `2` as a
+        // "delimiter" and then ends on `)` — that is an arithmetic shift, not
+        // a heredoc, and treating it as one would blank the rest of the command.
+        let mut terminated = false;
+        while j < chars.len() {
+            let ch = chars[j];
+            match quote {
+                Some(q) if ch == q => quote = None,
+                Some(_) => delimiter.push(ch),
+                None if ch == '\'' || ch == '"' => quote = Some(ch),
+                None if ch == '\\' => {
+                    j += 1;
+                    if let Some(next) = chars.get(j) {
+                        delimiter.push(*next);
+                    }
+                }
+                None if ch.is_whitespace() || matches!(ch, ';' | '|' | '&' | '>' | '<') => {
+                    terminated = true;
+                    break;
+                }
+                None if matches!(ch, '(' | ')') => break,
+                None => delimiter.push(ch),
+            }
+            j += 1;
+        }
+        if j >= chars.len() {
+            terminated = true;
+        }
+
+        if terminated && !delimiter.is_empty() {
+            out.push_back((delimiter, strip_tabs));
+        }
+        i = j.max(i + 2);
+    }
 }
 
 /// `30`, `30s`, `1m` — the duration `timeout` takes before the wrapped command.
@@ -365,6 +523,13 @@ fn native_replacement(kind: HeavyKind) -> &'static str {
 
 /// What the model reads instead of a stalled turn. Kept under ~1200 chars.
 ///
+/// ORDERED BY COST TO THE READER (#1327): the repeat sentence needs no new
+/// information, so it goes FIRST — a lane that reads only paragraph one must
+/// already have the cheapest way past the refusal. The alternatives that
+/// require REWRITING the command follow it. Before this the sentence sat third,
+/// behind two rewrites, and read as "if you insist" — a lane stopped at the
+/// wall and cost a round trip.
+///
 /// Assembled line by line rather than as one multi-line literal: a `\`-continued
 /// string keeps the indent spaces before the backslash, which would spray runs
 /// of blanks through text the model is meant to read.
@@ -375,14 +540,14 @@ fn hint(kind: HeavyKind, command: &str) -> String {
     out.push_str("Refused: `");
     out.push_str(&shown);
     out.push_str("` walks the tree unbounded. ");
-    out.push_str("On this host an unbounded walk can stall the turn for minutes ");
-    out.push_str("(measured: a bare `find /root -name \"*.journal\"` took 15m47s ");
-    out.push_str("while `/proc/pressure/io` sat at avg10=92%).\n\n");
+    out.push_str("**Already bounded? If so, repeat this exact command and it will run** — ");
+    out.push_str("the guard refuses a walk once and obeys a byte-for-byte repeat.\n\n");
 
-    out.push_str("Use the native tool instead: ");
+    out.push_str("Otherwise use the native tool instead: ");
     out.push_str(native_replacement(kind));
     out.push_str("\nIt is bounded (30s walk cap, 500k entries) and prunes ");
-    out.push_str("target/, node_modules/, .git/.\n\n");
+    out.push_str("target/, node_modules/, .git/. `file_pattern` is optional — omit it ");
+    out.push_str("to scan every file (extensionless `oc-*` tools included).\n\n");
 
     out.push_str("If the hits feed a follow-up read, run_code keeps it to one ");
     out.push_str("round-trip instead of several:\n");
@@ -390,6 +555,8 @@ fn hint(kind: HeavyKind, command: &str) -> String {
     out.push_str("for line in hits.splitlines()[:20]:\n");
     out.push_str("    print(read_file(path=line.split(':')[0]))\")\n\n");
 
-    out.push_str("If neither fits, repeat this exact command and it will run.");
+    out.push_str("Why refusing: an unbounded walk can stall the turn for minutes ");
+    out.push_str("(measured: a bare `find /root -name \"*.journal\"` took 15m47s ");
+    out.push_str("while `/proc/pressure/io` sat at avg10=92%).");
     out
 }
