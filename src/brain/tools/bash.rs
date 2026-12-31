@@ -2230,7 +2230,7 @@ pub(crate) fn heredoc_body_is_data(site: &crate::utils::shell_scan::HeredocSite)
     // it is writing. Every `|`/`;`/`&`-separated stage is its own command
     // position, because `cat <<'EOF' | sh` hands the body to `sh`.
     !blank_quoted(line)
-        .split(|c: char| matches!(c, '|' | ';' | '&' | '(' | ')' | '\n'))
+        .split(['|', ';', '&', '(', ')', '\n'])
         .filter_map(command_word)
         .any(|word| HEREDOC_EXECUTORS.contains(&word) || word.starts_with("python"))
 }
