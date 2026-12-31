@@ -158,6 +158,23 @@ pub struct Skill {
     /// Natural-language requests that never touch the slash keep the
     /// usual flow — the gate lives on the slash, not the skill's topic.
     pub review_gate: bool,
+    /// `user-invocable: true` in frontmatter: this skill is offered as a
+    /// Telegram command-menu entry.
+    ///
+    /// Key name and polarity follow **Claude Code**, which spells the same
+    /// concept `user-invocable` (`false` there: loads and stays available to
+    /// the model, but is not offered to the user). The **default differs on
+    /// purpose**: Claude Code lists an undeclared skill, OpenCrabs does not,
+    /// because here the menu is a payload budget rather than a listing
+    /// (#1332) — every entry costs bytes against Telegram's ~7.8 KB
+    /// `setMyCommands` cap, tail entries are dropped when the budget is
+    /// exceeded, and descriptions truncate at 32 chars, so an un-curated list
+    /// hides most of what it claims to show.
+    ///
+    /// Membership changes nothing else: an undeclared skill is still loaded,
+    /// still resolvable as a slash, and still invoked by the agent from its
+    /// description. It is absent from the menu *only*.
+    pub user_invocable: bool,
     pub source: SkillSource,
     /// The directory name the skill was found under, which is NOT always
     /// [`Self::name`]: four real skills on the box declare a different
@@ -206,6 +223,7 @@ impl Skill {
         let mut fm_name: Option<String> = None;
         let mut fm_description: Option<String> = None;
         let mut fm_review_gate = false;
+        let mut fm_user_invocable = false;
         let mut fm_globs: Vec<String> = Vec::new();
 
         // Open-key state: a top-level `key:` with no inline value opens a
@@ -326,6 +344,16 @@ impl Skill {
                         "true" | "yes" | "1" | "on"
                     );
                 }
+                // Claude Code's spelling, and Claude Code's polarity: absent
+                // or `false` means "do not offer this to the user". Accept the
+                // underscore form too, since frontmatter authors write both.
+                "user-invocable" | "user_invocable" => {
+                    let value = value.trim_matches('"').trim_matches('\'');
+                    fm_user_invocable = matches!(
+                        value.to_ascii_lowercase().as_str(),
+                        "true" | "yes" | "1" | "on"
+                    );
+                }
                 "globs" => {
                     let value = value.trim_matches('"').trim_matches('\'');
                     if value.is_empty() {
@@ -395,6 +423,7 @@ impl Skill {
             body: body.trim().to_string(),
             globs: fm_globs,
             review_gate: fm_review_gate,
+            user_invocable: fm_user_invocable,
             source,
             // Both are filled by the loader for an on-disk skill. A built-in
             // has no directory, so its directory name is the embedded table's
@@ -685,6 +714,21 @@ pub fn load_all_skills() -> Vec<Skill> {
         &user_skills_dir(),
         &[],
     )
+}
+
+/// The skills that OPT IN to a Telegram command-menu slot (`user-invocable:
+/// true`) — the set the menu builder publishes and the catalog alert counts
+/// (#1332).
+///
+/// Membership changes nothing else about a skill: an undeclared one is still
+/// loaded, still resolvable as a slash, and still invoked by the agent from
+/// its description. It costs no menu bytes, which is the whole point — see
+/// [`Skill::user_invocable`] for why OpenCrabs defaults to not listing.
+pub fn menu_skills() -> Vec<Skill> {
+    load_all_skills()
+        .into_iter()
+        .filter(|skill| skill.user_invocable)
+        .collect()
 }
 
 /// Load every available skill for a session working in `cwd` — the same

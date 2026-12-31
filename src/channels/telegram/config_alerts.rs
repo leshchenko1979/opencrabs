@@ -337,13 +337,20 @@ pub fn audit_config_problems(
 
     // 9. Audit Command & Skill catalog count limit (Telegram max 100 commands per scope)
     if config.channels.telegram.enabled {
-        let skills = crate::brain::skills::load_all_skills();
+        // #1332: the menu holds built-ins + user commands + the skills that
+        // OPT IN via `user-invocable: true`. Counting every loaded skill
+        // measured the catalog, not the menu, and fired a live alert on a
+        // payload that published fine.
+        let skills = crate::brain::skills::menu_skills();
         let brain_path = crate::brain::BrainLoader::resolve_path();
         let loader = crate::brain::CommandLoader::from_brain_path(&brain_path);
         let user_commands = loader.load();
 
-        // Built-ins (21 base commands) + user commands + skills
-        let total_count = 21 + user_commands.len() + skills.len();
+        // Built-ins + user commands + menu skills. The built-in count comes
+        // from the vec the menu is actually built from: the hardcoded literal
+        // read 21 while the vec held 22.
+        let total_count =
+            super::agent::builtin_commands().len() + user_commands.len() + skills.len();
 
         if total_count > 100 {
             problems.push(ConfigProblem {
@@ -351,7 +358,7 @@ pub fn audit_config_problems(
                     count: total_count,
                 },
                 severity: Severity::Warning,
-                remediation: "Reduce the number of loaded skills or user commands to 100 or fewer to fit Telegram's menu limit.".into(),
+                remediation: "Reduce menu entries to 100 or fewer: a skill joins the Telegram menu only with `user-invocable: true`, so drop that key from skills that do not need a slot, or trim commands.toml.".into(),
             });
         }
     }

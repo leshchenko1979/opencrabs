@@ -3492,10 +3492,10 @@ pub(crate) fn budget_command_catalog(
 
 /// Collect all available bot commands across built-ins, commands.toml, and skills,
 /// budgeted and formatted for Telegram menu display.
-pub(crate) fn collect_command_catalog() -> Vec<teloxide::types::BotCommand> {
+pub(crate) fn builtin_commands() -> Vec<teloxide::types::BotCommand> {
     use teloxide::types::BotCommand;
 
-    let mut commands: Vec<BotCommand> = vec![
+    vec![
         BotCommand::new("new", "Start a new session"),
         BotCommand::new("cd", "Change working directory"),
         BotCommand::new("sessions", "List and switch sessions"),
@@ -3531,7 +3531,18 @@ pub(crate) fn collect_command_catalog() -> Vec<teloxide::types::BotCommand> {
             "Approve the design plan / retry the checklist seed",
         ),
         BotCommand::new("discard", "Discard the live plan (back to no plan)"),
-    ];
+    ]
+}
+
+/// The built-in commands every Telegram menu starts from (#1332).
+///
+/// Single source of truth: the menu builder pushes these and the catalog
+/// overflow alert counts them, so the count cannot drift from the vec the way
+/// a hardcoded literal did (`21` while the vec actually held 22).
+pub(crate) fn collect_command_catalog() -> Vec<teloxide::types::BotCommand> {
+    use teloxide::types::BotCommand;
+
+    let mut commands: Vec<BotCommand> = builtin_commands();
 
     // Load user-defined commands from commands.toml
     let brain_path = crate::brain::BrainLoader::resolve_path();
@@ -3547,8 +3558,10 @@ pub(crate) fn collect_command_catalog() -> Vec<teloxide::types::BotCommand> {
         commands.push(BotCommand::new(name, &cmd.description));
     }
 
-    // Load skills and register them as commands.
-    let skills = crate::brain::skills::load_all_skills();
+    // Load skills and register only the ones that OPT IN to a menu slot
+    // (#1332). The menu is a payload budget, not a listing: an undeclared
+    // skill stays loaded and callable by name, it just costs no menu bytes.
+    let skills = crate::brain::skills::menu_skills();
     for skill in &skills {
         // Skills use hyphens (security-audit); convert to underscores.
         let name = sanitize_command_name(&skill.name);
