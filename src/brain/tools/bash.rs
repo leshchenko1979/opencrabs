@@ -2042,12 +2042,7 @@ fn split_command_substitutions(segment: &str) -> (String, Vec<String>) {
 /// its place, so the outer token count is unchanged. Inside a nested level the
 /// substitution is re-inserted WHOLE, so the parent body still contains it and
 /// the recursive classification of that body can find it.
-fn close_substitution(
-    levels: &mut Vec<String>,
-    bodies: &mut Vec<String>,
-    body: String,
-    marker: char,
-) {
+fn close_substitution(levels: &mut [String], bodies: &mut Vec<String>, body: String, marker: char) {
     if levels.len() > 1 {
         if let Some(parent) = levels.last_mut() {
             match marker {
