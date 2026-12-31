@@ -254,6 +254,7 @@ pub mod compaction_head_cut_test;
 pub mod compaction_issue_1023_idle_test;
 pub mod compaction_loadpath_stamp_repair_test;
 pub mod compaction_loop_guard_test;
+pub mod compaction_manifest_skill_validation_test;
 pub mod compaction_manifest_tests;
 pub mod compaction_manual_card_test;
 pub mod compaction_marker_no_brain_weld_test;
