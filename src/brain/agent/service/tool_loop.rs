@@ -2701,7 +2701,12 @@ impl AgentService {
         //   * `max_tool_iterations` is NOT one of these: exceeding it only warns
         //     ("continuing, loop detection is active"), so it cannot end a turn
         //     and there is no Ok-after-failure to classify.
-        let mut turn_failure: Option<String> = None;
+        //
+        // No initializer: the verdict is assigned at the top of EVERY
+        // iteration (`turn_failure = None;`), which dominates every exit from
+        // the loop — including after it — so an initializer here would be a
+        // value nothing reads, and `unused_assignments` is fatal in CI.
+        let mut turn_failure: Option<String>;
         // #834: the open-task count when the plan hold last fired this turn.
         // `None` = it has not held yet, so the first nudge is always allowed.
         // A later hold is only allowed once the count has DROPPED — a task was
