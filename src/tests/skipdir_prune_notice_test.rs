@@ -222,7 +222,9 @@ async fn ls_recursive_prune_is_counted_and_named() {
         .expect("ls executes");
 
     let out = result.output;
-    assert!(out.contains("plain/y.txt"), "{out}");
+    // `ls` renders a tree (`plain/` then an indented `y.txt`), never a joined
+    // path, so the assertion is on the tree shape rather than `plain/y.txt`.
+    assert!(out.contains("plain/") && out.contains("y.txt"), "{out}");
     assert!(
         !out.contains("node_modules/deep"),
         "tree stays pruned: {out}"
