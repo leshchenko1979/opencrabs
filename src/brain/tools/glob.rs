@@ -49,6 +49,10 @@ struct GlobInput {
     #[serde(default)]
     include_hidden: bool,
 
+    /// Descend into the build/vendor trees pruned by default (#1326)
+    #[serde(default)]
+    include_skipped_dirs: bool,
+
     /// Honour `.gitignore` / `.ignore` files while walking
     #[serde(default)]
     respect_gitignore: bool,
@@ -156,7 +160,9 @@ impl Tool for GlobTool {
     fn description(&self) -> &str {
         "Find files matching a glob pattern. Supports wildcards: * (any chars), ** (recursive \
          directories), ? (single char), [abc] (char class), and {a,b} alternation. When entries are \
-         skipped, the result says how many."
+         skipped — hidden dot-entries, or the build/vendor trees (`target/`, `node_modules/`, \
+         `.git/`, …) pruned by default unless `include_skipped_dirs` is true — the result says how \
+         many and names them."
     }
 
     fn input_schema(&self) -> Value {
@@ -179,6 +185,11 @@ impl Tool for GlobTool {
                 "include_hidden": {
                     "type": "boolean",
                     "description": "Include hidden files (dot-files and dot-directories, both pruned when false)",
+                    "default": false
+                },
+                "include_skipped_dirs": {
+                    "type": "boolean",
+                    "description": "Search inside the build/vendor trees pruned by default (target/, node_modules/, .git/, dist/, build/, vendor/ and friends). Off by default; the result counts and names what was pruned whenever this is false.",
                     "default": false
                 },
                 "respect_gitignore": {
@@ -246,6 +257,7 @@ impl Tool for GlobTool {
             .collect::<Result<Vec<_>>>()?;
 
         let include_hidden = input.include_hidden;
+        let include_skipped_dirs = input.include_skipped_dirs;
         let respect_gitignore = input.respect_gitignore;
         let limit = input.limit;
         let base = base_dir.clone();
@@ -261,6 +273,19 @@ impl Tool for GlobTool {
         // zero that skipped something must say so.
         let hidden_pruned = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let hidden_pruned_in_filter = std::sync::Arc::clone(&hidden_pruned);
+
+        // Pruned build/vendor trees are COUNTED too (#1326), one counter per
+        // name so the notice can say which trees were declined. `glob` used to
+        // carry a stale four-name copy of the list `grep`/`ls` share, so the
+        // three tools disagreed about what was searchable; it now reads the
+        // same [`super::PRUNED_TREES`].
+        let skipdir_counts: std::sync::Arc<Vec<std::sync::atomic::AtomicUsize>> =
+            std::sync::Arc::new(
+                (0..super::PRUNED_TREES.len())
+                    .map(|_| std::sync::atomic::AtomicUsize::new(0))
+                    .collect(),
+            );
+        let skipdir_counts_in_filter = std::sync::Arc::clone(&skipdir_counts);
 
         // The walk is blocking — run it off the async executor.
         let walk = tokio::task::spawn_blocking(move || {
@@ -299,7 +324,11 @@ impl Tool for GlobTool {
                     let Some(name) = e.file_name().to_str() else {
                         return true;
                     };
-                    if matches!(name, "node_modules" | ".git" | "target" | ".cache") {
+                    if !include_skipped_dirs
+                        && let Some(idx) = super::PRUNED_TREES.iter().position(|d| *d == name)
+                    {
+                        skipdir_counts_in_filter[idx]
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         return false;
                     }
                     // Prune dot-DIRECTORIES here (the subtree is the expensive
@@ -363,11 +392,15 @@ impl Tool for GlobTool {
                 matches,
                 truncated,
                 hidden_pruned.load(std::sync::atomic::Ordering::Relaxed),
+                skipdir_counts
+                    .iter()
+                    .map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+                    .collect::<Vec<usize>>(),
             )
         });
 
         let walk_result = tokio::time::timeout(WALK_TIMEOUT, walk).await;
-        let (mut matches, truncated, hidden_pruned) = match walk_result {
+        let (mut matches, truncated, hidden_pruned, skipdir_per_name) = match walk_result {
             Ok(Ok(result)) => result,
             Ok(Err(e)) => {
                 return Ok(ToolResult::error(format!("glob walk failed: {e}")));
@@ -382,13 +415,26 @@ impl Tool for GlobTool {
             }
         };
 
+        // One tally per pruned-tree name, folded the same way `grep` does it.
+        let (skipdirs_pruned, skipdirs_names) =
+            super::skipdir_tally(&skipdir_per_name, super::PRUNED_TREES);
+
         if matches.is_empty() {
-            // A zero that skipped something is not a clean zero (#1131): say
-            // what was pruned, so the caller can tell "nothing there" from
-            // "everything worth finding was hidden".
+            // A zero that skipped something is not a clean zero (#1131, #1326):
+            // say what was pruned, so the caller can tell "nothing there" from
+            // "everything worth finding was hidden or never walked".
             let mut message = format!("No files found matching pattern: {}", input.pattern);
             if hidden_pruned > 0 {
                 message.push_str(&super::hidden_skip_notice(hidden_pruned));
+            }
+            if skipdirs_pruned > 0 {
+                message.push_str(&super::skipped_dir_notice(skipdirs_pruned, &skipdirs_names));
+            }
+            if truncated {
+                message.push_str(&format!(
+                    "\n(Stopped after scanning {MAX_ENTRIES} entries — the walk did not finish, \
+                     so this zero is a lower bound, not a proven absence)"
+                ));
             }
             return Ok(ToolResult::success(message));
         }
@@ -426,8 +472,10 @@ impl Tool for GlobTool {
             ));
         }
 
-        // What the walk declined to look at. Always stated when non-zero: a
-        // partial answer that does not say so reads as a complete one.
+        // What the walk declined to look at. The hidden tally is stated on
+        // every result (a short answer must say it is short); the pruned-tree
+        // notice only on a zero, where it is the whole evidence that the walk
+        // did not look (#1326).
         if hidden_pruned > 0 {
             output.push_str(&super::hidden_skip_notice(hidden_pruned));
         }

@@ -17,7 +17,9 @@
 //!   per-entry, so `ls(recursive=true, show_hidden=true)` still skipped every
 //!   dot-directory's contents.
 //! * Build/vendor trees (`target`, `node_modules`, `.git`, …) are pruned from
-//!   the recursive walk at every depth, matching `grep` and `glob`.
+//!   the recursive walk at every depth, matching `grep` and `glob` — and each
+//!   prune is counted and reported (#1326), so a listing that withheld
+//!   `node_modules/` is never mistaken for an empty directory.
 //! * Withheld dot-entries are counted, and the listing reports them
 //!   ("N hidden entries skipped — pass `include_hidden: true`"), so an empty or
 //!   short listing is never mistaken for a complete one — the silent-zero
@@ -32,22 +34,13 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tokio::fs;
 
-/// Directories pruned from the recursive walk, matching `grep::SKIP_DIRS` and
-/// `glob`'s hardcoded list. A recursive `ls` over `node_modules` or `target`
-/// is never what the caller wanted, and it is what makes the walk unbounded.
-const SKIP_DIRS: &[&str] = &[
-    "target",
-    "node_modules",
-    ".git",
-    "dist",
-    "build",
-    "__pycache__",
-    ".mypy_cache",
-    ".tox",
-    ".eggs",
-    "vendor",
-    ".bundle",
-];
+/// Directories pruned from the recursive walk. The list lives in
+/// [`super::PRUNED_TREES`] so `ls`, `grep` and `glob` cannot drift apart, and
+/// every prune it causes is COUNTED and reported (#1326). A recursive `ls`
+/// over `node_modules` or `target` is never what the caller wanted, and it is
+/// what makes the walk unbounded — but a listing that withheld a tree must say
+/// so, because otherwise an empty listing reads as an empty directory.
+use super::PRUNED_TREES;
 
 /// Hard bound on entries rendered by a recursive walk.
 pub(crate) const MAX_ENTRIES: usize = 20_000;
@@ -80,6 +73,10 @@ struct LsInput {
     #[serde(default)]
     recursive: bool,
 
+    /// Descend into the build/vendor trees pruned by default (#1326)
+    #[serde(default)]
+    include_skipped_dirs: bool,
+
     /// Maximum recursion depth (only meaningful with `recursive`)
     #[serde(default)]
     max_depth: Option<usize>,
@@ -97,6 +94,9 @@ struct Walk {
     /// short (or empty) listing can say what it declined to show — the silent
     /// zero `grep` already fixed in #1131.
     hidden_skipped: usize,
+    /// Build/vendor trees the walk declined to descend into (#1326), counted
+    /// per name so the notice can say which trees were withheld.
+    skipdirs_pruned: Vec<usize>,
 }
 
 impl Walk {
@@ -108,6 +108,7 @@ impl Walk {
             hit_timeout: false,
             hit_depth_cap: false,
             hidden_skipped: 0,
+            skipdirs_pruned: vec![0usize; PRUNED_TREES.len()],
         }
     }
 
@@ -135,7 +136,8 @@ impl Tool for LsTool {
     fn description(&self) -> &str {
         "List contents of a directory. Shows files and subdirectories with optional details. \
          Recursive listings are bounded (max_depth, entry cap, timeout) and prune build/vendor \
-         trees such as target and node_modules."
+         trees such as target and node_modules unless `include_skipped_dirs` is true — a pruned \
+         tree is counted and named in the result."
     }
 
     fn input_schema(&self) -> Value {
@@ -170,6 +172,11 @@ impl Tool for LsTool {
                     "type": "integer",
                     "description": "Maximum recursion depth (default 20). Only meaningful with `recursive`.",
                     "minimum": 0
+                },
+                "include_skipped_dirs": {
+                    "type": "boolean",
+                    "description": "Descend into the build/vendor trees pruned by default (target/, node_modules/, .git/, dist/, build/, vendor/ and friends). Off by default; the listing counts and names what was pruned whenever this is false.",
+                    "default": false
                 }
             }
         })
@@ -247,6 +254,13 @@ impl Tool for LsTool {
             // it says so in the same words `grep` and `glob` use.
             if walk.hidden_skipped > 0 {
                 output.push_str(&super::hidden_skip_notice(walk.hidden_skipped));
+            }
+            // Same for the build/vendor trees the walk declined to descend into
+            // (#1326): an empty or short recursive listing that skipped
+            // `node_modules/` is not an empty directory.
+            let (pruned, names) = super::skipdir_tally(&walk.skipdirs_pruned, PRUNED_TREES);
+            if pruned > 0 {
+                output.push_str(&super::skipped_dir_notice(pruned, &names));
             }
         } else {
             let mut hidden_skipped = 0usize;
@@ -410,7 +424,11 @@ impl LsTool {
                 }
 
                 if is_dir {
-                    if SKIP_DIRS.contains(&file_name.as_str()) {
+                    if !input.include_skipped_dirs
+                        && let Some(idx) =
+                            PRUNED_TREES.iter().position(|d| *d == file_name.as_str())
+                    {
+                        walk.skipdirs_pruned[idx] += 1;
                         continue;
                     }
                     output.push_str(&format!("{}{}/\n", indent, file_name));
