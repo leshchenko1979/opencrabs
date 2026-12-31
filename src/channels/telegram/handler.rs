@@ -744,6 +744,73 @@ pub(crate) async fn teardown_binding(
     removed
 }
 
+/// Rewrite the title of the session bound to `topic` after a forum-topic
+/// rename (#1328), so the session label follows the topic instead of staying
+/// frozen at the name it was created with.
+///
+/// Runs eagerly at the rename event rather than lazily at the next message:
+/// the lazy path rebuilds its template from the same broken name, and
+/// auto-title never fires for a group/topic title, so nothing else would ever
+/// rewrite it.
+///
+/// A MANUAL title must win. `should_refresh_label` is the shared precedence
+/// guard: for a group title it compares the "middle label" (chat name plus
+/// topic name, suffix stripped). The stored title must still carry exactly the
+/// OLD topic name in that position — which is what the machine-generated
+/// template put there — so a hand-renamed session whose middle no longer
+/// matches keeps its title. `rename_session` writes `update_session_title`
+/// directly and is untouched by this function.
+pub(crate) async fn refresh_bound_session_title(
+    session_binding_repo: &SessionBindingRepository,
+    session_svc: &SessionService,
+    chat_id: i64,
+    chat_title: &str,
+    new_topic_name: &str,
+    thread: i32,
+) {
+    let Some(bound) = session_binding_repo
+        .find_by_channel_chat_thread("telegram", &chat_id.to_string(), Some(thread))
+        .await
+        .ok()
+        .flatten()
+    else {
+        return;
+    };
+    let Ok(uuid) = Uuid::parse_str(&bound.session_id) else {
+        return;
+    };
+    let Ok(Some(session)) = session_svc.get_session(uuid).await else {
+        return;
+    };
+    let new_title = session_resolve::build_session_title(
+        false,
+        "",
+        0,
+        chat_title,
+        chat_id,
+        Some(thread),
+        Some(new_topic_name),
+    );
+    let stored = session.title.as_deref().unwrap_or("");
+    if !session_resolve::should_refresh_label(stored, &new_title) {
+        tracing::debug!(
+            "Telegram: topic rename left session {uuid} title alone (manual title, #1328)"
+        );
+        return;
+    }
+    match session_svc
+        .update_session_title(uuid, Some(new_title))
+        .await
+    {
+        Ok(()) => tracing::info!(
+            "Telegram: topic rename refreshed session {uuid} title (topic={thread}, #1328)"
+        ),
+        Err(e) => tracing::warn!(
+            "Telegram: failed to refresh session {uuid} title after topic rename: {e}"
+        ),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_message(
     bot: Bot,
@@ -854,6 +921,22 @@ pub(crate) async fn handle_message(
         if let Err(e) = channel_msg_repo.insert(&row).await {
             tracing::warn!("Failed to persist forum topic rename: {e}");
         }
+        // Eager title refresh (#1328). Persisting the rename made the STORE
+        // truthful, but nothing rewrote the session's title from it: the only
+        // other refresh path (`should_refresh_label` at the resolve site) is
+        // fed a template rebuilt from this same name and so could not fire for
+        // the stale title, and auto-title never runs on a group/topic title
+        // (`is_default_channel_title` is false for them). Refresh the bound
+        // session here, at the moment the rename lands.
+        refresh_bound_session_title(
+            &session_binding_repo,
+            &session_svc,
+            msg.chat.id.0,
+            msg.chat.title().unwrap_or("unknown"),
+            new_name,
+            tid.0.0,
+        )
+        .await;
     }
 
     // Forum-topic session isolation (#215). #130 fixed the reply ADDRESS
@@ -870,36 +953,44 @@ pub(crate) async fn handle_message(
     );
 
     // Topic NAME for the session label, so a forum topic reads as "Devops"
-    // rather than the numeric "topic:2". Priority order (#143):
+    // rather than the numeric "topic:2". Priority order (#143, fixed #1328):
     //   1. `forum_topic_edited` on THIS message — a rename is the freshest
     //      truth and must beat everything below.
-    //   2. the name carried on THIS message (regular topic messages include
-    //      the topic-creation reply as their reply target).
-    //   3. the last name we persisted for this thread, so an in-topic reply
-    //      — which omits the name — doesn't drop the label back to the id.
+    //   2. the last name we PERSISTED for this thread — `latest_topic_name`
+    //      ranks a `topic_edited` row above creation-name rows by design
+    //      (#143), so this read is the rename-aware one.
+    //   3. the name carried on THIS message as its reply target — which is
+    //      the topic's CREATION service message, i.e. the ORIGINAL name.
+    //
+    // #1328: 2 and 3 were SWAPPED. Every ordinary topic message replies to
+    // the topic root and so re-teaches the ORIGINAL creation name, which beat
+    // the rename-aware DB row — the title was rebuilt with the pre-rename
+    // name forever. The persisted read must come BEFORE the creation-name
+    // fallback, and the creation name is a last resort only.
     //   None for DMs/non-forum groups.
     let topic_name: Option<String> = if topic_id.is_some() {
-        let live = msg
-            .forum_topic_edited()
-            .and_then(|e| e.name.clone())
-            .or_else(|| {
-                msg.forum_topic_created()
-                    .map(|t| t.name.clone())
-                    .or_else(|| {
-                        msg.reply_to_message()
-                            .and_then(|r| r.forum_topic_created())
-                            .map(|t| t.name.clone())
-                    })
-            });
-        match (live, thread_id) {
-            (Some(name), _) => Some(name),
-            (None, Some(tid)) => channel_msg_repo
-                .latest_topic_name("telegram", &msg.chat.id.0.to_string(), &tid.0.to_string())
-                .await
-                .ok()
-                .flatten(),
-            (None, None) => None,
-        }
+        let renamed = msg.forum_topic_edited().and_then(|e| e.name.clone());
+        let persisted = if renamed.is_none() {
+            match thread_id {
+                Some(tid) => channel_msg_repo
+                    .latest_topic_name("telegram", &msg.chat.id.0.to_string(), &tid.0.to_string())
+                    .await
+                    .ok()
+                    .flatten(),
+                None => None,
+            }
+        } else {
+            None
+        };
+        renamed.or(persisted).or_else(|| {
+            msg.forum_topic_created()
+                .map(|t| t.name.clone())
+                .or_else(|| {
+                    msg.reply_to_message()
+                        .and_then(|r| r.forum_topic_created())
+                        .map(|t| t.name.clone())
+                })
+        })
     } else {
         None
     };
