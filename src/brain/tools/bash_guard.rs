@@ -148,7 +148,7 @@ pub(crate) fn classify_heavy(command: &str) -> Option<HeavyKind> {
     // and refusing it blocks the lane from even filing a report about this
     // guard. Blank the bodies before segmenting, so the command line on either
     // side of the heredoc still classifies.
-    let command = strip_heredoc_bodies(command);
+    let command = crate::utils::shell_scan::strip_heredoc_bodies(command);
     for segment in split_segments(&command) {
         let tokens = tokenize(&segment);
         let Some(index) = command_index(&tokens) else {
@@ -373,127 +373,6 @@ fn is_recursive_grep_flag(token: &str) -> bool {
     token == "--recursive"
         || token == "--dereference-recursive"
         || cluster_has_flag(token, &['r', 'R'], &GREP_VALUE_OPTIONS)
-}
-
-/// Blank out the heredoc BODIES of a command, keeping every command line.
-///
-/// `cat > report.md <<'EOF' … EOF` writes text; the shell never runs the body.
-/// The classifier works on segments of the command, so a body that QUOTES a
-/// recursive grep — which is what a bug report about this guard does — was
-/// refused as if it were the walk itself (#1327). Each body line is replaced
-/// by an empty line so the surrounding command lines keep their shape.
-///
-/// Bodies are recognised the way the shell reads them: `<<`, an optional `-`
-/// (leading tabs stripped), then the delimiter word (quoted or bare). The body
-/// runs from the line after the command to the line that IS the delimiter.
-fn strip_heredoc_bodies(command: &str) -> String {
-    let mut out = String::with_capacity(command.len());
-    let mut pending: VecDeque<(String, bool)> = VecDeque::new();
-
-    for line in command.split_inclusive('\n') {
-        let (body, newline) = match line.strip_suffix('\n') {
-            Some(rest) => (rest, "\n"),
-            None => (line, ""),
-        };
-        if !pending.is_empty() {
-            // Inside a body every line is data: blank it, and close the body on
-            // the delimiter line.
-            let closes = pending.front().is_some_and(|(delimiter, strip_tabs)| {
-                let candidate = if *strip_tabs {
-                    body.trim_start_matches('\t')
-                } else {
-                    body
-                };
-                candidate == delimiter.as_str()
-            });
-            if closes {
-                pending.pop_front();
-            }
-            out.push_str(newline);
-            continue;
-        }
-        out.push_str(body);
-        out.push_str(newline);
-        collect_heredoc_delimiters(body, &mut pending);
-    }
-
-    out
-}
-
-/// Push the heredoc delimiters one command line opens, left to right.
-///
-/// Quote-aware through the shared `shell_scan` pass, so `echo "<<EOF"` and
-/// `grep 'x' <<'EOF'` are told apart, and `<<<` (a here-string) is not a
-/// heredoc at all.
-fn collect_heredoc_delimiters(line: &str, out: &mut VecDeque<(String, bool)>) {
-    let scanned = crate::utils::shell_scan::scan(line);
-    let chars: Vec<char> = scanned.iter().map(|c| c.ch).collect();
-    let mut i = 0;
-    while i < chars.len() {
-        let tag = scanned[i];
-        if tag.literal || tag.quote_mark || tag.ch != '<' {
-            i += 1;
-            continue;
-        }
-        // `<` at the very end of the line has no `<<` to follow it.
-        let opens_heredoc = chars.get(i + 1) == Some(&'<') && !scanned[i + 1].literal;
-        if !opens_heredoc {
-            i += 1;
-            continue;
-        }
-        // `<<<` is a here-string, not a heredoc.
-        if chars.get(i + 2) == Some(&'<') {
-            i += 3;
-            continue;
-        }
-
-        let mut j = i + 2;
-        let strip_tabs = chars.get(j) == Some(&'-');
-        if strip_tabs {
-            j += 1;
-        }
-        while chars.get(j).is_some_and(|c| c.is_whitespace()) {
-            j += 1;
-        }
-
-        // The delimiter word: quotes are removed, a backslash escapes.
-        let mut delimiter = String::new();
-        let mut quote: Option<char> = None;
-        // Only a word that ENDS the command (or is followed by whitespace or a
-        // redirection) is a heredoc delimiter. `$((1<<2))` parses `2` as a
-        // "delimiter" and then ends on `)` — that is an arithmetic shift, not
-        // a heredoc, and treating it as one would blank the rest of the command.
-        let mut terminated = false;
-        while j < chars.len() {
-            let ch = chars[j];
-            match quote {
-                Some(q) if ch == q => quote = None,
-                Some(_) => delimiter.push(ch),
-                None if ch == '\'' || ch == '"' => quote = Some(ch),
-                None if ch == '\\' => {
-                    j += 1;
-                    if let Some(next) = chars.get(j) {
-                        delimiter.push(*next);
-                    }
-                }
-                None if ch.is_whitespace() || matches!(ch, ';' | '|' | '&' | '>' | '<') => {
-                    terminated = true;
-                    break;
-                }
-                None if matches!(ch, '(' | ')') => break,
-                None => delimiter.push(ch),
-            }
-            j += 1;
-        }
-        if j >= chars.len() {
-            terminated = true;
-        }
-
-        if terminated && !delimiter.is_empty() {
-            out.push_back((delimiter, strip_tabs));
-        }
-        i = j.max(i + 2);
-    }
 }
 
 /// `30`, `30s`, `1m` — the duration `timeout` takes before the wrapped command.

@@ -1908,7 +1908,16 @@ fn check_blocked_inner(command: &str, depth: usize) -> Option<&'static str> {
     // two commands' co-occurrence. `find / -name fleet.json` wedged six lanes
     // in one poll window, each run costing minutes of wall clock and starving
     // every peer's ledger write. A named subtree is the alternative.
-    for segment in split_command_segments(command) {
+    //
+    // A heredoc BODY is text being written, not a command, unless something
+    // will actually run it (#1334): `cat > report.md <<'EOF'` quoting
+    // `find / -name "*.journal"` is a WRITE, and refusing it blocked a lane
+    // from filing a report about this very guard. `heredoc_body_is_data` is
+    // the fail-closed test — a body stays classified whenever a shell or an
+    // interpreter could execute it, so `bash <<'EOF' … find / … EOF` is still
+    // refused.
+    let scanned = crate::utils::shell_scan::strip_heredocs_where(command, heredoc_body_is_data);
+    for segment in split_command_segments(&scanned) {
         if let Some(reason) = unbounded_root_scan(&segment.to_lowercase()) {
             return Some(reason);
         }
@@ -2167,6 +2176,136 @@ fn split_pipeline_chains(command: &str) -> Vec<String> {
         chains.push(cur.trim().to_string());
     }
     chains
+}
+
+/// Command words that RUN a heredoc body they find on stdin, instead of
+/// storing it as text (#1334).
+///
+/// Each of these was measured handing the body to an evaluator rather than
+/// writing it: `bash <<'EOF'`, `cat <<'EOF' | sh`, `python3 <<'EOF'`,
+/// `cat <<'EOF' | xargs -I{} bash -c '{}'`. A body fed to any of them is code.
+///
+/// Matched against the COMMAND WORD of each segment of the opening line, not
+/// against every token on it: `cat > /tmp/node <<'EOF'` writes a file called
+/// `node`, and reading that `node` as an interpreter would refuse the write
+/// this fix exists to allow.
+const HEREDOC_EXECUTORS: &[&str] = &[
+    "bash", "sh", "zsh", "dash", "ash", "ksh", "fish", "perl", "ruby", "node", "nodejs", "php",
+    "lua", "tclsh", "expect", "awk", "gawk", "mawk", "nawk", "sed", "xargs", "ssh", "eval",
+    "source", ".",
+];
+
+/// May this heredoc's body be treated as inert DATA and blanked before the
+/// root-scan classification (#1334)?
+///
+/// Fail-closed: `false` means the body keeps being read as a command. Every
+/// measured way a heredoc body can still become a command is refused here:
+///
+/// * an UNQUOTED delimiter expands the body — `cat > f <<EOF` with body
+///   `$(echo x)` writes `x`, while `<<'EOF'` writes `$(echo x)` — so an
+///   expanding body is never inert;
+/// * command substitution on the opening line (`$(cat <<'EOF' …)`) makes the
+///   BODY the command, so a substituted opening line is never inert;
+/// * a shell or interpreter in COMMAND POSITION on the opening line runs the
+///   body as code (`bash <<'EOF'`, `cat <<'EOF' | sh`, `python3 <<'EOF'`).
+///
+/// What is left — a quoted body written by `cat > file`, an unquoted body that
+/// expands nothing — is the same act as `printf '…' > file`, which the guard
+/// has always allowed.
+pub(crate) fn heredoc_body_is_data(site: &crate::utils::shell_scan::HeredocSite) -> bool {
+    use crate::utils::shell_scan::{blank_quoted, body_expands};
+
+    if !site.heredoc.quoted && body_expands(&site.body_text()) {
+        return false;
+    }
+
+    let line = site.open_line.as_str();
+    if line.contains("$(") || line.contains('`') {
+        return false;
+    }
+
+    // The consumer is whatever stands in COMMAND POSITION on the opening line,
+    // read with quotes blanked so `sh -c "…"` and `'bash'` still name
+    // themselves while `cat > /tmp/node <<'EOF'` names `cat` and not the file
+    // it is writing. Every `|`/`;`/`&`-separated stage is its own command
+    // position, because `cat <<'EOF' | sh` hands the body to `sh`.
+    !blank_quoted(line)
+        .split(|c: char| matches!(c, '|' | ';' | '&' | '(' | ')' | '\n'))
+        .filter_map(command_word)
+        .any(|word| HEREDOC_EXECUTORS.contains(&word) || word.starts_with("python"))
+}
+
+/// The command word of one `|`/`;`/`&`-separated stage of an opening line, past
+/// the wrappers and `VAR=value` prefixes that may stand in front of it.
+///
+/// Redirections are skipped together with the word they redirect:
+/// `> /tmp/out sh <<'EOF'` hands the body to `sh`, so the `sh` has to survive
+/// the walk past `>` and its operand.
+fn command_word(stage: &str) -> Option<&str> {
+    let tokens: Vec<&str> = stage.split_whitespace().collect();
+    let mut idx = 0;
+    let mut expect_operand = false;
+    while idx < tokens.len() {
+        let tok = tokens[idx];
+        if expect_operand {
+            // The word after a redirection operator is its target, not a command.
+            expect_operand = false;
+            idx += 1;
+            continue;
+        }
+        if is_redirect_operator(tok) {
+            expect_operand = true;
+            idx += 1;
+            continue;
+        }
+        if is_inline_redirect(tok) {
+            idx += 1;
+            continue;
+        }
+        // Wrappers stand in front of the command that actually runs, and may be
+        // spelled with a path: `/usr/bin/env bash <<'EOF'` hands the body to
+        // `bash`, so the basename is what has to be matched. `eval` is
+        // deliberately NOT in this list — it runs its OWN stdin, so skipping
+        // past it would lose the executor that matters.
+        if is_wrapper(tok) {
+            idx += 1;
+            continue;
+        }
+        if tok.contains('=') && !tok.starts_with('-') {
+            idx += 1;
+            continue;
+        }
+        break;
+    }
+    let word = tokens.get(idx)?;
+    if word.starts_with('-') {
+        return None;
+    }
+    Some(basename(word))
+}
+
+/// The last path component, so `/bin/bash` and `bash` name the same program.
+fn basename(word: &str) -> &str {
+    word.rsplit('/').next().unwrap_or(word)
+}
+
+/// Is this token nothing but a redirection operator (`>`, `>>`, `2>&1`, `<`)?
+fn is_redirect_operator(tok: &str) -> bool {
+    tok.contains(['>', '<']) && tok.chars().all(|c| "><&0123456789".contains(c))
+}
+
+/// Does this token carry a redirection AND its target (`2>/dev/null`)?
+fn is_inline_redirect(tok: &str) -> bool {
+    let starts_with_digit = tok.chars().next().is_some_and(|c| c.is_ascii_digit());
+    starts_with_digit && tok.contains(['>', '<'])
+}
+
+/// A word that stands in front of the command that actually runs.
+fn is_wrapper(tok: &str) -> bool {
+    matches!(
+        basename(tok),
+        "sudo" | "time" | "nice" | "env" | "nohup" | "command" | "builtin" | "exec"
+    )
 }
 
 /// Refusal text for an unbounded scan of the filesystem root (#915 arm 2).

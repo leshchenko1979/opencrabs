@@ -121,67 +121,12 @@ fn command_position(shell: &str, marker: &str) -> Option<Wrapper> {
 
 /// Drop heredoc bodies, keeping the line that opens them. A body is data
 /// written to a file or fed to an interpreter, never a command this shell runs.
+///
+/// The pass itself lives in `shell_scan`, next to the scanner it uses, so this
+/// classifier and the two guards cannot drift apart on where a body ends
+/// (#1327, #1334).
 fn strip_heredoc_bodies(command: &str) -> String {
-    let mut out: Vec<&str> = Vec::new();
-    let mut lines = command.lines();
-    while let Some(line) = lines.next() {
-        out.push(line);
-        let Some(delim) = heredoc_delimiter(line) else {
-            continue;
-        };
-        for body in lines.by_ref() {
-            if body.trim() == delim {
-                break;
-            }
-        }
-    }
-    out.join("\n")
-}
-
-/// The delimiter word of the first heredoc opened on `line`, if any. Handles
-/// `<<EOF`, `<<-EOF`, `<<'EOF'` and `<<"EOF"`; `<<<` is a here-string, not one.
-fn heredoc_delimiter(line: &str) -> Option<String> {
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    while i + 1 < bytes.len() {
-        if bytes[i] != b'<' || bytes[i + 1] != b'<' {
-            i += 1;
-            continue;
-        }
-        if bytes.get(i + 2) == Some(&b'<') {
-            i += 3;
-            continue;
-        }
-        let mut j = i + 2;
-        if bytes.get(j) == Some(&b'-') {
-            j += 1;
-        }
-        while matches!(bytes.get(j), Some(&b' ') | Some(&b'\t')) {
-            j += 1;
-        }
-        let quote = match bytes.get(j) {
-            Some(&b'\'') => Some(b'\''),
-            Some(&b'"') => Some(b'"'),
-            _ => None,
-        };
-        if quote.is_some() {
-            j += 1;
-        }
-        let start = j;
-        while let Some(&c) = bytes.get(j) {
-            match quote {
-                Some(q) if c == q => break,
-                Some(_) => j += 1,
-                None if c.is_ascii_alphanumeric() || c == b'_' => j += 1,
-                None => break,
-            }
-        }
-        if j > start {
-            return Some(line[start..j].to_string());
-        }
-        i = j.max(i + 2);
-    }
-    None
+    shell_scan::strip_heredoc_bodies(command)
 }
 
 /// How the text preceding a marker ends: a command boundary, and whether a
