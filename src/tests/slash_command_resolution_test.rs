@@ -16,34 +16,66 @@
 //! Fixtures are synthetic and carry no user identifiers.
 
 use crate::brain::skills::load_all_skills;
+use crate::config::profile::with_home_override;
+
+/// Seed one skill into a throwaway profile home and hand back the catalog
+/// `load_all_skills()` builds there.
+///
+/// #1336 removed the compiled-in skill tier, so the catalog is whatever the
+/// home holds. Reading the ambient one made these two cases vacuous on a bare
+/// runner (an empty Vec satisfies a `for` loop and skips the `if let`), which
+/// is the shape that measures its own constants. The home goes through
+/// `with_home_override` so the override stays task-local and cannot race a
+/// parallel test's `opencrabs_home()`.
+fn seeded_catalog<T>(f: impl FnOnce(&[crate::brain::skills::Skill]) -> T) -> T {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let home = temp.path().to_path_buf();
+    let dir = home.join("skills").join("slash-probe");
+    std::fs::create_dir_all(&dir).expect("create seeded skill dir");
+    std::fs::write(
+        dir.join("SKILL.md"),
+        "---\nname: slash-probe\ndescription: probe the slash form\n---\n\nPROBE BODY.\n",
+    )
+    .expect("write seeded SKILL.md");
+    with_home_override(home, || {
+        let skills = load_all_skills();
+        assert!(
+            !skills.is_empty(),
+            "the seeded skill must load, or the assertion below is vacuous"
+        );
+        f(&skills)
+    })
+}
 
 #[test]
 fn skills_carry_the_slash_form_the_tool_matches_on() {
     // Resolution compares `slash_name`, so it must be the `/name` shape or the
     // lookup silently never matches.
-    for s in load_all_skills() {
-        assert!(
-            s.slash_name.starts_with('/'),
-            "skill {:?} has slash_name {:?}",
-            s.name,
-            s.slash_name
-        );
-        assert_eq!(s.slash_name, format!("/{}", s.name));
-    }
+    seeded_catalog(|skills| {
+        for s in skills {
+            assert!(
+                s.slash_name.starts_with('/'),
+                "skill {:?} has slash_name {:?}",
+                s.name,
+                s.slash_name
+            );
+            assert_eq!(s.slash_name, format!("/{}", s.name));
+        }
+    });
 }
 
 #[test]
 fn a_skill_lookup_by_slash_name_succeeds() {
-    // The exact lookup the tool performs. Uses whichever skills exist rather
-    // than hard-coding one, so the test does not depend on local install state.
-    let skills = load_all_skills();
-    if let Some(first) = skills.first() {
+    // The exact lookup the tool performs, over the seeded catalog rather than
+    // whatever the developer happens to have installed.
+    seeded_catalog(|skills| {
+        let first = &skills[0];
         let found = skills.iter().find(|s| s.slash_name == first.slash_name);
         assert!(
             found.is_some(),
             "a skill could not find itself by slash_name"
         );
-    }
+    });
 }
 
 #[test]

@@ -48,9 +48,6 @@ fn core_brain_lists_user_commands_and_skills() {
         brain.contains("slash_command"),
         "index must tell the agent how to run a command"
     );
-    // Built-in skills are always available (embedded) and must be surfaced too,
-    // since their description is what the LLM reads to decide when to invoke.
-    assert!(brain.contains("Skills —"), "skills section missing");
 }
 
 // ── core files are injected ───────────────────────────────────────────────────
