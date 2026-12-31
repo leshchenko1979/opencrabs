@@ -40,15 +40,47 @@ pub(crate) struct SubagentWorktree {
     pub(crate) base_commit: Option<String>,
 }
 
+/// What asking git whether `dir` is a work tree ANSWERED.
+///
+/// Three answers, not two, because "git ran and said no" and "git could not be
+/// asked" are different defects with different remedies, and reporting the
+/// second as the first is a misdiagnosis (#1333): a missing `git` binary used
+/// to read as "not a git repository", which sends the reader looking at their
+/// directory when the fix is to install git.
+#[derive(Debug)]
+pub(crate) enum RepoProbe {
+    /// git ran and said yes.
+    InsideWorkTree,
+    /// git RAN, and said no.
+    NotARepo,
+    /// git could not be run at all, so nothing was asked.
+    Unavailable(String),
+}
+
 /// Is `dir` inside a git repository? A worktree cannot be cut otherwise, and
 /// asking git is cheaper than guessing from a `.git` entry that may be a file.
-fn is_git_repo(dir: &Path) -> bool {
-    Command::new("git")
+///
+/// The answer is a [`RepoProbe`] rather than a bool: a bool collapses "git said
+/// no" into "git could not be asked", which is the misdiagnosis #1333 fixes.
+///
+/// `git` names the program, so a test can drive the "git could not be run" arm
+/// deterministically — by pointing it at a program that does not exist rather
+/// than corrupting `PATH` for a parallel run.
+pub(crate) fn is_git_repo(dir: &Path, git: &str) -> RepoProbe {
+    match Command::new(git)
         .args(["rev-parse", "--is-inside-work-tree"])
         .current_dir(dir)
         .output()
-        .map(|o| o.status.success() && o.stdout.starts_with(b"true"))
-        .unwrap_or(false)
+    {
+        // green and `true`: the one case a worktree can be cut.
+        Ok(o) if o.status.success() && o.stdout.starts_with(b"true") => RepoProbe::InsideWorkTree,
+        // git RAN. It looked and said no — the answer is about the directory,
+        // so the remedy is about the directory.
+        Ok(_) => RepoProbe::NotARepo,
+        // git could not be run. Nothing was asked, so nothing about the
+        // directory is known.
+        Err(e) => RepoProbe::Unavailable(e.to_string()),
+    }
 }
 
 /// Where a child's tree lives: beside the repository, not inside it, so it can
@@ -106,7 +138,96 @@ pub(crate) fn paths(agent_id: &str) -> (String, PathBuf) {
     )
 }
 
-/// The spawn receipt's `Worktree:` line (#965).
+/// Why no private checkout exists — the five causes `create` used to discard
+/// into a log line (#1333).
+///
+/// Each carries what the receipt needs to print its OWN cause and the ONE
+/// remedy that would change the outcome. The shared directory is NOT here:
+/// that is the caller's, and every arm states it.
+#[derive(Debug, Clone)]
+pub(crate) enum NoTree {
+    /// git ran and said this directory is not inside a work tree.
+    NotARepo { dir: PathBuf },
+    /// git could not be run at all, so nothing was asked.
+    GitUnavailable { err: String },
+    /// `<profile>/worktrees` could not be created.
+    RootUnwritable { root: PathBuf, err: String },
+    /// `git worktree add` ran and refused; this is its stderr, verbatim.
+    GitRefused { stderr: String },
+    /// git ran the first probe, then could not be invoked for the cut.
+    GitVanished { err: String },
+}
+
+/// The outcome of asking for a private checkout: the tree, or the reason there
+/// is none.
+///
+/// A bare `Option` was the whole defect (#1333): five distinct causes rendered
+/// as one sentence, so a reader could not tell "you are in the wrong
+/// directory" from "git is missing" from "git refused, here is its stderr".
+#[derive(Debug)]
+pub(crate) enum TreeCut {
+    /// A private checkout was cut for the child.
+    Cut(SubagentWorktree),
+    /// No checkout: the child shares the parent's directory. The cause is named
+    /// so the receipt can say why and what would change it.
+    None(NoTree),
+}
+
+impl TreeCut {
+    /// The handle, if a tree was cut.
+    pub(crate) fn tree(&self) -> Option<&SubagentWorktree> {
+        match self {
+            TreeCut::Cut(w) => Some(w),
+            TreeCut::None(_) => None,
+        }
+    }
+
+    /// Consume the outcome for its handle, if there is one.
+    pub(crate) fn into_tree(self) -> Option<SubagentWorktree> {
+        match self {
+            TreeCut::Cut(w) => Some(w),
+            TreeCut::None(_) => None,
+        }
+    }
+}
+
+impl NoTree {
+    /// The cause, followed by the ONE remedy that would change the outcome.
+    ///
+    /// Kept to a clause per line: this enters the parent's context on every
+    /// spawn, so it has to be readable without parsing prose.
+    fn why(&self) -> String {
+        match self {
+            NoTree::NotARepo { dir } => format!(
+                "{} is not inside a git repository — check where the session is (`pwd`), \
+                 then move to an existing repo: `config_manager` \
+                 `set_working_directory` (absolute) or `/cd <path>`",
+                dir.display()
+            ),
+            NoTree::GitUnavailable { err } => {
+                format!("git could not be run ({err}) — install git, or fix PATH")
+            }
+            NoTree::RootUnwritable { root, err } => format!(
+                "the worktrees root {} could not be created ({err}) — fix permissions \
+                 on that directory",
+                root.display()
+            ),
+            // git's own words, because git's stderr IS the remedy.
+            NoTree::GitRefused { stderr } => {
+                let said = stderr.trim();
+                format!(
+                    "git refused to cut the tree and said: {}",
+                    if said.is_empty() { "(nothing)" } else { said }
+                )
+            }
+            NoTree::GitVanished { err } => {
+                format!("git vanished mid-cut ({err}) — reinstall git, or fix PATH")
+            }
+        }
+    }
+}
+
+/// The spawn receipt's `Worktree:` line (#965, #1333).
 ///
 /// A parent plans a fan-out against a FILESYSTEM, and a child that got a
 /// private checkout is not in the parent's directory — so the receipt has to
@@ -122,31 +243,54 @@ pub(crate) fn paths(agent_id: &str) -> (String, PathBuf) {
 /// Both values are read off the HANDLE, which `create` built from [`paths`] —
 /// the one definition. A second `format!("subagent/{agent_id}")` here would
 /// name a branch git never made the moment either definition changed.
-pub(crate) fn receipt_line(tree: Option<&SubagentWorktree>, parent_dir: &Path) -> String {
-    match tree {
-        Some(w) => format!("Worktree: {} at {}", w.branch, w.path.display()),
-        None => format!(
-            "Worktree: none (no private checkout — not a git repo, or git refused) — the \
-             child shares {} with you, so do not run two children on the same files here",
+///
+/// The absence is now a CAUSE ([`NoTree`]), not a bare `None` (#1333): the line
+/// says why no tree exists and names the one remedy that would change it,
+/// while keeping every guarantee the old line made — it starts `Worktree:
+/// none`, it names the shared directory, and it carries the hazard sentence.
+pub(crate) fn receipt_line(cut: &TreeCut, parent_dir: &Path) -> String {
+    match cut {
+        TreeCut::Cut(w) => format!("Worktree: {} at {}", w.branch, w.path.display()),
+        TreeCut::None(why) => format!(
+            "Worktree: none — {} — the child shares {} with you, so do not run two \
+             children on the same files here",
+            why.why(),
             parent_dir.display()
         ),
     }
 }
 
-/// Cut a private tree for `agent_id`, or `None` to keep using `parent_dir`.
+/// Cut a private tree for `agent_id`, or report the cause there is none.
 ///
-/// `None` is a normal outcome, not a failure: outside a repository, or when
-/// git refuses, the child runs where it always did.
-pub(crate) fn create(parent_dir: &Path, agent_id: &str) -> Option<SubagentWorktree> {
-    if !is_git_repo(parent_dir) {
-        return None;
+/// No tree is a normal outcome, not a failure: outside a repository, or when
+/// git refuses, the child runs where it always did. What changed in #1333 is
+/// that the caller is TOLD WHICH, because the five causes have five different
+/// remedies and a bare `None` rendered them all as one sentence.
+pub(crate) fn create(parent_dir: &Path, agent_id: &str) -> TreeCut {
+    create_with_git(parent_dir, agent_id, "git")
+}
+
+/// [`create`], with the git program named so a test can reproduce the
+/// "git could not be run" arm without corrupting `PATH` for a parallel run.
+pub(crate) fn create_with_git(parent_dir: &Path, agent_id: &str, git: &str) -> TreeCut {
+    match is_git_repo(parent_dir, git) {
+        RepoProbe::InsideWorkTree => {}
+        RepoProbe::NotARepo => {
+            return TreeCut::None(NoTree::NotARepo {
+                dir: parent_dir.to_path_buf(),
+            });
+        }
+        RepoProbe::Unavailable(err) => return TreeCut::None(NoTree::GitUnavailable { err }),
     }
 
     let (branch, path) = paths(agent_id);
 
     if let Err(e) = std::fs::create_dir_all(worktree_root()) {
         tracing::warn!("sub-agent worktree: cannot create root: {e}");
-        return None;
+        return TreeCut::None(NoTree::RootUnwritable {
+            root: worktree_root(),
+            err: e.to_string(),
+        });
     }
 
     // A path left by a previous run makes `git worktree add` refuse outright.
@@ -171,7 +315,7 @@ pub(crate) fn create(parent_dir: &Path, agent_id: &str) -> Option<SubagentWorktr
             .output();
     }
 
-    let out = Command::new("git")
+    let out = Command::new(git)
         .args(["worktree", "add", "--detach"])
         .arg(&path)
         .current_dir(parent_dir)
@@ -180,15 +324,15 @@ pub(crate) fn create(parent_dir: &Path, agent_id: &str) -> Option<SubagentWorktr
     match out {
         Ok(o) if o.status.success() => {}
         Ok(o) => {
+            let stderr = String::from_utf8_lossy(&o.stderr).trim().to_string();
             tracing::warn!(
-                "sub-agent worktree: git refused, child will share the parent tree: {}",
-                String::from_utf8_lossy(&o.stderr).trim()
+                "sub-agent worktree: git refused, child will share the parent tree: {stderr}"
             );
-            return None;
+            return TreeCut::None(NoTree::GitRefused { stderr });
         }
         Err(e) => {
             tracing::warn!("sub-agent worktree: could not run git: {e}");
-            return None;
+            return TreeCut::None(NoTree::GitVanished { err: e.to_string() });
         }
     }
 
@@ -207,7 +351,7 @@ pub(crate) fn create(parent_dir: &Path, agent_id: &str) -> Option<SubagentWorktr
         path.display(),
         branch
     );
-    Some(SubagentWorktree {
+    TreeCut::Cut(SubagentWorktree {
         path,
         branch,
         repo: parent_dir.to_path_buf(),

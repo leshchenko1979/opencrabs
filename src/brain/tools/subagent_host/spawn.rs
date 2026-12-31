@@ -366,7 +366,8 @@ impl Tool for SpawnAgentTool {
             );
         }
         // Cut before the child is built so its working directory can point at
-        // the new tree from the first turn.
+        // the new tree from the first turn. The outcome carries the CAUSE when
+        // there is no tree (#1333), so the receipt can name it and its remedy.
         let worktree = worktree::create(&context.working_dir(), &agent_id);
 
         // Persist the INVARIANT half of a delegated child's brief (#1182).
@@ -384,7 +385,7 @@ impl Tool for SpawnAgentTool {
         if delegate_plan {
             let plan_sid = plan_owner;
             let child_dir = worktree
-                .as_ref()
+                .tree()
                 .map(|w| w.path.clone())
                 .unwrap_or_else(|| context.working_dir());
             let md_path = crate::utils::plan_files::plan_md_path(plan_sid).await;
@@ -510,7 +511,7 @@ impl Tool for SpawnAgentTool {
             // outcome — outside a repository, or if git refuses — and means
             // the child works where it always did.
             let child_dir = worktree
-                .as_ref()
+                .tree()
                 .map(|w| w.path.clone())
                 .unwrap_or_else(|| context.working_dir());
 
@@ -622,7 +623,7 @@ impl Tool for SpawnAgentTool {
         // absent one, which every reader already handles.
         let evidence_cwd = Some(
             worktree
-                .as_ref()
+                .tree()
                 .map(|w| w.path.clone())
                 .unwrap_or_else(|| context.working_dir()),
         );
@@ -634,7 +635,7 @@ impl Tool for SpawnAgentTool {
         // the handle BEFORE it is moved into `ChildLaunch`, and from
         // `worktree::receipt_line`'s single definition rather than a second
         // `format!` that could name a tree git never made.
-        let worktree_line = worktree::receipt_line(worktree.as_ref(), &context.working_dir());
+        let worktree_line = worktree::receipt_line(&worktree, &context.working_dir());
 
         // Everything below this line is the RUNTIME's job (#1111): the durable
         // status record, roster registration before the task starts, the
@@ -655,7 +656,7 @@ impl Tool for SpawnAgentTool {
                 task: prompt.clone(),
                 full_prompt,
                 grant,
-                worktree,
+                worktree: worktree.into_tree(),
                 evidence_cwd,
                 model_override,
                 agent_id: agent_id.clone(),
