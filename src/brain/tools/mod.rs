@@ -156,3 +156,66 @@ pub(crate) fn hidden_skip_notice(hidden_skipped: usize) -> String {
         if hidden_skipped == 1 { "y" } else { "ies" }
     )
 }
+
+/// The names `grep`, `glob` and `ls` prune unconditionally at every depth.
+///
+/// One list, three walkers: before this it was `grep` and `ls` sharing one
+/// array and `glob` carrying a stale four-name copy of it, so the three tools
+/// disagreed about which trees were searchable and no caller could predict
+/// which of them would decline. The union is taken rather than the narrower
+/// list: `glob` pruned `.cache` and the other two did not, and dropping it
+/// would have handed `glob` an unbounded walk into `~/.cache` the moment
+/// `include_hidden` was set.
+pub(crate) const PRUNED_TREES: &[&str] = &[
+    "target",
+    "node_modules",
+    ".git",
+    "dist",
+    "build",
+    "__pycache__",
+    ".mypy_cache",
+    ".tox",
+    ".eggs",
+    "vendor",
+    ".bundle",
+    ".cache",
+];
+
+/// The notice a walk appends when it pruned `skipped` build/vendor trees.
+///
+/// This is the #1326 defect: `PRUNED_TREES` is dropped silently, so a zero
+/// that never entered `node_modules/` or `target/` is byte-identical to a
+/// proven absence. Same voice as [`hidden_skip_notice`] — a count, what was
+/// withheld, and the flag that lifts it.
+pub(crate) fn skipped_dir_notice(skipped: usize, pruned: &[&'static str]) -> String {
+    format!(
+        "\n({} entr{} pruned under {} — pass `include_skipped_dirs: true` to search them)",
+        skipped,
+        if skipped == 1 { "y" } else { "ries" },
+        pruned
+            .iter()
+            .map(|d| format!("{d}/"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
+/// Fold a per-name prune tally into the (count, ordered names) pair
+/// [`skipped_dir_notice`] renders. Order follows [`PRUNED_TREES`], so the
+/// notice is deterministic whatever order the walk met the directories in.
+pub(crate) fn skipdir_tally(
+    per_name: &[usize],
+    names_src: &[&'static str],
+) -> (usize, Vec<&'static str>) {
+    let mut total = 0usize;
+    let mut names = Vec::new();
+    for (i, n) in per_name.iter().enumerate() {
+        if *n > 0 {
+            total += *n;
+            if let Some(name) = names_src.get(i) {
+                names.push(*name);
+            }
+        }
+    }
+    (total, names)
+}

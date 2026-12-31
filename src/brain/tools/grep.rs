@@ -7,7 +7,8 @@
 //! * **dot-directories were skipped with no override** — `.github/workflows`
 //!   returned a silent zero for a string that is plainly there. `include_hidden`
 //!   (default `false`) now descends into dot-directories; `.git`, `target`,
-//!   `node_modules` and friends stay pruned either way ([`SKIP_DIRS`]).
+//!   `node_modules` and friends stay pruned either way ([`super::PRUNED_TREES`]),
+//!   and every such prune is COUNTED and reported (#1326).
 //! * **unreadable/binary files vanished** — they are counted now, and the count
 //!   rides in the summary, because a zero with 500 unreadable files in it is not
 //!   a zero.
@@ -41,20 +42,11 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// Directories that are almost never useful to grep through. Applied at every
-/// depth, with or without `include_hidden`.
-const SKIP_DIRS: &[&str] = &[
-    "target",
-    "node_modules",
-    ".git",
-    "dist",
-    "build",
-    "__pycache__",
-    ".mypy_cache",
-    ".tox",
-    ".eggs",
-    "vendor",
-    ".bundle",
-];
+/// depth, with or without `include_hidden`. The list itself lives in
+/// [`super::PRUNED_TREES`] so the three walkers cannot drift apart; every
+/// prune it causes is COUNTED and reported (#1326) — a zero that never
+/// entered `node_modules/` is not a proven absence.
+use super::PRUNED_TREES;
 
 /// Hard bound on directory entries visited. Mirrors `glob.rs`: a pathological
 /// tree must not be able to hang the turn, and a truncated scan says so instead
@@ -112,6 +104,10 @@ struct GrepInput {
     /// Descend into hidden (dot) files and directories
     #[serde(default)]
     include_hidden: bool,
+
+    /// Descend into the build/vendor trees pruned by default (#1326)
+    #[serde(default)]
+    include_skipped_dirs: bool,
 }
 
 fn default_true() -> bool {
@@ -125,6 +121,7 @@ struct Opts {
     line_numbers: bool,
     context: Option<usize>,
     include_hidden: bool,
+    include_skipped_dirs: bool,
 }
 
 /// One matching line, pre-rendered, plus the sort key that makes `limit`
@@ -149,6 +146,11 @@ struct Report {
     /// `include_hidden` was false. Reported because a zero that skipped
     /// `.github/workflows` is not a zero (#1131 A1).
     hidden_skipped: usize,
+    /// Build/vendor trees the walk declined to enter (#1326). Counted, and the
+    /// pruned names kept, because a zero that never looked inside
+    /// `node_modules/` or `target/` is not a proven absence.
+    skipdirs_skipped: usize,
+    skipdirs_pruned: Vec<&'static str>,
     files_too_large: usize,
     entries: usize,
     stopped_entries: bool,
@@ -174,7 +176,8 @@ impl Tool for GrepTool {
         "Search for patterns in file contents. Supports literal string or regex search, one line per \
          hit (`path:line:text`), and optional context lines. Hidden (dot) files and directories are \
          skipped unless `include_hidden` is true; `.git`, `target`, `node_modules` and similar \
-         build/vendor trees are always skipped. Results are sorted by path then line. `a|b` is \
+         build/vendor trees are skipped unless `include_skipped_dirs` is true, and the result counts \
+         and names what it pruned. Results are sorted by path then line. `a|b` is \
          matched as alternation even with `regex` off."
     }
 
@@ -221,7 +224,12 @@ impl Tool for GrepTool {
                 },
                 "include_hidden": {
                     "type": "boolean",
-                    "description": "Descend into hidden (dot) directories and search hidden (dot) files. Off by default, so '.github/workflows' is invisible without it. '.git', 'target', 'node_modules' stay skipped regardless.",
+                    "description": "Descend into hidden (dot) directories and search hidden (dot) files. Off by default, so '.github/workflows' is invisible without it. '.git', 'target', 'node_modules' stay skipped unless include_skipped_dirs is true.",
+                    "default": false
+                },
+                "include_skipped_dirs": {
+                    "type": "boolean",
+                    "description": "Search inside the build/vendor trees pruned by default (target/, node_modules/, .git/, dist/, build/, vendor/ and friends). Off by default; the result counts and names what was pruned whenever this is false.",
                     "default": false
                 }
             },
@@ -301,6 +309,7 @@ impl Tool for GrepTool {
             line_numbers: input.line_numbers,
             context: input.context,
             include_hidden: input.include_hidden,
+            include_skipped_dirs: input.include_skipped_dirs,
         };
 
         // The walk is blocking — run it off the async executor, exactly as
@@ -384,6 +393,7 @@ fn scan_tree(
 
     let base = root.clone();
     let include_hidden = opts.include_hidden;
+    let include_skipped_dirs = opts.include_skipped_dirs;
 
     // `filter_entry` is a pure predicate, so what it prunes is tallied through
     // a shared counter and folded into the report after the walk. It must be
@@ -392,6 +402,15 @@ fn scan_tree(
     // Cloned into the filter closure, which must own what it captures; the
     // outer handle stays valid for the tally afterwards.
     let hidden_skipped_in_filter = std::sync::Arc::clone(&hidden_skipped);
+
+    // One counter per pruned-tree name, so the notice can say WHICH trees the
+    // walk declined rather than only how many (#1326).
+    let skipdir_counts: std::sync::Arc<Vec<std::sync::atomic::AtomicUsize>> = std::sync::Arc::new(
+        (0..PRUNED_TREES.len())
+            .map(|_| std::sync::atomic::AtomicUsize::new(0))
+            .collect(),
+    );
+    let skipdir_counts_in_filter = std::sync::Arc::clone(&skipdir_counts);
 
     let mut builder = ignore::WalkBuilder::new(&root);
     builder
@@ -422,7 +441,9 @@ fn scan_tree(
             let Some(name) = e.file_name().to_str() else {
                 return true;
             };
-            if SKIP_DIRS.contains(&name) {
+            if !include_skipped_dirs && let Some(idx) = PRUNED_TREES.iter().position(|d| *d == name)
+            {
+                skipdir_counts_in_filter[idx].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 return false;
             }
             // Prune dot-DIRECTORIES here (the subtree is the expensive part)
@@ -495,6 +516,18 @@ fn scan_tree(
     }
 
     report.hidden_skipped += hidden_skipped.load(std::sync::atomic::Ordering::Relaxed);
+
+    // Fold the pruned-tree tally in exactly as the hidden tally is folded in:
+    // a zero that never entered `node_modules/` or `target/` is not a proven
+    // absence (#1326).
+    let per_name: Vec<usize> = skipdir_counts
+        .iter()
+        .map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+        .collect();
+    let (skipped, names) = super::skipdir_tally(&per_name, PRUNED_TREES);
+    report.skipdirs_skipped += skipped;
+    report.skipdirs_pruned = names;
+
     report
 }
 
@@ -606,11 +639,24 @@ fn render(input: &GrepInput, report: &mut Report) -> String {
     // lower bound and says so — a fabricated exact count is worse than an
     // honest floor.
     if total == 0 {
-        out.push_str(&format!(
-            "\n\n(0 matches in {} file{})",
-            report.files_scanned,
-            plural(report.files_scanned)
-        ));
+        // A zero is exact only when the walk both completed AND looked
+        // everywhere PRUNED_TREES allows. Neither holds when a bound stopped
+        // the scan or a build/vendor tree was pruned (#1326), so the line
+        // states a floor here exactly as its sibling branch below does.
+        if exact {
+            out.push_str(&format!(
+                "\n\n(0 matches in {} file{})",
+                report.files_scanned,
+                plural(report.files_scanned)
+            ));
+        } else {
+            out.push_str(&format!(
+                "\n\n(0 matches in {} file{} scanned so far — the walk was stopped \
+                 before it finished, so this is NOT a proven absence)",
+                report.files_scanned,
+                plural(report.files_scanned)
+            ));
+        }
     } else if shown < total || !exact {
         out.push_str(&format!(
             "\n\n({} shown of {}{} matches, sorted by path then line)",
@@ -625,6 +671,21 @@ fn render(input: &GrepInput, report: &mut Report) -> String {
             if total == 1 { "" } else { "es" },
             report.files_scanned,
             plural(report.files_scanned)
+        ));
+    }
+
+    // Build/vendor trees the walk never entered (#1326). `target/` and
+    // `vendor/` are exactly where a dependency's source lives, so a zero
+    // produced by declining to look is not the same claim as a zero produced
+    // by looking — the count and the pruned names are what tell them apart.
+    //
+    // Stated on the zero branch only: a match found elsewhere already proves
+    // the walk reached the tree, and a notice on every successful search would
+    // be noise the caller learns to ignore.
+    if total == 0 && report.skipdirs_skipped > 0 {
+        out.push_str(&super::skipped_dir_notice(
+            report.skipdirs_skipped,
+            &report.skipdirs_pruned,
         ));
     }
 
