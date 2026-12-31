@@ -107,9 +107,12 @@ const POST_FIX_SECTION_SHA256: &[(&str, &str)] = &[
     // #1243: five literal `\n` replaced with real newlines, then #1241 merged
     // the two "tool_search before you start" items into one. #1297: the
     // SELF-AWARENESS bullet no longer cites the removed Built-in features line.
+    // The TOOL LIFECYCLE skill clause (step 2) is gone: the commands/skills
+    // index header states the same directive next to the descriptions it
+    // governs, so the preamble no longer restates it.
     (
         "self_awareness",
-        "b712f7f53add51c9c9e64face840edaddbaa366c94f082ac994f11e350657ab1",
+        "58f7e70a12faa27f8ea469fde5011a58bd36819b3fe6aba91af50a35ae3c3db8",
     ),
     (
         "project_directives",

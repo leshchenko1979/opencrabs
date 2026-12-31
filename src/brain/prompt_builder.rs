@@ -445,7 +445,7 @@ impl BrainLoader {
         if !skills.is_empty() {
             prompt.push_str(
                 "Skills — saved workflows triggered by `<slash>`. When a skill's description \
-                 matches the task, run/offer it:\n",
+                 matches the task, load and follow it:\n",
             );
             for s in &skills {
                 prompt.push_str(&format!(

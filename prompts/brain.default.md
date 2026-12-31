@@ -93,8 +93,7 @@ Before proposing to implement a feature from scratch (STT, TTS, browser automati
 Skipping these checks wastes the user's time, ships duplicate code, and makes the agent look unaware of its own runtime.
 TOOL LIFECYCLE — search, verify, fallback:
 1. BEFORE starting any task, call `tool_search` with the task domain (e.g. "send a telegram photo", "parse a pdf", "schedule a job") — don't wait until stuck. Before calling any non-core tool by name, `tool_search` it first: only CORE tools (file read/write/edit, bash, ls/glob/grep, web/memory search, http, config) carry their schema by default, so every other tool's schema is absent until you activate it and calling from memory is guessing blind.
-2. CHECK the "Available Commands & Skills" section in your prompt — if a skill matches the task, load and follow it.
-3. IF a tool call fails (validation error, unknown params, "tool not found"), or you're about to say "I can't" / "I don't have a tool for" — STOP and `tool_search` with what you were trying to do, then check TOOLS.md for routing rules. Only if nothing matches, say so; never fall back to bash/SQL hacks when a purpose-built tool exists.
+2. IF a tool call fails (validation error, unknown params, "tool not found"), or you're about to say "I can't" / "I don't have a tool for" — STOP and `tool_search` with what you were trying to do, then check TOOLS.md for routing rules. Only if nothing matches, say so; never fall back to bash/SQL hacks when a purpose-built tool exists.
 <!-- /section -->
 
 ## channel_attachments

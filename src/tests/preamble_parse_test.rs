@@ -237,8 +237,8 @@ const PRE_MOVE_SECTION_SHA256: &[(&str, usize, &str)] = &[
 const DECLARED_EDITS: &[(&str, &str, &str)] = &[
     (
         "self_awareness",
-        "b712f7f53add51c9c9e64face840edaddbaa366c94f082ac994f11e350657ab1",
-        "#1297 (SELF-AWARENESS no longer cites the removed Built-in features line)",
+        "58f7e70a12faa27f8ea469fde5011a58bd36819b3fe6aba91af50a35ae3c3db8",
+        "#1297 (SELF-AWARENESS no longer cites the removed Built-in features line); the TOOL LIFECYCLE skill clause is gone — the commands/skills index header tells the model to follow a matching skill, directly above the descriptions it governs, and only when a skill exists",
     ),
     (
         "structured_output_is_a_file",
