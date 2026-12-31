@@ -366,3 +366,228 @@ fn a_heredoc_body_quoted_by_a_writer_keeps_the_file_written() {
         None
     );
 }
+
+// ── #1343: a script FILE is classified by what it will EXECUTE ─────────
+//
+// `check_blocked_command` classified the literal string, so the SAME unbounded
+// root scan was refused typed inline and allowed when it arrived as a file:
+//
+//     printf 'find / -name "*.journal" -type f\n' > /tmp/p/payload.sh   (allow)
+//     bash /tmp/p/payload.sh                                            (allowed — the scan RAN)
+//
+// The harm `ROOT_SCAN_REFUSAL` names — a `find /` stampedes the disk for
+// minutes and starves every other lane's ledger write — is a property of the
+// SCAN, not of the syntax it was typed in. So a shell handed a positional
+// script file has that file's text classified through the same rule.
+//
+// Every arm below is fail-open on anything the guard cannot resolve (a
+// variable path, a missing file, an oversized file): the ops fleet re-invokes
+// itself with `bash "$SELF"` 3,809 times and that must keep working.
+
+/// Write `body` to a fresh file under the system temp dir and hand back its
+/// path. `tag` keeps concurrent tests from colliding.
+fn script_file(tag: &str, body: &str) -> std::path::PathBuf {
+    let path = std::env::temp_dir().join(format!("oc-1343-{tag}-{}.sh", std::process::id()));
+    std::fs::write(&path, body).expect("the fixture script is writable");
+    path
+}
+
+#[test]
+fn a_root_scan_in_a_script_file_handed_to_a_shell_is_refused() {
+    // THE ISSUE'S OWN SHAPE. The write is allowed (it already was); the
+    // EXECUTION of what was written is what must now be refused.
+    let path = script_file(
+        "payload",
+        "#!/bin/bash\nfind / -name \"*.journal\" -type f\n",
+    );
+    let p = path.display();
+
+    // The WRITE alone stays allowed — same act the guard has always permitted.
+    assert_eq!(
+        refused_as_root_scan(&format!(
+            "printf 'find / -name \"*.journal\" -type f\\n' > {p}"
+        )),
+        None,
+        "writing the payload is not running it"
+    );
+
+    // Every shell, and the login-shell flag form, executes the same file.
+    for cmd in [
+        format!("bash {p}"),
+        format!("sh {p}"),
+        format!("bash -lc {p}"),
+        format!("bash -l {p}"),
+        // `-o`/`+o` take an option NAME, which is not the script.
+        format!("bash -o pipefail {p}"),
+        format!("zsh {p}"),
+        format!("sudo bash {p}"),
+    ] {
+        assert!(
+            refused_as_root_scan(&cmd).is_some(),
+            "a root scan in a script file is a root scan: {cmd}"
+        );
+    }
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn a_benign_script_file_is_still_run() {
+    // POSITIVE CONTROL: the guard must not refuse a shell simply because it was
+    // handed a file. A benign script runs exactly as before.
+    let path = script_file("benign", "#!/bin/bash\nset -euo pipefail\necho ok\n");
+    let p = path.display();
+
+    assert_eq!(
+        refused_as_root_scan(&format!("bash {p}")),
+        None,
+        "a benign script file must stay allowed: bash {p}"
+    );
+    assert_eq!(refused_as_root_scan(&format!("sh {p}")), None);
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn a_root_scan_inside_a_quoted_heredoc_in_a_script_file_is_data() {
+    // THE NO-LAUNDERING ARM IN THE OTHER DIRECTION. A script file is TEXT, so
+    // a heredoc body that merely QUOTES `find /` is writing a document, not
+    // running a scan — the #1334 machinery, reused (`heredoc_body_is_data`),
+    // not re-implemented. A blind "read the file and scan every line" would
+    // refuse a script that documents the guard.
+    let path = script_file(
+        "doc",
+        concat!(
+            "#!/bin/bash\n",
+            "cat > /tmp/report.md <<'EOF'\n",
+            "note: `find / -name \"*.journal\" -type f` is refused by the guard\n",
+            "grep -rIll \"usage\" /\n",
+            "EOF\n",
+            "echo written\n",
+        ),
+    );
+    let p = path.display();
+
+    assert_eq!(
+        refused_as_root_scan(&format!("bash {p}")),
+        None,
+        "a root scan quoted in a heredoc body inside a script is text: {p}"
+    );
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn a_root_scan_in_a_script_run_by_another_script_is_refused() {
+    // Depth recursion: `bash outer.sh` where outer.sh runs `bash inner.sh`.
+    // The recursion is the existing depth-bounded one, so the chain is followed
+    // rather than one hop read and the rest ignored.
+    let inner = script_file("inner", "#!/bin/bash\nfind / -name x\n");
+    let outer = script_file("outer", &format!("#!/bin/bash\nbash {}\n", inner.display()));
+
+    assert!(
+        refused_as_root_scan(&format!("bash {}", outer.display())).is_some(),
+        "a script that runs a script that scans / is a root scan"
+    );
+
+    let _ = std::fs::remove_file(&inner);
+    let _ = std::fs::remove_file(&outer);
+}
+
+#[test]
+fn an_unresolvable_script_path_fails_open() {
+    // THE FLEET DEPENDS ON THIS. `bash "$SELF"` appears 3,809 times across the
+    // ops fleet: a variable path is unresolvable at classify time, so it must
+    // fail open (allow) and NOT be guessed at. Same for a glob, a missing file,
+    // and a file too large to read cheaply.
+    for cmd in [
+        "bash \"$SELF\"".to_string(),
+        "bash $SELF".to_string(),
+        "bash ${SCRIPT}".to_string(),
+        "bash *.sh".to_string(),
+        "bash /nonexistent/oc-1343-no-such-file.sh".to_string(),
+        // A directory: exists, but is not a script.
+        "bash /tmp".to_string(),
+    ] {
+        assert_eq!(
+            refused_as_root_scan(&cmd),
+            None,
+            "an unresolvable script path must fail open: {cmd}"
+        );
+    }
+
+    // An oversized file is never slurped: over the 256 KiB read cap it fails
+    // open like any other unresolvable path.
+    let big = std::env::temp_dir().join(format!("oc-1343-big-{}.sh", std::process::id()));
+    let mut body = String::from("#!/bin/bash\n# padding\n");
+    body.push_str(&"# pad pad pad pad pad pad pad pad pad pad\n".repeat(8000));
+    body.push_str("find / -name x\n");
+    assert!(body.len() > 256 * 1024, "fixture must exceed the read cap");
+    std::fs::write(&big, &body).expect("the oversized fixture is writable");
+    assert_eq!(
+        refused_as_root_scan(&format!("bash {}", big.display())),
+        None,
+        "a file over the read cap is not read: fail open"
+    );
+    let _ = std::fs::remove_file(&big);
+}
+
+#[test]
+fn a_root_scan_quoted_as_a_command_substitution_operand_is_not_a_root_scan() {
+    // THE FALSE POSITIVE that the file-read would newly have ACTIVATED, and
+    // that this change fixes in the same breath.
+    //
+    // `grep -qE '…' <<< "$(jq -r '.a // empty' f)"` was refused on the live
+    // guard: `jq`'s `//` alternative operator is a bare `//` token to a
+    // whitespace split, and `grep -r` in the same chain read it as a path
+    // operand — the whole filesystem. It is not: it arrived inside a command
+    // SUBSTITUTION, in another command's flag position (`jq -r`). Measured at
+    // oc-gate:1337, the one such line in 120 ops-fleet scripts.
+    //
+    // The fix blanks command substitutions before the root-scan predicate, and
+    // RECURSES into their bodies so nothing is laundered by the blanking.
+    let line = concat!(
+        "grep -qE '^[0-9a-f]{40}$' ",
+        "<<< \"$(jq -r '.tested_sha // empty' \"$_rcp\" 2>/dev/null)\""
+    );
+    assert_eq!(
+        refused_as_root_scan(line),
+        None,
+        "a `//` inside a substitution is jq's operator, not grep's root operand"
+    );
+
+    // BOTH factors are required, and the no-fix controls still allow:
+    //   no `//`  -> allowed (nothing to misfire on)
+    //   no `-r`  -> allowed (grep without recursion has no root operand)
+    assert_eq!(
+        refused_as_root_scan("grep -qE 'x' <<< \"$(jq -r '.a' /dev/null)\""),
+        None
+    );
+    assert_eq!(
+        refused_as_root_scan("grep -qE 'x' <<< \"$(jq '.a // empty' /dev/null)\""),
+        None
+    );
+}
+
+#[test]
+fn blanking_command_substitutions_launders_no_root_scan() {
+    // THE GUARDRAIL ON THE FIX ITSELF: blanking substitutions must not become a
+    // way to smuggle a scan past the guard. The bodies are classified as
+    // commands of their own, so the shape stays refused from the inside.
+    for cmd in [
+        "find $(find / -name x)",
+        "find $(/usr/bin/find / -name x)",
+        "du `find / -name x`",
+        "echo \"$(find / -name x)\"",
+        // …and the baselines this whole arm exists for, unchanged:
+        "find / -name x",
+        "grep -r x /",
+        "du /*",
+        "grep -e pat -r /",
+    ] {
+        assert!(
+            refused_as_root_scan(cmd).is_some(),
+            "blanking substitutions must not allow a root scan: {cmd}"
+        );
+    }
+}

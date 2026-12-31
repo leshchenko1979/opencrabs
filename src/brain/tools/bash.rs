@@ -1684,6 +1684,10 @@ fn try_base64_decode(tok: &str) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
+/// Shell interpreters. Kept once so the `-c` payload extractor and the
+/// script-file extractor below (#1343) cannot drift apart.
+const SHELL_INTERPRETERS: [&str; 6] = ["bash", "sh", "zsh", "dash", "ash", "ksh"];
+
 /// Pull out any command strings that `command` would hand to a shell
 /// interpreter, so the blocklist can re-check them. Covers the common ways a
 /// catastrophic command gets smuggled past a literal scan:
@@ -1695,7 +1699,6 @@ fn try_base64_decode(tok: &str) -> Option<String> {
 ///
 /// Returns the decoded inner command(s); the caller recurses on each.
 fn extract_interpreter_payloads(command: &str) -> Vec<String> {
-    const SHELLS: [&str; 6] = ["bash", "sh", "zsh", "dash", "ash", "ksh"];
     let basename = |t: &str| -> String {
         t.trim_start_matches("./")
             .rsplit('/')
@@ -1708,7 +1711,7 @@ fn extract_interpreter_payloads(command: &str) -> Vec<String> {
 
     // `<shell> … -c <code>` — the `-c` value (and everything after it) is code.
     for i in 0..tokens.len() {
-        if !SHELLS.contains(&basename(tokens[i]).as_str()) {
+        if !SHELL_INTERPRETERS.contains(&basename(tokens[i]).as_str()) {
             continue;
         }
         for j in (i + 1)..tokens.len() {
@@ -1741,7 +1744,7 @@ fn extract_interpreter_payloads(command: &str) -> Vec<String> {
         let feeds_shell = stages.iter().any(|s| {
             s.split_whitespace()
                 .next()
-                .is_some_and(|w| SHELLS.contains(&basename(w).as_str()))
+                .is_some_and(|w| SHELL_INTERPRETERS.contains(&basename(w).as_str()))
         });
         if feeds_shell {
             let has_b64 = stages.iter().any(|s| {
@@ -1766,6 +1769,388 @@ fn extract_interpreter_payloads(command: &str) -> Vec<String> {
     }
 
     out
+}
+
+/// The largest script file this guard will read and classify (#1343).
+///
+/// A file that is larger than this — or unreadable, or not a regular file — is
+/// left alone: the guard FAILS OPEN on anything it cannot resolve cheaply. It
+/// is a policy limit, not a security boundary (see
+/// [`extract_script_file_payloads`]).
+const SCRIPT_FILE_READ_CAP: u64 = 256 * 1024;
+
+/// Pull out the SCRIPT FILE PATHS that `command` would hand a shell interpreter
+/// to execute (#1343).
+///
+/// `extract_interpreter_payloads` recovers code from `bash -c '<code>'`, but a
+/// `bash script.sh` hands the interpreter a FILE, whose text the literal scan
+/// never sees. That is the same hole by another spelling: the harm
+/// `ROOT_SCAN_REFUSAL` names is a property of the scan, not of the syntax it
+/// arrived in, so an unbounded `find /` parked in a file must count the same as
+/// the identical command typed inline.
+///
+/// ONLY literal, resolvable paths are returned. Every one of these fails open
+/// (allow, unchanged behaviour):
+///
+/// - a variable, glob, or substitution path — `bash "$SELF"`, `bash *.sh`,
+///   `bash $(which x)` — is unresolvable at classify time. This matters: the
+///   ops fleet re-invokes itself with `bash "$SELF"` 3,809 times, and `$SELF`
+///   is what makes the resolver a no-op there.
+/// - a file that does not exist, is not a regular file, or is bigger than
+///   [`SCRIPT_FILE_READ_CAP`] (never slurp an unbounded file).
+///
+/// # POLICY, NOT A SANDBOX
+///
+/// This is a policy guard against a foot-gun, not a security boundary. A file
+/// can change between this check and the exec that follows it (TOCTOU), and
+/// `bash "$VAR"` defeats the whole thing. Do not treat passing this as evidence
+/// that a command is safe to run — it only means it does not LOOK like the
+/// specific unbounded scan the guard exists to stop.
+fn extract_script_file_payloads(command: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+
+    // Per `;`/`|`/`&`-separated STAGE, because `bash "$SELF" && ls` must not
+    // lose its `ls` and `ls && bash script.sh` must not lose its `bash`.
+    // Quote-aware, so a `bash` inside a quoted argument is not a command.
+    for stage in split_command_segments(command) {
+        let tokens: Vec<&str> = stage.split_whitespace().collect();
+        let mut idx = 0;
+        // Step past wrappers and `VAR=value` prefixes in front of the command.
+        while idx < tokens.len()
+            && (is_wrapper(tokens[idx])
+                || (tokens[idx].contains('=') && !tokens[idx].starts_with('-')))
+        {
+            idx += 1;
+        }
+        let Some(word) = tokens.get(idx) else {
+            continue;
+        };
+        if !SHELL_INTERPRETERS.contains(&basename(word).to_lowercase().as_str()) {
+            continue;
+        }
+        // Walk the shell's own flags to the first POSITIONAL token. That
+        // token is what the shell will run.
+        //
+        // A `-c` (or `-lc`) cluster is also a positional-next form: the token
+        // after it is a command STRING. `bash -c 'find / -name x'` is already
+        // covered by `extract_interpreter_payloads`, but `bash -lc script.sh`
+        // names a FILE, and it is the same file whether it arrived after `-c`
+        // or not. So the token is taken as a candidate in both cases and the
+        // existence check below decides — a non-file command string simply
+        // fails to resolve and fails open.
+        //
+        // A lone `-` positional (`bash -s`) means the script is arriving on
+        // stdin, which is not a file at all: no path to read, no candidate.
+        let mut script: Option<&str> = None;
+        let mut skip_next = false;
+        for tk in &tokens[(idx + 1)..] {
+            if skip_next {
+                // The word after `-o` is an option NAME (`bash -o pipefail
+                // script.sh`), not the script path.
+                skip_next = false;
+                continue;
+            }
+            if *tk == "-o" {
+                skip_next = true;
+                continue;
+            }
+            if tk.starts_with('-') && *tk != "-" {
+                continue;
+            }
+            script = Some(tk);
+            break;
+        }
+        let Some(script) = script else {
+            continue;
+        };
+        let path = unquote(script);
+        // A variable (`$SELF`, `${X}`), glob (`*.sh`), substitution or
+        // non-ASCII path is unresolvable here => fail open. Deliberately NO
+        // variable expansion: that would need a shell, and this is a policy
+        // guard, not an evaluator.
+        if path.is_empty()
+            || path.contains(['$', '`', '*', '?', '[', ']', '~'])
+            || path.contains("$(")
+        {
+            continue;
+        }
+        out.push(path.to_string());
+    }
+
+    out
+}
+
+/// Read a script file for classification, or `None` when it cannot be read
+/// safely (#1343). Never follows a symlink and never slurps an unbounded file.
+fn read_script_file(path: &str) -> Option<String> {
+    use std::io::Read as _;
+
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return None;
+    }
+    if meta.len() > SCRIPT_FILE_READ_CAP {
+        return None;
+    }
+    // One byte over the cap only: the metadata check above already refused the
+    // big ones, this bounds the read even if the file grew in between.
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(SCRIPT_FILE_READ_CAP + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() as u64 > SCRIPT_FILE_READ_CAP {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// Split a shell SEGMENT into (text outside substitutions, substitution bodies)
+/// (#1343).
+///
+/// The bodies cover `$(…)` and backticks at any nesting depth. Callers classify
+/// the outer text and then RECURSE into each body, so nothing that used to be
+/// seen stops being seen: `find $(find / -name x)` is refused through its
+/// inner command, not through a blanked outer one.
+///
+/// Why blank them at all: `grep -qE '…' <<< "$(jq -r '.a // empty' f)"` was
+/// refused by the live guard before #1343. `jq`'s `//` alternative operator
+/// is a bare `//` token to a whitespace split, and `grep -r` in the same chain
+/// read it as a path operand — the whole filesystem. The `//` arrived inside a
+/// substitution, in another command's FLAG position (`jq -r`), never in a path
+/// position of `grep`. That was the one false positive across 120 ops-fleet
+/// scripts (oc-gate:1337).
+///
+/// Only text the shell EXPANDS is set aside; quoted spans are left verbatim, so
+/// `grep -r pat "/"` keeps refusing.
+fn split_command_substitutions(segment: &str) -> (String, Vec<String>) {
+    let chars: Vec<char> = segment.chars().collect();
+    // `levels[0]` is the outer text; every open substitution pushes one more,
+    // so a nested `$(…)` keeps its own buffer and its text is never lost.
+    let mut levels: Vec<String> = vec![String::new()];
+    // Which delimiter closes each open substitution (`)` or a backtick), and
+    // the quote state that was in force where it opened.
+    let mut markers: Vec<(char, Option<char>)> = Vec::new();
+    let mut bodies: Vec<String> = Vec::new();
+    let mut quote: Option<char> = None;
+    let mut escape = false;
+    let mut i = 0;
+
+    // Append to the innermost buffer that is currently receiving text.
+    let push = |levels: &mut Vec<String>, c: char| {
+        if let Some(top) = levels.last_mut() {
+            top.push(c);
+        }
+    };
+
+    while i < chars.len() {
+        let ch = chars[i];
+
+        if escape {
+            escape = false;
+            push(&mut levels, ch);
+            i += 1;
+            continue;
+        }
+        // Single quotes suppress every expansion, so nothing is special inside.
+        if quote == Some('\'') {
+            if ch == '\'' {
+                quote = None;
+            }
+            push(&mut levels, ch);
+            i += 1;
+            continue;
+        }
+        if ch == '\\' {
+            push(&mut levels, ch);
+            escape = true;
+            i += 1;
+            continue;
+        }
+        if quote.is_none() && (ch == '\'' || ch == '"') {
+            quote = Some(ch);
+            push(&mut levels, ch);
+            i += 1;
+            continue;
+        }
+        if quote == Some('"') && ch == '"' {
+            quote = None;
+            push(&mut levels, ch);
+            i += 1;
+            continue;
+        }
+        // A substitution opens both outside and inside double quotes, and the
+        // parse restarts inside it: `$(jq -r '… // …' f)` has a nested quote
+        // of its own. (`$((` arithmetic lands here too; it yields a number,
+        // never a path, so classifying it as a body costs nothing.)
+        if ch == '$' && chars.get(i + 1) == Some(&'(') {
+            push(&mut levels, ' ');
+            markers.push((')', quote));
+            quote = None;
+            levels.push(String::new());
+            i += 2;
+            continue;
+        }
+        if ch == '`' {
+            // Only when no backtick is already open, and not inside single
+            // quotes (handled above).
+            if markers.last().map(|(c, _)| *c) == Some('`') && quote.is_none() {
+                if let Some((_, outer_quote)) = markers.pop() {
+                    let body = levels.pop().unwrap_or_default();
+                    quote = outer_quote;
+                    close_substitution(&mut levels, &mut bodies, body, '`');
+                }
+            } else {
+                push(&mut levels, ' ');
+                markers.push(('`', quote));
+                quote = None;
+                levels.push(String::new());
+            }
+            i += 1;
+            continue;
+        }
+        if ch == ')'
+            && quote.is_none()
+            && let Some((marker, outer_quote)) = markers.last().copied()
+            && marker == ')'
+        {
+            markers.pop();
+            let body = levels.pop().unwrap_or_default();
+            quote = outer_quote;
+            close_substitution(&mut levels, &mut bodies, body, ')');
+            i += 1;
+            continue;
+        }
+        push(&mut levels, ch);
+        i += 1;
+    }
+
+    // An unterminated substitution still yields its text as a body: the reader
+    // classifies it rather than dropping it.
+    while levels.len() > 1 {
+        if let Some(body) = levels.pop() {
+            bodies.push(body);
+        }
+        markers.pop();
+    }
+    (levels.pop().unwrap_or_default(), bodies)
+}
+
+/// Hand a finished substitution back to its parent (#1343).
+///
+/// At the outermost level the body is collected and a single blank stands in
+/// its place, so the outer token count is unchanged. Inside a nested level the
+/// substitution is re-inserted WHOLE, so the parent body still contains it and
+/// the recursive classification of that body can find it.
+fn close_substitution(
+    levels: &mut Vec<String>,
+    bodies: &mut Vec<String>,
+    body: String,
+    marker: char,
+) {
+    if levels.len() > 1 {
+        if let Some(parent) = levels.last_mut() {
+            match marker {
+                '`' => {
+                    parent.push('`');
+                    parent.push_str(&body);
+                    parent.push('`');
+                }
+                _ => {
+                    parent.push_str("$(");
+                    parent.push_str(&body);
+                    parent.push(')');
+                }
+            }
+        }
+    } else if let Some(top) = levels.last_mut() {
+        top.push(' ');
+        bodies.push(body);
+    }
+}
+
+/// Run the ROOT-SCAN arm over a single command segment, including the commands
+/// inside its substitutions (#1343).
+///
+/// A substitution body is a command in its own right, so it is classified as
+/// one; that is what keeps `find $(find / -name x)` refused after the outer text
+/// has been blanked. Depth is capped, and a body at the cap fails OPEN (the
+/// guard never invents a refusal from an unresolvable nesting).
+fn root_scan_in_segment(segment: &str, depth: usize) -> Option<&'static str> {
+    let (outer, bodies) = split_command_substitutions(segment);
+    if let Some(reason) = unbounded_root_scan(&outer.to_lowercase()) {
+        return Some(reason);
+    }
+    if depth >= 4 {
+        return None;
+    }
+    for body in bodies {
+        // The text inside a substitution can hold several commands.
+        for inner in split_command_segments(&body) {
+            if let Some(reason) = root_scan_in_segment(&inner, depth + 1) {
+                return Some(reason);
+            }
+        }
+    }
+    None
+}
+
+/// Run the ROOT-SCAN arm over a piece of shell TEXT (#1343).
+///
+/// Shared by a typed command and by a script file's contents — the whole point
+/// of the issue is that the two must classify the same, so they go through the
+/// same function.
+///
+/// A script file is TEXT, so it needs the #1334 treatment: a heredoc body that
+/// merely QUOTES `find /` is writing a document, not running a scan, and
+/// `heredoc_body_is_data` is the fail-closed test for that (reused, never
+/// re-implemented). A body that something will actually run stays classified,
+/// so `bash <<'EOF' … find / … EOF` is refused whether typed or filed.
+///
+/// Runs the ROOT-SCAN arm ONLY, deliberately. #1343 is that arm: it is the one
+/// whose harm the issue names (a `find /` stampedes the disk for minutes), and
+/// the one whose blindness to file contents was the filed defect. The other
+/// arms' co-occurrence rules (`curl` + `.ssh/`, `iptables -f` + `drop`) read
+/// prose and comments as if they were a pipeline — measured: feeding a script's
+/// whole text through the full classifier refuses 5 of 89 fleet scripts, 4 of
+/// them on comment text alone. Widening THAT is a separate issue with a
+/// different false-refusal profile, and is deliberately not folded in here.
+fn root_scan_in_text(text: &str) -> Option<&'static str> {
+    let scanned = crate::utils::shell_scan::strip_heredocs_where(text, heredoc_body_is_data);
+    for segment in split_command_segments(&scanned) {
+        if let Some(reason) = root_scan_in_segment(&segment, 0) {
+            return Some(reason);
+        }
+    }
+    None
+}
+
+/// Root-scan classification of the script FILE at `path`, following any script
+/// it runs in turn (#1343).
+///
+/// Fail-open throughout: an unreadable path, a directory, a symlink, a file over
+/// [`SCRIPT_FILE_READ_CAP`], or a nesting past the depth cap all return `None`.
+/// The guard refuses what it can positively read and classify, never what it
+/// could not resolve.
+fn root_scan_in_script_file(path: &str, depth: usize) -> Option<&'static str> {
+    if depth > 4 {
+        // Same bound as `check_blocked_inner`; past it, stop resolving instead
+        // of inventing a refusal (`excessively nested` is that function's word,
+        // not this arm's).
+        return None;
+    }
+    let text = read_script_file(path)?;
+    if let Some(reason) = root_scan_in_text(&text) {
+        return Some(reason);
+    }
+    // `bash a.sh` where a.sh runs `bash b.sh`: the chain is followed by the
+    // same depth bound a hostile `bash -c 'bash -c …'` gets.
+    for nested in extract_script_file_payloads(&text) {
+        if let Some(reason) = root_scan_in_script_file(&nested, depth + 1) {
+            return Some(reason);
+        }
+    }
+    None
 }
 
 /// Depth-bounded core of [`check_blocked_command`]. Runs the literal scan on
@@ -1916,11 +2301,11 @@ fn check_blocked_inner(command: &str, depth: usize) -> Option<&'static str> {
     // the fail-closed test — a body stays classified whenever a shell or an
     // interpreter could execute it, so `bash <<'EOF' … find / … EOF` is still
     // refused.
-    let scanned = crate::utils::shell_scan::strip_heredocs_where(command, heredoc_body_is_data);
-    for segment in split_command_segments(&scanned) {
-        if let Some(reason) = unbounded_root_scan(&segment.to_lowercase()) {
-            return Some(reason);
-        }
+    // #1343: classify per segment with command substitutions set aside, and
+    // the commands INSIDE each substitution classified as commands of their
+    // own — see `root_scan_in_segment`.
+    if let Some(reason) = root_scan_in_text(command) {
+        return Some(reason);
     }
 
     // ── Crypto mining / known malware patterns ───────────────────
@@ -1943,6 +2328,24 @@ fn check_blocked_inner(command: &str, depth: usize) -> Option<&'static str> {
     // Pull those payloads back out and re-run the SAME gate on each.
     for payload in extract_interpreter_payloads(command) {
         if let Some(reason) = check_blocked_inner(&payload, depth + 1) {
+            return Some(reason);
+        }
+    }
+
+    // ── A script FILE handed to a shell interpreter (#1343) ──────
+    // The same smuggling as above, one indirection further out: `bash
+    // script.sh` hands the interpreter a FILE whose text the literal scan
+    // never sees, so a `find /` parked in it ran while the identical command
+    // typed inline was refused. Classify the file's text through the SAME
+    // root-scan rule. A script that runs another script is covered by the
+    // same depth bound, because the recursive call is this function.
+    //
+    // POLICY, NOT A SANDBOX: the file can change between this read and the
+    // exec that follows (TOCTOU), and `bash "$VAR"` is unresolvable and
+    // fails open by design. This closes the shape the issue measured, not a
+    // determined bypass.
+    for path in extract_script_file_payloads(command) {
+        if let Some(reason) = root_scan_in_script_file(&path, depth) {
             return Some(reason);
         }
     }
