@@ -346,6 +346,18 @@ fn render_inline(inline: &Inline, s: &mut String, wrap_p: bool) {
             s.push_str("</code>");
         }
         Inline::Link { content, url } => {
+            // #1345: a link to a LOCAL PATH is dead where the reader taps it —
+            // Telegram has no file system. The label is what he can act on, so
+            // the anchor collapses to its own words rather than pointing at
+            // `/tmp/…` on the host. Measured 2026-12-31: a hand-over document
+            // went out as `<a href="/tmp/annotate/svodka-problem-31-12.html">`
+            // in `msg=40695` while the bytes sat in `msg=40696`.
+            if crate::utils::image::is_local_path_target(url) {
+                for c in content {
+                    render_inline(c, s, wrap_p);
+                }
+                return;
+            }
             s.push_str(&format!("<a href=\"{}\">", escape_html(url)));
             for c in content {
                 render_inline(c, s, wrap_p);
@@ -644,6 +656,49 @@ mod tests {
         assert!(
             !html.contains("mermaid.ink/svg/"),
             "no svg link for a render that never happened. Got:\n{html}"
+        );
+    }
+
+    #[test]
+    fn a_local_path_link_renders_as_its_own_label_not_an_anchor() {
+        // #1345 acceptance 2, the HTML-FALLBACK leg — the one that shipped the
+        // defect. Measured 2026-12-31 (thread 33653): `sendRichMessage` refused
+        // with `RICH_MESSAGE_PHOTO_INVALID`, the reply fell back to this html
+        // dialect, and `msg=40695` went out carrying
+        // `<a href="/tmp/annotate/svodka-problem-31-12.html">Открыть сводку</a>`
+        // — a link that opens nothing in Telegram, in the message the reader was
+        // given. The whole output is asserted here, exactly as the live body
+        // would carry it, so the fix cannot pass by moving the anchor somewhere
+        // else in the message.
+        let html =
+            markdown_to_html("**[Открыть сводку](/tmp/annotate/svodka-problem-31-12.html)**");
+        assert!(
+            !html.contains("/tmp/") && !html.contains("href="),
+            "no local path may be published as a link target. Got:\n{html}"
+        );
+        assert!(
+            html.contains("Открыть сводку"),
+            "the anchor text is what the reader can act on, so it must survive. Got:\n{html}"
+        );
+        // The other two shapes keep their anchors: a remote link is Telegram's
+        // to resolve and a relative target is prose, so neither may be eaten.
+        let remote = markdown_to_html("[docs](https://example.com/a.pdf)");
+        assert!(
+            remote.contains("<a href=\"https://example.com/a.pdf\">docs</a>"),
+            "a remote link keeps its anchor. Got:\n{remote}"
+        );
+        let relative = markdown_to_html("[x](docs/a.md)");
+        assert!(
+            relative.contains("<a href=\"docs/a.md\">x</a>"),
+            "a relative target is prose, not a local path. Got:\n{relative}"
+        );
+        // A `tg://document` embed is the RICH plane's own channel and must not
+        // be collapsed: that is how a document rides the media array (#820), and
+        // the guard is deliberately narrow enough to leave it alone.
+        let embed = markdown_to_html("![Q3](tg://document?id=doc0)");
+        assert!(
+            embed.contains("tg://document"),
+            "a tg:// document embed is not a local path — its target survives. Got:\n{embed}"
         );
     }
 

@@ -3271,15 +3271,25 @@ pub(crate) async fn send_local_files(
                 chat_id,
                 thread_id,
                 InputFile::memory(bytes.clone()).file_name(file_name.clone()),
-                // #780: no caption. The caption a file carries IS the markdown
-                // label, and the label is also the text of the `📎 <label>` marker
-                // the reader sees in the body directly above this bubble — so the
-                // caption repeats, one line down, what the message already said. The
-                // bubble needs no caption to be understood: Telegram renders the
-                // document's own file name (`document_part_name`), which is the same
-                // name the marker carries. Dropping it also keeps the reader from
-                // reading the same string twice in two different type sizes.
-                None,
+                // #1345: the bubble carries the AUTHORED label as its caption.
+                //
+                // #780 withheld it because "the label is also the text of the
+                // `📎 <label>` marker the reader sees directly above this
+                // bubble" — true for the MARKER shape the model writes itself,
+                // and false the moment the reference was an authored
+                // `[some text](/local/path.pdf)` link that the harness claimed:
+                // the marker then replaces the link, the anchor words are gone
+                // from the body, and a caption-less bubble delivers a file with
+                // no name at all (measured 2026-12-31: `Открыть сводку` shipped
+                // as `msg=40696` with `caption: None`, and the label only
+                // survived as a dead `/tmp/...` link in msg 40695).
+                //
+                // So the caption comes from `LocalFile::caption`, which is
+                // `None` in exactly the two cases #780 is about — an empty
+                // label, and the model-written `📎 <label>` shape (see
+                // `bubble_caption`): the marker shape keeps its no-caption rule
+                // untouched.
+                file.caption.clone(),
             )
         })
         .await

@@ -2129,8 +2129,16 @@ pub fn rewrite_local_videos(
 pub struct LocalFile {
     /// Absolute path to the file on disk.
     pub path: PathBuf,
-    /// The markdown link label — `[label](target)` — to ship as the document
-    /// caption. `None` when the label was empty.
+    /// The caption the delivered DOCUMENT BUBBLE must carry — the authored
+    /// markdown link text `[label](target)` (#1345).
+    ///
+    /// `None` in exactly two cases, both of them deliberate: the label was
+    /// empty, or the reference was written in the `📎 <label>` MARKER shape
+    /// (#2001) — the model printed the name above the bubble itself, so #780's
+    /// rule (a caption would print the same string twice, one line apart)
+    /// still holds. Where the reference is an authored link the caption is the
+    /// only human-readable name the hand-over has, and dropping it strands it
+    /// in a link whose target no chat client can open.
     pub caption: Option<String>,
     /// Byte range in [`LocalFileScan::text`] occupied by this file's visible
     /// `📎 <label>` marker (#1918). The scanner records it as it emits the
@@ -2354,6 +2362,69 @@ pub(crate) fn local_file_path_from_uri(raw: &str) -> Option<PathBuf> {
     url.to_file_path().ok()
 }
 
+/// Is this markdown/HTML link TARGET a path on this machine (#1345)?
+///
+/// The only question a reader can never act on: Telegram has no file system, so
+/// an `<a href="/tmp/x.html">` is a link that opens nothing — it points at a
+/// path that exists on the HOST and nowhere else. Measured 2026-12-31: a
+/// hand-over document shipped as
+/// `**[Открыть сводку](/tmp/annotate/svodka-problem-31-12.html)**` in `msg=40695`
+/// and the anchor text never reached the bubble that carried the bytes.
+///
+/// Deliberately narrow: only things that can ONLY be local — a `file:` URI and
+/// an absolute or `~`-rooted path. A relative target is ordinary prose far more
+/// often than it is a path, and a remote URL is Telegram's to resolve.
+pub(crate) fn is_local_path_target(target: &str) -> bool {
+    let target = target.trim();
+    if target.is_empty() {
+        return false;
+    }
+    if local_file_path_from_uri(target).is_some() {
+        return true;
+    }
+    // Any `file:` URI is local even where [`local_file_path_from_uri`] declines
+    // it (a UNC host this resolver cannot reach) — the READER still cannot open
+    // it, which is the only thing this predicate answers.
+    if target.to_ascii_lowercase().starts_with("file:") {
+        return true;
+    }
+    target.starts_with('/') || target == "~" || target.starts_with("~/")
+}
+
+/// Neutralise every markdown reference in `text` whose target is a local path,
+/// leaving the label behind as plain words (#1345).
+///
+/// The last guard before a body reaches a chat client: a reference the file
+/// walk never claimed — because it was malformed, already delivered, or simply
+/// written where no walk ran — must not reach the reader as a link to
+/// `/tmp/…`. The label is the words the author chose, passed through
+/// [`file_marker_text`] so a dotted name (`report.html`) does not become a fake
+/// domain link either (#1938).
+///
+/// Code spans are skipped: a path inside backticks is data the author is
+/// showing, not a claim about a file.
+pub(crate) fn neutralize_local_path_links(text: &str) -> String {
+    let regions = code_regions(text);
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < text.len() {
+        if !regions[i]
+            && let Some(bracket_len) = markdown_ref_bracket_len(text, i)
+            && let Some((end, label, target, _title)) =
+                parse_markdown_ref(text, i, bracket_len, None)
+            && is_local_path_target(&target)
+        {
+            out.push_str(&file_marker_text(&label, &target));
+            i = end;
+            continue;
+        }
+        let ch = text[i..].chars().next().expect("i lies on a char boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 /// Telegram's `sendPhoto` ceiling in bytes (Bot API).
 ///
 /// This is the wall the TOOL plane already respects: `telegram_media_kind`
@@ -2458,11 +2529,11 @@ fn record_file_candidate(
             if bytes_owned_by_an_earlier_family(&path) {
                 return false;
             }
-            let caption = if label.trim().is_empty() {
-                None
-            } else {
-                Some(label.to_string())
-            };
+            // #1345: the caption the delivered bubble carries. The authored
+            // markdown label — and `None` for the `📎 <label>` MARKER shape,
+            // where the model printed the marker itself and the name already
+            // reads one line above the bubble (#780).
+            let caption = bubble_caption(label, marker_prefix_pending(&scan.text));
             scan.attachments.push(LocalFile {
                 path,
                 caption,
@@ -2563,13 +2634,47 @@ pub(crate) fn file_marker_text(label: &str, target: &str) -> String {
 /// where the model's was.
 fn consume_marker_prefix(buf: &mut String) {
     loop {
-        let trimmed = buf.trim_end_matches([' ', '\t']);
-        if !trimmed.ends_with('📎') {
+        if !marker_prefix_pending(buf) {
             break;
         }
         // Hoisted so the immutable borrow ends before `truncate` takes `&mut`.
-        let cut = trimmed.len() - '📎'.len_utf8();
+        let cut = buf.trim_end_matches([' ', '\t']).len() - '📎'.len_utf8();
         buf.truncate(cut);
+    }
+}
+
+/// Whether a model-written `📎 ` run sits at the tail of `buf` (#2001).
+///
+/// The predicate [`consume_marker_prefix`] loops on, named once so a caller can
+/// ask the question BEFORE the prefix is consumed — the question #1345 turns
+/// on. A model that prints the `📎 <label>` marker itself is writing the shape
+/// #780 established (the label then already reads in the body, one line above
+/// the bubble, so the bubble takes no caption); an authored `[label](path)`
+/// link is the opposite case, where the bubble's caption is the only place the
+/// label can live. Ordinary prose ending in a space fails this, so only an
+/// actual `📎` token counts.
+fn marker_prefix_pending(buf: &str) -> bool {
+    buf.trim_end_matches([' ', '\t']).ends_with('📎')
+}
+
+/// The caption the DOCUMENT BUBBLE carries for one resolved file (#1345).
+///
+/// The authored markdown link text, and `None` in exactly the two cases the
+/// reader does not need it: an empty label, and the `📎 <label>` MARKER shape
+/// the model wrote itself (#2001) — there the label already reads in the body
+/// directly above the bubble, which is #780's duplicate-caption complaint.
+/// Where the reference was an authored `[label](path)` link the caption is the
+/// only human-readable name the hand-over has: dropping it strands the file
+/// behind a link target no chat client can open.
+fn bubble_caption(label: &str, marker_shaped: bool) -> Option<String> {
+    if marker_shaped {
+        return None;
+    }
+    let trimmed = label.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
     }
 }
 
@@ -2905,6 +3010,16 @@ impl FileRewriter<'_> {
                 // array has no caption field (§3.2) — the same channel the
                 // image and video families use, through the same gate.
                 let title = rich_title(caption.as_deref());
+                // #1345: what a DETACHED bubble carries for this file — the
+                // authored label, dropped only where the scan drops it too
+                // (empty label, or the `📎 <label>` marker shape #2001 keeps
+                // #780's no-caption rule for). Read BEFORE
+                // `consume_marker_prefix` below erases the evidence, and
+                // deliberately NOT the markdown title above: the title is the
+                // author's decoration, the label is the name the reader needs
+                // beside a document that could not ride the array (a #923
+                // unbound entry, or a rich send that fell back).
+                let out_caption = bubble_caption(label, marker_prefix_pending(&self.rich));
                 // #2001, both planes: a `📎 ` the model wrote itself must not
                 // survive beside the emitted reference, exactly as it is
                 // consumed before the plain marker. The reader gets one anchor
@@ -2916,7 +3031,7 @@ impl FileRewriter<'_> {
                     id,
                     file: LocalFile {
                         path,
-                        caption,
+                        caption: out_caption,
                         marker_span: None,
                     },
                 });

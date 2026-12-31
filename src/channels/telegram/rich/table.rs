@@ -335,7 +335,7 @@ pub(crate) fn normalize_rich_markdown(text: &str) -> String {
 /// 5 `infer_missing_table_separators` → 6 `ensure_blank_line_before_tables` (1-6 via
 /// [`normalize_tables_with_media`]) → **7 `own_line_media_refs` (#487)** →
 /// **8 `ensure_blank_line_before_block_html` (#552)** → 9 `neutralize_orphan_photo_refs`
-/// → 10 `neutralize_prose_media_html`.
+/// → 10 `neutralize_prose_media_html` → **11 `neutralize_local_path_links` (#1345)**.
 /// Pass 7 runs before pass 8 because it MOVES references between lines, and pass 8's
 /// invariant is about final line structure: a quote run must not swallow a block-level
 /// HTML opener in the text actually sent. Pass 8 likewise emits well-formed lines that
@@ -366,7 +366,14 @@ pub(crate) fn normalize_rich_markdown_with_media(text: &str, media: &[MediaEntry
     // each rewrite drops the `//` its trigger requires, and `&lt;` contains no `<`.
     let neutralized = super::mermaid::neutralize_orphan_photo_refs(&quote_shielded, media);
     let prose_shielded = super::mermaid::neutralize_prose_media_html(&neutralized);
-    crate::channels::telegram::suggest_options::enforce_button_fit(&prose_shielded)
+    // Pass 11, #1345: no link to a LOCAL PATH may reach the chat. A reference
+    // the file walk claimed has already left this text as a `tg://document`
+    // embed or a `📎` marker; what survives to here is the shape that shipped a
+    // dead `/tmp/...` href to the reader (measured 2026-12-31, `msg=40695`). It
+    // becomes its own label, which is the words the author chose. Last, so every
+    // pass above sees the reference as the author wrote it.
+    let path_shielded = crate::utils::image::neutralize_local_path_links(&prose_shielded);
+    crate::channels::telegram::suggest_options::enforce_button_fit(&path_shielded)
 }
 
 /// Single canonical table-normalization entry for the rich plane (#132):

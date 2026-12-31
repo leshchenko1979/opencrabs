@@ -573,6 +573,16 @@ pub(crate) fn convert_links(text: &str) -> String {
                     .replace("&amp;", "&")
                     .replace("&lt;", "<")
                     .replace("&gt;", ">");
+                // #1345: a target that is a path on THIS machine opens nothing
+                // in Telegram. The label is the part the reader can act on, so
+                // the anchor collapses to its own words — the same rule the
+                // rich plane's normaliser and the html renderer apply, kept in
+                // all three so no leg can publish a local path as a link.
+                if crate::utils::image::is_local_path_target(&clean_url) {
+                    result.push_str(link_text);
+                    rest = &after_paren[end_paren + 1..];
+                    continue;
+                }
                 let safe_url = escape_html(&clean_url);
                 result.push_str(&format!("<a href=\"{}\">{}</a>", safe_url, link_text));
                 rest = &after_paren[end_paren + 1..];

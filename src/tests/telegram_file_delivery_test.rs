@@ -11,14 +11,20 @@
 //!    two classes are distinct: a path that cannot be READ is a reference
 //!    problem (`Unreadable`), while a file the API refuses is a delivery
 //!    problem (`DeliveryFailed`).
-//! 2. **One bubble per link, uncaptioned.** A resolved link ships exactly ONE
-//!    `sendDocument`, and that bubble carries NO caption (#780): the caption a
-//!    file carries is the link label, which the reader already has as the
-//!    `📎 <label>` marker in the body directly above it — so it said the same
-//!    thing twice, one line apart. This is the feature's whole promise —
-//!    "render markdown for links to local files and send them to chat" — so it
-//!    is asserted against the request the bot actually makes, never inferred
-//!    from a rendered reply.
+//! 2. **One bubble per link, and the caption is the authored label (#1345).**
+//!    A resolved link ships exactly ONE `sendDocument`. The bubble's caption is
+//!    the markdown link TEXT the author wrote, because the harness replaces the
+//!    link with a `📎 <label>` marker and the caption is then the only place the
+//!    reader can still meet those words. #780's no-caption rule survives in
+//!    exactly the two cases it was written about: an empty label, and the
+//!    `📎 <label>` MARKER shape — where the model printed the marker itself and
+//!    the label really does read one line above the bubble (measured
+//!    2026-12-31: `[Открыть сводку](/tmp/…html)` shipped the body as `msg=40695`
+//!    with a dead local link and the document as `msg=40696` with
+//!    `caption: None`, so the reader got neither the words nor a working link).
+//!    This is the feature's whole promise — "render markdown for links to local
+//!    files and send them to chat" — so it is asserted against the request the
+//!    bot actually makes, never inferred from a rendered reply.
 //!
 //! Deliberately NOT covered here: the extraction rules, the regen ladder, and
 //! the notice wording. Each has its own home.
@@ -28,7 +34,8 @@ use crate::channels::telegram::delivery::{
     file_message_link, is_undelivered_transport, link_file_markers, send_local_files,
 };
 use crate::utils::image::{
-    LocalFile, LocalFileScan, LocalImageFailureReason, disarm_autolink, file_marker_text,
+    LocalFile, LocalFileScan, LocalImageFailureReason, disarm_autolink, extract_local_files,
+    file_marker_text,
 };
 use std::path::{Path, PathBuf};
 
@@ -166,60 +173,118 @@ async fn a_file_the_channel_refuses_returns_a_delivery_failure() {
 }
 
 // ---------------------------------------------------------------------------
-// the promise: one document bubble per link, and no caption on it
+// one bubble, one address, one name (#1345 acceptance 4)
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn a_resolved_link_ships_exactly_one_document_with_no_caption() {
-    // The positive control for the two tests above, and the feature's core
-    // assertion at once: the instrument must be able to return an empty failure
-    // list (or "it reported a failure" proves nothing about which inputs fail),
-    // and the bubble must carry NO caption (#780).
+async fn a_linked_marker_still_carries_its_anchor_text_as_the_caption() {
+    // #1345 acceptance 4: when a `t.me` message link IS available, the body
+    // links to the bubble AND the caption still carries the anchor text. The two
+    // halves are driven together here because each can pass alone while the pair
+    // is wrong: `link_file_markers` can rewrite the marker perfectly while the
+    // caption is dropped (#780's rule applied one case too wide), and the caption
+    // can be attached to a bubble the body never points at.
     //
-    // THE ABSENCE IS NOT ASSERTED BY AN `expect(0)` MOCK ALONE — that mock
-    // cannot fire here, and reading its zero as a verdict is a false pass.
-    // mockito picks, among the mocks a request matches, the FIRST that still
-    // NEEDS hits (`is_missing_hits`, server.rs `handle_request`), and only falls
-    // back to the LAST match once every one is satisfied. `expect(0)` sets
-    // `expected_hits_at_most = 0`, so its `is_missing_hits` is `0 < 0` — false,
-    // always. A co-matching `expect(1)` control (`0 < 1` — true) therefore
-    // always wins the request, the captioned mock stays at zero, and its
-    // `expect(0)` passes whether or not a caption was sent. That is why every
-    // other `expect(0)` in this suite sits on a DIFFERENT path, where it is the
-    // sole match.
-    //
-    // Both mocks below are therefore keyed so that at most ONE of them can match
-    // any given request, and each fails with its own message:
-    //   - the positive control matches ONLY the uncaptioned shape — the document
-    //     part is the payload's LAST field, so its bytes are followed directly
-    //     by the multipart terminator (`--<boundary>--`). teloxide omits a `None`
-    //     field entirely (its multipart serializer makes `serialize_none`
-    //     `unimplemented!`: "`None`s are not serialized"), so a caption would
-    //     push a part in between and the pattern stops matching;
-    //   - the captioned mock matches the label text, which reaches the wire only
-    //     if a caption was actually attached.
-    // A captioned send therefore fails BOTH: the control sees zero requests, and
-    // the captioned mock sees one.
+    // The body comes from the REAL scanner, not a hand-built scan, so the caption
+    // under test is the one the extraction actually produces.
     let dir = tempfile::tempdir().expect("tempdir");
     let report = write_fixture(dir.path(), "q3.pdf", PDF_BYTES);
+    let scan = extract_local_files(&format!("[Q3 report]({})", report.display()), None);
+    assert_eq!(scan.text, "📎 Q3 report");
+    assert_eq!(
+        scan.attachments[0].caption.as_deref(),
+        Some("Q3 report"),
+        "the authored anchor text is the caption the bubble will carry"
+    );
+
+    let links = vec![(
+        report.clone(),
+        file_message_link(FORUM_CHAT_ID, None, 91_047).expect("a supergroup has a message link"),
+    )];
+    assert_eq!(
+        link_file_markers(&scan.text, &scan, &links),
+        "[📎 Q3 report](https://t.me/c/1234567890/91047)",
+        "the body points at the bubble that holds the file"
+    );
+
+    // And the bubble: the label reaches the wire as the caption.
     let mut server = mockito::Server::new_async().await;
-    // The caption a file carries IS the link label, and the reader already has
-    // the label as the `📎 <label>` marker in the body directly above this
-    // bubble — so a caption here would print the same string twice, one line
-    // apart.
     let captioned_mock = server
         .mock("POST", "/botTESTTOKEN/SendDocument")
         .match_body(mockito::Matcher::Regex("Q3 report".to_string()))
         .with_status(200)
         .with_header("content-type", "application/json")
         .with_body(SEND_MESSAGE_OK)
-        .expect(0)
+        .expect(1)
         .create_async()
         .await;
-    // The positive control: exactly ONE bubble for one link, and it carries the
-    // document as the LAST part. A second bubble is the #502/#360 duplicate, one
-    // media family over. `endobj\n` is the tail of the PDF fixture above; the
-    // terminator right after it is what a caption would displace.
+    let bot = test_bot(&server);
+    let (delivered, failures) = send_local_files(
+        uuid::Uuid::new_v4(),
+        &bot,
+        teloxide::types::ChatId(CHAT),
+        None,
+        &scan.attachments,
+    )
+    .await;
+    captioned_mock.assert_async().await;
+    assert_eq!(delivered_paths(&delivered), vec![report]);
+    assert!(failures.is_empty());
+}
+
+#[tokio::test]
+async fn a_resolved_link_ships_exactly_one_document_captioned_with_its_label() {
+    // The positive control for the two tests above, and the feature's core
+    // assertion at once: the instrument must be able to return an empty failure
+    // list (or "it reported a failure" proves nothing about which inputs fail),
+    // and the bubble must carry the authored LINK TEXT as its caption (#1345).
+    //
+    // #780's rule — no caption, because the label already reads one line above
+    // the bubble — is scoped to the `📎 <label>` MARKER shape the model writes
+    // itself (see `bubble_caption`), where that premise is true. For an authored
+    // `[Q3 report](/tmp/q3.pdf)` the walk replaces the link with the marker, the
+    // anchor words vanish from the body, and a caption-less bubble hands the
+    // reader a file with no name at all — measured 2026-12-31 on the live thread
+    // that produced #1345: `msg=40696` shipped `caption: None` while `msg=40695`
+    // carried the label only inside a `/tmp/...` link no chat client can open.
+    //
+    // THE PRESENCE IS ASSERTED TWICE, AND NEITHER HALF IS AN `expect(0)` ALONE
+    // — a bare `expect(0)` cannot fire here and reading its zero as a verdict is
+    // a false pass. mockito picks, among the mocks a request matches, the FIRST
+    // that still NEEDS hits (`is_missing_hits`, server.rs `handle_request`), and
+    // only falls back to the LAST match once every one is satisfied. `expect(0)`
+    // sets `expected_hits_at_most = 0`, so its `is_missing_hits` is `0 < 0` —
+    // false, always. That is why every other `expect(0)` in this suite sits on a
+    // DIFFERENT path, where it is the sole match.
+    //
+    // Both mocks below are therefore keyed so that at most ONE of them can match
+    // any given request, and each fails with its own message:
+    //   - the captioned mock matches the label text, which reaches the wire only
+    //     if a caption was actually attached;
+    //   - the uncaptioned control matches the document-as-LAST-part shape alone —
+    //     teloxide omits a `None` field entirely (its multipart serializer makes
+    //     `serialize_none` `unimplemented!`: "`None`s are not serialized"), so a
+    //     caption pushes a part in between and the document bytes are no longer
+    //     followed by the multipart terminator `--<boundary>--`.
+    // An uncaptioned send therefore fails BOTH: the captioned mock sees zero
+    // requests, and the control sees one where it expected none.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let report = write_fixture(dir.path(), "q3.pdf", PDF_BYTES);
+    let mut server = mockito::Server::new_async().await;
+    // The caption a file carries IS the link label the author wrote.
+    let captioned_mock = server
+        .mock("POST", "/botTESTTOKEN/SendDocument")
+        .match_body(mockito::Matcher::Regex("Q3 report".to_string()))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(SEND_MESSAGE_OK)
+        .expect(1)
+        .create_async()
+        .await;
+    // The negative control: exactly ONE bubble for one link (a second bubble is
+    // the #502/#360 duplicate, one media family over), and it must NOT be the
+    // captionless shape. `endobj\n` is the tail of the PDF fixture above; the
+    // terminator right after it is what a caption displaces.
     let document_mock = server
         .mock("POST", "/botTESTTOKEN/SendDocument")
         .match_body(mockito::Matcher::Regex(
@@ -228,7 +293,7 @@ async fn a_resolved_link_ships_exactly_one_document_with_no_caption() {
         .with_status(200)
         .with_header("content-type", "application/json")
         .with_body(SEND_MESSAGE_OK)
-        .expect(1)
+        .expect(0)
         .create_async()
         .await;
 
@@ -253,15 +318,61 @@ async fn a_resolved_link_ships_exactly_one_document_with_no_caption() {
 }
 
 #[tokio::test]
-async fn a_link_without_a_label_ships_the_document_with_no_caption() {
-    // `[](path)` — an empty label is not a caption. Sending `Some("")` would
-    // make Telegram render an empty caption bubble; the scanner already drops
-    // the empty label, and this pins that the send path does not resurrect it.
+async fn the_marker_shape_still_ships_with_no_caption() {
+    // #1345 acceptance 3, and the half of #780 that must NOT move. When the model
+    // writes the `📎 <label>` marker itself, the label really does read one line
+    // above this bubble, so a caption would print the same string twice in two
+    // type sizes — #780's complaint, still answered. The scanner decides this
+    // (`bubble_caption` / `marker_prefix_pending`), so what the send path has to
+    // preserve is that a `caption: None` reaching it stays `None`.
+    //
+    // Asserted from the REQUEST side, not by reading the field back: an empty
+    // caption would still land as a caption part on the wire, so the document
+    // stays the LAST field and its bytes are followed straight by the terminator.
     let dir = tempfile::tempdir().expect("tempdir");
     let report = write_fixture(dir.path(), "q3.pdf", PDF_BYTES);
     let mut server = mockito::Server::new_async().await;
     let document_mock = server
         .mock("POST", "/botTESTTOKEN/SendDocument")
+        .match_body(mockito::Matcher::Regex(
+            r"endobj\n\r\n--[0-9A-Za-z_-]+--".to_string(),
+        ))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(SEND_MESSAGE_OK)
+        .expect(1)
+        .create_async()
+        .await;
+
+    let bot = test_bot(&server);
+    let (delivered, failures) = send_local_files(
+        uuid::Uuid::new_v4(),
+        &bot,
+        teloxide::types::ChatId(CHAT),
+        None,
+        &[file_at(report.clone(), None)],
+    )
+    .await;
+
+    document_mock.assert_async().await;
+    assert_eq!(delivered_paths(&delivered), vec![report]);
+    assert!(failures.is_empty());
+}
+
+#[tokio::test]
+async fn a_link_without_a_label_ships_the_document_with_no_caption() {
+    // `[](path)` — an empty label is not a caption. Sending `Some("")` would
+    // make Telegram render an empty caption bubble; the scanner already drops
+    // the empty label, and this pins that the send path does not resurrect it.
+    // The other half of #1345's rule: only a REAL label becomes a caption.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let report = write_fixture(dir.path(), "q3.pdf", PDF_BYTES);
+    let mut server = mockito::Server::new_async().await;
+    let document_mock = server
+        .mock("POST", "/botTESTTOKEN/SendDocument")
+        .match_body(mockito::Matcher::Regex(
+            r"endobj\n\r\n--[0-9A-Za-z_-]+--".to_string(),
+        ))
         .with_status(200)
         .with_header("content-type", "application/json")
         .with_body(SEND_MESSAGE_OK)

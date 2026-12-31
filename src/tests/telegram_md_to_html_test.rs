@@ -74,3 +74,44 @@ fn cron_path_line_converter_renders_fenced_blocks_issue_530() {
         "<pre><code class=\"language-bash\">echo hello\n</code></pre>"
     );
 }
+
+#[test]
+fn a_local_path_link_collapses_to_its_label_in_the_classic_leg() {
+    // #1345 acceptance 2, the CLASSIC html leg — `markdown.rs::convert_links`,
+    // the converter every classic text send and the detached floor use. The live
+    // receipt (2026-12-31, thread 33653, `msg=40695`) carried exactly this:
+    // `**[Открыть сводку](/tmp/annotate/svodka-problem-31-12.html)**` rendered
+    // into `<a href="/tmp/annotate/...">`, a link that opens nothing in Telegram
+    // because the path lives on the host. The label is the part the reader can
+    // act on, so the anchor collapses to its own words.
+    let html = crate::channels::telegram::handler::markdown_to_telegram_html(
+        "**[Открыть сводку](/tmp/annotate/svodka-problem-31-12.html)**",
+    );
+    assert!(
+        !html.contains("/tmp/"),
+        "no local path may be published as a link target: {html}"
+    );
+    assert!(
+        !html.contains("<a href="),
+        "the anchor itself must be gone, not merely retargeted: {html}"
+    );
+    assert!(
+        html.contains("Открыть сводку"),
+        "the anchor text is what the reader can act on, so it stays: {html}"
+    );
+
+    // NEGATIVE CONTROL — a remote link is Telegram's to resolve and a relative
+    // target is prose far more often than a file, so both keep their anchor.
+    let remote = crate::channels::telegram::handler::markdown_to_telegram_html(
+        "[docs](https://example.com/a.pdf)",
+    );
+    assert!(
+        remote.contains("<a href=\"https://example.com/a.pdf\">docs</a>"),
+        "a remote link keeps its anchor: {remote}"
+    );
+    let relative = crate::channels::telegram::handler::markdown_to_telegram_html("[x](docs/y.md)");
+    assert!(
+        relative.contains("<a href=\"docs/y.md\">x</a>"),
+        "a relative target is prose, not a local path: {relative}"
+    );
+}

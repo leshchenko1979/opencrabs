@@ -469,3 +469,72 @@ fn an_orphan_titled_reference_is_still_neutralised() {
         "an orphan must not be given a line of its own — the escape is what saves it: {out:?}"
     );
 }
+
+#[test]
+fn a_local_path_link_never_reaches_the_rich_body() {
+    // #1345 acceptance 2, the RICH plane leg (pass 11 of
+    // `normalize_rich_markdown_with_media`). The live receipt (2026-12-31,
+    // thread 33653, `msg=40695`) carried the link below verbatim; Telegram has
+    // no file system, so an anchor to `/tmp/...` opens nothing for the reader.
+    // The label is the part he can act on, so the anchor collapses to it.
+    let out = normalize_rich_markdown_with_media(
+        "**[Открыть сводку](/tmp/annotate/svodka-problem-31-12.html)**",
+        &[],
+    );
+    assert!(
+        !out.contains("/tmp/"),
+        "no local path may survive as a link target in the rich body: {out:?}"
+    );
+    assert!(
+        out.contains("Открыть сводку"),
+        "the anchor text is the words the author chose, so they stay: {out:?}"
+    );
+
+    // NEGATIVE CONTROL — the guard must not eat the links that DO work. A
+    // remote URL is Telegram's to resolve and a relative target is prose far
+    // more often than a file, so both must come back byte-identical. The
+    // boundary is ABSOLUTENESS, not 'looks like a path': `docs/y.md` is prose
+    // and `/not/a/local/path` is not, whatever it names.
+    for keep in [
+        "[docs](https://example.com/a.pdf)",
+        "[x](docs/y.md)",
+        "[x](mailto:me@example.com)",
+    ] {
+        assert!(
+            normalize_rich_markdown_with_media(keep, &[]).contains(keep),
+            "`{keep}` must not be rewritten by the local-path guard"
+        );
+    }
+    let absolute = normalize_rich_markdown_with_media("text [label](/not/a/local/path) tail", &[]);
+    assert!(
+        !absolute.contains("/not/a/local/path"),
+        "an absolute path is local whatever it names: {absolute:?}"
+    );
+
+    // A `tg://document` embed is the RICH plane's own channel for carrying
+    // bytes (#820) and must NOT be collapsed — that is how a document rides the
+    // media array. The entry is supplied so the reference is BOUND: an
+    // unresolved one is `neutralize_orphan_photo_refs`'s business, and that
+    // guard drops the `//` on purpose, which would make this assertion read as
+    // the local-path guard firing when it did not.
+    let media = vec![MediaEntry {
+        kind: MediaKind::Document,
+        id: "doc0".to_string(),
+        url: None,
+        bytes: Some(vec![0x25, b'P', b'D', b'F']),
+        name: None,
+    }];
+    let embed = normalize_rich_markdown_with_media("![Q3](tg://document?id=doc0)", &media);
+    assert!(
+        embed.contains("tg://document?id=doc0"),
+        "a tg:// embed is not a local path: {embed:?}"
+    );
+
+    // A path inside a code span is data the author is SHOWING, not a link.
+    let fenced = "```\nsee [a](/tmp/x.pdf) here\n```";
+    assert_eq!(
+        normalize_rich_markdown_with_media(fenced, &[]),
+        fenced,
+        "a fenced block is literal text and survives byte-identically"
+    );
+}

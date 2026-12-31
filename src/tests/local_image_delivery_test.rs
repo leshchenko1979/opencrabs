@@ -422,7 +422,8 @@ mod local_file_links {
     use crate::utils::image::{
         ImageTarget, LocalFileScan, LocalImageFailure, LocalImageFailureReason,
         TELEGRAM_DOCUMENT_MAX_BYTES, append_file_failure_notice, classify_image_target,
-        extract_local_files, extract_local_images, file_failure_notice, validate_local_file,
+        extract_local_files, extract_local_images, file_failure_notice, is_local_path_target,
+        neutralize_local_path_links, validate_local_file,
     };
     use std::path::{Path, PathBuf};
 
@@ -696,6 +697,101 @@ mod local_file_links {
         assert_eq!(scan.text, "see 📎 report here");
         assert_eq!(paths(&scan), vec![pdf]);
         assert_eq!(scan.attachments[0].caption.as_deref(), Some("report"));
+    }
+
+    #[test]
+    fn the_marker_shape_a_model_wrote_itself_takes_no_caption() {
+        // #1345 acceptance 3 — the half of #780 that must NOT move. A model that
+        // writes the `📎 <label>` marker itself is writing the shape #780 was
+        // about: the label already reads in the body one line above the bubble,
+        // so a caption would say the same string twice in two type sizes.
+        //
+        // The pair is asserted together, because either half alone is passable
+        // by a wrong fix: an authored `[Q3 report](path)` MUST keep its caption
+        // (the label is nowhere else once the link is replaced), and the marker
+        // shape MUST drop it.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pdf = write_file(dir.path(), "q3.pdf", PDF_BYTES);
+        let authored = extract_local_files(&format!("[Q3 report]({})", pdf.display()), None);
+        assert_eq!(
+            authored.attachments[0].caption.as_deref(),
+            Some("Q3 report"),
+            "an authored link's words are the bubble's caption"
+        );
+        let marked = extract_local_files(&format!("📎 [Q3 report]({})", pdf.display()), None);
+        assert_eq!(
+            marked.attachments[0].caption.as_deref(),
+            None,
+            "the model-written marker shape keeps #780: the label is already in the body"
+        );
+        // The model's own `📎` is still consumed (#2001), so the emitted marker
+        // is not doubled — the caption rule must not smuggle it back.
+        assert_eq!(marked.text, "📎 Q3 report");
+    }
+
+    #[test]
+    fn a_local_path_link_becomes_its_own_label_in_prose() {
+        // #1345 acceptance 2, the prose guard. The reference below is what the
+        // live defect shipped (measured 2026-12-31, `msg=40695`): a hand-over
+        // body carrying `[Открыть сводку](/tmp/annotate/svodka-problem-31-12.html)`.
+        // Nothing was claimed by the file walk — the file was already delivered
+        // on another leg — so the neutraliser is what stops the path reaching the
+        // reader as a link he cannot open.
+        let out = neutralize_local_path_links(
+            "**[Открыть сводку](/tmp/annotate/svodka-problem-31-12.html)**",
+        );
+        assert!(
+            !out.contains("/tmp/annotate"),
+            "no local path may survive as a link target. Got:\n{out}"
+        );
+        assert!(out.contains("Открыть сводку"), "the label stays: {out}");
+        // A remote link is Telegram's to resolve, and a RELATIVE target is
+        // prose far more often than a file — both must pass through untouched,
+        // or the guard would eat every `[x](docs/y.md)` the model ever wrote.
+        // The distinction is the whole point of `is_local_path_target`'s narrow
+        // shape: it answers "can the READER open this", so `https://` is
+        // Telegram's and `docs/y.md` is neither.
+        for keep in [
+            "[docs](https://example.com/a.pdf)",
+            "[x](docs/y.md)",
+            "[x](mailto:me@example.com)",
+        ] {
+            assert_eq!(
+                neutralize_local_path_links(keep),
+                keep,
+                "`{keep}` is not a local file, so it must not be rewritten"
+            );
+        }
+        // `file://`, `~/` and a bare absolute path are all local.
+        assert!(!neutralize_local_path_links("[a](file:///tmp/x.pdf)").contains("file://"));
+        assert!(!neutralize_local_path_links("[a](~/x.pdf)").contains("~/x.pdf"));
+        assert!(!neutralize_local_path_links("[x](/rel/path)").contains("/rel/path"));
+        // A path inside backticks is something the author is SHOWING.
+        let code = "run `[a](/tmp/x.pdf)` to see it";
+        assert_eq!(
+            neutralize_local_path_links(code),
+            code,
+            "a code span is data, not a link"
+        );
+    }
+
+    #[test]
+    fn a_local_path_target_is_recognised_and_a_remote_one_is_not() {
+        for local in ["/tmp/x.pdf", "file:///tmp/x.pdf", "~/x.pdf"] {
+            assert!(is_local_path_target(local), "`{local}` is local");
+        }
+        for remote in [
+            "https://example.com/x.pdf",
+            "http://example.com/x.pdf",
+            "tg://document?id=doc0",
+            "docs/x.md",
+            "",
+        ] {
+            assert!(
+                !is_local_path_target(remote),
+                "`{remote}` must not be treated as a local path"
+            );
+        }
     }
 
     #[test]
