@@ -380,6 +380,7 @@ Born from two real incidents (#646, #1178): hard-coded fixture constants broke o
 | Tests — Memory Symbol Extractor Tree | 11 | `src/tests/memory_symbol_extractor_tree_test.rs` |
 | Tests — Memory Vector Scan Cap | 3 | `src/tests/memory_vector_scan_cap_test.rs` |
 | Tests — Menu Auto Solo | 6 | `src/tests/menu_auto_solo_test.rs` |
+| Tests — Menu Membership | 7 | `src/tests/menu_membership_test.rs` |
 | Tests — Menu Refresh | 5 | `src/tests/menu_refresh_test.rs` |
 | Tests — Merge Provider Keys | 12 | `src/tests/merge_provider_keys_test.rs` |
 | Tests — Message Split Markup | 7 | `src/tests/message_split_markup_test.rs` |
