@@ -313,7 +313,9 @@ async fn status_renders_the_observations_of_a_committed_and_dirty_child() {
         let agent_id = format!("resumed-{}", Uuid::new_v4());
         let rig = Rig::new(&agent_id, true);
 
-        let tree = worktree::create(&parent, &agent_id).expect("a tree in a real repo");
+        let tree = worktree::create(&parent, &agent_id)
+            .into_tree()
+            .expect("a tree in a real repo");
         let base = head_of(&tree.path);
 
         // The child commits, which is what makes `commits[]` non-empty.
@@ -574,7 +576,9 @@ async fn the_durable_record_carries_full_shas_subjects_and_paths() {
         let agent_id = format!("resumed-{}", Uuid::new_v4());
         let rig = Rig::new(&agent_id, true);
 
-        let tree = worktree::create(&parent, &agent_id).expect("a tree in a real repo");
+        let tree = worktree::create(&parent, &agent_id)
+            .into_tree()
+            .expect("a tree in a real repo");
         let base = head_of(&tree.path);
         std::fs::write(tree.path.join("child.rs"), "fn main() {}\n").expect("child writes");
         let run = |args: &[&str]| {

@@ -369,7 +369,9 @@ async fn a_resumed_child_records_the_commits_its_base_defines() {
         let agent_id = format!("resumed-{}", Uuid::new_v4());
         let rig = Rig::new(&agent_id, true);
 
-        let tree = worktree::create(&parent, &agent_id).expect("a tree in a real repo");
+        let tree = worktree::create(&parent, &agent_id)
+            .into_tree()
+            .expect("a tree in a real repo");
         let base = head_of(&tree.path);
 
         // The child commits its work, which is what makes `commits[]` non-empty
@@ -502,7 +504,9 @@ async fn a_clean_resumed_tree_is_reclaimed() {
         let _iso = isolate(&home);
         let parent = repo("reclaim");
         let agent_id = format!("resumed-{}", Uuid::new_v4());
-        let tree = worktree::create(&parent, &agent_id).expect("a tree in a real repo");
+        let tree = worktree::create(&parent, &agent_id)
+            .into_tree()
+            .expect("a tree in a real repo");
         let base = head_of(&tree.path);
 
         let handle = worktree::from_record(&agent_id, &tree.path, Some(base.as_str()))
@@ -538,7 +542,9 @@ async fn a_legacy_tree_with_no_recorded_base_is_kept_and_reported() {
         let _iso = isolate(&home);
         let parent = repo("legacy-base");
         let agent_id = format!("resumed-{}", Uuid::new_v4());
-        let tree = worktree::create(&parent, &agent_id).expect("a tree in a real repo");
+        let tree = worktree::create(&parent, &agent_id)
+            .into_tree()
+            .expect("a tree in a real repo");
 
         // No base recorded — the pre-#1206 shape.
         let handle = worktree::from_record(&agent_id, &tree.path, None)
