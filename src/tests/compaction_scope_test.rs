@@ -102,7 +102,7 @@ fn delta_input_keeps_the_triggering_prompt() {
 }
 
 #[test]
-fn delta_apply_appends_a_frozen_segment_and_keeps_the_first() {
+fn delta_apply_appends_a_frozen_segment_and_pins_the_exchange() {
     let mut c = ctx(100_000);
     c.add_message(Message::user("q1"));
     c.compact_with_summary("SUMMARY ONE".to_string(), 0);
@@ -115,13 +115,18 @@ fn delta_apply_appends_a_frozen_segment_and_keeps_the_first() {
         "SEGMENT TWO body",
     );
 
+    // #1324: [marker1, marker2, a2] — the pinned exchange rides BELOW the new
+    // marker. Before the pin this collapsed to [marker1, marker2] and `a2` was
+    // dropped in full, which is the field FAIL: a long report followed by a
+    // delta vanished while the summary described its head.
     assert_eq!(
         c.messages.len(),
-        2,
-        "delta apply must collapse to [marker1, marker2]"
+        3,
+        "delta apply keeps the frozen marker, the new marker, and the pinned exchange"
     );
     let first = text_of(&c.messages[0]);
     let second = text_of(&c.messages[1]);
+    let third = text_of(&c.messages[2]);
     assert!(
         first.contains("SUMMARY ONE"),
         "the first marker must survive verbatim"
@@ -134,6 +139,10 @@ fn delta_apply_appends_a_frozen_segment_and_keeps_the_first() {
     assert!(
         !first.contains(SEGMENT_SENTINEL),
         "the full-window marker stays untagged"
+    );
+    assert_eq!(
+        third, "a2",
+        "the last assistant message must survive the delta pass verbatim"
     );
 }
 
