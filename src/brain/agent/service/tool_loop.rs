@@ -1128,8 +1128,26 @@ impl AgentService {
             for discard_slug in discards {
                 self.unregister_active_skill(session_id, &discard_slug);
             }
+            let mut refused_active: Vec<String> = Vec::new();
             for active_slug in manifest.active_skills {
-                self.register_active_skill(session_id, &active_slug);
+                // #1335: the manifest is MACHINE output and nothing constrains
+                // it, so this door validates — a spec that resolves to no
+                // loaded skill (a summariser writing `bash` / `edit_file` /
+                // `grep` into `active_skills`) is refused with a WARN naming
+                // the spec and is NOT recorded. The user door,
+                // `register_active_skill`, stays permissive (#856).
+                if !self.register_manifest_active_skill(session_id, &active_slug) {
+                    refused_active.push(active_slug);
+                }
+            }
+            if !refused_active.is_empty() {
+                tracing::warn!(
+                    session = %session_id,
+                    refused = ?refused_active,
+                    "#1335: compaction manifest `active_skills` carried {} spec(s) that resolve \
+                     to no loaded skill — not recorded",
+                    refused_active.len()
+                );
             }
             if !manifest.required_tools.is_empty() {
                 self.tool_registry

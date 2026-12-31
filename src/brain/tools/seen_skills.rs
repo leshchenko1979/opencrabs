@@ -446,6 +446,13 @@ pub(crate) fn apply_seeds(seeds: HydrationSeeds) -> usize {
 /// construction never blocks on the DB. Only fires once per process (the
 /// registry statics are process-wide; a second hydrate is a no-op by
 /// construction but still skipped for clarity).
+///
+/// #1335: this is also where rows whose slug names no skill are RETIRED — see
+/// [`retire_non_skill_rows`]. Boot is the one place that already reads every
+/// row AND is the moment the ACTIVE set is rebuilt from disk, so a phantom that
+/// was written before this fix (a summariser's tool name in `active_skills`)
+/// leaves the re-injection set and the compaction inventory on the first boot
+/// after the upgrade, without an ad-hoc script.
 pub fn hydrate_from_db() {
     use std::sync::atomic::{AtomicBool, Ordering};
     static HYDRATED: AtomicBool = AtomicBool::new(false);
@@ -460,6 +467,49 @@ pub fn hydrate_from_db() {
         let repo = crate::db::repository::SessionSkillsRepository::new(pool);
         match repo.all().await {
             Ok(rows) => {
+                // One catalog read for the whole pass: `resolve_skill` re-reads
+                // the skill directories per call, and this loop runs over every
+                // row in the table — 645 rows over 466 sessions on the ops
+                // profile. Resolving through a single loaded catalog keeps the
+                // boot pass at one scan.
+                let catalog = crate::brain::skills::load_all_skills();
+                // Guard: a catalog of built-ins ALONE is the signature of a
+                // failed — or partial — read of the file-backed tiers, not of a
+                // machine that has no skills. The built-ins are compiled in, so
+                // the catalog is never literally empty, and retiring against
+                // that catalog would delete every legitimate profile/shared/
+                // project row (measured on the ops table: 643 bare rows, of
+                // which 354 are `opencrabs-dev` alone) on a boot where the skill
+                // directories merely could not be read. Retirement is hygiene;
+                // it must never be the thing that wipes a registry, so it runs
+                // only when the catalog proves the disk tiers loaded.
+                let retired = if !catalog
+                    .iter()
+                    .any(|s| s.source != crate::brain::skills::SkillSource::Builtin)
+                {
+                    tracing::warn!(
+                        catalog_len = catalog.len(),
+                        "seen_skills: skill catalog holds built-ins only at boot — skipping the \
+                         #1335 non-skill row retirement this boot (a failed read of the skill \
+                         directories must not read as `every slug is a phantom`)"
+                    );
+                    Vec::new()
+                } else {
+                    retire_non_skill_rows(&repo, &rows, |slug| {
+                        crate::brain::skills::find_in(&catalog, slug).is_some()
+                    })
+                    .await
+                };
+                // A retired row is DROPPED from both seeds, not merely from the
+                // active set: its SEEN half would otherwise be re-promoted to
+                // ACTIVE by `promote_seen_to_active` at the next compaction,
+                // and it would still show up in the compaction inventory stamp
+                // (which is active ∪ seen).
+                let retired_set: HashSet<(Uuid, String)> = retired.into_iter().collect();
+                let rows: Vec<_> = rows
+                    .into_iter()
+                    .filter(|(sid, slug, _, _, _)| !retired_set.contains(&(*sid, slug.clone())))
+                    .collect();
                 let seeds = hydrate_from_rows(rows);
                 let active_count: usize = seeds.active.values().map(|s| s.len()).sum();
                 let mtime_count = seeds.mtimes.len();
@@ -480,6 +530,94 @@ pub fn hydrate_from_db() {
             ),
         }
     });
+}
+
+/// Which rows name no skill at all — the pure half of the #1335 cleanup.
+///
+/// A row is retired when its slug is BARE (no `/`, after the same
+/// `normalize_skill_slug` the write paths use) and `resolves` says no loaded
+/// skill answers to it. The active flag is deliberately NOT consulted: a
+/// phantom parked at `active = 0` is not inert, because
+/// [`promote_seen_to_active`] promotes EVERY seen slug at the next compaction
+/// (#947) and the inventory stamp reads active ∪ seen. Leaving one behind would
+/// let the next compaction resurrect it into the re-injection set.
+///
+/// **Slash-bearing keys are left alone, on purpose.** Two legitimate spellings
+/// contain a slash and neither is recognisable at boot from a process-wide
+/// catalog: a legacy auxiliary key (`<skill>/<file>.md` — measured on the ops
+/// profile as `opencrabs-dev/editor.md`, a real skill's procedure document) and
+/// a repo-tier qualified key (`<repo-dir>/<slug>`, whose skill is only in the
+/// catalog for a session pointed at that repository — see
+/// `load_all_skills_for_cwd`). Retiring either would strip a body that CAN
+/// inject, which is worse than leaving a stray phantom behind. Every row the
+/// defect actually produced is bare (`bash`, `edit_file`, `grep`, `gh`,
+/// `read_file`, `write_file`), and the manifest door now refuses new ones at
+/// the source.
+///
+/// `resolves` is a parameter so the predicate is testable without a filesystem
+/// — the same split [`hydrate_from_rows`] makes for the boot arithmetic.
+pub fn non_skill_rows(
+    rows: &[(Uuid, String, Option<i64>, bool, Option<i64>)],
+    resolves: impl Fn(&str) -> bool,
+) -> Vec<(Uuid, String)> {
+    rows.iter()
+        .filter_map(|(sid, slug, _, _, _)| {
+            let norm = crate::brain::skills::normalize_skill_slug(slug);
+            if norm.is_empty() || norm.contains('/') {
+                return None;
+            }
+            if resolves(&norm) {
+                return None;
+            }
+            Some((*sid, slug.clone()))
+        })
+        .collect()
+}
+
+/// The one-off #1335 cleanup: DELETE every row whose slug names no skill, and
+/// return what was retired.
+///
+/// A deleted row, not a deactivated one: `active = 0` is not durable here. The
+/// SEEN half survives that write, `promote_seen_to_active` promotes every seen
+/// slug at the next compaction boundary, and the inventory stamp reads
+/// active ∪ seen — so the phantom would come back as an active skill on the
+/// same session it was retired from. Deleting the row removes it from both
+/// registries and from both consumers.
+///
+/// Idempotent by construction — the pass deletes only rows
+/// [`non_skill_rows`] selects, and a deleted row cannot be selected again, so a
+/// second run over the re-read table retires nothing. A row that resolves is
+/// never touched: the WARN names every retired slug with its session so the
+/// change is read off the log rather than inferred.
+///
+/// A DB error on one row is a WARN, not a failure: the cleanup is hygiene, and
+/// the next boot re-selects whatever was left behind.
+pub async fn retire_non_skill_rows(
+    repo: &crate::db::repository::SessionSkillsRepository,
+    rows: &[(Uuid, String, Option<i64>, bool, Option<i64>)],
+    resolves: impl Fn(&str) -> bool,
+) -> Vec<(Uuid, String)> {
+    let retired = non_skill_rows(rows, resolves);
+    for (session_id, slug) in &retired {
+        match repo.delete_skill(*session_id, slug).await {
+            Ok(()) => {}
+            Err(e) => tracing::warn!(
+                session = %session_id,
+                slug = %slug,
+                "seen_skills: could not retire phantom skill row (soft): {e:#}"
+            ),
+        }
+    }
+    if !retired.is_empty() {
+        tracing::warn!(
+            retired = ?retired,
+            "#1335: retired {} skill row(s) whose slug names no loaded skill — \
+             the re-injection set, the compaction inventory and the seen registry \
+             no longer carry them",
+            retired.len()
+        );
+    }
+    retired
 }
 
 /// Remove a consumed skill from `session_id`'s registry (pruning on compaction discard).

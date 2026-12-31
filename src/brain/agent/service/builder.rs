@@ -2909,6 +2909,12 @@ impl AgentService {
     /// `match_user_command` resolves a skill slash command. The full skill
     /// body is re-injected into the system brain on every turn so it
     /// survives context compaction (#219).
+    ///
+    /// PERMISSIVE by design (#856): this is the USER door — a person typing
+    /// `/whatever` mid-compaction must not fail the turn — so a slug that
+    /// resolves to no loaded skill is recorded anyway and only WARNed about.
+    /// The MACHINE door is [`Self::register_manifest_active_skill`], which
+    /// refuses what this one accepts.
     pub fn register_active_skill(&self, session_id: Uuid, skill_name: &str) {
         // #179 & #216: canonicalise through parse_skill_spec — handles bare
         // slug ("foo", "/foo") as well as in-skill files ("foo/bar.md", "/foo/bar.md").
@@ -2959,6 +2965,73 @@ impl AgentService {
         if let Some(file) = aux_file {
             crate::brain::tools::seen_skills::mark_aux_seen(session_id, &slug, &file);
         }
+    }
+
+    /// The MACHINE door into the active set: one spec from a compaction
+    /// manifest's `active_skills` (#1335).
+    ///
+    /// [`Self::register_active_skill`] stays permissive because a user typing
+    /// `/whatever` mid-compaction must not break the turn (#856). A SUMMARISER
+    /// is a different caller: nothing constrains what it writes into the
+    /// manifest, so a tool name (`bash`, `edit_file`, `grep`, `gh`,
+    /// `read_file`, `write_file`) typed into `active_skills` became a phantom
+    /// active skill — `active_skills_for_session` returned it, the re-injection
+    /// set and the compaction inventory stamp carried it, and it could never
+    /// inject a body (measured on session `ea100785-f158-4b12-9379-9cd8053a39e8`,
+    /// six rows stamped 2026-12-29 21:33:26). The same contamination is on
+    /// record for the discard side (`channels/telegram/flow.rs`, session
+    /// `2fbfb2f8`).
+    ///
+    /// So this door VALIDATES: a spec whose slug resolves to no loaded skill is
+    /// refused — WARN naming the spec, and nothing reaches `mark_active` or the
+    /// DB. Returns `true` when the spec was recorded.
+    pub fn register_manifest_active_skill(&self, session_id: Uuid, spec: &str) -> bool {
+        let (slug, aux_file) = crate::brain::skills::parse_skill_spec(spec);
+        // Resolved against the SAME catalog the injection leg renders
+        // (`load_trusted_skills_for_cwd`), not the global one: the manifest
+        // inventory is built from what the session holds, and a session whose
+        // cwd is inside a repository can legitimately hold a REPO-TIER skill
+        // active. Resolving globally here would refuse that skill and drop a
+        // body the session is entitled to. Going through the trust gate keeps
+        // the gate's ruling authoritative in both directions: a withheld repo
+        // skill cannot inject everywhere else, so it must not persist here
+        // either.
+        let catalog = crate::brain::skill_trust::load_trusted_skills_for_cwd(
+            &self.get_working_directory_for_session(session_id),
+        );
+        let Some(resolved) = crate::brain::skills::find_in(&catalog, &slug).cloned() else {
+            tracing::warn!(
+                slug = %slug,
+                spec = %spec,
+                manifest = "active_skills",
+                "#1335: refusing a compaction-manifest `active_skills` entry that resolves to \
+                 no loaded skill — NOT recorded. A tool name here is a summariser artefact, not \
+                 a skill, and recording it makes a phantom that can never inject a body"
+            );
+            return false;
+        };
+        // #856, the observable half: the skill resolves, but the auxiliary
+        // document named beside it does not exist on it. Recorded anyway, as
+        // the permissive door does — the slug is real and its body is worth
+        // keeping; the WARN is what makes the bad spec findable.
+        if let Some(file) = aux_file.as_ref() {
+            let known = resolved.auxiliary_files.iter().any(|a| &a.name == file);
+            if !known {
+                tracing::warn!(
+                    slug = %slug,
+                    file = %file,
+                    spec = %spec,
+                    manifest = "active_skills",
+                    "#856: registered auxiliary document does not exist on its skill"
+                );
+            }
+        }
+        crate::brain::tools::seen_skills::mark_seen(session_id, &slug);
+        crate::brain::tools::seen_skills::mark_active(session_id, &slug);
+        if let Some(file) = aux_file {
+            crate::brain::tools::seen_skills::mark_aux_seen(session_id, &slug, &file);
+        }
+        true
     }
 
     /// Unregister an active skill for a session (discarded during compaction).
