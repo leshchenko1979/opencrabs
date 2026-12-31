@@ -154,6 +154,10 @@ impl AgentService {
             // resolves the session provider directly, so it always counts as
             // started-on-session-provider.
             started_on_session_provider: true,
+            // This path has no recovery ladder to exhaust: a model that
+            // returned no text here returned `Ok` with no text, and the
+            // consumer sees exactly that in `content` (#1340).
+            failure: None,
         })
     }
 

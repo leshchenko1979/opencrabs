@@ -2404,6 +2404,10 @@ impl AgentService {
                         model: model_name,
                         provider_name: self.provider_name_for_session(session_id),
                         started_on_session_provider,
+                        // The user asked for a compaction and got a report
+                        // about it — either way this turn answered. Not a
+                        // failure, so no record (#1340 audit).
+                        failure: None,
                     });
                 }
                 Err(e) => {
@@ -2438,6 +2442,11 @@ impl AgentService {
                         model: model_name,
                         provider_name: self.provider_name_for_session(session_id),
                         started_on_session_provider,
+                        // A compaction that failed still DELIVERS something
+                        // the user can read and act on (what went wrong, how
+                        // to retry). The turn is not empty, so it is not the
+                        // #1340 failure shape: no record.
+                        failure: None,
                     });
                 }
             }
@@ -2644,6 +2653,55 @@ impl AgentService {
         // turn whose final prompt was 22K (2026-04-17 05:55 logs).
         let mut last_iter_input_tokens = 0u32;
         let mut final_response: Option<LLMResponse> = None;
+        // #1340: the engine's own record that this turn ended in FAILURE while
+        // still returning `Ok`. Carried on `AgentResponse::failure` so a caller
+        // with nothing to deliver — the sub-agent run loop — can fail the child
+        // instead of recording an empty report as its result.
+        //
+        // `None` is the default and the common case: a turn that produced an
+        // answer. It is set below at the ONE end-of-turn path that reaches `Ok`
+        // with the answer missing (the empty-answer ladder spent), and it is
+        // CLEARED wherever the turn re-enters the loop for a continuation, so a
+        // recovered turn never carries a stale verdict.
+        //
+        // ── #1340 audit: every way this loop can END A TURN ─────────────────
+        // The issue asked for this enumeration, not just a patch at one site,
+        // so here is each end-of-turn path and its verdict:
+        //
+        // RETURNS `Ok` WITH THE ANSWER MISSING → recorded on `turn_failure`:
+        //   * empty-answer ladder exhausted, no fallback configured (below) — the
+        //     model answered nothing after 5 nudges and there is nowhere else to
+        //     go. FAILURE.
+        //   * empty-answer ladder exhausted, all fallbacks returned empty — same
+        //     shape, chain spent. FAILURE.
+        //   * empty-answer ladder exhausted, all fallbacks ERRORED — the #1340
+        //     incident exactly (fallback `openrouter-glm` answered 402
+        //     insufficient credits). FAILURE, and the 402 text is the reason.
+        //
+        // RETURNS `Ok` WITH A DELIVERED ANSWER → NOT a failure, no record:
+        //   * the normal text-only close (`final_response = Some(response)`).
+        //   * phantom self-heal exhausted: every provider was asked and none
+        //     called a tool, so the narration is discarded and replaced with an
+        //     explicit "I could not complete this" note. The turn DID deliver a
+        //     truthful, self-incriminating answer, and failing it would hide that
+        //     from a channel user reading it; the note says it plainly.
+        //   * turn-end phantom verdict (0 tools, narration) — same reasoning: the
+        //     delivered text is the honest correction, not an empty turn.
+        //   * manual compaction, succeeded or failed — the user asked for a
+        //     compaction and got a report about it either way.
+        //   * mid-sentence truncation: an unrecovered partial ships MARKED
+        //     incomplete (`INCOMPLETE_MARKER`), which is a report about a report.
+        //
+        // ALREADY `Err` (never reached `Ok`, so nothing to record here):
+        //   * announcement/within-turn/cross-turn text loops and the identical-call
+        //     and near-match loop guards → `ProviderError::AnnouncementLoop`.
+        //   * tool-text leak after its one corrective retry → `StreamError`.
+        //   * cancellation, and a loop that ended with no response at all →
+        //     `AgentError::Cancelled` / `Internal`.
+        //   * `max_tool_iterations` is NOT one of these: exceeding it only warns
+        //     ("continuing, loop detection is active"), so it cannot end a turn
+        //     and there is no Ok-after-failure to classify.
+        let mut turn_failure: Option<String> = None;
         // #834: the open-task count when the plan hold last fired this turn.
         // `None` = it has not held yet, so the first nudge is always allowed.
         // A later hold is only allowed once the count has DROPPED — a task was
@@ -2973,6 +3031,12 @@ impl AgentService {
             // iteration that follows a truncated response, false otherwise.
             let iter_is_truncation_continue = current_iter_is_truncation_continue;
             current_iter_is_truncation_continue = false;
+            // #1340: the failure verdict is per-ITERATION, never per-turn-by-
+            // accident. A turn that re-enters the loop for any continuation
+            // (plan hold, goal continuation, a nudge) starts clean, so a stale
+            // verdict from an earlier iteration can never travel out on a turn
+            // that did produce an answer.
+            turn_failure = None;
             // Safety: warn every 50 iterations but never hard-stop
             // Loop detection (below) is the real safety net
             if self.max_tool_iterations > 0 && iteration >= self.max_tool_iterations {
@@ -6731,6 +6795,22 @@ impl AgentService {
                     let candidates: Vec<_> =
                         chain.iter().filter(|p| p.name() != active_name).collect();
 
+                    // #1340 audit — THE Ok-after-failure path of this loop.
+                    //
+                    // The model produced no visible answer, all
+                    // EMPTY_REASONING_MAX_NUDGES nudges are spent, and the
+                    // fallback chain below is the last recovery the turn owns.
+                    // If no fallback answers, the turn is a FAILURE that used to
+                    // return `Ok` with empty content — the #1340 incident (five
+                    // nudges spent, fallback `openrouter-glm` answered 402
+                    // insufficient credits, child recorded `Completed` with
+                    // `output_full=""`). It stays `Ok` here because the turn
+                    // really ran and the transcript is real; the verdict rides
+                    // `turn_failure` instead. Cleared if a fallback DOES
+                    // recover, below.
+                    let mut empty_answer_unsolved = true;
+                    let mut fallback_error: Option<String> = None;
+
                     if candidates.is_empty() {
                         // No escape hatch configured. Surface a visible
                         // alert so the user knows to swap manually — do
@@ -6907,6 +6987,12 @@ impl AgentService {
                                                 fb_name,
                                                 fb_attempt,
                                             );
+                                            // #1340: an empty answer is a reason too.
+                                            fallback_error = Some(format!(
+                                                "fallback '{}/{}' returned no visible answer \
+                                                 after {} attempts",
+                                                fb_name, fb_model, fb_attempt
+                                            ));
                                             break;
                                         }
                                     }
@@ -6918,6 +7004,15 @@ impl AgentService {
                                             fb_name,
                                             fb_err,
                                         );
+                                        // #1340: the REASON the parent needs. In
+                                        // the measured incident this is the 402
+                                        // "insufficient credits" that ended the
+                                        // turn with no answer — a caller that
+                                        // fails the child must be able to say why.
+                                        fallback_error = Some(format!(
+                                            "fallback '{}/{}' failed: {}",
+                                            fb_name, fb_model, fb_err
+                                        ));
                                         break;
                                     }
                                 }
@@ -6929,6 +7024,9 @@ impl AgentService {
                             // fallback's response and let the outer loop
                             // tail handle final_response + IntermediateText.
                             response = fb_resp;
+                            // #1340: the fallback DID answer, so this turn is not
+                            // the failure the ladder below records.
+                            empty_answer_unsolved = false;
                             // Re-derive iteration_text from the new response
                             // so the IntermediateText emit below has the
                             // actual reply text.
@@ -6955,6 +7053,31 @@ impl AgentService {
                                 },
                             );
                         }
+                    }
+
+                    // #1340: nothing answered. Record the FAILURE on the turn —
+                    // the nudges are spent, the fallback chain is spent, and the
+                    // response about to become `final_response` has no visible
+                    // text. This used to be the entire bug: the turn returned
+                    // `Ok` with empty content, so a sub-agent whose provider
+                    // refused to answer was recorded `Completed` with an empty
+                    // report. `turn_failure` carries the reason to the caller
+                    // instead of the caller having to guess from an empty string.
+                    //
+                    // Cleared on the next iteration (loop top), so a later
+                    // recovery in this same turn — a plan hold, a goal
+                    // continuation — cannot inherit a stale verdict.
+                    if empty_answer_unsolved {
+                        let why = match fallback_error {
+                            Some(err) => err,
+                            None => format!(
+                                "no fallback provider is configured (active provider '{active_name}')"
+                            ),
+                        };
+                        turn_failure = Some(format!(
+                            "the model produced no answer after {EMPTY_REASONING_MAX_NUDGES} \
+                             empty-answer nudges and no fallback recovered: {why}"
+                        ));
                     }
                 }
 
@@ -10099,9 +10222,17 @@ impl AgentService {
             model: response.model,
             provider_name: self.provider_name_for_session(session_id),
             started_on_session_provider,
+            // #1340: the engine's OWN record that this turn ended in failure. Set
+            // only where the turn spent every recovery it owns and still had no
+            // answer (the empty-answer ladder's exhausted end). It is NOT a
+            // lint on emptiness here: a CLI provider that streamed its text
+            // through `IntermediateText` returns an empty `content` legitimately,
+            // and a caller with an answer to show does not consult this field.
+            failure: turn_failure,
         })
     }
 }
+
 /// #834: may the plan hold fire, given the open tasks and this turn's baseline?
 ///
 /// The bound lives here, not in `GoalManager`: that struct is rebuilt every

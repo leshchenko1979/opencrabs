@@ -228,6 +228,34 @@ impl ChildStatus {
     }
 }
 
+/// The prompt the one empty-round retry hands the child (#1340).
+///
+/// A whole new round, not another nudge: the engine already spent five nudges
+/// and its fallback chain inside the failed round, so this is the run loop's
+/// own last attempt and it asks for exactly the thing that was missing. The
+/// child's session still holds its work — this says what to do with it.
+const EMPTY_ROUND_RETRY_PROMPT: &str = "[System: Your last turn ended with no visible answer, so there is no report for your \
+     parent to read. Write it now as plain text — what you found, what you changed, what is \
+     still open. If something still has to be run, call the tool first; otherwise answer. \
+     Do not reply with nothing.]";
+
+/// The error an empty round becomes once its retry is spent (#1340).
+///
+/// Carries the engine's OWN reason when there is one, so the parent's wake reads
+/// `Provider error: ...` and can act on it instead of wondering why the child
+/// stopped. An empty answer with no recorded failure still fails — emptiness is
+/// never a report — but says so in those words rather than inventing a cause.
+///
+/// `ProviderError::Internal` on purpose: the failure is ours (a turn that spent
+/// every recovery it owns), and it must not be classified as a transient
+/// provider hiccup by any consumer that retries on `is_retryable`.
+fn empty_round_error(failure: Option<&str>) -> AgentError {
+    let reason = failure.unwrap_or("the turn ended with no visible answer");
+    AgentError::Provider(crate::brain::provider::ProviderError::Internal(format!(
+        "the sub-agent produced no report: {reason}"
+    )))
+}
+
 /// Record one round boundary on the disk record (divergence 17).
 ///
 /// A no-op when no record is held, which is exactly the pre-#1080 resume
@@ -322,6 +350,15 @@ pub(crate) async fn run_child_run(manager: Arc<SubAgentManager>, spec: ChildRunS
         // Run prompt → wait for input → run again. `break Err(Cancelled)` on
         // a cancel is what lets the exit block classify a shutdown kill
         // instead of recording it `Completed` (#1164).
+        //
+        // #1340: how many times an EMPTY final round has been retried. The cap
+        // is one retry (two attempts in total): the engine already spent five
+        // empty-answer nudges and its whole fallback chain inside the round, so
+        // a second round is a genuinely fresh try rather than the sixth nudge,
+        // and a provider that refuses twice in a row is not going to answer on
+        // the seventh. Bounded, so a broken provider cannot spin the child.
+        const EMPTY_ROUND_MAX_RETRIES: usize = 1;
+        let mut empty_round_retries: usize = 0;
         let outcome: std::result::Result<String, AgentError> = loop {
             iteration += 1;
             // The per-tool progress stamp (#1204). ONE owner, built on
@@ -356,6 +393,82 @@ pub(crate) async fn run_child_run(manager: Arc<SubAgentManager>, spec: ChildRunS
 
             match result {
                 Ok(response) => {
+                    // #1340: an empty round is not an answer. Classified before
+                    // anything records it as this round's output, so a broken
+                    // turn never leaves `""` as the child's report.
+                    //
+                    // The three shapes, and why each verdict is what it is:
+                    //
+                    // * `stop_reason_is_tool_use` → GATED (approval prompt or
+                    //   iteration cap). Empty content is EXPECTED here: the
+                    //   round's product is the pending call, not prose. Parks,
+                    //   never fails — #1184's invariant.
+                    // * no visible content AND the engine records a FAILURE →
+                    //   the turn ended because it failed (nudges spent, every
+                    //   fallback errored / empty). Retry ONCE with a fresh round,
+                    //   then fail the child with the engine's reason. Recording
+                    //   it `Completed` is the #1340 bug: a child that did 15 tool
+                    //   calls and answered nothing read `state=Completed,
+                    //   output_full=""` and its parent was told the work was done.
+                    // * no visible content and NO failure record → the engine
+                    //   thinks it finished but said nothing (a bare
+                    //   reasoning-only close the nudges did not catch). Same
+                    //   treatment: one retry, then fail with an explicit reason
+                    //   — emptiness alone is never a usable report, and it is
+                    //   never allowed to complete either.
+                    //
+                    // A non-empty answer completes whatever the engine said: the
+                    // report exists, so the parent has something to act on.
+                    let empty_content = response.content.trim().is_empty();
+                    if !response.stop_reason_is_tool_use && empty_content {
+                        let reason = response
+                            .failure
+                            .clone()
+                            .unwrap_or_else(|| "the turn ended with no visible answer".to_string());
+                        // A cancel is not a failure and must not be recorded as
+                        // one: the exit block classifies a shutdown cut as
+                        // `Interrupted` (#1086) and a parent stop as `Cancelled`,
+                        // and both judge on the token, not on this branch.
+                        // Breaking `Err(Cancelled)` here keeps that the only
+                        // story the exit block has to read — and keeps a
+                        // cancelled round from spending the retry budget.
+                        if cancel_clone.is_cancelled() {
+                            break Err(AgentError::Cancelled);
+                        }
+                        if empty_round_retries < EMPTY_ROUND_MAX_RETRIES {
+                            empty_round_retries += 1;
+                            tracing::warn!(
+                                "Sub-agent {} round {} produced no report ({}); retrying the \
+                                 round once ({}/{})",
+                                agent_id_clone,
+                                iteration,
+                                reason,
+                                empty_round_retries,
+                                EMPTY_ROUND_MAX_RETRIES,
+                            );
+                            record_round(
+                                &mut held,
+                                iteration,
+                                "no report — retrying the round".to_string(),
+                            );
+                            current_prompt = EMPTY_ROUND_RETRY_PROMPT.to_string();
+                            continue;
+                        }
+                        tracing::error!(
+                            "Sub-agent {} round {} produced no report and will be recorded \
+                             FAILED: {}",
+                            agent_id_clone,
+                            iteration,
+                            reason,
+                        );
+                        record_round(
+                            &mut held,
+                            iteration,
+                            format!("no report — failing: {reason}"),
+                        );
+                        break Err(empty_round_error(response.failure.as_deref()));
+                    }
+
                     // Extract a short summary of what the agent did this
                     // turn. The reload that #187 D2 needed happens inside
                     // `update_progress` itself, so no call site can forget
@@ -468,6 +581,28 @@ pub(crate) async fn run_child_run(manager: Arc<SubAgentManager>, spec: ChildRunS
                         None => {
                             if cancel_clone.is_cancelled() {
                                 break Err(AgentError::Cancelled);
+                            }
+                            // #1340: "finish with what I have" only means
+                            // something when there IS something. A round that
+                            // parked on a pending tool call carries no report,
+                            // and a closed channel means no follow-up can ever
+                            // arrive — so completing it would hand the parent
+                            // an empty result for work that never finished,
+                            // the very shape this issue is about. With a real
+                            // message in hand the finish stands unchanged.
+                            if response.content.trim().is_empty() {
+                                tracing::error!(
+                                    "Sub-agent {} parked on an unfinished round and its input \
+                                     channel closed with no report to deliver",
+                                    agent_id_clone
+                                );
+                                record_round(
+                                    &mut held,
+                                    iteration,
+                                    "no report — channel closed before the round finished"
+                                        .to_string(),
+                                );
+                                break Err(empty_round_error(response.failure.as_deref()));
                             }
                             break Ok(response.content);
                         }

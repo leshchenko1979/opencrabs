@@ -709,6 +709,24 @@ pub struct AgentResponse {
     /// genuine fallback starts matched (`true`) and diverges later, and is
     /// persisted by the ProviderSwitched handler.
     pub started_on_session_provider: bool,
+
+    /// The engine's own record that this turn ended in FAILURE even though it
+    /// returned `Ok` (#1340). `None` = the turn really finished.
+    ///
+    /// A turn can fail and still return `Ok`: the model produced no visible
+    /// answer and every recovery the loop owns was spent (five empty-answer
+    /// nudges, then the whole fallback chain — a 402 on the last provider is
+    /// the measured case). Returning `Err` there would be a different lie: the
+    /// turn ran, tokens were billed, the transcript is real. So the failure
+    /// travels BESIDE the response instead of replacing it, and a caller that
+    /// has no answer to deliver — the sub-agent run loop — can fail the child
+    /// instead of recording an empty report as its result.
+    ///
+    /// `Some` is a REASON, not a flag, so the consumer can hand the parent
+    /// something it can act on. It is orthogonal to `content`: a failure
+    /// record with a non-empty `content` means the engine recovered a partial
+    /// answer and the caller decides which one wins.
+    pub failure: Option<String>,
 }
 
 /// Streaming response from the agent
