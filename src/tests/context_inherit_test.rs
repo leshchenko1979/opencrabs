@@ -259,34 +259,6 @@ async fn a_none_prior_writes_no_store() {
     .await;
 }
 
-/// The seam: `create_channel_session` with `inherit_wd_from = None` writes no
-/// store at all.
-///
-/// A brand-new chat has no predecessor, so the guard must short-circuit before
-/// any store work. This arm pins the wiring in `src/channels/session_init.rs`
-/// rather than the helper in `context.rs`.
-#[tokio::test]
-async fn a_none_prior_writes_no_store() {
-    use crate::channels::session_init::create_channel_session;
-    use crate::services::SessionService;
-
-    let home = tempdir().expect("tempdir");
-    with_home_override_async(home.path().to_path_buf(), async {
-        let ctx = crate::a2a::test_helpers::helpers::placeholder_service_context().await;
-        let svc = SessionService::new(ctx);
-
-        let session = create_channel_session(&svc, Some("brand-new-chat".to_string()), None)
-            .await
-            .expect("channel session creates with no prior");
-
-        assert!(
-            !store_path_for(&session.id.to_string()).exists(),
-            "a chat with no predecessor must not get a store"
-        );
-    })
-    .await;
-}
-
 /// The mechanism, end to end: the successor reads what the predecessor stored,
 /// through the SAME `operation="summary"` / read path a user hits.
 ///
