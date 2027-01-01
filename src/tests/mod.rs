@@ -1088,6 +1088,7 @@ pub mod subagent_worktree_resume_test;
 pub mod subagent_worktree_test;
 pub mod suggest_leak_recovery_test;
 pub mod suggest_options_test;
+pub mod suggest_options_turn_end_test;
 pub mod telegram_ephemeral_test;
 #[cfg(feature = "telegram")]
 pub mod telegram_folded_reclaim_suppression_test;

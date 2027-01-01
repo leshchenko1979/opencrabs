@@ -334,12 +334,10 @@ impl ToolResult {
     /// `&mut AgentContext`, so it cannot end the turn itself — it can only ASK,
     /// and the loop reads this at the tool-result boundary.
     ///
-    /// This is deliberately NOT [`Tool::halts_turn`], which is a static
-    /// whole-tool property: `await` must end the turn when it PARKS and keep
-    /// the turn alive when it BLOCKS, and only the result knows which path it
-    /// took. `halts_turn` also only stops the current batch and lets the model
-    /// sign off; a park has already persisted its own output, so a further
-    /// iteration would be a call spent saying nothing.
+    /// This is deliberately NOT a static whole-tool property: `await` must end
+    /// the turn when it PARKS and keep the turn alive when it BLOCKS, and only
+    /// the result knows which path it took. A park has already persisted its own
+    /// output, so a further iteration would be a call spent saying nothing.
     ///
     /// Anything other than an explicit `"true"` means no request, so a
     /// malformed or absent value can never end a turn unexpectedly.
@@ -348,6 +346,31 @@ impl ToolResult {
             self.metadata.get("end_turn").map(String::as_str),
             Some("true")
         )
+    }
+
+    /// Whether this result RENDERED an option surface — the interactive
+    /// follow-up buttons under the reply (#1352).
+    ///
+    /// `suggest_options` is the only producer, and it stamps this only on the
+    /// path that really fired `ProgressEvent::SuggestedOptions`: a refused set
+    /// (duplicate first words, more than the option cap, a headless surface)
+    /// returns `ToolResult::error` and renders nothing, so the turn must keep
+    /// running for the model to say something the user can act on.
+    ///
+    /// The loop reads this for two separate purposes that used to be one
+    /// confused flag: the turn ENDS on this iteration, and the #541 phantom
+    /// exemption knows a surface was on screen so a following text-only
+    /// iteration is a sign-off rather than narration.
+    ///
+    /// Success-gated on purpose: this is the post-#1352 form of the old
+    /// `halts_turn(name) && result.success` pair. A result that reports failure
+    /// can never end a turn, whatever metadata it carries.
+    pub fn renders_option_surface(&self) -> bool {
+        self.success
+            && matches!(
+                self.metadata.get("option_surface").map(String::as_str),
+                Some("true")
+            )
     }
 
     /// The process exit code this result carries, when the tool ran one (#763).
@@ -498,14 +521,6 @@ pub trait Tool: Send + Sync {
 
     /// Get the tool's capabilities
     fn capabilities(&self) -> Vec<ToolCapability>;
-
-    /// Whether executing this tool should end the agent's turn after the
-    /// result is flushed (#1178 M1). Only `suggest_options` overrides this:
-    /// its options ARE the turn's ending - the user picks one and the next
-    /// turn resumes from that choice.
-    fn halts_turn(&self) -> bool {
-        false
-    }
 
     /// Get the tool's MCP-style behavioral risk hints.
     ///

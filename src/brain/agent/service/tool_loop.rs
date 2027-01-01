@@ -2742,12 +2742,20 @@ impl AgentService {
         // fallback to a different provider rather than giving up.
         let mut phantom_retries_used: u32 = 0;
         const MAX_PHANTOM_RETRIES: u32 = 5;
-        // #31: set when a suggest_options surface halts the turn (#1178 M1).
-        // The NEXT text-only iteration is then the model's sign-off, not a
-        // phantom threat — the ack-skip path keeps it, and this flag only
-        // tags that exemption surgically in the log (the skip itself fires
-        // 70+ times/day for ordinary acks and must not be disturbed).
-        let mut option_surface_halt_seen = false;
+        // #31 / #1352: set when a suggest_options surface actually RENDERED
+        // this turn (the tool stamped `option_surface` on its result). Two
+        // readers, and they are different facts that used to share one
+        // confused flag: the turn ENDS on the rendering iteration (see the
+        // post-results break), and the #541 phantom-kill exemption treats a
+        // text-only iteration after a rendered surface as the model's
+        // sign-off rather than narration.
+        //
+        // With #1352's termination the following text-only iteration no
+        // longer happens, so the exemption is a BACKSTOP rather than a live
+        // arm — kept because the kill predicate is the #746 loop bound and a
+        // future path that lets a turn continue past a surface must not
+        // silently start discarding the sign-off again (#541).
+        let mut option_surface_rendered = false;
         // Consecutive identical tool rounds (#1030). Observes only; the
         // repeated call still runs and its result still reaches the model.
         // Reset on a provider swap below, because a fallback replays the
@@ -6208,13 +6216,23 @@ impl AgentService {
                     );
                 }
                 if !phantom_eligible && tool_calls_completed_this_turn > 0 {
-                    if option_surface_halt_seen {
+                    if option_surface_rendered {
                         // #31: this text-only iteration follows a suggest_options
-                        // halt — it is the model's sign-off, not a phantom threat.
+                        // surface — it is the model's sign-off, not a phantom threat.
                         // The ack-skip keeps its text as a trailing Text entry in
                         // the flow (AFTER the option-surface Tool entry), where the
                         // options-pending reclaim lifts it as the trailer. The text
                         // preview closes the ~50-char truncation gap in forensics.
+                        //
+                        // #1352: UNREACHABLE on today's live paths — the turn now
+                        // ENDS on the iteration that rendered the surface, so no
+                        // text-only iteration follows it and this flag is always
+                        // false here. Retained (with the matching conjunct in the
+                        // kill predicate below) because that predicate is also the
+                        // #746 loop bound: if a future path ever lets a turn
+                        // continue past a surface, the #541 sign-off must not
+                        // silently start being discarded again. Do not read this
+                        // branch as evidence that the exemption is live.
                         tracing::info!(
                             target: "phantom",
                             tools_completed = tool_calls_completed_this_turn,
@@ -6403,11 +6421,13 @@ impl AgentService {
                 // for forensics, so #1423's fabricated-table shape trades a
                 // silent discard for a visible delivery with a trail.
                 let structured_report = super::phantom::is_structured_report(&iteration_text);
-                // #541: `option_surface_halt_seen` is the arm that keeps a
-                // post-halt sign-off alive. Halting on the options surface is a
-                // TURN-STRUCTURE fact — the halt arms `break` the tool loop, so
-                // the next iteration is the model's sign-off. Eligibility is
-                // decided from PROSE, and `has_forward_intent_post_success`
+                // #541: `option_surface_rendered` is the arm that keeps a
+                // post-surface sign-off alive. The option surface is a
+                // TURN-STRUCTURE fact — `suggest_options` stamped it on its
+                // result. (Before #1352 the flag was sourced from the halt,
+                // which turned out never to terminate anything; the surface
+                // rendering is the fact that was always meant.) Eligibility
+                // is decided from PROSE, and `has_forward_intent_post_success`
                 // matches a sign-off narrating what happens next ("pick A or
                 // B"), so a turn with thirty completed tool calls still reads as
                 // phantom-eligible and the sign-off was discarded before the
@@ -6427,7 +6447,7 @@ impl AgentService {
                 let kill = phantom_retries_used < MAX_PHANTOM_RETRIES
                     && phantom_detections_total < MAX_PHANTOM_DETECTIONS_TOTAL
                     && phantom_eligible
-                    && !option_surface_halt_seen
+                    && !option_surface_rendered
                     && !fired_branches.is_empty();
                 if kill && structured_report {
                     tracing::warn!(
@@ -8226,9 +8246,10 @@ impl AgentService {
             let mut tool_descriptions: Vec<String> = Vec::new(); // For DB persistence
             let mut tool_outputs: Vec<(bool, String, Option<String>)> = Vec::new(); // (success, output, spill path) parallel to descriptions
             // #1139: a tool RESULT may ask for the turn to end (`await`'s park
-            // path). Distinct from `halts_turn`, which is a static per-tool
-            // property that only stops the batch. Read at the boundary below,
-            // acted on after the assistant message and tool results are
+            // path). Distinct from a tool that ends the turn by RENDERING
+            // something (`suggest_options`, #1352) — that one is read off the
+            // result's `option_surface` stamp. Both are read at the boundary
+            // below, acted on after the assistant message and tool results are
             // persisted, so the park's own output survives in the transcript.
             let mut end_turn_requested = false;
             // The park's own output, carried to the break site so the turn has
@@ -8396,8 +8417,6 @@ impl AgentService {
                                 approved_tool_context.auto_approve = true; // User approved this execution
 
                                 // Execute the tool with approved context, racing against cancel
-                                // #1178 M1: set inside the Ok arm below when the tool ends the turn
-                                let mut halt_turn_requested = false;
                                 let exec_result = tokio::select! {
                                     biased;
                                     _ = async {
@@ -8411,15 +8430,13 @@ impl AgentService {
                                 };
                                 match exec_result {
                                     Ok(result) => {
-                                        // Halt policy lives on the tool via
-                                        // Tool::halts_turn, consulted through
-                                        // the registry; only a SUCCESSFUL run
-                                        // ends the turn (a failed options call
-                                        // must not kill it) — audit fix.
-                                        if self.tool_registry.halts_turn(&tool_name)
-                                            && result.success
-                                        {
-                                            halt_turn_requested = true;
+                                        // #1352: the contract asks whether the
+                                        // option surface RENDERED, which only the
+                                        // result knows — a refused option set
+                                        // returns `ToolResult::error` and shows
+                                        // nothing, so it must not end the turn.
+                                        if result.renders_option_surface() {
+                                            option_surface_rendered = true;
                                         }
                                         let success = result.success;
                                         // #763: the process exit code, when the tool ran one.
@@ -8746,19 +8763,6 @@ impl AgentService {
                                     }
                                 }
 
-                                // #1178 M1 turn-halt: suggest_options ends the turn once its result is
-                                // flushed - the user picks an option and the next turn resumes from it.
-                                // Policy routes through ToolRegistry::halts_turn (Tool::halts_turn).
-                                if halt_turn_requested {
-                                    tracing::info!(
-                                        "🛑 Turn halted by option-surface tool (suggest_options)"
-                                    );
-                                    // #31: the following text-only iteration is the
-                                    // sign-off — tag it for the phantom-gate exemption.
-                                    option_surface_halt_seen = true;
-                                    break;
-                                }
-
                                 continue; // Skip the normal execution path below
                             }
                             Err(e) => {
@@ -8809,8 +8813,6 @@ impl AgentService {
                 let mut approved_context = tool_context.clone();
                 approved_context.auto_approve = true;
                 let tool_start = std::time::Instant::now();
-                // #1178 M1: set inside the Ok arm below when the tool ends the turn
-                let mut halt_turn_requested = false;
                 let exec_result = tokio::select! {
                     biased;
                     _ = async {
@@ -8824,10 +8826,11 @@ impl AgentService {
                 };
                 match exec_result {
                     Ok(result) => {
-                        // Registry-routed halt policy, success-gated (audit
-                        // fix) — mirrors the approval-path site above.
-                        if self.tool_registry.halts_turn(&tool_name) && result.success {
-                            halt_turn_requested = true;
+                        // #1352: mirrors the approval-path site above — the
+                        // contract is "the surface rendered", which only the
+                        // result knows.
+                        if result.renders_option_surface() {
+                            option_surface_rendered = true;
                         }
                         let success = result.success;
                         // #763: the process exit code, when the tool ran one.
@@ -9091,17 +9094,6 @@ impl AgentService {
                         });
                     }
                 }
-
-                // #1178 M1 turn-halt: suggest_options ends the turn once its result is
-                // flushed - the user picks an option and the next turn resumes from it.
-                // Policy routes through ToolRegistry::halts_turn (Tool::halts_turn).
-                if halt_turn_requested {
-                    tracing::info!("🛑 Turn halted by option-surface tool (suggest_options)");
-                    // #31: the following text-only iteration is the sign-off —
-                    // tag it for the phantom-gate exemption.
-                    option_surface_halt_seen = true;
-                    break;
-                }
             }
 
             // Append tool call data to accumulated text for DB persistence.
@@ -9300,6 +9292,34 @@ impl AgentService {
                 {
                     accumulated_text = note;
                 }
+                break;
+            }
+
+            // #1352: a tool in this batch RENDERED the option surface
+            // (`suggest_options`). The turn ENDS here — same boundary as the
+            // #1139 park just above, and for the same reason: the assistant
+            // `tool_use` and its `tool_result` are now both in context, so the
+            // transcript is a complete pair. The model is NOT re-entered.
+            //
+            // Before this the surface "halted" the turn by `break`ing the
+            // per-tool `for` loop — which exits nothing when the batch holds one
+            // call, so the outer `loop` iterated, the provider was invoked
+            // again, and the model re-answered the same question. Measured
+            // 2027-01-01 (session 2fbfb2f8): four
+            // `🛑 Turn halted by option-surface tool` lines at 08:37:27/31/34/38,
+            // each followed 64 ms later by another `llm-gateway streaming
+            // request`, and `sent_bubbles count=5` for one question.
+            //
+            // The option surface is a TRAILER, not a turn of its own: the answer
+            // prose of this very iteration is already in `accumulated_text` (and
+            // in the streamed intermediates) and the surface was already emitted
+            // by the tool, so answer + buttons land together. Nothing is forced
+            // to follow.
+            if option_surface_rendered {
+                tracing::info!(
+                    "🛑 Turn ends on the iteration that rendered the option surface (#1352) — \
+                     the options are pending the user's pick and the next turn resumes from them"
+                );
                 break;
             }
 
