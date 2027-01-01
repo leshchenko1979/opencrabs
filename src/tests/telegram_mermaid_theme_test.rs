@@ -648,12 +648,16 @@ fn an_authored_color_is_never_overwritten() {
 }
 
 #[test]
-fn fills_that_are_not_six_hex_are_left_alone() {
+fn fills_that_cannot_be_read_are_left_alone() {
     let style = MermaidStyle::from_values("dark", "#282d37");
-    // `none`, a named colour, a 3-hex shorthand and a function all defeat a
-    // luminance read; inventing a colour for them would be worse than trusting
-    // the author, so each must survive untouched.
-    for fill in ["none", "red", "#abc", "rgba(1,2,3,0.5)"] {
+    // `none`, a named colour, a function and the 4-/8-digit alpha shorthands
+    // all defeat a luminance read — the alpha composite over the node's own
+    // background is not in the source — so inventing a colour for them would be
+    // worse than trusting the author, and each must survive untouched.
+    //
+    // A 3-digit `#RGB` fill is NOT in this list: it is a readable colour (#1354),
+    // and `a_three_digit_shorthand_is_pinned_like_its_expanded_form` covers it.
+    for fill in ["none", "red", "#abcd", "#aabbccdd", "rgba(1,2,3,0.5)"] {
         let src = format!("graph TD;\n    style A fill:{fill}");
         assert_eq!(
             rewritten(&style, &src),
@@ -661,6 +665,81 @@ fn fills_that_are_not_six_hex_are_left_alone() {
             "fill:{fill} must not be rewritten"
         );
     }
+}
+
+/// Expand a CSS 3-digit shorthand the way CSS does: each digit doubled.
+fn expand_shorthand(hex: &str) -> String {
+    let h = hex.trim_start_matches('#');
+    assert_eq!(h.len(), 3, "expected a 3-digit shorthand, got {hex}");
+    let mut out = String::from("#");
+    for c in h.chars() {
+        out.push(c);
+        out.push(c);
+    }
+    out
+}
+
+#[test]
+fn a_three_digit_shorthand_is_pinned_like_its_expanded_form() {
+    // #1354: `#2b6` is `#22bb66`. Before the fix the guard refused the shorthand
+    // and left the fill alone, so this fill shipped with a label at 1.56:1 —
+    // the low-contrast diagram the owner reported live.
+    let style = MermaidStyle::from_values("dark", "#282d37");
+    let shorthand = rewritten(&style, "graph TD;\n    style A fill:#2b6");
+    let expanded = rewritten(&style, "graph TD;\n    style A fill:#22bb66");
+    assert!(
+        shorthand.ends_with(",color:#000000"),
+        "a light shorthand fill must be pinned to a dark label, got {shorthand}"
+    );
+    assert_eq!(
+        shorthand.replace("#2b6", "#22bb66"),
+        expanded,
+        "the shorthand and its CSS expansion must pin the same label"
+    );
+}
+
+#[test]
+fn the_owner_reported_shorthand_fills_all_reach_wcag_aa() {
+    // The user-visible claim, asserted end to end through payload(): every fill
+    // from the #1354 report ends up with a label that clears AA. Measured labels
+    // are 8.37, 20.60 and 8.76 against the fills, so the floor is not close.
+    let style = MermaidStyle::from_values("dark", "#282d37");
+    for fill in ["#2b6", "#ffd", "#6af"] {
+        let src = format!("graph TD;\n    style A fill:{fill}");
+        let code = rewritten(&style, &src);
+        let pinned = code.rsplit("color:#").next().expect("a label was pinned");
+        assert_ne!(pinned, fill, "a shorthand fill must actually be rewritten");
+        let ratio = contrast_ratio(rgb(&expand_shorthand(fill)), rgb(pinned));
+        assert!(
+            ratio >= 4.5,
+            "fill {fill} must end with a label at or above the WCAG AA floor, \
+             got {ratio:.2}:1 against #{pinned}"
+        );
+    }
+}
+
+#[test]
+fn a_dark_shorthand_fill_gets_a_white_label() {
+    // The expansion must not just always pick black: `#123` is `#112233`, so the
+    // dark branch still has to fire on a shorthand input.
+    let style = MermaidStyle::from_values("dark", "#282d37");
+    let code = rewritten(&style, "graph TD;\n    style A fill:#123");
+    assert!(
+        code.ends_with("style A fill:#123,color:#ffffff"),
+        "a dark shorthand fill must be pinned to a light label, got {code}"
+    );
+}
+
+#[test]
+fn a_case_folded_shorthand_is_resolved_too() {
+    // CSS is case-insensitive and so is the renderer: `#ABC` must not become a
+    // second class of unparsed fill.
+    let style = MermaidStyle::from_values("dark", "#282d37");
+    let code = rewritten(&style, "graph TD;\n    style A fill:#ABC");
+    assert!(
+        code.ends_with(",color:#000000"),
+        "an uppercase shorthand fill must be pinned, got {code}"
+    );
 }
 
 #[test]
