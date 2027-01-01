@@ -10,11 +10,13 @@
 
 use crate::channels::session_init::create_channel_session;
 use crate::channels::telegram::raw_updates::{PollFailure, classify_poll_failure};
+use crate::config::profile::with_home_override_async;
 use crate::db::models::Session;
 use crate::db::repository::SessionRepository;
 use crate::db::{Database, database::build_migrations};
 use crate::services::{ServiceContext, SessionService};
 use serde_json::json;
+use tempfile::tempdir;
 
 // ─── fixtures ────────────────────────────────────────────────────────────
 
@@ -235,4 +237,92 @@ fn non_conflict_errors_stay_other() {
 
     let ok_body = json!({"ok": true, "result": []});
     assert_eq!(classify_poll_failure(&ok_body), PollFailure::Other);
+}
+
+// ─── #1363: an ARCHIVED prior must release the chat key ──────────────────
+
+/// Pins the mechanism `/new` depends on (#1363).
+///
+/// While the prior row is LIVE it owns `channel_chat_key`, so the atomic
+/// insert hits `ON CONFLICT ... DO NOTHING` and RESOLVES the winner — the
+/// caller gets the same session back and `/new` looks like it worked while
+/// creating nothing. The owner exemption from archiving is what left the row
+/// live. Once the prior is archived its key leaves the partial index, the
+/// insert succeeds, and the successor is a real new row.
+///
+/// Both halves are asserted: the resolve (the defect) and the insert (the
+/// fix), so a future change that re-livens the old row fails here.
+///
+/// The `with_home_override_async` is load-bearing, not decoration:
+/// `create_channel_session` now carries `session_context` across (#1357) and
+/// the store path resolves through `opencrabs_home()`. Without the override a
+/// test run would write `context_<uuid>.json` into the LIVE profile.
+#[tokio::test]
+async fn archiving_the_prior_releases_the_chat_key_for_the_successor() {
+    let home = tempdir().expect("tempdir");
+    with_home_override_async(home.path().to_path_buf(), async {
+        let (_db, svc) = fresh_service().await;
+        let title = "Telegram: Group / Dev [chat:-4363]";
+        let key = "[chat:-4363]";
+
+        let prior = create_channel_session(&svc, Some(title.to_string()), None)
+            .await
+            .expect("first create");
+        assert_eq!(prior.channel_chat_key.as_deref(), Some(key));
+
+        // The defect surface: a live prior still holding the key wins the
+        // insert and is resolved back to the caller.
+        let resolved = create_channel_session(&svc, Some(title.to_string()), None)
+            .await
+            .expect("second create");
+        assert_eq!(
+            resolved.id, prior.id,
+            "a LIVE prior owning the key must resolve, not fork — this is the \
+             #1721 guarantee #1363 relied on"
+        );
+
+        // The fix: archive first, exactly as `/new` now does for every caller.
+        svc.archive_session(prior.id).await.expect("archive prior");
+
+        let successor = create_channel_session(&svc, Some(title.to_string()), Some(&prior))
+            .await
+            .expect("successor create");
+        assert_ne!(
+            successor.id, prior.id,
+            "#1363: after the prior is archived the successor must be a NEW row"
+        );
+        assert_eq!(
+            successor.channel_chat_key.as_deref(),
+            Some(key),
+            "the successor takes over the chat key"
+        );
+
+        // The prior is preserved, never deleted — history stays reviewable.
+        let prior_after = svc
+            .get_session(prior.id)
+            .await
+            .expect("read prior")
+            .expect("prior row must still exist");
+        assert!(
+            prior_after.archived_at.is_some(),
+            "the prior must be archived, not removed"
+        );
+
+        let live: i64 = {
+            let conn = _db.pool().get().await.expect("conn");
+            conn.interact(move |c| {
+                c.query_row(
+                    "SELECT COUNT(*) FROM sessions WHERE channel_chat_key = ?1 \
+                     AND archived_at IS NULL",
+                    [key],
+                    |r| r.get(0),
+                )
+            })
+            .await
+            .expect("interact")
+            .expect("count")
+        };
+        assert_eq!(live, 1, "exactly one live session per chat key");
+    })
+    .await;
 }
