@@ -1272,12 +1272,16 @@ pub(crate) async fn handle_message(
                         tracing::error!("WhatsApp: /new prior-session lookup failed: {e:#}");
                         None
                     });
-                // Archive the previous session on /new, except for the owner —
-                // owner sessions stay non-archived so they remain visible in
-                // /sessions for history review. Guest sessions get archived
-                // so the next title lookup resolves cleanly to the new row.
-                if !is_owner
-                    && let Some(old) = prior_session.as_ref()
+                // Archive the previous session on /new so the successor can
+                // actually be created (#1363). A live row holding this chat's
+                // key wins the `ON CONFLICT(channel_chat_key) ... DO NOTHING`
+                // insert (#1721) and is then RESOLVED instead of replaced, so
+                // /new reported success while creating nothing — and the
+                // owner's `session_context` store was never carried. The old
+                // owner exemption was the cause; owner and guest are identical
+                // now. History is not lost: an archived row is preserved and
+                // restorable, it is only out of the `/sessions` listing (#195).
+                if let Some(old) = prior_session.as_ref()
                     && let Err(e) = session_svc.archive_session(old.id).await
                 {
                     tracing::error!("WhatsApp: failed to archive old session {}: {}", old.id, e);
