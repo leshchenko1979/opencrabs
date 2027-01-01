@@ -30,6 +30,28 @@ const MAX_LINE_CHARS: usize = 2_000;
 /// budget (user-driven window) but never the per-line clamp.
 const OUTPUT_BUDGET: usize = 128 * 1024;
 
+/// Fence that closes a truncation notice appended to a `read_file` body
+/// (#1356), so the block has an end a reader can see.
+pub(crate) const TRUNCATION_NOTICE_FENCE: &str =
+    "==================== READ TRUNCATED: NOT END OF FILE ====================";
+
+/// Fence that closes a non-truncation `read_file` note (a decode warning, a
+/// clamp notice, the large-file hint) appended to the body (#1356). A
+/// separate, quieter wording from [`TRUNCATION_NOTICE_FENCE`], because on
+/// those paths the file DID end and claiming otherwise would send the model
+/// reading past EOF.
+pub(crate) const READ_NOTE_FENCE: &str =
+    "==================== read_file NOTE (not file content) ====================";
+
+// Both fences carry NO `|` on purpose. `hashline_edit` recognizes a tag only
+// when the text before a `|` is `COLLISION` or exactly `HASH_LEN`
+// hash-alphabet characters, so a pipe-free line can never be read as a hash
+// row — the note is safe to append to a `hashline: true` render.
+//
+// `read_note` additionally rewrites every `|` in the MESSAGE to `/`, so even a
+// message that grows one later cannot shadow a hash row. Both properties are
+// asserted in `src/tests/read_output_budget_test.rs`.
+
 /// Binary media that must NOT be read as text — reading the raw bytes yields
 /// garbage. Returns the tool the agent should call instead, or `None` for a
 /// normal text file. Keyed on extension so it's cheap and needs no file read.
@@ -315,7 +337,7 @@ impl Tool for ReadTool {
         };
 
         // Apply hashline formatting if requested
-        let output = if is_hashline {
+        let mut output = if is_hashline {
             let file_start_line = input.start_line.unwrap_or(0) + 1; // convert 0-indexed to 1-indexed
 
             // First pass: compute hashes over the RAW lines — the clamped
@@ -388,11 +410,14 @@ impl Tool for ReadTool {
             output
         };
 
-        let output_len = output.len();
-        let mut result = ToolResult::success(output)
-            .with_metadata("path".to_string(), path.display().to_string())
-            .with_metadata("bytes".to_string(), output_len.to_string())
-            .with_metadata("total_lines".to_string(), total_lines.to_string());
+        // `bytes` is the FILE PAYLOAD: the bytes of `output` as this read
+        // rendered them (hashline tags included — they are part of the
+        // render), measured BEFORE the truncation notice of #1356 is
+        // appended below. The notice is tool prose, not file content, and
+        // keeping it out of the number leaves `bytes` comparable with the
+        // OUTPUT_BUDGET it is measured against. No consumer reads this key
+        // in production (see `ToolResult::with_metadata`).
+        let payload_bytes = output.len();
 
         // Announce clamped lines, then attach the combined warning (#986).
         let warning = if clamped_lines > 0 {
@@ -415,7 +440,49 @@ impl Tool for ReadTool {
             warning
         };
 
-        // Add warning for large files
+        // #1356: announce the warning IN THE BODY, not only in metadata.
+        //
+        // `metadata["warning"]` is never rendered into what the model
+        // receives — `build_tool_result_content(success, error, output)` takes
+        // no metadata, and its call sites pass `success`/`error`/`output`
+        // only. A note that lives solely there is a note the model cannot
+        // read: a read cut at the 128 KB budget or at MAX_LINES ended with a
+        // body that just STOPPED, indistinguishable from end-of-file, and a
+        // model concluded a dependency was absent from a file it had only
+        // seen 48% of. So the note is appended to the payload as well.
+        //
+        // Both truncation paths — the whole-file budget branch above and
+        // `read_with_buffer`'s `truncated` flag (budget-exceeded and
+        // MAX_LINES both feed it) — funnel through this ONE `warning`, so
+        // this single append site covers every one of them.
+        if let Some(warn_msg) = warning.as_deref() {
+            // The fence is a CLAIM ("NOT END OF FILE"), so only make it when
+            // the claim is true. `raw_lines` is the emitted window, so
+            // `start + emitted < total` is exactly "lines were left unread" —
+            // and it is false for the notes that ride on a complete read (a
+            // decode warning, a clamp, the large-file hint) and for the two
+            // pre-existing false positives (`contents.len() > OUTPUT_BUDGET`
+            // on a file whose CLAMPED render fits, and a file of exactly
+            // MAX_LINES lines, where nothing was left unread). The warning
+            // TEXT is untouched; only the fence wording is downgraded.
+            let window_start = input.start_line.unwrap_or(0);
+            let stopped_early = window_start + raw_lines.len() < total_lines;
+            let fence = if stopped_early {
+                TRUNCATION_NOTICE_FENCE
+            } else {
+                READ_NOTE_FENCE
+            };
+            output.push_str(&read_note(warn_msg, fence));
+        }
+
+        let mut result = ToolResult::success(output)
+            .with_metadata("path".to_string(), path.display().to_string())
+            .with_metadata("bytes".to_string(), payload_bytes.to_string())
+            .with_metadata("total_lines".to_string(), total_lines.to_string());
+
+        // The metadata key STAYS (#1356): it is the structured form, and the
+        // tests that assert it are the compatibility control proving the body
+        // announcement was ADDED rather than moved.
         if let Some(warn_msg) = warning {
             result = result.with_metadata("warning".to_string(), warn_msg);
         }
@@ -714,6 +781,33 @@ fn decode_file_bytes(raw: &[u8]) -> (String, Option<String>) {
             )
         }
     }
+}
+
+/// The announcement appended to a `read_file` body when the read has
+/// something to say that the payload cannot (#1356).
+///
+/// `metadata["warning"]` carries the same text, but metadata is never
+/// rendered into model-visible content (see `ToolResult::with_metadata`), so
+/// the note has to be IN the body or it is invisible.
+///
+/// Two shape rules, both load-bearing:
+///
+/// - **Separated and fenced.** A blank line, then the fence, the note, then
+///   the fence again. `fence` is [`TRUNCATION_NOTICE_FENCE`] when the read
+///   really did stop early — at the tail of a 128 KB body the model has to
+///   see that the file CONTINUES, not that it ended — and [`READ_NOTE_FENCE`]
+///   for a note attached to a read that ran to the last line (a decode
+///   warning, a clamp, the large-file hint), where claiming otherwise would
+///   send the model reading past EOF.
+/// - **Never a hash row.** `read_file(hashline: true)` emits `HASH|content`
+///   rows and `COLLISION|content` for ambiguous ones; `hashline_edit` parses
+///   those with `strip_one_hashline_prefix` (`COLLISION|`, or exactly
+///   `HASH_LEN` hash-alphabet chars before the first `|`) and `HashRef::parse`
+///   (hash = everything before the first `|`, must be `HASH_LEN` long). Both
+///   key on `|`, so every `|` in the note is rewritten to `/` — no line of
+///   the notice can match either form, whatever the message grows into.
+fn read_note(msg: &str, fence: &str) -> String {
+    format!("\n\n{fence}\n{note}\n{fence}", note = msg.replace('|', "/"))
 }
 
 /// Clamp one line to [`MAX_LINE_CHARS`] characters (#986). Returns the
