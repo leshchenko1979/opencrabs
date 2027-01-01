@@ -102,6 +102,11 @@ fn task_preview(task: &str) -> Option<String> {
 
 /// Render a resolved agent's header + its last `limit` entries.
 ///
+/// The render is a WINDOW, and says so: when the ledger holds more than
+/// `limit` entries, one line after the entries reports how many are not shown
+/// and that this is a tail (#1359). When the history fits, nothing is added —
+/// the render is then byte-identical to what it produced before #1359.
+///
 /// `pub(crate)` because the parent's `status` tool renders the same record;
 /// this used to be the body of a reader tool of its own.
 pub(crate) fn render(view: &ResolvedAgent, limit: usize) -> String {
@@ -134,7 +139,7 @@ pub(crate) fn render(view: &ResolvedAgent, limit: usize) -> String {
             None => out.push_str(&format!("worktree: {branch}\n")),
         }
     }
-    let entries = ledger::read(&view.id, limit);
+    let (entries, total) = ledger::read_page(&view.id, limit);
     if entries.is_empty() {
         // #960: an empty LEDGER is not an empty child. The progress snapshot is
         // written by the child's own loop, so it answers "is it alive right
@@ -150,12 +155,48 @@ pub(crate) fn render(view: &ResolvedAgent, limit: usize) -> String {
         }
         return out;
     }
+    let shown = entries.len();
     for entry in entries {
         out.push_str(&format!(
             "{}  {}  {}\n",
             clock(&entry.ts),
             kind_label(entry.kind),
             entry.text
+        ));
+    }
+    // #1359: the window is ANNOUNCED. `read_page` reports the total the ledger
+    // holds alongside the tail it returned, and the sole production caller
+    // (`status`) passes `DEFAULT_LIMIT` unconditionally — it has no `limit`
+    // parameter in its schema. Without this line a child that wrote 200 entries
+    // and one that wrote exactly 20 render the same shape: the last N lines,
+    // ending cleanly, with no "of M". A parent reading that concludes the
+    // history is complete — and in particular that a child went quiet at the
+    // last line it can see, when there may be tens of entries after it. That is
+    // precisely the input that produces "the child is wedged, re-spawn it", the
+    // conclusion #1080 added an advice line to prevent.
+    //
+    // Wording is a WINDOW, not a truncation, and that is load-bearing: the
+    // ledger is an append-only log and this is its tail, so nothing was lost
+    // and there is nothing to recover. Calling it a truncation would send a
+    // parent hunting for a backup of data that is intact on disk.
+    //
+    // Emitted ONLY when the total exceeds the window. A note on a complete
+    // history is noise the model learns to ignore — and it would change the
+    // bytes of every short-ledger render an existing reader has already seen.
+    //
+    // Its own line, never a ledger row: entries begin with an `HH:MM:SS` clock
+    // column and this begins with `… (`, so it cannot be parsed as one more
+    // record. Placed BEFORE the blank line that opens the #1066 snapshot block,
+    // so that block keeps exactly the shape it had — one blank line, then the
+    // liveness line — and the note cannot read as its preamble.
+    if total > shown {
+        let omitted = total - shown;
+        // Singular/plural, because the omitted count is the number a parent
+        // acts on and "1 older entries" reads like a bug in the report.
+        let noun = if omitted == 1 { "entry" } else { "entries" };
+        out.push_str(&format!(
+            "… (window: showing the last {shown} of {total} entries — the {omitted} older \
+             {noun} before this window are not shown; nothing was lost, this is a tail)\n"
         ));
     }
     // #1066: the ledger says what the child HAS done; the snapshot says whether

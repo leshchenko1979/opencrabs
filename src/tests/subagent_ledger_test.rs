@@ -14,8 +14,11 @@
 
 use crate::brain::agent::service::work_status::*;
 use crate::brain::tools::subagent::ledger::{self, LedgerEntry, LedgerKind};
+use crate::brain::tools::subagent::{ResolvedAgent, SubAgentState};
+use crate::brain::tools::subagent_host::progress::{DEFAULT_LIMIT, render};
 use std::fs;
 use std::time::Duration;
+use uuid::Uuid;
 
 /// Point the status dir at a per-test directory under the temp dir.
 ///
@@ -373,5 +376,240 @@ fn a_live_agents_ledger_is_never_swept() {
     assert!(
         progress_path("live-1").exists(),
         "and so does the history it is still writing"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The window is announced (#1359)
+// ---------------------------------------------------------------------------
+
+/// A view of a live child for the `render` tests below.
+///
+/// `render` reads only `id`, `state` and `spawned_at` off the view, so every
+/// case starts from the SAME fixture and any difference between two renders is
+/// the ledger's and nothing else's.
+fn resolved(id: &str) -> ResolvedAgent {
+    ResolvedAgent {
+        id: id.to_string(),
+        label: "worker".to_string(),
+        task: String::new(),
+        worktree_branch: None,
+        worktree_path: None,
+        session_id: Uuid::new_v4(),
+        parent_session_id: Uuid::new_v4(),
+        read_only: false,
+        include_brain: false,
+        allow_nested: true,
+        plan_review: false,
+        state: SubAgentState::Running,
+        spawned_at: chrono::Utc::now().to_rfc3339(),
+    }
+}
+
+/// Fill a ledger with `n` entries (`step 0` … `step n-1`).
+fn fill(id: &str, n: usize) {
+    for i in 0..n {
+        ledger::append(id, &LedgerEntry::new(LedgerKind::Note, format!("step {i}")));
+    }
+}
+
+/// #1359: a ledger longer than the window must SAY that it is a window.
+///
+/// The defect: `ledger::read` collected every entry and returned only the tail,
+/// throwing away the `entries.len()` it had just computed, so the render had no
+/// total to compare against. `status` has no `limit` parameter either — it
+/// passes `DEFAULT_LIMIT` unconditionally — so a child that wrote 63 entries and
+/// one that wrote exactly 20 rendered the same shape: the last 20 lines, ending
+/// cleanly, with no "of M". A parent reading that concludes the history is
+/// complete, and that a child went quiet at the last line it can see.
+///
+/// The note must live IN THE RETURNED STRING: `build_tool_result_content(
+/// success, error, output)` takes no metadata, so an announcement parked in
+/// `with_metadata` is unreachable by the model (same law as #1356).
+#[test]
+fn a_ledger_longer_than_the_window_announces_what_it_does_not_show() {
+    isolate("window_announced");
+    let omitted = 43;
+    fill("long-1", DEFAULT_LIMIT + omitted);
+    let out = render(&resolved("long-1"), DEFAULT_LIMIT);
+    let total = DEFAULT_LIMIT + omitted;
+
+    assert!(
+        out.contains(&format!(
+            "showing the last {DEFAULT_LIMIT} of {total} entries"
+        )),
+        "the window must state BOTH sides of the ratio — how many it shows and \
+         how many the ledger holds, got:\n{out}"
+    );
+    assert!(
+        out.contains(&format!(
+            "the {omitted} older entries before this window are not shown"
+        )),
+        "the omitted count is the number a parent acts on, got:\n{out}"
+    );
+    // Phrased as a WINDOW, not a truncation: the ledger is append-only and this
+    // is its tail, so nothing was lost and there is nothing to recover. Calling
+    // it a truncation would send a parent hunting for a backup of data that is
+    // intact on disk. (And `ledger.rs`'s own `sanitize` legitimately uses the
+    // word "truncated" for the 400-char text cap, so the guard is on the note.)
+    let note = out
+        .lines()
+        .find(|l| l.contains("showing the last"))
+        .expect("a window note line");
+    assert!(
+        !note.contains("truncat"),
+        "the note describes a tail, never a truncation: {note:?}"
+    );
+    assert!(
+        note.contains("nothing was lost"),
+        "and it must say so out loud, not leave the reader to infer it: {note:?}"
+    );
+    // Its own line, never one more ledger row: entries start with an `HH:MM:SS`
+    // clock column, and a note that began with one would be read as history.
+    assert!(
+        note.starts_with("… (window:"),
+        "the note opens as a parenthetical, not as an entry: {note:?}"
+    );
+    assert_eq!(
+        out.lines().count(),
+        1 + 1 + DEFAULT_LIMIT,
+        "header, note and entry lines — the note displaces no entry, got:\n{out}"
+    );
+}
+
+/// Negative control. A history that FITS the window renders byte-identically to
+/// before this change — a note on a complete history is noise the model learns
+/// to ignore, and it would rewrite the bytes of every short-ledger render
+/// already in someone's transcript.
+#[test]
+fn a_complete_history_renders_with_no_window_note() {
+    isolate("window_absent");
+    fill("short-1", DEFAULT_LIMIT);
+    let at_window = render(&resolved("short-1"), DEFAULT_LIMIT);
+
+    assert!(
+        !at_window.contains("window"),
+        "a complete history must carry no announcement, got:\n{at_window}"
+    );
+    assert!(
+        !at_window.contains("nothing was lost"),
+        "no note at all, got:\n{at_window}"
+    );
+    // The strongest form of the control: the render BODY — everything below the
+    // header line, which alone carries `elapsed_label` and so the clock — is a
+    // pure function of the entries it emits. A window wide enough to hold the
+    // whole history must therefore produce the SAME BYTES as the window that
+    // exactly holds it. If the note had leaked into either path, or if it were
+    // being emitted on a complete history, these two would differ.
+    let wider = render(&resolved("short-1"), DEFAULT_LIMIT * 4);
+    let body = |s: &str| s.split_once('\n').expect("the header line").1.to_string();
+    assert_eq!(
+        body(&at_window),
+        body(&wider),
+        "an exact-fit window and a wider one must render the same entries"
+    );
+    assert_eq!(
+        body(&at_window).lines().count(),
+        DEFAULT_LIMIT,
+        "exactly the entry lines and not one more, got:\n{at_window}"
+    );
+}
+
+/// Compatibility control: `read` is a thin wrapper over `read_page`, and the
+/// tail it returns is byte-for-byte what it returned before the pair existed.
+///
+/// This is what keeps the five existing callers — `child_watchdog.rs:610`/`:671`
+/// (which ask for 1 and 5 entries and read liveness, not history), the
+/// `snapshot_line` read, and `render` itself — unchanged by the fix.
+#[test]
+fn read_returns_the_same_tail_as_before_the_total_existed() {
+    isolate("read_wrapper");
+    fill("wrap-1", 10);
+
+    let entries = ledger::read("wrap-1", 3);
+    let (paged, total) = ledger::read_page("wrap-1", 3);
+
+    assert_eq!(total, 10, "the total is the whole ledger, not the window");
+    assert_eq!(
+        entries.len(),
+        3,
+        "the wrapper still returns a window of `limit`, not the total"
+    );
+    let texts: Vec<&str> = entries.iter().map(|e| e.text.as_str()).collect();
+    assert_eq!(
+        texts,
+        vec!["step 7", "step 8", "step 9"],
+        "the last three, oldest first — the exact tail the old `read` built"
+    );
+    assert_eq!(
+        texts,
+        paged.iter().map(|e| e.text.as_str()).collect::<Vec<_>>(),
+        "and the wrapper is transparent: .0 is the very slice it used to build"
+    );
+
+    // A window wider than the history reports a total equal to what it showed,
+    // which is what lets the render tell "complete" from "windowed".
+    let (all, total_all) = ledger::read_page("wrap-1", 50);
+    assert_eq!((all.len(), total_all), (10, 10));
+    // And an absent ledger is an empty history with a zero total, not an error.
+    // (`LedgerEntry` carries no `PartialEq`, so the pair is asserted in parts.)
+    let (none, none_total) = ledger::read_page("never-existed", 5);
+    assert!(none.is_empty(), "an absent ledger has no entries");
+    assert_eq!(
+        none_total, 0,
+        "and a total of zero, not a limit-shaped guess"
+    );
+}
+
+/// The #1066 snapshot block stays coherent beside the note (#1359).
+///
+/// The entries say what the child HAS done, the snapshot says whether it is
+/// still doing anything, and the note says how much of the history is not
+/// printed. Three different things, so three distinguishable shapes: the note
+/// must not read as one more entry AND must not be swallowed into — or push
+/// aside — the liveness line's own blank-line-separated block.
+#[test]
+fn the_window_note_and_the_liveness_snapshot_stay_separate_lines() {
+    isolate("window_and_snapshot");
+    fill("both-1", DEFAULT_LIMIT + 5);
+
+    // A live snapshot on the same record, written the way the child's loop
+    // writes it.
+    let mut status = WorkStatus::new_agent("both-1", "worker", "sess", "do the thing", None, None)
+        .expect("status");
+    status
+        .update_progress_tool_count(7, 23, Some("bash".to_string()), Some("running".to_string()))
+        .expect("snapshot");
+
+    let out = render(&resolved("both-1"), DEFAULT_LIMIT);
+    let lines: Vec<&str> = out.lines().collect();
+    let note_at = lines
+        .iter()
+        .position(|l| l.contains("showing the last"))
+        .expect("the window note");
+    let snap_at = lines
+        .iter()
+        .position(|l| l.starts_with("last activity "))
+        .expect("the liveness line");
+
+    assert!(
+        note_at < snap_at,
+        "the note belongs to the ledger, above the snapshot block, got:\n{out}"
+    );
+    assert!(
+        lines[snap_at - 1].is_empty(),
+        "the snapshot still opens after its own blank line — the note must not \
+         become its preamble, got:\n{out}"
+    );
+    assert!(
+        !lines[snap_at].contains("window"),
+        "the liveness line is untouched, got: {:?}",
+        lines[snap_at]
+    );
+    // The #960 trap guard, extended: the snapshot must not claim an empty ledger
+    // under entries that are visibly there.
+    assert!(
+        !out.contains("no ledger entries"),
+        "the snapshot must not contradict the entries above it, got:\n{out}"
     );
 }

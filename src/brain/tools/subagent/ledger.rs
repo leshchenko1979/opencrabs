@@ -134,18 +134,44 @@ pub fn append(id: &str, entry: &LedgerEntry) {
 /// Malformed lines are skipped rather than fatal: a torn final line is the
 /// expected shape after a crash mid-write, and one bad line must not hide the
 /// history before it. An absent ledger is an empty history, not an error.
+///
+/// A thin wrapper over [`read_page`], keeping the signature every existing
+/// caller was written against (#1359). Nothing about the tail it returns
+/// changed: the pair's first element is the very slice this used to build.
 pub fn read(id: &str, limit: usize) -> Vec<LedgerEntry> {
+    read_page(id, limit).0
+}
+
+/// The last `limit` entries AND the total the ledger holds, oldest first.
+///
+/// The pair exists because a WINDOW is unreadable without its total (#1359).
+/// [`read`] collected every parsable entry and kept only the tail, so
+/// `entries.len()` at the slice line was the total and the `Vec<LedgerEntry>`
+/// return type threw it away — leaving the `status` renderer unable to tell a
+/// child that wrote 200 entries from one that wrote exactly 20. Both produce
+/// the same shape of output: the last N lines, ending cleanly, with no "of M".
+/// A parent reading that concludes the history is complete, and specifically
+/// that a child went quiet at the last line it can see.
+///
+/// The total is counted over PARSED entries, matching the tail slice exactly:
+/// malformed lines are skipped here as they are in [`read`], so `total` can
+/// never overstate what a reader could have seen (a torn final line does not
+/// inflate the count and make a complete history look like a window).
+///
+/// An absent ledger is `(empty, 0)` — an empty history, not an error.
+pub fn read_page(id: &str, limit: usize) -> (Vec<LedgerEntry>, usize) {
     let path = progress_path(id);
     let Ok(data) = std::fs::read_to_string(&path) else {
-        return Vec::new();
+        return (Vec::new(), 0);
     };
     let entries: Vec<LedgerEntry> = data
         .lines()
         .filter(|line| !line.trim().is_empty())
         .filter_map(|line| serde_json::from_str::<LedgerEntry>(line).ok())
         .collect();
-    let start = entries.len().saturating_sub(limit);
-    entries[start..].to_vec()
+    let total = entries.len();
+    let start = total.saturating_sub(limit);
+    (entries[start..].to_vec(), total)
 }
 
 /// Bytes read back from the end of a ledger by [`tail_last`].
