@@ -29,7 +29,11 @@ use uuid::Uuid;
 /// Largest markdown payload returned inline. Exports write the full document to
 /// disk regardless, so truncating the inline copy only bounds context, never
 /// loses data.
-const MAX_INLINE_BYTES: usize = 100_000;
+pub(crate) const MAX_INLINE_BYTES: usize = 100_000;
+
+/// Opens the sitemap-listing truncation announcement (#1358). A const so tests
+/// assert on the real text instead of a copy of it that can drift.
+pub(crate) const SITEMAP_TRUNCATION_MARKER: &str = "[sitemap listing truncated:";
 
 /// Hard ceiling on pages scraped during a `sitemap` + `export` crawl, so a large
 /// site can't fan a single call into thousands of fetches.
@@ -151,14 +155,9 @@ impl WebScrapeTool {
         }
 
         if !export {
-            let joined = pages.join("\n");
-            let listing = truncate_utf8(&joined, MAX_INLINE_BYTES);
-            return Ok(ToolResult::success(format!(
-                "Found {} page URLs in {sitemap_url}:\n\n{listing}",
-                pages.len()
-            ))
-            .with_metadata("sitemap_url".into(), sitemap_url)
-            .with_metadata("url_count".into(), pages.len().to_string()));
+            return Ok(ToolResult::success(sitemap_listing(&pages, &sitemap_url))
+                .with_metadata("sitemap_url".into(), sitemap_url)
+                .with_metadata("url_count".into(), pages.len().to_string()));
         }
 
         // Export: scrape each page up to the requested cap and write to disk.
@@ -338,6 +337,59 @@ impl Tool for WebScrapeTool {
             .with_metadata("url".into(), url.to_string())
             .with_metadata("bytes".into(), markdown.len().to_string()))
     }
+}
+
+/// Render the `sitemap` mode's non-export body: every discovered page URL,
+/// capped at [`MAX_INLINE_BYTES`], announcing when the cap cut the list (#1358).
+///
+/// The announcement goes IN THE BODY, and that is load-bearing. Metadata is
+/// never rendered into the content the model reads — `build_tool_result_content`
+/// takes no metadata, and no call site passes one — so a note parked in
+/// `metadata` is a note nobody reads. Same class #1356 fixed in `read_file`, and
+/// the same failure: the header says "Found 2 500 page URLs" and the list just
+/// STOPS, at a byte boundary that lands mid-URL. A reader scores the site from
+/// the URLs it can see and cannot know the rest exists.
+///
+/// The note states COUNTS ONLY and offers no remedy, because none exists:
+/// `export` scrapes each page to disk and never returns the URL list, and no
+/// flag raises the cap. Naming either would be a false instruction.
+///
+/// Pure, so all three truncation cases are testable without a network fetch;
+/// `run_sitemap` wraps the returned string in the `ToolResult` and attaches the
+/// metadata.
+pub(crate) fn sitemap_listing(pages: &[String], sitemap_url: &str) -> String {
+    let joined = pages.join("\n");
+    let listing = truncate_utf8(&joined, MAX_INLINE_BYTES);
+    let mut output = format!(
+        "Found {} page URLs in {sitemap_url}:\n\n{listing}",
+        pages.len()
+    );
+
+    // The discriminator the sibling scrape-body arm uses (`markdown.len() >
+    // body.len()`), read off `truncate_utf8`'s own input so the two arms cannot
+    // drift. Strict `>`: a listing that fits the cap lost nothing and renders
+    // byte-identically to the pre-#1358 output, because a note on every listing
+    // is noise a reader learns to skip.
+    let truncated = joined.len() > listing.len();
+    if truncated {
+        // A URL counts as shown only when it arrived WHOLE. The listing is a
+        // byte prefix of `joined`, so a cut mid-URL leaves a partial trailing
+        // line that counting `\n` does not include — but a cut landing on a
+        // URL's last byte (the next byte is its separator) does complete it.
+        let cut_on_separator = joined.as_bytes().get(listing.len()) == Some(&b'\n');
+        let shown = listing.matches('\n').count() + usize::from(cut_on_separator);
+        output.push_str(&format!(
+            "\n\n{SITEMAP_TRUNCATION_MARKER} first {} of {} bytes; {} of {} page URLs shown, \
+             {} not shown — the list above is INCOMPLETE]",
+            listing.len(),
+            joined.len(),
+            shown,
+            pages.len(),
+            pages.len().saturating_sub(shown),
+        ));
+    }
+
+    output
 }
 
 /// Truncate `s` to at most `max_bytes` on a UTF-8 char boundary.
