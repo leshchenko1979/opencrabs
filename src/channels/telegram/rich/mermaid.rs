@@ -325,13 +325,32 @@ fn bare_hex(value: &str) -> String {
     value.trim().trim_start_matches('#').to_ascii_lowercase()
 }
 
-/// Parse a bare or `#`-prefixed 6-hex colour into its channels.
+/// Parse a bare or `#`-prefixed CSS colour into its channels.
+///
+/// Both `#RRGGBB` and the 3-digit `#RGB` shorthand are accepted, because CSS
+/// expands a shorthand by doubling each digit: `#2b6` IS `#22bb66`, and its
+/// luminance reads perfectly well (#1354). Refusing the shorthand made the #430
+/// guard silently skip the exact fill the owner hit live — measured 1.56:1
+/// against the label colour the renderer really emits.
+///
+/// What a luminance read cannot resolve stays refused, deliberately: `none`, a
+/// CSS colour name, `rgba(…)`, and the 4- and 8-digit forms that carry an ALPHA
+/// channel, whose composite over the node's background is unknown from the
+/// source alone.
 fn parse_rgb(hex: &str) -> Option<(u8, u8, u8)> {
     let h = hex.trim().trim_start_matches('#');
-    if h.len() != 6 || !h.chars().all(|c| c.is_ascii_hexdigit()) {
+    // CSS 3-digit shorthand doubles each digit; anything else must already be
+    // the full 6. `red` lands in the 3 branch and then fails the hex-digit
+    // check below, so a named colour is still refused — by the right test.
+    let expanded = match h.len() {
+        3 => h.chars().flat_map(|c| [c, c]).collect::<String>(),
+        6 => h.to_string(),
+        _ => return None,
+    };
+    if !expanded.chars().all(|c| c.is_ascii_hexdigit()) {
         return None;
     }
-    let v = u32::from_str_radix(h, 16).ok()?;
+    let v = u32::from_str_radix(&expanded, 16).ok()?;
     Some(((v >> 16) as u8, (v >> 8) as u8, v as u8))
 }
 
@@ -379,10 +398,11 @@ fn label_color_for(fill: (u8, u8, u8)) -> &'static str {
 /// and leaves `color:` to the theme — or `None` when the statement is not one
 /// this normaliser touches.
 ///
-/// A statement that already sets `color:`, whose `fill:` is not a bare 6-hex
-/// value (`red`, `#abc`, `url(...)`, `none`), or whose `fill:` key is absent is
-/// left alone: inventing a colour from a fill we cannot read would be worse
-/// than trusting the author.
+/// A statement that already sets `color:`, whose `fill:` is not a colour a
+/// luminance read can resolve (`red`, `rgba(…)`, `url(...)`, `none`, a
+/// 4-/8-digit alpha shorthand), or whose `fill:` key is absent is left alone:
+/// inventing a colour from a fill we cannot read would be worse than trusting
+/// the author. A 3-digit `#RGB` fill IS resolved — see [`parse_rgb`].
 fn pinned_label_color(line: &str) -> Option<&'static str> {
     let trimmed = line.trim_start();
     let rest = trimmed
