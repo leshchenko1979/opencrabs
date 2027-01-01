@@ -304,7 +304,34 @@ impl ToolResult {
         self
     }
 
-    /// Add metadata
+    /// Add a metadata entry.
+    ///
+    /// # `metadata` is NEVER rendered into model-visible content (#1356)
+    ///
+    /// What the model receives is built by
+    /// `build_tool_result_content(success, error, output)` — it takes no
+    /// `metadata` parameter, and none of its call sites pass one. A value
+    /// written here is therefore invisible to the model on every path, in
+    /// every mode. `metadata` is BOOKKEEPING for the loop's control signals
+    /// and for diagnostics, not a message channel.
+    ///
+    /// The only keys production code READS are those five control signals,
+    /// through the accessors on this type:
+    /// `compact_requested` ([`Self::requests_compaction`]),
+    /// `end_turn` ([`Self::requests_turn_end`]),
+    /// `exit_code` ([`Self::exit_code`]),
+    /// `run_id` ([`Self::exec_row_id`]) and
+    /// `detach_cause` ([`Self::detached_handover`]).
+    /// Every other key seen in the tree (`path`, `bytes`, `total_lines`,
+    /// `chars`, `pages_rendered`, `sitemap_url`, …) is descriptive and is
+    /// only ever read by tests.
+    ///
+    /// So: **a message the model must see belongs in `output`**, appended to
+    /// the body the tool already built. A warning parked in `metadata` is a
+    /// warning nobody reads — `read_file` did exactly that with its
+    /// truncation notice, and the model read a cut body as end-of-file
+    /// (#1356). A non-control key here is free to keep for structure or for
+    /// tests; just never rely on it reaching the model.
     pub fn with_metadata(mut self, key: String, value: String) -> Self {
         self.metadata.insert(key, value);
         self
