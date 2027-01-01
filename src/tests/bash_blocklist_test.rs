@@ -6,7 +6,9 @@
 //! long flags, chained `rm`). They also pin that legitimate deletes are NOT
 //! blocked, so the gate doesn't get so strict it breaks normal work.
 
-use crate::brain::tools::bash::{check_blocked_command, heredoc_body_is_data};
+use crate::brain::tools::bash::{
+    check_blocked_command, extract_interpreter_payloads, heredoc_body_is_data,
+};
 
 fn blocked(cmd: &str) -> bool {
     check_blocked_command(cmd).is_some()
@@ -590,4 +592,127 @@ fn blanking_command_substitutions_launders_no_root_scan() {
             "blanking substitutions must not allow a root scan: {cmd}"
         );
     }
+}
+
+// ── #1348: the `-c` payload is ONE shell word, not the rest of the command ─
+//
+// `extract_interpreter_payloads` picked the `-c` payload by joining whitespace
+// tokens from `-c + 1` to the END of the command string, so any trailing token
+// — `| head -2`, `2>&1`, `; echo done` — was glued into the payload. `unquote`
+// peels a quote pair only when the string both STARTS and ENDS with it, so the
+// contaminated payload kept its opening `'` and downstream the command word
+// read as `'find`, matching no classifier arm: the root-scan guard never fired.
+//
+// Measured on the deployed binary before this fix: bare
+// `bash -c 'find / -maxdepth 1 -name proc'` REFUSED, but the same payload with
+// `2>&1` or ` | head -2` appended EXECUTED.
+//
+// The payload is now read as exactly one quote-aware shell WORD
+// (`shell_scan::scan`), which is what the shell itself hands the interpreter:
+// everything after it is `$0`, `$1`, … and is never executed as code.
+
+#[test]
+fn a_c_payload_is_refused_even_with_a_trailing_token() {
+    // THE ISSUE'S OWN ROWS. Identical payload in each, differing only in what
+    // trails the closing quote — and the bare form is the positive control
+    // proving the payload itself is what the guard objects to.
+    for cmd in [
+        "bash -c 'find /'",           // positive control: refused before too
+        "bash -c 'find /' | head -2", // was allowed
+        "bash -c 'find /' 2>&1",      // was allowed
+        "bash -c 'find /' ; echo done",
+        "bash -lc 'find /' 2>&1", // short flag cluster ending in c
+        "sh -c 'find /' | head -2",
+        "/bin/bash -c 'find /' 2>&1",
+    ] {
+        assert!(
+            refused_as_root_scan(cmd).is_some(),
+            "a root scan smuggled past the guard by a trailing token MUST be refused: {cmd}"
+        );
+    }
+}
+
+#[test]
+fn a_c_payload_with_a_trailing_token_launders_no_other_arm() {
+    // The same trailing-token defect defeated EVERY payload-classified arm, not
+    // just the root scan: the payload kept its opening quote, so no rule that
+    // splits on whitespace could see it. One token pinned per arm.
+    for cmd in [
+        "bash -c 'rm -rf ~' 2>&1",
+        "bash -c 'rm -rf ~' ; echo done",
+        "bash -lc 'rm -rf ~' | cat",
+        "bash -c 'find / -name x' 2>/dev/null",
+    ] {
+        assert!(
+            blocked(cmd),
+            "a payload behind a trailing token must still be classified: {cmd}"
+        );
+    }
+}
+
+#[test]
+fn a_c_payload_that_names_its_subtree_stays_allowed() {
+    // CONTROL — the discriminator. A blanket refusal of anything containing
+    // `bash -c` would pass the tests above and fail these.
+    for cmd in [
+        "bash -c 'echo hi' 2>&1",
+        "bash -c 'echo hi' | head -2",
+        "bash -c 'find /root/opencrabs -maxdepth 2 -name *.rs' 2>&1",
+        "ls -la",
+        "bash -c 'ls -la'",
+    ] {
+        assert!(
+            !blocked(cmd),
+            "a benign -c payload with a suffix must stay allowed: {cmd}"
+        );
+    }
+}
+
+#[test]
+fn a_c_payload_keeps_its_inner_quotes_intact() {
+    // `strip_quotes` was the REJECTED alternative: it drops every quote
+    // character, so `bash -c 'echo "a b"'` would be read as `echo a b` and
+    // manufacture new classifications. The payload must come out verbatim.
+    assert_eq!(
+        extract_interpreter_payloads("bash -c 'echo \"a b\"'"),
+        vec!["echo \"a b\"".to_string()],
+        "the inner quotes are part of the payload, not stripped"
+    );
+    assert!(
+        !blocked("bash -c 'echo \"a b\"'"),
+        "an inner-quoted benign payload is allowed"
+    );
+
+    // …and the payload text itself is untouched by a trailing token either.
+    assert_eq!(
+        extract_interpreter_payloads("bash -c 'echo \"a b\"' 2>&1"),
+        vec!["echo \"a b\"".to_string()],
+        "trailing syntax is not part of the payload"
+    );
+}
+
+#[test]
+fn a_c_payload_stops_at_the_closing_quote_of_a_chained_scan() {
+    // A payload that is ITSELF a chain is one quoted word, and the recursive
+    // pass splits it on `&&` — so the `-c` read must not stop classifying it.
+    assert!(
+        refused_as_root_scan("bash -c 'cd /tmp && find /' 2>&1").is_some(),
+        "a chained root scan inside one quoted word is still refused"
+    );
+    assert_eq!(
+        extract_interpreter_payloads("bash -c 'cd /tmp && find /' 2>&1"),
+        vec!["cd /tmp && find /".to_string()],
+        "the payload is the whole quoted word, chain operators included"
+    );
+    // The false refusal the old join-to-end produced: `find` runs in the CWD
+    // and `/` is `$0`, never a walk of the root.
+    assert_eq!(
+        extract_interpreter_payloads("bash -c find /"),
+        vec!["find".to_string()],
+        "a positional argument after the -c word is $0, not part of the code"
+    );
+    assert!(
+        refused_as_root_scan("bash -c find /").is_none(),
+        "`bash -c find /` runs `find` in the CWD; refusing it was the false positive"
+    );
 }

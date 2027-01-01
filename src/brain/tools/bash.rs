@@ -1688,6 +1688,91 @@ fn try_base64_decode(tok: &str) -> Option<String> {
 /// script-file extractor below (#1343) cannot drift apart.
 const SHELL_INTERPRETERS: [&str; 6] = ["bash", "sh", "zsh", "dash", "ash", "ksh"];
 
+/// One shell WORD of a command line: the exact source text, quotes included,
+/// and the byte range it occupies so a caller can see what separates it from
+/// its neighbours.
+struct ShellWord<'a> {
+    /// The word as written — quote marks, backslashes and all.
+    text: &'a str,
+    /// Byte offset of the word's first character in the command string.
+    start: usize,
+    /// Byte offset just past the word's last character.
+    end: usize,
+}
+
+/// Does this (non-literal) character separate shell words?
+///
+/// The blank, plus the control operators: `;`, `|`, `&`, `(`, `)`, `<`, `>`.
+/// Quotes and backslash-escaped characters never do — `shell_scan::scan` marks
+/// those `literal`/`quote_mark`, so `bash -c 'echo a; b'` is ONE word, not two.
+fn is_shell_word_separator(ch: char) -> bool {
+    ch.is_whitespace() || matches!(ch, ';' | '|' | '&' | '(' | ')' | '<' | '>')
+}
+
+/// Split `command` into shell WORDS, quote-aware, through the shared scanner.
+///
+/// Why words and not whitespace tokens (#1348): a word is the unit the shell
+/// hands an interpreter as ONE argument. `bash -c 'find /' 2>&1` passes
+/// `find /` as the command string and `2>&1` as a redirection of the OUTER
+/// shell; `split_whitespace()` cannot tell those apart, so it glued trailing
+/// syntax onto the payload and the leading quote left the command word as
+/// `'find`, matching no classifier arm. Word boundaries come from
+/// `shell_scan::scan` — the one quote state machine this crate has (#722,
+/// #790) — rather than a second scanner grown here.
+fn shell_words(command: &str) -> Vec<ShellWord<'_>> {
+    let scanned = crate::utils::shell_scan::scan(command);
+    debug_assert_eq!(scanned.len(), command.chars().count());
+    let mut words: Vec<ShellWord<'_>> = Vec::new();
+    let mut start: Option<usize> = None;
+    // `scan` emits exactly one tag per input character, so zipping the two
+    // keeps every character paired with its own classification.
+    for ((offset, ch), tag) in command.char_indices().zip(scanned) {
+        if !tag.literal && !tag.quote_mark && is_shell_word_separator(ch) {
+            if let Some(s) = start.take() {
+                words.push(ShellWord {
+                    text: &command[s..offset],
+                    start: s,
+                    end: offset,
+                });
+            }
+        } else if start.is_none() {
+            start = Some(offset);
+        }
+    }
+    if let Some(s) = start {
+        words.push(ShellWord {
+            text: &command[s..],
+            start: s,
+            end: command.len(),
+        });
+    }
+    words
+}
+
+/// The command string `bash -c` is handed: the ONE word after the flag (#1348).
+///
+/// `-c` takes exactly one argument; everything after it is `$0`, `$1`, … which
+/// the shell never executes as code. So the payload stops at the end of that
+/// word — trailing syntax (`| head -2`, `2>&1`, `; echo done`) and positional
+/// arguments are NOT part of it.
+///
+/// Two guards on the read:
+/// - the word must DIRECTLY follow the flag: the gap between them may hold only
+///   whitespace. A word boundary is also a control operator (`;`, `|`, `&`,
+///   `(`, `)`, `<`, `>`), and past one of those the flag never received an
+///   argument at all — `bash -c; echo x` is an error, not a payload;
+/// - an UNTERMINATED quote is left alone rather than repaired: `shell_scan::scan`
+///   runs an open quote to the end of the input, so the tail stays inside the
+///   word and the conservative pre-#1348 reading is preserved there.
+fn c_flag_payload(command: &str, words: &[ShellWord<'_>], flag: usize) -> Option<String> {
+    let arg = words.get(flag + 1)?;
+    let gap = &command[words[flag].end..arg.start];
+    if !gap.chars().all(char::is_whitespace) {
+        return None;
+    }
+    Some(unquote(arg.text).to_string())
+}
+
 /// Pull out any command strings that `command` would hand to a shell
 /// interpreter, so the blocklist can re-check them. Covers the common ways a
 /// catastrophic command gets smuggled past a literal scan:
@@ -1698,7 +1783,7 @@ const SHELL_INTERPRETERS: [&str; 6] = ["bash", "sh", "zsh", "dash", "ash", "ksh"
 /// - `echo <b64> | base64 -d | bash`                    (base64 then shell)
 ///
 /// Returns the decoded inner command(s); the caller recurses on each.
-fn extract_interpreter_payloads(command: &str) -> Vec<String> {
+pub(crate) fn extract_interpreter_payloads(command: &str) -> Vec<String> {
     let basename = |t: &str| -> String {
         t.trim_start_matches("./")
             .rsplit('/')
@@ -1708,19 +1793,24 @@ fn extract_interpreter_payloads(command: &str) -> Vec<String> {
     };
     let mut out: Vec<String> = Vec::new();
     let tokens: Vec<&str> = command.split_whitespace().collect();
+    // The `-c` payload is one shell WORD, so it is read off the quote-aware
+    // segmentation rather than off whitespace tokens (#1348).
+    let words = shell_words(command);
 
-    // `<shell> … -c <code>` — the `-c` value (and everything after it) is code.
-    for i in 0..tokens.len() {
-        if !SHELL_INTERPRETERS.contains(&basename(tokens[i]).as_str()) {
+    // `<shell> … -c <code>` — the `-c` argument is the code, and only it.
+    for i in 0..words.len() {
+        if !SHELL_INTERPRETERS.contains(&basename(words[i].text).as_str()) {
             continue;
         }
-        for j in (i + 1)..tokens.len() {
-            let tk = tokens[j];
+        for j in (i + 1)..words.len() {
+            let tk = words[j].text;
             // `-c`, or a short cluster ending in c (`-lc`, `-ic`); NOT `--norc`.
             let is_c =
                 tk == "-c" || (tk.starts_with('-') && !tk.starts_with("--") && tk.ends_with('c'));
             if is_c {
-                out.push(unquote(&tokens[(j + 1)..].join(" ")).to_string());
+                if let Some(payload) = c_flag_payload(command, &words, j) {
+                    out.push(payload);
+                }
                 break;
             }
             if !tk.starts_with('-') {
