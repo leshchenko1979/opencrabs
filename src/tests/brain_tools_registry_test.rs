@@ -253,61 +253,32 @@ async fn test_execute_with_auto_approve() {
     assert!(result.success);
 }
 
-/// Tool that halts the turn on successful execution (suggest_options policy).
-struct HaltTool {
-    name: String,
-}
+// --- option-surface turn end (#1352) ---
 
-#[async_trait]
-impl Tool for HaltTool {
-    fn name(&self) -> &str {
-        &self.name
-    }
-
-    fn description(&self) -> &str {
-        "A tool whose success ends the agent turn"
-    }
-
-    fn input_schema(&self) -> Value {
-        serde_json::json!({"type": "object", "properties": {}})
-    }
-
-    fn capabilities(&self) -> Vec<ToolCapability> {
-        vec![ToolCapability::ReadFiles]
-    }
-
-    async fn execute(&self, _input: Value, _context: &ToolExecutionContext) -> Result<ToolResult> {
-        Ok(ToolResult::success("halted".to_string()))
-    }
-
-    fn halts_turn(&self) -> bool {
-        true
-    }
-}
-
+/// The turn-ending fact moved off the tool and onto the RESULT.
+///
+/// `Tool::halts_turn` was a static per-tool property, so the loop could not tell
+/// a refused option set from a rendered one, and the halt it drove `break`ked
+/// the per-tool `for` instead of the turn loop — the defect in #1352. The fact
+/// the loop acts on now is `suggest_options`' own success result.
 #[test]
-fn halts_turn_true_for_halt_capable_tool() {
-    let registry = ToolRegistry::new();
-    registry.register(Arc::new(HaltTool {
-        name: "halter".to_string(),
-    }));
-    assert!(registry.halts_turn("halter"));
-}
-
-#[test]
-fn halts_turn_false_for_normal_tool() {
-    let registry = ToolRegistry::new();
-    registry.register(Arc::new(MockTool {
-        name: "plain".to_string(),
-        requires_approval: false,
-    }));
-    assert!(!registry.halts_turn("plain"));
-}
-
-#[test]
-fn halts_turn_false_for_unknown_tool() {
-    let registry = ToolRegistry::new();
-    assert!(!registry.halts_turn("does_not_exist"));
+fn only_a_stamped_result_renders_the_option_surface() {
+    assert!(
+        !ToolResult::success("plain".to_string()).renders_option_surface(),
+        "an ordinary tool result must not end a turn"
+    );
+    // A refused option set (`ToolResult::error` from `sanitize_options`) never
+    // reaches the stamping line, which is the guarantee the loop relies on.
+    assert!(
+        !ToolResult::error("too many options".to_string()).renders_option_surface(),
+        "a refused option set renders nothing and must not end the turn"
+    );
+    assert!(
+        ToolResult::success("surfaced".to_string())
+            .with_metadata("option_surface".to_string(), "true".to_string())
+            .renders_option_surface(),
+        "the stamp `suggest_options` sets on its success path must be readable"
+    );
 }
 
 // --- skill glob gate wiring (issue #150) ---

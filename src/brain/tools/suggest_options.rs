@@ -152,10 +152,6 @@ impl Tool for SuggestOptionsTool {
         })
     }
 
-    fn halts_turn(&self) -> bool {
-        true
-    }
-
     fn capabilities(&self) -> Vec<ToolCapability> {
         // Pure UI signal. No filesystem, shell, or network.
         vec![]
@@ -193,9 +189,17 @@ impl Tool for SuggestOptionsTool {
             cb(context.session_id, ProgressEvent::SuggestedOptions(options));
         }
 
-        Ok(ToolResult::success(format!(
-            "Surfaced {count} follow-up suggestion(s)."
-        )))
+        Ok(
+            ToolResult::success(format!("Surfaced {count} follow-up suggestion(s)."))
+                // #1352: the fact the loop acts on — an option surface is on the
+                // user's screen now. Stamped HERE, on the one path that really fired
+                // `ProgressEvent::SuggestedOptions`, so a refused set (which returns
+                // `ToolResult::error` above) can never end a turn the user must still
+                // be told about. The loop both ENDS the turn on this and sources the
+                // #541 phantom exemption from it; before, a static `halts_turn` trait
+                // flag tried to serve both and neither worked.
+                .with_metadata("option_surface".to_string(), "true".to_string()),
+        )
     }
 }
 

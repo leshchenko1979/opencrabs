@@ -106,6 +106,21 @@ impl super::AgentService {
         if tool_uses.iter().any(|(_, name, _)| name == "await") {
             return false;
         }
+        // #1352: the same structural reason excludes `suggest_options`. The
+        // fact that ends the turn now rides on the RESULT
+        // (`ToolResult::renders_option_surface`), and this path carries only
+        // `ToolOutcome`s — every metadata stamp is dropped by the join. A
+        // parallel batch holding `suggest_options` would fire the surface
+        // event and leave the turn running, which is the defect #1352 fixes.
+        // Refusing parallelism sends the batch down the sequential path, where
+        // every sibling still RUNS and its `tool_result` exists, and the turn
+        // ends at the pair boundary afterwards — no orphaned `tool_use`.
+        if tool_uses
+            .iter()
+            .any(|(_, name, _)| name == "suggest_options")
+        {
+            return false;
+        }
         // Two calls that write one path must not overlap (#593). Each writer
         // is a whole-file read-modify-write: run concurrently they both read
         // the same original, and the later write replaces the file outright,
