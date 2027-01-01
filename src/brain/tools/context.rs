@@ -213,6 +213,98 @@ pub(crate) fn summary_counts(session_id: &str) -> (usize, usize, usize) {
     )
 }
 
+/// #1357: carry a replaced session's context store over to its successor.
+///
+/// A channel session is replaced on idle expiry or on `/new` (for a non-owner),
+/// and every replacement mints a **new uuid**. The store path is derived from
+/// that uuid, so the successor looked for a file that could not exist —
+/// [`ContextStore::load`] answers a missing path with an EMPTY store rather
+/// than an error, so the loss was silent: no log line, no failed tool call,
+/// context simply stopped existing. `working_directory` already survives a
+/// replacement through `create_channel_session`'s `inherit_wd_from` parameter
+/// (#263); this is the same carry-over for context, through the same parameter.
+///
+/// Returns `true` only when a store was actually copied. The guards, each with
+/// the reason it cannot be dropped:
+///
+/// 1. **Call this only after the session row exists.** The `#1193` sweep's
+///    orphan arm (`prune_context_stores`) deletes any store whose uuid has no
+///    `sessions` row, so a file written before the row races that sweep.
+/// 2. **Skip when the target store already exists.** Session creation is
+///    insert-**or-resolve** (#1721): two processes on one database cannot be
+///    serialised in-process, so the unique index decides and the loser joins
+///    the winner's row. Without this check a loser would overwrite a store the
+///    winner may be writing.
+/// 3. **Skip when the ids are equal.** Resolve can hand back the same row;
+///    copying a file onto itself is pointless and momentarily unsafe.
+/// 4. **Best-effort, never fail.** The caller's contract is that session
+///    creation cannot fail on an inherited field. A copy failure is a `debug`
+///    line and `false`, matching [`summary_counts`]'s no-error precedent.
+/// 5. **Write no file when the predecessor has none.** Most sessions never
+///    touch `session_context`; writing an empty store would litter the
+///    directory and give the `#1193` sweep work for nothing.
+///
+/// No lock is taken: [`ContextStore::save`] writes a unique temp file and
+/// renames it over the target atomically, so a reader always sees a complete
+/// object, and guards 2 and 3 remove the only contended cases.
+pub(crate) async fn inherit_for_new_session(prior_id: &str, new_id: &str) -> bool {
+    if prior_id == new_id {
+        return false;
+    }
+
+    let prior_path = store_path_for(prior_id);
+    let new_path = store_path_for(new_id);
+
+    // Guard 5: nothing to inherit. Checked before the target so a predecessor
+    // that never used the tool cannot leave an empty file behind.
+    if !prior_path.exists() {
+        return false;
+    }
+
+    // Guard 2: never clobber a store the successor (or a racing writer) owns.
+    if new_path.exists() {
+        tracing::debug!(
+            "session_context: not inheriting into {} — a store already exists",
+            new_id
+        );
+        return false;
+    }
+
+    // `load` rewrites `session_id` to the id passed in, so the copy lands
+    // under the successor's identity without touching the format.
+    match ContextStore::load(&prior_path, new_id).await {
+        Ok(store) => match store.save(&new_path).await {
+            Ok(()) => {
+                tracing::info!(
+                    "session_context: inherited {} variable(s), {} fact(s), {} decision(s) \
+                     from {} into {}",
+                    store.variables.len(),
+                    store.facts.len(),
+                    store.decisions.len(),
+                    prior_id,
+                    new_id
+                );
+                true
+            }
+            Err(e) => {
+                tracing::debug!(
+                    "session_context: inherit into {} failed on save: {e}",
+                    new_id
+                );
+                false
+            }
+        },
+        Err(e) => {
+            tracing::debug!(
+                "session_context: inherit into {} failed on load of {}: {e}",
+                new_id,
+                prior_id
+            );
+            false
+        }
+    }
+}
+
 #[async_trait]
 impl Tool for ContextTool {
     fn name(&self) -> &str {

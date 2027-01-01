@@ -37,17 +37,24 @@ use crate::db::models::Session;
 use crate::services::SessionService;
 
 /// Create a new channel session, inheriting provider + model from the most
-/// recent existing session (TUI or any channel) when available, and the
-/// working directory from `inherit_wd_from` — the session that received the
-/// `/new` in this same chat (pass `None` for a brand-new chat with no prior
-/// session).
+/// recent existing session (TUI or any channel) when available, and TWO fields
+/// from `inherit_wd_from` — the session that received the `/new` in this same
+/// chat (pass `None` for a brand-new chat with no prior session):
 ///
-/// Returns the created `Session`. Inheritance is best-effort: if the
+/// - `working_directory`, since #263;
+/// - the `session_context` store (#1357), copied to the new uuid after the row
+///   exists. Without it a replacement silently lost every stored variable, fact
+///   and decision, because the store path is derived from the session uuid and
+///   `ContextStore::load` answers a missing path with an empty store rather
+///   than an error.
+///
+/// Returns the created `Session`. Inheritance is best-effort throughout: if the
 /// most-recent-session lookup fails for any reason, the session is still
 /// created with `provider_name = None` / `model = None`, matching the old
 /// behavior so callers never fail because of this helper. When
 /// `inherit_wd_from` is `None` or its session has no working directory, the
-/// new session gets `working_directory = None`.
+/// new session gets `working_directory = None`; when that session never used
+/// `session_context`, no store is written at all.
 pub async fn create_channel_session(
     session_svc: &SessionService,
     title: Option<String>,
@@ -88,14 +95,29 @@ pub async fn create_channel_session(
         );
     }
 
-    create_with_chat_identity(
+    let session = create_with_chat_identity(
         session_svc,
         title,
         inherited_provider,
         inherited_model,
         inherited_wd,
     )
-    .await
+    .await?;
+
+    // #1357: the `session_context` store follows the same parameter as the
+    // working directory. Called AFTER the insert above, because the `#1193`
+    // sweep deletes any store whose uuid has no `sessions` row — a file written
+    // before its row exists would race that sweep. Best-effort by contract:
+    // `inherit_for_new_session` cannot fail session creation.
+    if let Some(prior) = inherit_wd_from {
+        crate::brain::tools::context::inherit_for_new_session(
+            &prior.id.to_string(),
+            &session.id.to_string(),
+        )
+        .await;
+    }
+
+    Ok(session)
 }
 
 /// Route through the atomic insert-or-resolve path when the title carries a
