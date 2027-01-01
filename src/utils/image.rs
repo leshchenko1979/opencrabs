@@ -2926,6 +2926,36 @@ fn document_alt(label: &str, path: &Path) -> String {
     }
 }
 
+/// The `title` half of a document's rewritten reference when the caption came
+/// from the anchor's LABEL rather than from a title the author typed (#1345).
+///
+/// [`rich_title`] drops any caption holding `)`, `"` or `\`, and it is right to:
+/// the title is delimited by quotes inside `![alt](target "title")`, so an
+/// unescaped delimiter breaks the reference and a malformed reference fails the
+/// WHOLE message rather than one attachment (ADR §4.1). For an AUTHORED title
+/// that drop is the established, tested behaviour (see
+/// `an_inexpressible_caption_is_dropped_rather_than_mangling_the_reference`).
+///
+/// Routing a LABEL through it is different: the label is not decoration, it is
+/// the only name the reader was ever given for the file, and dropping it
+/// silently reinstates #1345's empty caption for every label that happens to
+/// carry a paren — `[Сводка (31.12)](/tmp/x.html)`. So the label gets the same
+/// treatment [`document_alt`] gives the alt beside it: the dangerous characters
+/// fold to spaces, the result is trimmed and folded onto one line, and the
+/// guard `rich_title` applies then passes on a caption that still reads. The
+/// guard itself is untouched.
+fn label_title(caption: &str) -> Option<String> {
+    let cleaned: String = caption
+        .chars()
+        .map(|ch| match ch {
+            '"' | '(' | ')' | '\\' | '\n' | '\r' => ' ',
+            ch => ch,
+        })
+        .collect();
+    let folded = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!folded.is_empty()).then_some(folded)
+}
+
 impl FileRewriter<'_> {
     /// File one parsed reference. Returns `true` when the reference was consumed
     /// and must leave the buffer — which happens for a resolved, validated file,
@@ -3006,20 +3036,34 @@ impl FileRewriter<'_> {
                 // embed, so this survives the send-time shield.
                 let id = format!("{}{}", DOC_ID_PREFIX, self.entries.len());
                 let alt = document_alt(label, &path);
-                // The caption rides the markdown TITLE, because the rich media
-                // array has no caption field (§3.2) — the same channel the
-                // image and video families use, through the same gate.
-                let title = rich_title(caption.as_deref());
                 // #1345: what a DETACHED bubble carries for this file — the
                 // authored label, dropped only where the scan drops it too
                 // (empty label, or the `📎 <label>` marker shape #2001 keeps
                 // #780's no-caption rule for). Read BEFORE
-                // `consume_marker_prefix` below erases the evidence, and
-                // deliberately NOT the markdown title above: the title is the
-                // author's decoration, the label is the name the reader needs
-                // beside a document that could not ride the array (a #923
-                // unbound entry, or a rich send that fell back).
+                // `consume_marker_prefix` below erases the evidence.
                 let out_caption = bubble_caption(label, marker_prefix_pending(&self.rich));
+                // #1345: the INLINE `PageBlockDocument` takes its caption from
+                // the SAME value, because the markdown title is the only
+                // caption channel this plane has (§3.2) and the label is the
+                // only name the reader was ever given. Measured 2026-12-31 on
+                // the live thread: `[Открыть сводку](/tmp/x.html)` shipped the
+                // document with an empty caption while the anchor words rode
+                // the detached bubble's (or the dead link's) text.
+                //
+                // An authored markdown title still wins when the author wrote
+                // one — that is deliberation, not a fallback, and it keeps the
+                // image family's drop for a title it cannot express. With no
+                // title (or one `rich_title` must drop) the caption is the
+                // anchor LABEL, folded first so `rich_title`'s guard cannot
+                // silently empty it again — a label like `Сводка (31.12)` would
+                // otherwise reinstate the very defect this fixes (see
+                // `label_title`).
+                let authored = rich_title(caption.as_deref());
+                let title = if authored.is_empty() {
+                    rich_title(out_caption.as_deref().and_then(label_title).as_deref())
+                } else {
+                    authored
+                };
                 // #2001, both planes: a `📎 ` the model wrote itself must not
                 // survive beside the emitted reference, exactly as it is
                 // consumed before the plain marker. The reader gets one anchor

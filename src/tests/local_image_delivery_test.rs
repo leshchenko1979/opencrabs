@@ -1387,7 +1387,10 @@ mod local_file_rewrite {
 
         // The file family claims it on that same text: EMBED syntax, one entry.
         let fw = rewrite_local_files(&img.rich, Some(dir.path()), &[]);
-        assert_eq!(fw.rich, "![huge](tg://document?id=doc0)");
+        assert_eq!(
+            fw.rich, "![huge](tg://document?id=doc0 \"huge\")",
+            "#1345: the inline document's caption is the label the reader was given"
+        );
         assert_eq!(fw.entries.len(), 1, "the document entry carries the bytes");
         assert!(
             !fw.rich.contains('📎'),
@@ -1406,8 +1409,10 @@ mod local_file_rewrite {
             &[],
         );
         assert_eq!(
-            rw.rich, "before ![Q3 report](tg://document?id=doc0) after",
-            "the reference is replaced AT its position by the link, never stripped"
+            rw.rich, "before ![Q3 report](tg://document?id=doc0 \"Q3 report\") after",
+            "the reference is replaced AT its position by the link, never stripped — \
+             and #1345: its caption is the anchor's words, which are the only name \
+             the reader was ever given"
         );
         assert_eq!(
             rw.entries.len(),
@@ -1431,7 +1436,7 @@ mod local_file_rewrite {
             Some(dir.path()),
             &[],
         );
-        assert_eq!(rw.rich, "see ![Q3](tg://document?id=doc0) here");
+        assert_eq!(rw.rich, "see ![Q3](tg://document?id=doc0 \"Q3\") here");
         assert_eq!(rw.entries.len(), 1);
     }
 
@@ -1451,7 +1456,8 @@ mod local_file_rewrite {
         );
         assert_eq!(
             rw.rich,
-            "![Q3](tg://document?id=doc0) and ![Q4](tg://document?id=doc1)"
+            "![Q3](tg://document?id=doc0 \"Q3\") and \
+             ![Q4](tg://document?id=doc1 \"Q4\")"
         );
         assert_eq!(rw.entries.len(), 2);
         assert_eq!(rw.entries[0].id, "doc0");
@@ -1550,10 +1556,19 @@ mod local_file_rewrite {
             &[],
         );
         assert_eq!(
-            rw.rich, "![Q3 final report](tg://document?id=doc0)",
-            "parens are folded out of the alt and the runs they leave collapse"
+            rw.rich, "![Q3 final report](tg://document?id=doc0 \"Q3 final report\")",
+            "parens are folded out of the alt and the runs they leave collapse — \
+             and #1345: the CAPTION is folded the same way rather than dropped, \
+             because `rich_title` refuses a caption carrying `)` and would have \
+             silently emptied it back to the defect this issue is about"
         );
         assert_eq!(rw.entries.len(), 1);
+        assert_eq!(
+            rw.entries[0].file.caption.as_deref(),
+            Some("Q3 (final) report"),
+            "the detached floor keeps the label as written: only the reference's \
+             own syntax needs the folding"
+        );
     }
 
     #[test]
@@ -1572,7 +1587,7 @@ mod local_file_rewrite {
             &[],
         );
         assert_eq!(
-            rw.rich, "before ![state](tg://document?id=doc0) after",
+            rw.rich, "before ![state](tg://document?id=doc0 \"state\") after",
             "markdown is not special: no toggle, no branch, no exception"
         );
         assert_eq!(rw.entries.len(), 1);
@@ -1683,6 +1698,20 @@ mod local_file_rewrite {
             rw.rich, "before ![Q3 report](tg://document?id=doc0) after",
             "the model's own 📎 is consumed, not left beside the reference"
         );
+        // #1345 acceptance 3: the `📎 <label>` MARKER shape stays untitled. The
+        // label already reads in the body one line above the document, so a
+        // caption would say the same string twice — that is #780's rule, and it
+        // is the one shape the new title must NOT reach.
+        assert!(
+            !rw.rich.contains('"'),
+            "the marker shape takes no title: {:?}",
+            rw.rich
+        );
+        assert_eq!(
+            rw.entries[0].file.caption, None,
+            "and no caption on the entry either — the rich plane and the detached \
+             floor agree, because they read one value"
+        );
         assert_eq!(rw.rich.matches('📎').count(), 0);
     }
 
@@ -1701,7 +1730,7 @@ mod local_file_rewrite {
             &[],
         );
         assert_eq!(
-            rw.rich, "![Q3 report](tg://document?id=doc0)",
+            rw.rich, "![Q3 report](tg://document?id=doc0 \"Q3 report\")",
             "an embed-syntax document is claimed, not passed through as an image ref"
         );
         assert_eq!(rw.entries.len(), 1);
@@ -1716,6 +1745,6 @@ mod local_file_rewrite {
             Some(dir.path()),
             &[],
         );
-        assert_eq!(rw.rich, "before ![Q3](tg://document?id=doc0)");
+        assert_eq!(rw.rich, "before ![Q3](tg://document?id=doc0 \"Q3\")");
     }
 }

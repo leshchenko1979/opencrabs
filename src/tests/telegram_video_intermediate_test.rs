@@ -519,8 +519,10 @@ fn the_intermediate_rich_body_carries_the_document_reference_and_owns_the_floor(
     assert_eq!(fw.entries[0].id, "doc0");
     assert_eq!(fw.entries[0].file.path, doc);
     assert!(
-        fw.rich.contains("![Q3 report](tg://document?id=doc0)"),
-        "the resolved document leaves a reference the array answers: {:?}",
+        fw.rich
+            .contains("![Q3 report](tg://document?id=doc0 \"Q3 report\")"),
+        "the resolved document leaves a reference the array answers, with the \
+         anchor's words as its caption (#1345): {:?}",
         fw.rich
     );
     assert!(

@@ -27,6 +27,7 @@
 //! | response                                   | reading       | `document_bound` |
 //! |--------------------------------------------|---------------|------------------|
 //! | no `rich_message` object at all             | UNCONFIRMED   | `true` (keep the pre-#923 assumption) |
+//! | `rich_message` with no `documents` key      | UNCONFIRMED   | `true` (the live shape, #1345) |
 //! | `rich_message.documents: []`                | nothing bound | `false` (the incident) |
 //! | `rich_message.documents: [{file_name, …}]`  | those bound   | `true` only for a matching name |
 
@@ -120,19 +121,43 @@ fn a_bound_but_differently_named_document_does_not_confirm() {
     );
 }
 
-/// A `rich_message` that omits `documents` entirely is the same statement as an
-/// empty array: the server echoed a message and no attached documents.
+/// #1345: a `rich_message` carrying NO `documents` key is NOT the same statement
+/// as an empty array — it is the shape the LIVE API answers, because the
+/// `RichMessage` it echoes has `blocks` and `is_rtl` and no `documents` field.
+///
+/// Reading that absent key as `[]` made every rich send carrying an inline
+/// document a confirmed loss: the document had bound, and the #923 subtraction
+/// still shipped a detached duplicate beside it (`intermediates.rs:1292` WARN
+/// with the document plainly present in the sent message). So an absent key is
+/// the UNCONFIRMED case, exactly like a missing `rich_message` — only a PRESENT
+/// array is a statement.
 #[test]
-fn rich_message_without_documents_key_binds_nothing() {
+fn a_rich_message_without_a_documents_key_is_unconfirmed() {
     let response = json!({
-        "message_id": 1,
-        "rich_message": { "markdown": "hello" }
+        "message_id": 134030,
+        "rich_message": { "blocks": [{ "type": "paragraph" }], "is_rtl": false }
     });
     let receipt = RichMediaReceipt::from_response(&response, 1);
 
-    assert!(!receipt.is_unconfirmed());
-    assert_eq!(receipt.bound_documents(), Some(0));
-    assert!(!receipt.document_bound(SAMPLE));
+    assert!(
+        receipt.is_unconfirmed(),
+        "#1345: the server echoed no media state we can read, so nothing is confirmed"
+    );
+    assert_eq!(
+        receipt.bound_documents(),
+        None,
+        "an unconfirmed receipt cannot claim a count — that is what makes it \
+         different from `documents: []`"
+    );
+    assert!(
+        receipt.document_bound(SAMPLE),
+        "AC-1: unconfirmed keeps the pre-#923 assumption (bound), so a bound \
+         document is NOT re-shipped detached beside itself"
+    );
+    assert!(
+        documents_the_response_did_not_bind(&[readable("/tmp/doc-sample.md")], &receipt).is_empty(),
+        "AC-2 end-to-end: the duplicate bubble of #1345 is exactly this subtraction"
+    );
 }
 
 /// AC-1, the unreadable side: a response with no `rich_message` object at all

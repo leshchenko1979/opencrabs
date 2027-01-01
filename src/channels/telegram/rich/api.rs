@@ -343,16 +343,26 @@ pub(crate) fn rich_body_offenders(body: &serde_json::Value) -> Option<Vec<String
 // | response                                  | reading                          |
 // |-------------------------------------------|----------------------------------|
 // | no `rich_message` object at all            | the server echoed no media state — UNCONFIRMED |
+// | `rich_message` with NO `documents` key     | the same — UNCONFIRMED (#1345)   |
 // | `rich_message.documents: []`               | nothing bound — the incident's shape |
 // | `rich_message.documents: [{file_name, …}]` | those entries bound, and only those |
+//
+// The second row is #1345, and it is the shape the live API answers: the
+// `RichMessage` in the public Bot API schema carries `blocks` and `is_rtl` and
+// NO `documents` field at all (and `rich_decode.rs` reads the same schema on the
+// inbound side). Reading an absent key as an empty array made every rich send
+// carrying an inline document a CONFIRMED loss, so the #923 subtraction re-sent
+// the document detached beside a copy that had bound perfectly well — the
+// duplicate #1345 measured on both probes (the WARN at `intermediates.rs:1292`
+// beside a rich message whose body did contain the document).
 
 /// What a `sendRichMessage` response says the server actually BOUND (#923).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct RichMediaReceipt {
-    /// `None` = the response carried no `rich_message` object, so the server
-    /// never echoed media state. Nothing can be confirmed, and callers keep the
-    /// pre-#923 behaviour (assume bound) rather than re-sending every document
-    /// on a response shape we do not understand.
+    /// `None` = the response carried no readable media statement — no
+    /// `rich_message` object, or one without a `documents` key. Nothing can be
+    /// confirmed, and callers keep the pre-#923 behaviour (assume bound) rather
+    /// than re-sending every document on a response shape we do not understand.
     documents: Option<Vec<BoundDocument>>,
 }
 
@@ -379,9 +389,9 @@ impl RichMediaReceipt {
     /// Read the media state off a successful `sendRichMessage` `result`.
     ///
     /// `requested_documents` feeds the one diagnostic line: a response that
-    /// echoes no `rich_message` while documents were asked for is a shape we
-    /// cannot read, and the gap must be visible in the log rather than assumed
-    /// either way.
+    /// echoes no readable media state while documents were asked for is a shape
+    /// we cannot read, and the gap must be visible in the log rather than
+    /// assumed either way.
     ///
     /// The match key is the document's `file_name`, because that is the part
     /// name the bytes travelled under (`build_multipart_form` sets it from the
@@ -389,6 +399,13 @@ impl RichMediaReceipt {
     /// `file_size` is deliberately NOT a key: a name is what the reader is
     /// shown, and a size alone cannot say WHICH of two same-size documents
     /// bound.
+    ///
+    /// AN ABSENT `documents` KEY IS NOT AN EMPTY ONE (#1345). The `RichMessage`
+    /// the API answers with carries `blocks` and `is_rtl` and no `documents`
+    /// field, so treating a missing key as `[]` turned every live send carrying
+    /// an inline document into a confirmed loss and re-shipped it detached. Only
+    /// a PRESENT array is a statement; a missing key says no more than a
+    /// missing `rich_message` does, so it returns the unconfirmed receipt.
     pub(crate) fn from_response(result: &serde_json::Value, requested_documents: usize) -> Self {
         let Some(rich) = result.get("rich_message") else {
             if requested_documents > 0 {
@@ -401,20 +418,26 @@ impl RichMediaReceipt {
             }
             return Self::default();
         };
-        let documents = rich
-            .get("documents")
-            .and_then(serde_json::Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .map(|d| BoundDocument {
-                        file_name: d
-                            .get("file_name")
-                            .and_then(serde_json::Value::as_str)
-                            .map(str::to_string),
-                    })
-                    .collect()
+        let Some(documents) = rich.get("documents").and_then(serde_json::Value::as_array) else {
+            if requested_documents > 0 {
+                tracing::debug!(
+                    "Telegram: sendRichMessage response echoed a rich_message with no \
+                     `documents` key ({requested_documents} document entr{} requested) — \
+                     delivery of them is UNCONFIRMED, keeping the pre-send assumption",
+                    if requested_documents == 1 { "y" } else { "ies" }
+                );
+            }
+            return Self::default();
+        };
+        let documents = documents
+            .iter()
+            .map(|d| BoundDocument {
+                file_name: d
+                    .get("file_name")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string),
             })
-            .unwrap_or_default();
+            .collect();
         Self {
             documents: Some(documents),
         }
@@ -424,9 +447,10 @@ impl RichMediaReceipt {
     ///
     /// Three answers, and only the last one is a loss:
     ///
-    /// - the receipt is UNCONFIRMED (no `rich_message` at all) → `true`. The
-    ///   pre-#923 assumption is kept, so a response shape we cannot read never
-    ///   turns into a duplicate bubble on every turn.
+    /// - the receipt is UNCONFIRMED — no `rich_message`, or one without a
+    ///   `documents` key — → `true`. The pre-#923 assumption is kept, so a
+    ///   response shape we cannot read never turns into a duplicate bubble on
+    ///   every turn (#1345: that is what the live shape is).
     /// - a bound document carries this name → `true`.
     /// - no name matches, and every bound document carried a name → `false`:
     ///   the server echoed media state and this document is not in it. That is
