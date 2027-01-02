@@ -301,25 +301,32 @@ fn test_enforce_button_fit_folds_oversized_labels_keeping_routing() {
 }
 
 #[test]
-fn test_enforce_button_fit_reshapes_over_budget_shared_row_to_column() {
+fn test_enforce_button_fit_folds_over_budget_shared_row_instead_of_reshaping() {
     // Two 12-char labels = 24 total: past SHARED_ROW_TOTAL_UNITS=20 (#79).
-    // Under #137, because both labels fit within SINGLE_BUTTON_MAX_UNITS=30,
-    // the enforcer re-shapes the row into a Column layout (one button per row)
-    // with original labels intact, rather than folding into digits + <ol>.
+    // #1364: the enforcer used to RE-SHAPE this set into a Column (one button
+    // per row) because both labels fit the 30-unit solo budget — a second
+    // layout authority overruling the first, which is what made a tap appear
+    // to change the button layout. The reshape arm is gone: `pick_layout`
+    // decides the layout at emit time and the enforcer only folds a set that
+    // genuinely overflows. The mode does not change — the set is over the
+    // shared-row caps and stays over them — but the verdict is now ONE shape,
+    // the NumberedProse fold: the row wrapper survives verbatim, each button
+    // carries its fold-tier label (`N. <FirstWord>`), and the original labels
+    // move into the `<ol>`.
     let body = "<tg-button-row>\
                 <tg-button type=\"callback_data\" data=\"followup:t:0\">Полёт норм!!\
                 </tg-button><tg-button type=\"callback_data\" data=\"followup:t:1\">\
                 Всё чётко!!!</tg-button></tg-button-row>";
     let out = enforce_button_fit(body);
-    assert!(!out.contains("<ol>"), "{out}");
-    assert!(!out.contains(">1</tg-button>"), "{out}");
-    assert!(out.contains("Полёт норм!!"), "{out}");
-    assert!(out.contains("Всё чётко!!!"), "{out}");
-    // Verify each button is in its own row
     assert_eq!(
         out,
-        "<tg-button-row><tg-button type=\"callback_data\" data=\"followup:t:0\">Полёт норм!!</tg-button></tg-button-row>\n<tg-button-row><tg-button type=\"callback_data\" data=\"followup:t:1\">Всё чётко!!!</tg-button></tg-button-row>"
+        "<tg-button-row><tg-button type=\"callback_data\" data=\"followup:t:0\">1. Полёт\
+         </tg-button><tg-button type=\"callback_data\" data=\"followup:t:1\">2. Всё\
+         </tg-button></tg-button-row>\n<ol><li>Полёт норм!!</li><li>Всё чётко!!!</li></ol>"
     );
+    // Callback routing is untouched by the fold.
+    assert!(out.contains("data=\"followup:t:0\""), "{out}");
+    assert!(out.contains("data=\"followup:t:1\""), "{out}");
     // Idempotent:
     assert_eq!(enforce_button_fit(&out), out);
 }
@@ -327,9 +334,9 @@ fn test_enforce_button_fit_reshapes_over_budget_shared_row_to_column() {
 #[test]
 fn test_enforce_button_fit_folds_multi_button_row_when_label_exceeds_solo_budget() {
     // Multi-button row where one button label exceeds SINGLE_BUTTON_MAX_UNITS (30).
-    // Column re-shaping cannot accommodate a label > 30 units, so it must fall back
-    // to the NumberedProse fold at the owner's 2026-09-14 tier: each button
-    // carries `N. <FirstWord>` while the full labels move into the <ol>.
+    // The set cannot fit any row shape, so it takes the NumberedProse fold at the
+    // owner's 2026-09-14 tier: each button carries `N. <FirstWord>` while the
+    // full labels move into the <ol>.
     let long_label = "Проверка ширины кнопки хххххххххЖЖЖ"; // 35 chars
     let body = format!(
         "<tg-button-row>\
@@ -350,8 +357,12 @@ fn test_enforce_button_fit_folds_multi_button_row_when_label_exceeds_solo_budget
 fn test_enforce_button_fit_groups_contiguous_rows_into_single_set() {
     // Two rows separated only by whitespace belong to the same contiguous set.
     // Row 1 has one button (10 chars), Row 2 has two buttons (14 + 15 chars).
-    // Row 2 is over budget (total 29 > 20, labels > 12), but all labels <= 30.
-    // Entire set re-shapes into 3 single-button rows.
+    // Row 2 is over budget (total 29 > 20, labels > 12), so the SET is folded
+    // — and the grouping is what the fold proves: ONE `<ol>` covering all
+    // three buttons and ONE continuous index (1, 2, 3) across the row boundary.
+    // #1364: the set used to be re-shaped into three Column rows instead of
+    // folding; the reshape arm is gone, so the authored row wrappers survive
+    // verbatim and only the labels change.
     let body = "<tg-button-row>\
                 <tg-button type=\"callback_data\" data=\"followup:t:0\">Option One</tg-button>\
                 </tg-button-row>\n\n<tg-button-row>\
@@ -359,10 +370,13 @@ fn test_enforce_button_fit_groups_contiguous_rows_into_single_set() {
                 <tg-button type=\"callback_data\" data=\"followup:t:2\">Option Three Long</tg-button>\
                 </tg-button-row>";
     let out = enforce_button_fit(body);
-    assert!(!out.contains("<ol>"), "{out}");
-    assert!(!out.contains(">1</tg-button>"), "{out}");
-    let expected = "<tg-button-row><tg-button type=\"callback_data\" data=\"followup:t:0\">Option One</tg-button></tg-button-row>\n<tg-button-row><tg-button type=\"callback_data\" data=\"followup:t:1\">Option Two Long</tg-button></tg-button-row>\n<tg-button-row><tg-button type=\"callback_data\" data=\"followup:t:2\">Option Three Long</tg-button></tg-button-row>";
+    let expected = "<tg-button-row><tg-button type=\"callback_data\" data=\"followup:t:0\">1. Option</tg-button></tg-button-row><tg-button-row><tg-button type=\"callback_data\" data=\"followup:t:1\">2. Option</tg-button><tg-button type=\"callback_data\" data=\"followup:t:2\">3. Option</tg-button></tg-button-row>\n<ol><li>Option One</li><li>Option Two Long</li><li>Option Three Long</li></ol>";
     assert_eq!(out, expected);
+    assert_eq!(
+        out.matches("<ol>").count(),
+        1,
+        "one fold list per set: {out}"
+    );
     assert_eq!(enforce_button_fit(&out), out);
 }
 
@@ -370,7 +384,7 @@ fn test_enforce_button_fit_groups_contiguous_rows_into_single_set() {
 fn test_enforce_button_fit_splits_sets_on_intervening_non_whitespace_text() {
     // Three sets separated by non-whitespace text nodes:
     // Set 1: 2 buttons that fit as-authored (3 + 2 <= 20).
-    // Set 2: 2 buttons over shared budget (17 + 16 > 20), but both <= 30 -> re-shapes to Column.
+    // Set 2: 2 buttons over shared budget (17 + 16 > 20) -> folds.
     // Set 3: 1 button with 35 chars > 30 -> folds to NumberedProse.
     let body = "<p>First question:</p>\n\
                 <tg-button-row><tg-button type=\"callback_data\" data=\"followup:t:0\">Yes</tg-button><tg-button type=\"callback_data\" data=\"followup:t:1\">No</tg-button></tg-button-row>\n\
@@ -382,8 +396,8 @@ fn test_enforce_button_fit_splits_sets_on_intervening_non_whitespace_text() {
 
     // Set 1 remains as-authored:
     assert!(out.contains("<tg-button-row><tg-button type=\"callback_data\" data=\"followup:t:0\">Yes</tg-button><tg-button type=\"callback_data\" data=\"followup:t:1\">No</tg-button></tg-button-row>"), "{out}");
-    // Set 2 re-shapes into 2 separate rows:
-    assert!(out.contains("<tg-button-row><tg-button type=\"callback_data\" data=\"followup:t:2\">Choice Alpha Long</tg-button></tg-button-row>\n<tg-button-row><tg-button type=\"callback_data\" data=\"followup:t:3\">Choice Beta Long</tg-button></tg-button-row>"), "{out}");
+    // Set 2 folds against ITS OWN <ol> (#1364: no reshape into two rows):
+    assert!(out.contains("<tg-button-row><tg-button type=\"callback_data\" data=\"followup:t:2\">1. Choice</tg-button><tg-button type=\"callback_data\" data=\"followup:t:3\">2. Choice</tg-button></tg-button-row>\n<ol><li>Choice Alpha Long</li><li>Choice Beta Long</li></ol>"), "{out}");
     // Set 3 folds with its own <ol> list; its one button is the Go! tier:
     assert!(out.contains("<tg-button-row><tg-button type=\"callback_data\" data=\"followup:t:4\">Go!</tg-button></tg-button-row>\n<ol><li>Проверка ширины кнопки хххххххххЖЖЖ</li></ol>"), "{out}");
     // Intervening text is preserved:
@@ -448,6 +462,55 @@ fn test_chokepoint_ships_solo_rows_the_emitter_approved() {
          style=\"primary\">{label}</tg-button></tg-button-row>"
     );
     assert_eq!(enforce_button_fit(&body), body);
+}
+
+#[test]
+fn test_shared_row_the_layout_picked_survives_the_funnel_untouched() {
+    // #1364 — the owner-visible symptom: a `SharedRow` that `pick_layout`
+    // approved was re-shaped into a Column by `enforce_button_fit`, so the
+    // same keyboard rendered stacked on one plane and side by side on the
+    // other, and a tap looked like it changed the button layout. The reshape
+    // arm is gone: the layout `pick_layout` picks is the layout that ships.
+    let labels = ["Approve", "Decline", "Skip"];
+    let raw = opts(&labels);
+    // Measure the fixture through the real authority rather than asserting
+    // constants: these labels must actually pass the shared-row caps, and the
+    // emitter must actually reach the SharedRow arm, or nothing is pinned.
+    let refs: Vec<&str> = raw.iter().map(|s| s.as_str()).collect();
+    assert!(row_fits(&refs), "the fixture must fit ONE shared row");
+    assert_eq!(pick_layout(&raw), SuggestLayout::SharedRow);
+
+    let emitted = suggestion_rows_rich_html(&styled_opts(&labels), "tok");
+    assert_eq!(
+        emitted.matches("<tg-button-row>").count(),
+        1,
+        "the emitter ships ONE row of three buttons: {emitted}"
+    );
+    let shipped = enforce_button_fit(&emitted);
+    assert_eq!(
+        shipped, emitted,
+        "a SharedRow the layout picked must ship byte-identical through the funnel"
+    );
+    assert!(
+        !shipped.contains("<ol>"),
+        "no fold list on an approved shared row: {shipped}"
+    );
+    assert_eq!(
+        shipped.matches("<tg-button-row>").count(),
+        1,
+        "no re-shape into one button per row: {shipped}"
+    );
+    // Every label survives verbatim and every callback payload still routes.
+    for (i, label) in labels.iter().enumerate() {
+        assert!(
+            shipped.contains(&format!(">{label}</tg-button>")),
+            "label {label} must survive: {shipped}"
+        );
+        assert!(
+            shipped.contains(&format!("{FOLLOWUP_PREFIX}tok:{i}")),
+            "callback data {i} must survive: {shipped}"
+        );
+    }
 }
 
 /// #108: the button rows and the trailer must start a FRESH markdown block.

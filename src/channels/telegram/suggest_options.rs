@@ -558,14 +558,13 @@ pub(crate) fn empty_keyboard() -> teloxide::types::InlineKeyboardMarkup {
 /// Enforces button width budgets across an HTML body.
 ///
 /// Hand-authored multi-button rows exceeding the shared row budget (total >20 or
-/// per-label >12 units) are re-shaped to `Column` layout (one button per row, keeping
-/// original labels intact) when all labels in the contiguous button set fit the solo
-/// budget (`SINGLE_BUTTON_MAX_UNITS` = 30).
-///
-/// If any button label in the set exceeds 30 units, the set falls back to the
-/// `NumberedProse` shape (proven cut-free twice in #79): buttons keep their attributes
-/// — callback data and URL routing are untouched — but render their fold-tier label,
-/// and the original labels move into an `<ol>` after the last row of that set.
+/// per-label >12 units) are NOT re-shaped — #1364: the reshape arm re-decided the
+/// geometry `pick_layout` had already chosen, so a `SharedRow` the emitter approved
+/// shipped one-button-per-row and a tap appeared to change the layout. The enforcer
+/// keeps ONE job: a set that does not fit as authored folds to the `NumberedProse`
+/// shape (proven cut-free twice in #79): buttons keep their attributes — callback
+/// data and URL routing are untouched — but render their fold-tier label, and the
+/// original labels move into an `<ol>` after the last row of that set.
 ///
 /// The fold tier is the owner's 2026-09-14 shape (#396): `N. <FirstWord>` for n>=2,
 /// `Go!` for a single-button set — the same tier the emitter's NumberedProse arm
@@ -582,7 +581,7 @@ pub(crate) fn empty_keyboard() -> teloxide::types::InlineKeyboardMarkup {
 /// Contiguous runs of `<tg-button-row>` blocks (separated only by whitespace) form
 /// a single logical set; intervening non-whitespace text delineates independent sets.
 ///
-/// Idempotent: a re-shaped or folded body never re-triggers transformation.
+/// Idempotent: a folded body never re-triggers transformation.
 pub(crate) fn enforce_button_fit(html: &str) -> String {
     const ROW_OPEN: &str = "<tg-button-row>";
     const ROW_CLOSE: &str = "</tg-button-row>";
@@ -720,85 +719,57 @@ pub(crate) fn enforce_button_fit(html: &str) -> String {
         if set_fits_as_authored {
             out.push_str(&html[set.set_start..set.set_end]);
         } else {
-            // Check if all buttons individually fit the solo Column budget (<= 30 units).
-            // row_fits is THE single authority (#119 Option A, #137):
-            let can_reshape_to_column = set
-                .rows
-                .iter()
-                .flat_map(|r| &r.buttons)
-                .all(|b| display_fits(std::slice::from_ref(b)));
-
-            if can_reshape_to_column {
-                // Re-shape into Column layout: one button per row, preserving original labels.
-                let mut first = true;
-                for row in &set.rows {
-                    for btn in &row.buttons {
-                        if !first {
-                            out.push('\n');
-                        }
-                        first = false;
-                        out.push_str(ROW_OPEN);
-                        out.push_str(btn.open_tag);
-                        out.push('>');
-                        out.push_str(btn.label);
-                        out.push_str(BTN_CLOSE);
-                        out.push_str(ROW_CLOSE);
+            // Fall back to NumberedProse fold, scoped to this set.
+            // The fold button carries the SAME tier the emitter's
+            // NumberedProse arm writes (owner order 2026-09-14):
+            // `N. <FirstWord>` for n>=2, `Go!` for n=1. Writing a bare
+            // index here left every folded button reading `1`, `2`, …
+            // with no hint of what it did — the emitter had already
+            // chosen the right tier and the enforcer threw it away.
+            let total_buttons: usize = set.rows.iter().map(|r| r.buttons.len()).sum();
+            let is_single = total_buttons == 1;
+            let mut index = 0usize;
+            let mut set_labels: Vec<&str> = Vec::new();
+            for row in &set.rows {
+                out.push_str(ROW_OPEN);
+                for btn in &row.buttons {
+                    index += 1;
+                    set_labels.push(btn.label);
+                    out.push_str(btn.open_tag);
+                    out.push('>');
+                    // The tier label derives from the DECODED text, so
+                    // it must be re-escaped for the HTML context. The
+                    // `<ol>` below keeps the raw (already-escaped)
+                    // label — the two planes are built from different
+                    // sources on purpose.
+                    let decoded = super::markdown::unescape_html(btn.label);
+                    let folded =
+                        super::markdown::escape_html(&go_button_label(index, &decoded, is_single));
+                    // Idempotency guard: a fold label that does not fit
+                    // its own budget would re-trigger the fold on the
+                    // next pass, growing without bound. Only an
+                    // over-long first word can reach here — 28 units at
+                    // a single-digit index, 27 once the index reaches
+                    // two digits (the `N. ` prefix costs digits + 2
+                    // against the 30-unit solo budget). Fall to the
+                    // no-first-word tier (`N. ` → bare index), which
+                    // always fits.
+                    if row_fits(&[folded.as_str()]) {
+                        out.push_str(&folded);
+                    } else {
+                        out.push_str(&go_button_label(index, "", is_single));
                     }
+                    out.push_str(BTN_CLOSE);
                 }
-            } else {
-                // Fall back to NumberedProse fold, scoped to this set.
-                // The fold button carries the SAME tier the emitter's
-                // NumberedProse arm writes (owner order 2026-09-14):
-                // `N. <FirstWord>` for n>=2, `Go!` for n=1. Writing a bare
-                // index here left every folded button reading `1`, `2`, …
-                // with no hint of what it did — the emitter had already
-                // chosen the right tier and the enforcer threw it away.
-                let total_buttons: usize = set.rows.iter().map(|r| r.buttons.len()).sum();
-                let is_single = total_buttons == 1;
-                let mut index = 0usize;
-                let mut set_labels: Vec<&str> = Vec::new();
-                for row in &set.rows {
-                    out.push_str(ROW_OPEN);
-                    for btn in &row.buttons {
-                        index += 1;
-                        set_labels.push(btn.label);
-                        out.push_str(btn.open_tag);
-                        out.push('>');
-                        // The tier label derives from the DECODED text, so
-                        // it must be re-escaped for the HTML context. The
-                        // `<ol>` below keeps the raw (already-escaped)
-                        // label — the two planes are built from different
-                        // sources on purpose.
-                        let decoded = super::markdown::unescape_html(btn.label);
-                        let folded = super::markdown::escape_html(&go_button_label(
-                            index, &decoded, is_single,
-                        ));
-                        // Idempotency guard: a fold label that does not fit
-                        // its own budget would re-trigger the fold on the
-                        // next pass, growing without bound. Only an
-                        // over-long first word can reach here — 28 units at
-                        // a single-digit index, 27 once the index reaches
-                        // two digits (the `N. ` prefix costs digits + 2
-                        // against the 30-unit solo budget). Fall to the
-                        // no-first-word tier (`N. ` → bare index), which
-                        // always fits.
-                        if row_fits(&[folded.as_str()]) {
-                            out.push_str(&folded);
-                        } else {
-                            out.push_str(&go_button_label(index, "", is_single));
-                        }
-                        out.push_str(BTN_CLOSE);
-                    }
-                    out.push_str(ROW_CLOSE);
-                }
-                out.push_str("\n<ol>");
-                for label in set_labels {
-                    out.push_str("<li>");
-                    out.push_str(label);
-                    out.push_str("</li>");
-                }
-                out.push_str("</ol>");
+                out.push_str(ROW_CLOSE);
             }
+            out.push_str("\n<ol>");
+            for label in set_labels {
+                out.push_str("<li>");
+                out.push_str(label);
+                out.push_str("</li>");
+            }
+            out.push_str("</ol>");
         }
         pos = set.set_end;
     }
