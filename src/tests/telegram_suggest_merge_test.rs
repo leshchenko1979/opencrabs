@@ -513,6 +513,56 @@ fn test_shared_row_the_layout_picked_survives_the_funnel_untouched() {
     }
 }
 
+#[test]
+fn test_folded_body_survives_the_funnel_without_a_double_fold() {
+    // #1364: the fold is IDEMPOTENT, so folding its own output must be a no-op.
+    // These two labels are past the solo budget, so the emitter picks the
+    // NumberedProse tier and writes `N. <FirstWord>` buttons — and THAT chunked
+    // row is itself over the shared-row gate (13 + 11 = 24 > 20, and
+    // `1. Deployment` alone is past SHARED_ROW_MAX_CHARS). Before the guard the
+    // funnel folded the fold: `<ol>` on top of an already-folded body and a
+    // second tier minted from the tier label, so the buttons read `1. 1.` and
+    // `2. 2.`.
+    let labels = [
+        "Deployment pipeline verification",
+        "Rollback procedure validation",
+    ];
+    let raw = opts(&labels);
+    assert_eq!(
+        pick_layout(&raw),
+        SuggestLayout::NumberedProse,
+        "the fixture must reach the fold tier at the emitter"
+    );
+
+    let emitted = suggestion_rows_rich_html(&styled_opts(&labels), "tok");
+    assert!(emitted.contains(">1. Deployment</tg-button>"), "{emitted}");
+    assert!(emitted.contains(">2. Rollback</tg-button>"), "{emitted}");
+    assert_eq!(
+        emitted.matches("<tg-button-row>").count(),
+        1,
+        "two tier buttons chunk into one row: {emitted}"
+    );
+
+    let shipped = enforce_button_fit(&emitted);
+    assert_eq!(
+        shipped, emitted,
+        "a folded body must survive the funnel byte-identical"
+    );
+    assert!(
+        !shipped.contains("1. 1.") && !shipped.contains("2. 2."),
+        "the tier label must not be re-fed to the tier: {shipped}"
+    );
+    assert_eq!(
+        shipped.matches("<ol>").count(),
+        0,
+        "no second fold list on an already-folded body: {shipped}"
+    );
+    // And the guard's premise: this body genuinely trips the shared gate, so
+    // the shipping-verbatim verdict comes from the fold-tier guard and not
+    // from the row fitting by accident.
+    assert!(!row_fits(&["1. Deployment", "2. Rollback"]));
+}
+
 /// #108: the button rows and the trailer must start a FRESH markdown block.
 /// The old construction appended both after a single `\n`, so the server's
 /// parser fused the last text paragraph into the controls block and rendered

@@ -466,6 +466,35 @@ pub(crate) fn go_button_label(number: usize, label: &str, is_single: bool) -> St
     }
 }
 
+/// Is this button label already the #119 fold-tier label the fold would write at
+/// `position` (1-based within its set) — `N. <FirstWord>`, the lone `Go!`, or the
+/// bare-index fallback? Positive, checkable property used by
+/// [`enforce_button_fit`]'s idempotency guard (#1364): a set of such labels IS
+/// the fold's output, so folding it again would append a second `<ol>` and
+/// renumber the buttons (`2. Deploy` → `2. 2.`).
+///
+/// The number is checked against the POSITION, not merely for being digits, so a
+/// genuine authored label that happens to begin `3. Something` at button 2 is
+/// still a real label and still folds.
+fn is_fold_tier_label(label: &str, position: usize) -> bool {
+    let trimmed = label.trim();
+    if position == 1 && trimmed == "Go!" {
+        return true;
+    }
+    // The bare-index fallback: an over-long first word falls back to `N. ` → `N`.
+    if position.to_string() == trimmed {
+        return true;
+    }
+    if let Some((number, rest)) = trimmed.split_once(". ") {
+        let head_ok = !number.is_empty()
+            && number.chars().all(|c| c.is_ascii_digit())
+            && number.parse::<usize>().is_ok_and(|n| n == position);
+        // `<FirstWord>` is one token — the same token [`go_button_label`] picks.
+        return head_ok && rest.split_whitespace().count() == 1;
+    }
+    false
+}
+
 /// The verb the #119 fold tier names options with — the word the numbered
 /// `N. Go: <label>?` body line prefixes the label with.
 const GO_TIER_VERB: &str = "Go";
@@ -581,7 +610,8 @@ pub(crate) fn empty_keyboard() -> teloxide::types::InlineKeyboardMarkup {
 /// Contiguous runs of `<tg-button-row>` blocks (separated only by whitespace) form
 /// a single logical set; intervening non-whitespace text delineates independent sets.
 ///
-/// Idempotent: a folded body never re-triggers transformation.
+/// Idempotent: a set whose buttons all carry fold-tier labels is shipped verbatim,
+/// so the fold's own output can never be folded a second time (#1364).
 pub(crate) fn enforce_button_fit(html: &str) -> String {
     const ROW_OPEN: &str = "<tg-button-row>";
     const ROW_CLOSE: &str = "</tg-button-row>";
@@ -697,10 +727,29 @@ pub(crate) fn enforce_button_fit(html: &str) -> String {
             .all(|b| b.open_tag.contains("type=\"disabled\""))
     };
 
+    // #1364: the fold is IDEMPOTENT, so folding its own output is always wrong
+    // — the second pass appends an `<ol>` to a body that is already the folded
+    // outcome and rewrites `2. Deploy` into `2. 2.`. A set whose EVERY button
+    // already carries a fold-tier label (`N. <FirstWord>`, the lone `Go!`, or
+    // the bare-index fallback) is a decision made upstream and ships verbatim.
+    // Same one principle as its two neighbours here — the reshape arm this
+    // issue deleted (the enforcer must not override the emitter's geometry) and
+    // `set_is_pick_redraw` above (#1323 — a tap must not re-lay-out): a decision
+    // already made upstream is not re-made downstream.
+    let set_is_folded_tier = |set: &EnforcerSet<'_>| -> bool {
+        let mut position = 0usize;
+        set.rows.iter().flat_map(|r| &r.buttons).all(|b| {
+            position += 1;
+            is_fold_tier_label(&super::markdown::unescape_html(b.label), position)
+        })
+    };
+
     // Quick check: if every row in every set satisfies row_fits as-authored, return untouched.
-    let all_as_authored_fit = sets
-        .iter()
-        .all(|s| set_is_pick_redraw(s) || s.rows.iter().all(|r| display_fits(&r.buttons)));
+    let all_as_authored_fit = sets.iter().all(|s| {
+        set_is_pick_redraw(s)
+            || set_is_folded_tier(s)
+            || s.rows.iter().all(|r| display_fits(&r.buttons))
+    });
     if all_as_authored_fit {
         return html.to_string();
     }
@@ -713,8 +762,9 @@ pub(crate) fn enforce_button_fit(html: &str) -> String {
         // Append text preceding this set
         out.push_str(&html[pos..set.set_start]);
 
-        let set_fits_as_authored =
-            set_is_pick_redraw(set) || set.rows.iter().all(|r| display_fits(&r.buttons));
+        let set_fits_as_authored = set_is_pick_redraw(set)
+            || set_is_folded_tier(set)
+            || set.rows.iter().all(|r| display_fits(&r.buttons));
 
         if set_fits_as_authored {
             out.push_str(&html[set.set_start..set.set_end]);
